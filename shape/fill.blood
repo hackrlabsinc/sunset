@@ -53,13 +53,27 @@ pub struct Edges {
     pub bounds: Bounds = Bounds.nothing()
 }
 
-pub fn Edges.of(lines: [Polyline]) -> Edges {
+pub fn Edges.of(lines: [Polyline]) -> Edges { Edges.joined([Edges.part(lines)]) }
+
+/// Some of the lines, which have to go through `joined` before they are filled.
+pub fn Edges.part(lines: [Polyline]) -> Edges {
     let count: u64 = 0
     for line in lines { count += line.points.len() }
     let out = Edges { edges: Vec.with_capacity(count) }
     for line in lines { out.add(line) }
-    out.edges = sorted_by_top(move out.edges)
     out
+}
+
+/// The same as `of` with the lines of all parts, so that they can be made at the same time.
+pub fn Edges.joined(move parts: Vec<Edges>) -> Edges {
+    let count: u64 = 0
+    for part in parts { count += part.edges.len() }
+    let (edges, bounds): (Vec<Edge>, Bounds) = (Vec.with_capacity(count), Bounds.nothing())
+    for part in move parts {
+        bounds = bounds.with(part.bounds)
+        if edges.is_empty() { edges = move part.edges } else { for edge in part.edges { edges.push(edge) } }
+    }
+    Edges { edges: sorted_by_top(move edges), bounds }
 }
 
 /// Edges with the same top keep their order. Most drawings have their edges spread over their

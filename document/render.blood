@@ -382,7 +382,10 @@ priv fn Cache.halve(mut c: Cache, source: Source, tiles: paint.Tiles, level: u64
 
 priv fn Node.text_matrix(n: Node) -> Option<shape.Matrix> { if n.content is .Text(text) { .Some(text.matrix) } else { .None } }
 
-priv fn prepare_shapes(node: Node, letters: Option<view LaidText>, scale: f64) -> Shapes {
+/// So many letters are flattened by one task.
+priv const LETTERS: u64 = 256
+
+priv fn prepare_shapes(node: Node, letters: Option<view LaidText>, scale: f64) -> Shapes needs { std.tasks.Tasks } {
     let view_matrix = shape.Matrix.scaling(scale, scale)
     let out = Shapes { revision: node.revision, scale, matrix: node.text_matrix(), masked_by: node.props.vector_mask.clone() }
     if node.props.vector_mask is .Some(mask) && mask.is_on { out.mask = .Some(shape.Edges.of(mask.path.flatten(view_matrix, TOLERANCE))) }
@@ -395,15 +398,26 @@ priv fn prepare_shapes(node: Node, letters: Option<view LaidText>, scale: f64) -
             let .Some(laid) = letters else { return move out }
             let whole = text.matrix.then(view_matrix)
             let bounds = text.matrix.apply_bounds(text.extent)
+            let has_marks = !text.marks.is_empty()
             let every: Vec<shape.Polyline> = []
             for run in 0..text.runs.len() {
-                let lines: Vec<shape.Polyline> = []
-                for glyph in laid.glyphs { if glyph.run == run { for line in move glyph.path.flatten(whole, TOLERANCE) { lines.push(move line) } } }
-                if lines.is_empty() { continue }
-                out.ready.push(Ready { edges: shape.Edges.of(lines), ink: .Solid(text.runs[run].style.color), bounds })
-                for line in move lines { every.push(move line) }
+                let letters = [i for i in 0..laid.glyphs.len() if laid.glyphs[i].run == run && !laid.glyphs[i].path.is_empty()]
+                if letters.is_empty() { continue }
+                let starts = [i * LETTERS for i in 0..(letters.len() + LETTERS - 1) / LETTERS]
+                let made = std.tasks.par_map_dynamic(starts, 1) { start =>
+                    let lines: Vec<shape.Polyline> = []
+                    for i in start..std.num.min(start + LETTERS, letters.len()) { for line in move laid.glyphs[letters[i]].path.flatten(whole, TOLERANCE) { lines.push(move line) } }
+                    let edges = shape.Edges.part(lines)
+                    (move edges, if has_marks { move lines } else { [] })
+                }
+                let parts: Vec<shape.Edges> = []
+                for (edges, lines) in move made {
+                    parts.push(move edges)
+                    for line in move lines { every.push(move line) }
+                }
+                out.ready.push(Ready { edges: shape.Edges.joined(move parts), ink: .Solid(text.runs[run].style.color), bounds })
             }
-            if !text.marks.is_empty() { add_marks(every, .NonZero, bounds, text.marks, scale * text.matrix.scale(), mut out.ready) }
+            if has_marks { add_marks(every, .NonZero, bounds, text.marks, scale * text.matrix.scale(), mut out.ready) }
         }
         _ => ()
     }
