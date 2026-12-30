@@ -1,0 +1,169 @@
+/// Copies that repeat, and shapes made of many lines.
+namespace shape
+
+/// The transforms of `count` copies, each `by` more than the one before. The first one is `by` itself.
+pub fn repeated(by: Matrix, count: u64) -> Vec<Matrix> {
+    let out: Vec<Matrix> = []
+    let next = by
+    for _ in 0..count { out.push(next); next = next.then(by) }
+    out
+}
+
+/// Moves, sizes and turns copies step by step around a point.
+pub fn step_transform(center: Point, move_by: Point, scale: Point, angle: f64) -> Matrix {
+    Matrix.scaling(scale.x, scale.y).then(Matrix.turning(angle)).around(center).then(Matrix.moving(move_by))
+}
+
+/// `count` places around `center`, where the first one is the original. `sweep` is the angle they
+/// share: with a full turn, the last one is a step before the first. Without `is_turned`, copies
+/// stay upright, and `middle` is what goes around.
+pub fn repeat_radial(center: Point, middle: Point, count: u64, sweep: f64, is_turned: bool) -> Vec<Matrix> {
+    if count == 0 { return [] }
+    let is_full = std.f64.abs(sweep) >= std.f64.TAU - 0.000001
+    let parts = if is_full { count } else { std.num.max(count - 1, 1) }
+    let out: Vec<Matrix> = []
+    for i in 0..count {
+        let turn = Matrix.turning(sweep * i.to_f64() / parts.to_f64()).around(center)
+        out.push(if is_turned { turn } else { Matrix.moving(turn.apply(middle).minus(middle)) })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GridRepeat {
+    pub columns: u64 = 3
+    pub rows: u64 = 3
+    /// From the start of one copy to the start of the next.
+    pub step: Point
+    /// How far every other row moves to the right, as a share of a step. 0.5 is like bricks.
+    pub row_shift: f64 = 0.0
+    pub column_shift: f64 = 0.0
+    /// Mirrors every other row or column.
+    pub has_flipped_rows: bool = false
+    pub has_flipped_columns: bool = false
+}
+
+/// The copies of what is in `bounds`, row by row.
+pub fn GridRepeat.places(g: GridRepeat, bounds: Bounds) -> Vec<Matrix> {
+    let out: Vec<Matrix> = []
+    for row in 0..g.rows {
+        for column in 0..g.columns {
+            let (is_odd_row, is_odd_column) = (row % 2 == 1, column % 2 == 1)
+            let x = g.step.x * (column.to_f64() + if is_odd_row { g.row_shift } else { 0.0 })
+            let y = g.step.y * (row.to_f64() + if is_odd_column { g.column_shift } else { 0.0 })
+            let flip = Matrix.scaling(if g.has_flipped_columns && is_odd_column { -1.0 } else { 1.0 }, if g.has_flipped_rows && is_odd_row { -1.0 } else { 1.0 })
+            out.push(flip.around(bounds.center()).then(Matrix.moving(at(x, y))))
+        }
+    }
+    out
+}
+
+/// The transform to the other side of the line through two places.
+pub fn mirror_matrix(a: Point, b: Point) -> Matrix {
+    let along = b.minus(a).unit()
+    let (cos, sin) = (along.x * along.x - along.y * along.y, 2.0 * along.x * along.y)
+    Matrix { a: cos, b: sin, c: sin, d: -cos }.around(a)
+}
+
+/// The original and its mirror image.
+pub fn repeat_mirror(a: Point, b: Point) -> [Matrix; 2] { [Matrix {}, mirror_matrix(a, b)] }
+
+/// A frame with lines that divide it. `x_skew` and `y_skew` above 0 put the columns and rows closer
+/// together at the right and at the bottom, and 0 spaces them evenly.
+pub fn rectangular_grid(b: Bounds, columns: u64, rows: u64, x_skew: f64, y_skew: f64) -> Path {
+    let out = rectangle(b)
+    for i in 1..std.num.max(columns, 1) {
+        let x = b.left + b.width() * skewed(i.to_f64() / columns.to_f64(), x_skew)
+        out.append(line(at(x, b.top), at(x, b.bottom)))
+    }
+    for i in 1..std.num.max(rows, 1) {
+        let y = b.top + b.height() * skewed(i.to_f64() / rows.to_f64(), y_skew)
+        out.append(line(at(b.left, y), at(b.right, y)))
+    }
+    out
+}
+
+/// Moves shares from 0 to 1 towards 1 for a `skew` above 0, and towards 0 below it.
+priv fn skewed(share: f64, skew: f64) -> f64 { std.f64.pow(share, std.f64.exp2(-skew)) }
+
+/// Ellipses inside of each other, with lines from the middle that divide them.
+pub fn polar_grid(b: Bounds, rings: u64, dividers: u64, ring_skew: f64, divider_skew: f64) -> Path {
+    let out = Path {}
+    let center = b.center()
+    for i in 1..=std.num.max(rings, 1) {
+        let size = skewed(i.to_f64() / std.num.max(rings, 1).to_f64(), ring_skew)
+        out.append(ellipse(b).transformed(Matrix.scaling(size, size).around(center)))
+    }
+    for i in 0..dividers {
+        let turn = std.f64.TAU * skewed(i.to_f64() / dividers.to_f64(), divider_skew)
+        out.append(line(center, at(center.x + b.width() * 0.5 * std.f64.sin(turn), center.y - b.height() * 0.5 * std.f64.cos(turn))))
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ArcKind {
+    Open
+    /// With a straight line between its ends.
+    Chord
+    /// With lines to the middle.
+    Pie
+}
+
+/// A part of an ellipse. Angles are in radians from the right, turning from x towards y.
+pub fn arc(b: Bounds, start: f64, sweep: f64, kind: ArcKind) -> Path {
+    if std.f64.abs(sweep) >= std.f64.TAU { return ellipse(b) }
+    let curves: Vec<Cubic> = [Cubic.line(Point {}, at(std.f64.cos(start), std.f64.sin(start)))]
+    add_turn(Point {}, sweep, mut curves)
+    let last = curves[curves.len() - 1].d
+    let is_closed = kind != .Open
+    if kind == .Chord { curves.push(Cubic.line(last, curves[0].d)) }
+    if kind == .Pie { curves.push(Cubic.line(last, Point {})) }
+    let shown = if kind == .Pie { curves } else { curves.slice(1, curves.len()) }
+    Path.of(Contour.from_curves(shown, is_closed).transformed(Matrix { a: b.width() * 0.5, d: b.height() * 0.5, e: b.center().x, f: b.center().y }))
+}
+
+/// The parts of a lens flare, which are drawn with light colors that fade out.
+pub struct Flare {
+    pub center: Path
+    pub halo: Path
+    pub rays: Path
+    /// From the center to the end, each around its own middle.
+    pub rings: Vec<Path>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlareOptions {
+    pub center: Point
+    /// Where the last ring is.
+    pub end: Point
+    pub radius: f64 = 50.0
+    /// The size of the halo as a share of the radius.
+    pub halo: f64 = 1.5
+    pub rays: u64 = 15
+    /// The length of the longest ray as a share of the radius.
+    pub ray_length: f64 = 3.0
+    pub rings: u64 = 10
+    /// The size of the largest ring as a share of the radius.
+    pub ring_size: f64 = 0.5
+    pub seed: u64 = 0
+}
+
+fn circle_at(center: Point, radius: f64) -> Path { ellipse(Bounds.of(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0)) }
+
+pub fn flare(o: FlareOptions) -> Flare {
+    let r = std.rand.seeded(o.seed)
+    let rays = Path {}
+    for i in 0..o.rays {
+        let angle = std.f64.TAU * (i.to_f64() + r.range_f64(-0.3, 0.3)) / o.rays.to_f64()
+        let ahead = at(std.f64.cos(angle), std.f64.sin(angle))
+        let side = ahead.turned().times(o.radius * 0.04)
+        rays.append(polygon([o.center.minus(side), o.center.plus(ahead.times(o.radius * o.ray_length * r.range_f64(0.5, 1.0))), o.center.plus(side)]))
+    }
+    let rings: Vec<Path> = []
+    for i in 0..o.rings {
+        let along = (i + 1).to_f64() / o.rings.to_f64()
+        rings.push(circle_at(o.center.mix(o.end, along), o.radius * o.ring_size * r.range_f64(0.2, 1.0)))
+    }
+    Flare { center: circle_at(o.center, o.radius), halo: circle_at(o.center, o.radius * o.halo), rays: move rays, rings: move rings }
+}

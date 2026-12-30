@@ -1,0 +1,47 @@
+namespace shape
+
+test "radial copies share a turn" {
+    let places = repeat_radial(at(0.0, 0.0), at(10.0, 0.0), 4, std.f64.TAU, true)
+    assert places.len() == 4 && places[1].apply(at(10.0, 0.0)).distance(at(0.0, 10.0)) < 0.000001
+    let half = repeat_radial(at(0.0, 0.0), at(10.0, 0.0), 3, std.f64.PI, false)
+    assert half[2].apply(at(10.0, 0.0)).distance(at(-10.0, 0.0)) < 0.000001 && half[2].apply_direction(at(1.0, 0.0)).distance(at(1.0, 0.0)) < 0.000001
+}
+
+test "grids shift and flip" {
+    let bounds = Bounds.of(0.0, 0.0, 10.0, 10.0)
+    let places = GridRepeat { columns: 2, rows: 2, step: at(12.0, 15.0), row_shift: 0.5, has_flipped_columns: true }.places(bounds)
+    assert places.len() == 4 && places[2].apply(at(0.0, 0.0)) == at(6.0, 15.0)
+    assert places[1].apply(at(0.0, 0.0)) == at(22.0, 0.0) && places[1].apply(at(10.0, 0.0)) == at(12.0, 0.0)
+}
+
+test "mirrors and steps" {
+    let m = mirror_matrix(at(0.0, 0.0), at(5.0, 5.0))
+    assert m.apply(at(3.0, 0.0)).distance(at(0.0, 3.0)) < 0.000001 && m.apply(at(7.0, 7.0)).distance(at(7.0, 7.0)) < 0.000001
+    let upright = mirror_matrix(at(4.0, 0.0), at(4.0, 9.0))
+    assert upright.apply(at(1.0, 2.0)).distance(at(7.0, 2.0)) < 0.000001
+    let copies = repeated(step_transform(at(0.0, 0.0), at(10.0, 0.0), at(0.5, 0.5), 0.0), 3)
+    assert copies.len() == 3 && copies[2].apply(at(0.0, 0.0)).distance(at(17.5, 0.0)) < 0.000001 && is_near(copies[2].a, 0.125)
+}
+
+test "grids of lines" {
+    let grid = rectangular_grid(Bounds.of(0.0, 0.0, 30.0, 20.0), 3, 2, 0.0, 0.0)
+    assert grid.contours.len() == 4 && is_near(grid.contours[1].anchors[0].point.x, 10.0) && is_near(grid.contours[3].anchors[0].point.y, 10.0)
+    assert rectangular_grid(Bounds.of(0.0, 0.0, 30.0, 20.0), 3, 2, 1.0, 0.0).contours[1].anchors[0].point.x > 10.0
+    let round = polar_grid(Bounds.of(0.0, 0.0, 40.0, 40.0), 2, 4, 0.0, 0.0)
+    assert round.contours.len() == 6 && is_near(round.contours[0].bounds().width(), 20.0)
+    assert round.contours[3].anchors[1].point.distance(at(40.0, 20.0)) < 0.000001
+}
+
+test "arcs have the area of their part" {
+    let bounds = Bounds.of(0.0, 0.0, 20.0, 20.0)
+    let whole = std.f64.PI * 100.0
+    assert is_close(arc(bounds, 0.0, std.f64.HALF_PI, .Pie).area(), whole / 4.0, 0.03)
+    assert is_close(arc(bounds, 0.5, std.f64.HALF_PI, .Chord).area(), whole / 4.0 - 50.0, 0.03)
+    assert !arc(bounds, 0.0, 1.0, .Open).contours[0].is_closed && is_close(arc(bounds, 0.0, 1.0, .Open).length(), 10.0, 0.001)
+}
+
+test "a flare has all of its parts" {
+    let parts = flare(FlareOptions { center: at(100.0, 100.0), end: at(300.0, 200.0), rays: 12, rings: 5 })
+    assert parts.rays.contours.len() == 12 && parts.rings.len() == 5 && parts.rings[4].bounds().center().distance(at(300.0, 200.0)) < 0.0001
+    assert parts.halo.bounds().width() > parts.center.bounds().width()
+}
