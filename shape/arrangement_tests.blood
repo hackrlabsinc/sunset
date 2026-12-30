@@ -23,8 +23,9 @@ priv fn random_path(count: u64, size: f64, seed: u64) -> Path {
     Path { contours: [Contour.from_curves(curves, true)] }
 }
 
-/// Counts what a ray from the longest link of each loop crosses, by looking at every link.
-priv fn plain_windings(a: Arrangement) -> Vec<i32> {
+/// Counts what a ray from the longest link of a loop crosses, by looking at every link, for every
+/// `step`th loop. The others get nothing.
+priv fn plain_windings(a: Arrangement, step: u64) -> Vec<i32> {
     let out: Vec<i32> = Vec.filled(a.loop_count * a.paths, 0)
     let longest: Vec<u64> = Vec.filled(a.loop_count, 0)
     let lengths: Vec<f64> = Vec.filled(a.loop_count, -1.0)
@@ -34,6 +35,7 @@ priv fn plain_windings(a: Arrangement) -> Vec<i32> {
         if length > lengths[a.loops[side]] { lengths[a.loops[side]] = length; longest[a.loops[side]] = side }
     }
     for i in 0..a.loop_count {
+        if i % step != 0 { continue }
         let own = a.links[longest[i] / 2]
         let is_down = own.bounds.right - own.bounds.left >= own.bounds.bottom - own.bounds.top
         let from = if own.is_line { own.curve.a.mix(own.curve.d, 0.5) } else { own.curve.at(0.5) }
@@ -59,23 +61,31 @@ priv fn place_across(link: Link, is_x: bool, value: f64) -> f64 {
     if is_x { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, value, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, value, 0.0, 1.0)).x }
 }
 
-test "windings are what a ray across all links counts" (seed: u64) {
-    let path = random_path(14, 100.0, seed)
-    let clean = path.cleaned(.NonZero)
-    // Outlines next to each other nearly touch in many places, where lines don't always fit together.
-    let raw = Stroke { width: 8.0, join: .Round }.raw_outline(clean)
-    let all = [path.clone(), random_path(6, 60.0, seed ^ 5), move clean, raw.path.clone(), raw.patches.clone(), Path {}]
-    let a = Arrangement.of(all, false)
-    assert a.loop_count > 10
+/// Counts the windings in both ways. Returns how many links belong to several paths.
+priv fn check_windings(paths: [Path], keeps_lines: bool) -> u64 {
+    let a = Arrangement.of(paths, keeps_lines)
+    // Tight curves can be cut into thousands of loops, and a look at all links for each takes seconds.
+    let step = a.loop_count / 500 + 1
+    let expected = plain_windings(a, step)
+    assert a.loop_count > 1
     for has_many in [false, true] {
         a.count_windings(has_many)
-        assert a.windings == plain_windings(a)
+        for i in 0..a.windings.len() { assert i / a.paths % step != 0 || a.windings[i] == expected[i] }
     }
-    let divided = Arrangement.of([path.clone(), Path { contours: [Contour { is_closed: false, ..random_path(4, 100.0, seed ^ 9).contours[0].clone() }] }], true)
-    for has_many in [false, true] {
-        divided.count_windings(has_many)
-        assert divided.windings == plain_windings(divided)
-    }
+    [link for link in a.links if link.uses > 1].len()
+}
+
+test "windings are what a ray across all links counts" (seed: u64) {
+    let path = random_path(14, 100.0, seed)
+    // The clean one lies exactly on the path that it was made from.
+    assert check_windings([path.clone(), random_path(6, 60.0, seed ^ 5), path.cleaned(.NonZero), Path {}], false) > 10
+    // Outlines next to each other nearly touch in many places, where lines don't always fit together.
+    let short = random_path(5, 100.0, seed)
+    let clean = short.cleaned(.NonZero)
+    let raw = Stroke { width: 8.0, join: .Round }.raw_outline(clean)
+    assert check_windings([move short, move clean, raw.path.clone(), raw.patches.clone()], false) > 10
+    let line = Path { contours: [Contour { is_closed: false, ..random_path(4, 100.0, seed ^ 9).contours[0].clone() }] }
+    let _ = check_windings([move path, move line], true)
 }
 
 test "strands are cut at all places that they pass" (seed: u64) {
