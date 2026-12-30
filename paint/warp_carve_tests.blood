@@ -36,3 +36,31 @@ test "carving goes around what is protected" {
         assert red_width(p.carved(80, 40, .Some(block(p.area, Area { x: 30, width: 30, height: 40 })), 1.0), 20) == 30
     }
 }
+
+/// `seam_row` one pixel at a time.
+fn plain_seam_row(row: [f32], before: [f32], guards: [f32], above: [f32]) -> (Vec<f32>, Vec<i32>) {
+    let (costs, ways): (Vec<f32>, Vec<i32>) = ([], [])
+    let last = row.len() - 1
+    for x in 0..row.len() {
+        let (a, b) = (row[x.saturating_sub(1)], row[std.num.min(x + 1, last)])
+        let (best, way) = (above[x], 0i32)
+        if x > 0 && above[x - 1] + std.f32.abs(before[x] - a) < best { best = above[x - 1] + std.f32.abs(before[x] - a); way = -1 }
+        if x < last && above[x + 1] + std.f32.abs(before[x] - b) < best { best = above[x + 1] + std.f32.abs(before[x] - b); way = 1 }
+        costs.push(best + std.f32.abs(b - a) + guards[x])
+        ways.push(way)
+    }
+    (move costs, move ways)
+}
+
+/// Few different values, so that many ways cost the same.
+fn few_values(count: u64, step: u64) -> Vec<f32> { [(i * step % 5).to_f32() * 0.25 for i in 0..count] }
+
+test "seams cost the same in groups of eight pixels as one at a time" {
+    for width in [1u64, 2, 8, 9, 10, 17, 18, 50] {
+        let (row, before, guards, above) = (few_values(width, 7), few_values(width, 3), few_values(width, 11), few_values(width, 13))
+        let (costs, ways): (Vec<f32>, Vec<i32>) = (Vec.filled(width, 0.0), Vec.filled(width, 0))
+        seam_row(row, before, guards, false, above, mut costs, mut ways)
+        let (plain_costs, plain_ways) = plain_seam_row(row, before, guards, above)
+        assert costs == plain_costs && ways == plain_ways
+    }
+}
