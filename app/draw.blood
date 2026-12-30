@@ -142,7 +142,8 @@ priv fn draw_ruled(app: App, tab: Tab, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 priv fn draw_document(app: App, tab: Tab, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.image_viewer(mut v, t, "viewer", tab.tiles.images(), app.viewer_options(), tab.viewer, { mut v, move space =>
-        overlay_marks(app, tab, space).draw(mut v)
+        // A probe comes with each move of the mouse, and nothing in here takes the pointer.
+        if !v.is_probe { overlay_marks(app, tab, space).draw(mut v) }
     }, { event => .Viewer(event) })
 }
 
