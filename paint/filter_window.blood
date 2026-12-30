@@ -23,12 +23,23 @@ priv const BAND: u64 = 256
 struct Window {
     columns: Vec<i32>
     square: Vec<i32> = Vec.filled(COLUMN, 0)
+    /// Sums of whole groups for each column and for the square, if there are any: see `SUMS`.
+    column_sums: Vec<i32> = []
+    sums: [i32; 192] = [0; 192]
     side: u64
     /// The first column of the square.
     left: u64 = 0
     /// Where the square was when each group was right the last time, for all channels.
     moved: [u64; 48] = [NEVER; 48]
 }
+
+/// For each channel, the 16 groups have the sums of where their pixels are in the group from 0 to 15, then of
+/// the squares of that, of how far they are from the middles of their bins, and of that times where they are.
+/// They are enough to add up a group with a weight that goes up or down evenly.
+priv const SUMS: u64 = BINS * 4
+priv const ALL_SUMS: u64 = SUMS * 3
+/// With more pixels, the sums could get too large.
+priv const MOST_SUMMED: u64 = 1_000_000
 
 priv const NEVER: u64 = 0xffffffff
 
@@ -43,6 +54,26 @@ priv fn Window.take(mut w: Window, column: u64, at: u64) {
     for i in [0u64, 8] { std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_sub(std.simd.i32x8.load_slice(w.square, at + i), std.simd.i32x8.load_slice(w.columns, column * COLUMN + at + i)), mut w.square, at + i) }
 }
 
+/// Adds the column after the square, and takes the first one of it away.
+@inline(always)
+priv fn Window.shift(mut w: Window, left: u64, at: u64) {
+    let (next, first) = ((left + w.side) * COLUMN + at, left * COLUMN + at)
+    for i in [0u64, 8] {
+        let more = std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(w.square, at + i), std.simd.i32x8.load_slice(w.columns, next + i))
+        std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_sub(more, std.simd.i32x8.load_slice(w.columns, first + i)), mut w.square, at + i)
+    }
+}
+
+@inline(always)
+priv fn Window.shift_sums(mut w: Window) {
+    let (next, first) = ((w.left + w.side) * ALL_SUMS, w.left * ALL_SUMS)
+    for part in 0..ALL_SUMS / 8 {
+        let i = part * 8
+        let more = std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(w.sums, i), std.simd.i32x8.load_slice(w.column_sums, next + i))
+        std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_sub(more, std.simd.i32x8.load_slice(w.column_sums, first + i)), mut w.sums, i)
+    }
+}
+
 /// Starts a new row at the first column.
 priv fn Window.start(mut w: Window) {
     w.left = 0
@@ -51,12 +82,16 @@ priv fn Window.start(mut w: Window) {
         for i in 0..BINS { w.square[k * CHANNEL + i] = 0 }
         for column in 0..w.side { w.add(column, k * CHANNEL) }
     }
+    if w.column_sums.is_empty() { return }
+    w.sums = [0; 192]
+    for column in 0..w.side { for i in 0..ALL_SUMS { w.sums[i] += w.column_sums[column * ALL_SUMS + i] } }
 }
 
 /// Moves the square to the right by a pixel.
 @inline(always)
 priv fn Window.step(mut w: Window) {
-    for k in 0..3u64 { w.add(w.left + w.side, k * CHANNEL); w.take(w.left, k * CHANNEL) }
+    for k in 0..3u64 { w.shift(w.left, k * CHANNEL) }
+    if !w.column_sums.is_empty() { w.shift_sums() }
     w.left += 1
 }
 
@@ -73,10 +108,8 @@ priv fn Window.follow(mut w: Window, channel: u64, group: u64) -> u64 {
         return at
     }
     for left in from..w.left {
-        w.add(left + w.side, at)
-        w.add(left + w.side, at + BINS)
-        w.take(left, at)
-        w.take(left, at + BINS)
+        w.shift(left, at)
+        w.shift(left, at + BINS)
     }
     at
 }
@@ -138,11 +171,21 @@ priv fn Window.count(mut w: Window, column: u64, spots: Spots, pixel: u64, sign:
         bins[at + BINS] += offset[k].to_i32() * sign
         bins[k * CHANNEL + (at - std.num.min(k * CHANNEL + BINS, at)) / GROUP] += by
     }
+    if w.column_sums.is_empty() || by == 0 { return }
+    let sums = w.column_sums.slice_mut(column * ALL_SUMS, (column + 1) * ALL_SUMS)
+    for k in 0..3u64 {
+        let place_in_channel = place[k].to_u64() - k * CHANNEL - BINS
+        let (at, within) = (k * SUMS + place_in_channel / GROUP, (place_in_channel % GROUP).to_i32())
+        sums[at] += within * sign
+        sums[at + BINS] += within * within * sign
+        sums[at + BINS * 2] += offset[k].to_i32() * sign
+        sums[at + BINS * 3] += offset[k].to_i32() * within * sign
+    }
 }
 
 /// Repaints `inner` with what `f` makes of the square around each pixel and its own color.
 @inline(always)
-priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (mut Window, [f32; 3]) -> [f32; 3]) {
+priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, has_sums: bool, f: (mut Window, [f32; 3]) -> [f32; 3]) {
     if half == 0 || inner.is_empty() { return }
     let (width, side) = (p.area.width, half * 2 + 1)
     let spots = Spots.of(p, std.num.min(side * side, p.area.pixels()) <= MOST_EXACT)
@@ -150,6 +193,7 @@ priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (mut Window, [f
     while start < inner.width {
         let across = std.num.min(BAND, inner.width - start)
         let w = Window { columns: Vec.filled((across + half * 2) * COLUMN, 0), side }
+        if has_sums { w.column_sums = Vec.filled((across + half * 2) * ALL_SUMS, 0) }
         let corner = p.area.index(inner.x, inner.y) - half * width - half + start
         for row in 0..side - 1 { for column in 0..across + half * 2 { w.count(column, spots, corner + row * width + column, 1) } }
         for row in 0..inner.height {
@@ -170,14 +214,14 @@ priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (mut Window, [f
     }
 }
 
-fn Picture.median(mut p: Picture, inner: Area, radius: f32) { p.slide(inner, whole(radius)) { mut w, _ => w.median() } }
+fn Picture.median(mut p: Picture, inner: Area, radius: f32) { p.slide(inner, whole(radius), false) { mut w, _ => w.median() } }
 
 /// The median only where it is far from the color, as at a speck of dust. `threshold` is from 0 to 255.
 fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
     // Many colors of a picture with 8 bits are exactly this far from the median, and rounding must not
     // decide about them.
     let limit = (threshold + 0.001) / 255.0
-    p.slide(inner, whole(radius)) { mut w, c =>
+    p.slide(inner, whole(radius), false) { mut w, c =>
         let middle = w.median()
         let away = std.num.max(std.f32.abs(middle[0] - c[0]), std.num.max(std.f32.abs(middle[1] - c[1]), std.f32.abs(middle[2] - c[2])))
         if away > limit { middle } else { c }
@@ -187,7 +231,76 @@ fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32)
 /// Averages only colors that are like that of the pixel, so edges stay.
 fn Picture.surface_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
     let reach = std.num.max(threshold, 1.0) * 2.5
-    p.slide(inner, whole(radius)) { mut w, c => w.average_like(c, reach, true) }
+    p.average_alike(inner, whole(radius), reach, true)
+}
+
+/// Averages colors that are at most `reach` away, from 0 to 255.
+priv fn Picture.average_alike(mut p: Picture, inner: Area, half: u64, reach: f32, is_soft: bool) {
+    let side = half * 2 + 1
+    // Without a few groups in between, there is nothing to save. A soft average looks closer at one more.
+    if reach < (if is_soft { 50.0 } else { 35.0 }) || side * side > MOST_SUMMED { p.slide(inner, half, false) { mut w, c => w.average_like(c, reach, is_soft) } } else {
+        p.slide(inner, half, true) { mut w, c => w.average_wide(c, reach, is_soft) }
+    }
+}
+
+/// `average_like` that only looks at single bins where the weight has a bend, and adds up whole groups
+/// everywhere else.
+@inline(always)
+priv fn Window.average_wide(mut w: Window, c: [f32; 3], reach: f32, is_soft: bool) -> [f32; 3] {
+    let out = c
+    let (none, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+    let numbers = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let size = std.simd.f32x8.splat(BINS.to_f32())
+    let bin_step = std.simd.f32x8.splat(BIN_STEP.to_f32())
+    for k in 0..3u64 {
+        let value = unit(c[k]) * 255.0
+        let (first, last) = (std.num.max(value - reach, 0.0).to_u64() / BINS, std.num.min(std.f32.ceil(value + reach), 255.0).to_u64() / BINS)
+        let own = value.to_u64() / BINS
+        let (sum, total) = (none, none)
+        for group in first..last + 1 {
+            // Past the ends of all colors, nothing gets cut off.
+            let is_cut = (group == first && value > reach) || (group == last && value + reach < 255.0)
+            if !is_cut && !(is_soft && group == own) { continue }
+            let at = w.follow(k, group)
+            for part in [0u64, 8] {
+                let bin = numbers + std.simd.f32x8.splat((group * BINS + part).to_f32())
+                let away = std.simd.f32x8.abs(bin - std.simd.f32x8.splat(value))
+                let weight = if is_soft { std.simd.f32x8.max(one - away / std.simd.f32x8.splat(reach), none) } else { std.simd.f32x8.select(away <= std.simd.f32x8.splat(reach + 0.5), one, none) }
+                let count = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.square, at + part)) * weight
+                let offset = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.square, at + BINS + part)) * weight
+                total = total + count
+                sum = sum + count * bin * bin_step + offset
+            }
+        }
+        // The other groups between them.
+        let from = std.simd.f32x8.splat(if value > reach { first.to_f32() + 1.0 } else { first.to_f32() })
+        let to = std.simd.f32x8.splat(if value + reach < 255.0 { last.to_f32() - 1.0 } else { last.to_f32() })
+        let middle = std.simd.f32x8.splat(own.to_f32())
+        for part in [0u64, 8] {
+            let group = numbers + std.simd.f32x8.splat(part.to_f32())
+            let start = group * size
+            // The weight at the first bin of the group, and how much it goes up with each.
+            let (weight, slope) = (one, none)
+            if is_soft {
+                let by = std.simd.f32x8.splat(1.0 / reach)
+                slope = std.simd.f32x8.select(group <= middle, by, none - by)
+                weight = one + slope * (start - std.simd.f32x8.splat(value))
+            }
+            let is_used = std.simd.f32x8.select(group <= to, std.simd.f32x8.select(from <= group, one, none), none)
+            if is_soft { is_used = is_used * (one - std.simd.f32x8.select(group <= middle, std.simd.f32x8.select(middle <= group, one, none), none)) }
+            let at = k * SUMS + part
+            let count = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.square, k * CHANNEL + part))
+            let within = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.sums, at))
+            let squares = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.sums, at + BINS))
+            let offset = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.sums, at + BINS * 2))
+            let leaning = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.sums, at + BINS * 3))
+            total = total + (count * weight + within * slope) * is_used
+            sum = sum + ((count * weight * start + within * (weight + slope * start) + squares * slope) * bin_step + offset * weight + leaning * slope) * is_used
+        }
+        let all = std.simd.f32x8.reduce_add(total)
+        if all > 0.0 { out[k] = std.simd.f32x8.reduce_add(sum) / all / 65535.0 }
+    }
+    out
 }
 
 /// The average of the bins up to `reach` away, where closer ones count more if it is `soft`.
@@ -227,7 +340,7 @@ pub fn SmartBlurMode.title(m: SmartBlurMode) -> str { match m { .Normal => "Norm
 
 /// Averages colors that differ by at most `threshold`, and can show where they differ by more.
 fn Picture.smart_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32, mode: SmartBlurMode) {
-    p.slide(inner, whole(radius)) { mut w, c => w.average_like(c, std.num.max(threshold, 0.5), false) }
+    p.average_alike(inner, whole(radius), std.num.max(threshold, 0.5), false)
     if mode == .Normal { return }
     let from = p.divided()
     let lights = from.lights()

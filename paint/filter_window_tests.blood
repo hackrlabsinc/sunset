@@ -146,3 +146,22 @@ test "dust is taken out where the median is further away than the threshold, whe
     }
     assert ties > 0
 }
+
+test "a smart blur averages the colors around that are close, also with a high threshold" {
+    let p = noisy(270, 20)
+    let from = p.divided()
+    for (half, threshold) in [(3i64, 20.0f32), (11, 60.0), (6, 100.0)] {
+        let out = filtered(.SmartBlur { radius: half.to_f32(), threshold, mode: .Normal }, p, p.area).divided()
+        for y in p.area.y..p.area.bottom() {
+            for x in p.area.x..p.area.right() {
+                if x % 7 != 0 && x < 250 || from.at(x, y)[3] <= 0.0 { continue }
+                for k in 0..3u64 {
+                    let own = from.at(x, y)[k] * 255.0
+                    let (sum, count): (f32, f32) = (0.0, 0.0)
+                    for value in values_around(from, x, y, half, k) { if std.f32.abs(closest_bin(value).to_f32() - own) <= threshold + 0.5 { sum += value; count += 1.0 } }
+                    assert std.f32.abs(out.at(x, y)[k] - sum / count) < 0.0002
+                }
+            }
+        }
+    }
+}
