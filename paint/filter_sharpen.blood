@@ -3,13 +3,13 @@ namespace paint
 
 /// Adds how far each color is from a blurred one. `amount` is in percent, and differences below
 /// `threshold`, from 0 to 255, stay.
-fn Picture.unsharp_mask(mut p: Picture, inner: Area, amount: f32, radius: f32, threshold: f32) {
-    if amount == 0.0 || radius <= 0.05 { return }
-    let soft = p.soft(radius)
-    let from = p.divided()
+fn Picture.unsharp_mask(p: Picture, area: Area, amount: f32, radius: f32, threshold: f32) -> Picture {
+    let sharp = p.part(area)
+    if amount == 0.0 || radius <= 0.05 { return sharp }
+    let soft = p.soft(area, radius)
     let (by, limit) = (share_of(amount), threshold / 255.0)
-    p.repaint(inner) { i, _, _ =>
-        let out = rgb_at(from.pixels, i)
+    sharp.recolor_places(area) { i, _, _, c =>
+        let out = c
         for k in 0..3u64 {
             let change = out[k] - soft.pixels[i * 4 + k]
             // It begins softly at half of the threshold, so that it leaves no outlines.
@@ -18,17 +18,20 @@ fn Picture.unsharp_mask(mut p: Picture, inner: Area, amount: f32, radius: f32, t
         }
         out
     }
+    sharp
 }
 
 /// Sharpens the luminance without halos, and leaves differences that are as small as noise.
-fn Picture.smart_sharpen(mut p: Picture, inner: Area, amount: f32, radius: f32, noise: f32) {
-    if amount == 0.0 || radius <= 0.05 { return }
-    let soft = p.soft(radius).lights()
-    let from = p.divided()
+fn Picture.smart_sharpen(p: Picture, area: Area, amount: f32, radius: f32, noise: f32) -> Picture {
+    let out = p.part(area)
+    if amount == 0.0 || radius <= 0.05 { return out }
+    let soft = p.soft(area, radius).lights()
+    let from = p.part(area.grown(1))
+    from.divide()
     let lights = from.lights()
     let (by, quiet) = (share_of(amount), share_of(noise) * 0.06)
-    p.repaint(inner) { i, x, y =>
-        let light = lights[i]
+    out.recolor_places(area) { i, x, y, c =>
+        let light = lights[from.area.index(x, y)]
         let change = light - soft[i]
         let kept = if quiet > 0.0 { change * change / (change * change + quiet * quiet) } else { 1.0 }
         let (low, high) = (light, light)
@@ -37,17 +40,18 @@ fn Picture.smart_sharpen(mut p: Picture, inner: Area, amount: f32, radius: f32, 
             low = std.num.min(low, lights[at])
             high = std.num.max(high, lights[at])
         }
-        let to = std.num.clamp(light + change * by * kept, low - 0.06, high + 0.06)
-        let c = rgb_at(from.pixels, i)
+        let to = std.num.max(std.num.min(light + change * by * kept, high + 0.06), low - 0.06)
         [c[0] + to - light, c[1] + to - light, c[2] + to - light]
     }
+    out
 }
 
 /// Gray, plus what a blur would take away.
-fn Picture.high_pass(mut p: Picture, inner: Area, radius: f32) {
-    let soft = p.soft(radius)
-    let from = p.divided()
-    p.repaint(inner) { i, _, _ => [0.5 + from.pixels[i * 4] - soft.pixels[i * 4], 0.5 + from.pixels[i * 4 + 1] - soft.pixels[i * 4 + 1], 0.5 + from.pixels[i * 4 + 2] - soft.pixels[i * 4 + 2]] }
+fn Picture.high_pass(p: Picture, area: Area, radius: f32) -> Picture {
+    let soft = p.soft(area, radius)
+    let out = p.part(area)
+    out.recolor_places(area) { i, _, _, c => [0.5 + c[0] - soft.pixels[i * 4], 0.5 + c[1] - soft.pixels[i * 4 + 1], 0.5 + c[2] - soft.pixels[i * 4 + 2]] }
+    out
 }
 
 /// How fast each channel changes at a pixel, across and down, after Sobel. The colors aren't
@@ -95,16 +99,18 @@ fn Picture.light_edges(from: Picture) -> Vec<f32> {
 }
 
 /// Sharpens only where there are edges, so that skin and skies stay smooth.
-fn Picture.sharpen_edges(mut p: Picture, inner: Area, amount: f32) {
-    let soft = p.soft(1.0)
-    let from = p.divided()
+fn Picture.sharpen_edges(p: Picture, area: Area, amount: f32) -> Picture {
+    let soft = p.soft(area, 1.0)
+    let from = p.part(area.grown(1))
+    from.divide()
     let by = share_of(amount)
-    p.repaint(inner) { i, x, y =>
-        let edges = from.edges_at(i, x, y)
+    let out = p.part(area)
+    out.recolor_places(area) { i, x, y, c =>
+        let edges = from.edges_at(from.area.index(x, y), x, y)
         let share = std.f32.smoothstep(0.05, 0.3, highest(edges)) * by
-        let c = rgb_at(from.pixels, i)
         mix_rgb(c, rgb_at(soft.pixels, i), -share)
     }
+    out
 }
 
 /// Smooths the luminance along its edges, after the guided filter of He and others. `half` is the

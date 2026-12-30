@@ -187,20 +187,12 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
     let reach = f.reach(frame)
     let inner = p.area.within(reach)
     if f.stays_in_frame() { return p.replace(f.bend(p, frame, p.area.within_frame(reach, frame))) }
+    if f.softens() { return p.replace(f.soften(p, inner, frame)) }
     match f {
-        .GaussianBlur { radius } => p.blur(radius)
-        .BoxBlur { radius } => p.box_blur(radius)
         .MotionBlur { angle, distance } => p.motion_blur(angle, distance)
         .SurfaceBlur { radius, threshold } => p.surface_blur(inner, radius, threshold)
         .SmartBlur { radius, threshold, mode } => p.smart_blur(p.area.within(whole(radius)), radius, threshold, mode)
         .LensBlur { radius, blades, roundness, angle, glow, threshold } => p.lens_blur(inner, radius, whole(blades), share_of(roundness), angle, share_of(glow), threshold / 255.0)
-        .TiltShift { radius, position, angle, size, fade } => p.tilt_shift(frame, inner, radius, position, angle, size, fade)
-        .IrisBlur { radius, x, y, width, height, fade } => p.iris_blur(frame, inner, radius, place_in_frame(frame, x, y), width, height, fade)
-        .FieldBlur { x, y, radius, to_x, to_y, to_radius } => p.field_blur(inner, place_in_frame(frame, x, y), radius, place_in_frame(frame, to_x, to_y), to_radius)
-        .UnsharpMask { amount, radius, threshold } => p.unsharp_mask(inner, amount, radius, threshold)
-        .SmartSharpen { amount, radius, noise } => p.smart_sharpen(inner, amount, radius, noise)
-        .HighPass { radius } => p.high_pass(inner, radius)
-        .SharpenEdges { amount } => p.sharpen_edges(inner, amount)
         .ShadowsHighlights { shadows, highlights, width, radius, color, contrast } => p.even_light(inner, shadows, highlights, width, radius, color, contrast)
         .AddNoise { amount, is_gaussian, is_mono } => p.add_noise(inner, amount, is_gaussian, is_mono)
         .FilmGrain { amount, size, roughness, highlights } => p.film_grain(inner, amount, size, roughness, highlights)
@@ -220,7 +212,6 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Fibers { variance, strength, size, seed, dark, light } => p.draw_fibers(frame, variance, strength, size, seed, dark, light)
         .LensFlare { x, y, brightness } => p.lens_flare(frame, inner, place_in_frame(frame, x, y), brightness)
         .FindEdges => p.find_edges(inner)
-        .GlowingEdges { width, brightness, smoothness } => p.glowing_edges(inner, width, brightness, smoothness)
         .TraceContour { level, is_upper } => p.trace_contour(inner, level, is_upper)
         .Emboss { angle, height, amount } => p.emboss(inner, angle, height, amount)
         .Diffuse { distance, mode } => p.diffuse(inner, distance, mode)
@@ -230,16 +221,10 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .OilPaint { radius, levels } => p.oil_paint(inner, radius, levels)
         .Watercolor { size, shadows, texture } => p.watercolor(inner, size, shadows, texture)
         .Cutout { levels, simplicity } => p.cutout(inner, levels, simplicity)
-        .PosterEdges { thickness, intensity, levels } => p.poster_edges(inner, thickness, intensity, levels)
         .DryBrush { size, detail, texture } => p.dry_brush(inner, size, detail, texture)
         .HalftonePattern { size, contrast, pattern, ink, paper } => p.halftone_pattern(frame, inner, size, contrast, pattern, ink, paper)
-        .Photocopy { detail, darkness, ink, paper } => p.photocopy(inner, detail, darkness, ink, paper)
-        .Stamp { balance, smoothness, ink, paper } => p.stamp(inner, balance, smoothness, ink, paper)
-        .Charcoal { thickness, detail, balance, ink, paper } => p.charcoal(inner, thickness, detail, balance, ink, paper)
         .StainedGlass { size, border, light, lead } => p.stained_glass(frame, inner, size, border, light, lead)
         .MosaicTiles { size, grout, brightness } => p.mosaic_tiles(inner, size, grout, brightness)
-        .NeonGlow { size, brightness, color } => p.neon_glow(inner, size, brightness, color)
-        .PlasticWrap { strength, detail, smoothness } => p.plastic_wrap(inner, strength, detail, smoothness)
         .Texturizer { texture, size, relief, angle } => p.texturize(inner, texture, size, relief, angle)
         .Minimum { radius, is_round } => p.spread_extremes(inner, radius, true, is_round)
         .Maximum { radius, is_round } => p.spread_extremes(inner, radius, false, is_round)
@@ -252,10 +237,42 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
 /// of the same picture.
 pub fn Filter.drawn(f: Filter, p: Picture, area: Area, frame: shape.Bounds) -> Picture {
     if f.stays_in_frame() { return f.bend(p, frame, area) }
+    if f.softens() { return f.soften(p, area, frame) }
     let reach = f.reach(frame)
     let out = p.part(area.grown(reach))
     f.apply(mut out, frame)
     if reach == 0 { out } else { out.part(area) }
+}
+
+/// Whether the filter starts with a blur. That reads far around, so these filters take what they
+/// need from the whole picture instead of from a copy.
+priv fn Filter.softens(f: Filter) -> bool {
+    f is .GaussianBlur { .. } | .BoxBlur { .. } | .TiltShift { .. } | .IrisBlur { .. } | .FieldBlur { .. } | .UnsharpMask { .. } | .SmartSharpen { .. } |
+        .HighPass { .. } | .SharpenEdges { .. } | .GlowingEdges { .. } | .PosterEdges { .. } | .Photocopy { .. } | .Stamp { .. } | .Charcoal { .. } |
+        .NeonGlow { .. } | .PlasticWrap { .. }
+}
+
+/// Draws `area` for those filters.
+priv fn Filter.soften(f: Filter, p: Picture, area: Area, frame: shape.Bounds) -> Picture {
+    match f {
+        .GaussianBlur { radius } => p.blurred(area, radius)
+        .BoxBlur { radius } => p.box_blur(area, radius)
+        .TiltShift { radius, position, angle, size, fade } => p.tilt_shift(frame, area, radius, position, angle, size, fade)
+        .IrisBlur { radius, x, y, width, height, fade } => p.iris_blur(frame, area, radius, place_in_frame(frame, x, y), width, height, fade)
+        .FieldBlur { x, y, radius, to_x, to_y, to_radius } => p.field_blur(area, place_in_frame(frame, x, y), radius, place_in_frame(frame, to_x, to_y), to_radius)
+        .UnsharpMask { amount, radius, threshold } => p.unsharp_mask(area, amount, radius, threshold)
+        .SmartSharpen { amount, radius, noise } => p.smart_sharpen(area, amount, radius, noise)
+        .HighPass { radius } => p.high_pass(area, radius)
+        .SharpenEdges { amount } => p.sharpen_edges(area, amount)
+        .GlowingEdges { width, brightness, smoothness } => p.glowing_edges(area, width, brightness, smoothness)
+        .PosterEdges { thickness, intensity, levels } => p.poster_edges(area, thickness, intensity, levels)
+        .Photocopy { detail, darkness, ink, paper } => p.photocopy(area, detail, darkness, ink, paper)
+        .Stamp { balance, smoothness, ink, paper } => p.stamp(area, balance, smoothness, ink, paper)
+        .Charcoal { thickness, detail, balance, ink, paper } => p.charcoal(area, thickness, detail, balance, ink, paper)
+        .NeonGlow { size, brightness, color } => p.neon_glow(area, size, brightness, color)
+        .PlasticWrap { strength, detail, smoothness } => p.plastic_wrap(area, strength, detail, smoothness)
+        _ => p.part(area)
+    }
 }
 
 /// Draws `area` for the filters that stay in the frame.

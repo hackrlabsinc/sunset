@@ -11,15 +11,17 @@ fn Picture.find_edges(mut p: Picture, inner: Area) {
 }
 
 /// Bright lines on black. `width` is in pixels.
-fn Picture.glowing_edges(mut p: Picture, inner: Area, width: f32, brightness: f32, smoothness: f32) {
-    let from = p.soft(smoothness)
-    let glow = p.clone()
-    glow.repaint(p.area) { i, x, y => from.edges_at(i, x, y) }
-    glow.blur(width * 0.5)
-    let lines = glow.divided()
+fn Picture.glowing_edges(p: Picture, area: Area, width: f32, brightness: f32, smoothness: f32) -> Picture {
+    let wide = area.grown(blur_reach(width * 0.5))
+    let from = p.soft(wide.grown(1), smoothness)
+    let glow = p.part(wide)
+    glow.repaint(wide) { _, x, y => from.edges_at(from.area.index(x, y), x, y) }
+    let lines = glow.soft(area, width * 0.5)
     // A blur makes lines weaker as it makes them wider.
     let by = share_of(brightness) * (2.0 + width + smoothness)
-    p.repaint(inner) { i, _, _ => times_rgb(rgb_at(lines.pixels, i), by) }
+    let out = p.part(area)
+    out.repaint(area) { i, _, _ => times_rgb(rgb_at(lines.pixels, i), by) }
+    out
 }
 
 /// Thin lines where a channel passes a level, from 0 to 255.

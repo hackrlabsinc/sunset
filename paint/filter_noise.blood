@@ -52,7 +52,7 @@ fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32
     let values = from.pixels.view_of()
     let lights = from.lights()
     // Colors are compared with a soft version, so that a single wrong pixel doesn't keep its color.
-    let soft = p.soft(std.num.max(radius * 0.3, 0.5))
+    let soft = p.soft(p.area, std.num.max(radius * 0.3, 0.5))
     let spread = std.num.max(share_of(strength) * (0.25 - share_of(details) * 0.17), 0.0001)
     let color_spread = std.num.max(share_of(color) * 0.2, 0.0001)
     let (width, side) = (p.area.width, half * 2 + 1)

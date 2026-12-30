@@ -56,14 +56,15 @@ fn Picture.cutout(mut p: Picture, inner: Area, levels: f32, simplicity: f32) {
 }
 
 /// Few tones with dark outlines.
-fn Picture.poster_edges(mut p: Picture, inner: Area, thickness: f32, intensity: f32, levels: f32) {
-    let from = p.divided()
-    let soft = p.soft(std.num.max(thickness, 0.3) * 0.5)
+fn Picture.poster_edges(p: Picture, area: Area, thickness: f32, intensity: f32, levels: f32) -> Picture {
+    let soft = p.soft(area.grown(1), std.num.max(thickness, 0.3) * 0.5)
     let by = share_of(intensity) * (3.0 + thickness)
-    p.repaint(inner) { i, x, y =>
-        let line = unit(luminance(soft.edges_at(i, x, y)) * by - 0.15)
-        times_rgb(in_steps(rgb_at(from.pixels, i), levels), 1.0 - line)
+    let out = p.part(area)
+    out.recolor_places(area) { _, x, y, c =>
+        let line = unit(luminance(soft.edges_at(soft.area.index(x, y), x, y)) * by - 0.15)
+        times_rgb(in_steps(c, levels), 1.0 - line)
     }
+    out
 }
 
 /// Short dabs of a brush with little paint.
@@ -81,24 +82,30 @@ fn Picture.dry_brush(mut p: Picture, inner: Area, size: f32, detail: f32, textur
 }
 
 /// Dark where the picture is darker than around, as old copiers did.
-fn Picture.photocopy(mut p: Picture, inner: Area, detail: f32, darkness: f32, ink: Color, paper: Color) {
-    let (near, far) = (p.soft(0.6).lights(), p.soft(std.num.max(detail, 0.7)).lights())
+fn Picture.photocopy(p: Picture, area: Area, detail: f32, darkness: f32, ink: Color, paper: Color) -> Picture {
+    let (near, far) = (p.soft(area, 0.6).lights(), p.soft(area, std.num.max(detail, 0.7)).lights())
     let by = 2.0 + share_of(darkness) * 18.0
-    p.repaint(inner) { i, _, _ => mix_rgb(paper.parts(), ink.parts(), unit((far[i] - near[i]) * by + unit(0.25 - near[i]) * share_of(darkness))) }
+    let out = p.part(area)
+    out.repaint(area) { i, _, _ => mix_rgb(paper.parts(), ink.parts(), unit((far[i] - near[i]) * by + unit(0.25 - near[i]) * share_of(darkness))) }
+    out
 }
 
 /// Two colors with smooth edges between them. `balance` in percent is the brightness of the edge.
-fn Picture.stamp(mut p: Picture, inner: Area, balance: f32, smoothness: f32, ink: Color, paper: Color) {
-    let lights = p.soft(smoothness).lights()
+fn Picture.stamp(p: Picture, area: Area, balance: f32, smoothness: f32, ink: Color, paper: Color) -> Picture {
+    let lights = p.soft(area, smoothness).lights()
     let limit = share_of(balance)
-    p.repaint(inner) { i, _, _ => mix_rgb(ink.parts(), paper.parts(), unit((lights[i] - limit) * 20.0 + 0.5)) }
+    let out = p.part(area)
+    out.repaint(area) { i, _, _ => mix_rgb(ink.parts(), paper.parts(), unit((lights[i] - limit) * 20.0 + 0.5)) }
+    out
 }
 
 /// Strokes of coal, denser in the dark and along edges.
-fn Picture.charcoal(mut p: Picture, inner: Area, thickness: f32, detail: f32, balance: f32, ink: Color, paper: Color) {
-    let soft = p.soft(std.num.max(thickness * 0.4, 0.3))
+fn Picture.charcoal(p: Picture, area: Area, thickness: f32, detail: f32, balance: f32, ink: Color, paper: Color) -> Picture {
+    let soft = p.soft(area.grown(1), std.num.max(thickness * 0.4, 0.3))
     let wide = std.num.max(thickness, 0.5).to_f64()
-    p.repaint(inner) { i, x, y =>
+    let out = p.part(area)
+    out.repaint(area) { _, x, y =>
+        let i = soft.area.index(x, y)
         let light = luminance(rgb_at(soft.pixels, i))
         let edge = luminance(soft.edges_at(i, x, y)) * share_of(detail) * 6.0
         let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
@@ -106,31 +113,37 @@ fn Picture.charcoal(mut p: Picture, inner: Area, thickness: f32, detail: f32, ba
         let dark = share_of(balance) * 1.4 - light + edge
         mix_rgb(paper.parts(), ink.parts(), unit(dark * 1.6 + stroke * 0.5 * unit(dark * 3.0 + 0.2)))
     }
+    out
 }
 
 /// A dark picture with glowing outlines of one color.
-fn Picture.neon_glow(mut p: Picture, inner: Area, size: f32, brightness: f32, color: Color) {
-    let from = p.divided()
-    let lines = p.clone()
-    lines.repaint(p.area) { i, x, y => [unit(highest(from.edges_at(i, x, y)) * 2.0); 3] }
-    let glow = lines.soft(std.num.max(size, 0.3) * 0.5).lights()
-    let sharp = lines.divided().lights()
+fn Picture.neon_glow(p: Picture, area: Area, size: f32, brightness: f32, color: Color) -> Picture {
+    let wide = area.grown(blur_reach(std.num.max(size, 0.3) * 0.5))
+    let from = p.part(wide.grown(1))
+    from.divide()
+    let lines = p.part(wide)
+    lines.repaint(wide) { _, x, y => [unit(highest(from.edges_at(from.area.index(x, y), x, y)) * 2.0); 3] }
+    let glow = lines.soft(area, std.num.max(size, 0.3) * 0.5).lights()
+    let sharp = lines.part(area).divided().lights()
     let by = share_of(brightness)
-    p.repaint(inner) { i, _, _ =>
-        let light = luminance(rgb_at(from.pixels, i))
+    let out = p.part(area)
+    out.recolor_places(area) { i, _, _, c =>
+        let light = luminance(c)
         let shine = (glow[i] * (1.0 + size * 0.15) + sharp[i] * 0.5) * by * 2.0
         let base = times_rgb(color.parts(), light * 0.35)
         // The brightest parts of a lamp look white.
         mix_rgb([base[0] + color.r * shine, base[1] + color.g * shine, base[2] + color.b * shine], [1.0; 3], unit(shine - 0.8) * 0.8)
     }
+    out
 }
 
 /// Shiny foil over the picture, with highlights along its shapes.
-fn Picture.plastic_wrap(mut p: Picture, inner: Area, strength: f32, detail: f32, smoothness: f32) {
-    let from = p.divided()
-    let soft = p.soft(std.num.max(smoothness, 0.5))
+fn Picture.plastic_wrap(p: Picture, area: Area, strength: f32, detail: f32, smoothness: f32) -> Picture {
+    let soft = p.soft(area.grown(1), std.num.max(smoothness, 0.5))
     let folds = 2.0 + share_of(detail) * 8.0
-    p.repaint(inner) { i, x, y =>
+    let out = p.part(area)
+    out.recolor_places(area) { _, x, y, own =>
+        let i = soft.area.index(x, y)
         let (across, down) = soft.slopes(i, x, y)
         let height = luminance(rgb_at(soft.pixels, i))
         // The foil has a fold for each step of brightness, and light from the upper left.
@@ -141,9 +154,10 @@ fn Picture.plastic_wrap(mut p: Picture, inner: Area, strength: f32, detail: f32,
         let flat: f32 = 0.87
         let shine = std.f32.pow(facing, 24.0) * (1.0 - std.f32.pow(flat, 24.0) * 0.5) - std.f32.pow(flat, 24.0) * 0.5
         let shade = std.num.min(facing / flat, 1.0)
-        let c = times_rgb(rgb_at(from.pixels, i), 1.0 - (1.0 - shade) * 0.5 * share_of(strength))
+        let c = times_rgb(own, 1.0 - (1.0 - shade) * 0.5 * share_of(strength))
         mix_rgb(c, [1.0; 3], unit(shine) * share_of(strength))
     }
+    out
 }
 
 @derive(Copy, Eq, Show, std.Json)

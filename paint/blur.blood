@@ -22,67 +22,180 @@ pub fn blur_reach(radius: f32) -> u64 {
     sum + 1
 }
 
-/// Averages along rows of `width` pixels. The nearest pixel counts for those outside.
-priv fn box_rows(from: [f32], mut to: [f32], width: u64, channels: u64, size: u64) {
-    let half = size / 2
-    let share = 1.0 / size.to_f32()
-    let stride = width * channels
-    for row in 0..from.len() / stride {
-        let line = from[row * stride..(row + 1) * stride]
-        for c in 0..channels {
-            let (first, last) = (line[c], line[(width - 1) * channels + c])
-            let sum = first * half.to_f32()
-            for i in 0..half { sum += if i < width { line[i * channels + c] } else { last } }
-            for x in 0..width {
-                sum += if x + half < width { line[(x + half) * channels + c] } else { last }
-                to[row * stride + x * channels + c] = sum * share
-                sum -= if x >= half { line[(x - half) * channels + c] } else { first }
-            }
-        }
+/// How many numbers are averaged next to each other, in two vectors.
+priv const LANES: u64 = 16
+
+/// The three boxes of `box_sizes`, or fewer, along `count` places with `LANES` numbers each. The
+/// nearest place counts for those outside. `line` gets the result.
+priv fn box_lines(mut line: Vec<f32>, mut spare: Vec<f32>, count: u64, sizes: [u64]) {
+    for size in sizes {
+        if size < 2 { continue }
+        box_line(line, mut spare.view_of_mut(), count, size)
+        std.mem.swap(mut line, mut spare)
     }
 }
 
-/// Averages along columns, a row at a time so that memory is read in order.
-priv fn box_columns(from: [f32], mut to: [f32], stride: u64, size: u64) {
+priv fn box_line(from: [f32], mut to: [f32], count: u64, size: u64) {
     let half = size / 2
-    let share = 1.0 / size.to_f32()
-    let height = from.len() / stride
-    let last = (height - 1) * stride
-    let sums: Vec<f32> = [from[i] * half.to_f32() for i in 0..stride]
-    for y in 0..half {
-        let at = if y < height { y * stride } else { last }
-        for i in 0..stride { sums[i] += from[at + i] }
+    let share = std.simd.f32x8.splat(1.0 / size.to_f32())
+    let last = (count - 1) * LANES
+    let first = std.simd.f32x8.splat(half.to_f32())
+    let (one, two) = (std.simd.f32x8.load_slice(from, 0) * first, std.simd.f32x8.load_slice(from, 8) * first)
+    for i in 0..half {
+        let at = if i < count { i * LANES } else { last }
+        one = one + std.simd.f32x8.load_slice(from, at)
+        two = two + std.simd.f32x8.load_slice(from, at + 8)
     }
-    for y in 0..height {
-        let added = if y + half < height { (y + half) * stride } else { last }
-        let gone = if y >= half { (y - half) * stride } else { 0 }
-        for i in 0..stride {
-            sums[i] += from[added + i]
-            to[y * stride + i] = sums[i] * share
-            sums[i] -= from[gone + i]
+    for i in 0..count {
+        let added = if i + half < count { (i + half) * LANES } else { last }
+        let gone = if i >= half { (i - half) * LANES } else { 0 }
+        one = one + std.simd.f32x8.load_slice(from, added)
+        two = two + std.simd.f32x8.load_slice(from, added + 8)
+        std.simd.f32x8.store_slice(one * share, mut to, i * LANES)
+        std.simd.f32x8.store_slice(two * share, mut to, i * LANES + 8)
+        one = one - std.simd.f32x8.load_slice(from, gone)
+        two = two - std.simd.f32x8.load_slice(from, gone + 8)
+    }
+}
+
+/// Averages along rows, several of them at once.
+priv fn box_rows(mut values: [f32], width: u64, channels: u64, sizes: [u64]) {
+    let stride = width * channels
+    let height = values.len() / stride
+    let together = LANES / channels
+    // With 3 channels, a lane stays empty.
+    let (line, spare): (Vec<f32>, Vec<f32>) = (Vec.filled(width * LANES, 0.0), Vec.filled(width * LANES, 0.0))
+    let top: u64 = 0
+    while top < height {
+        let count = std.num.min(together, height - top)
+        for row in 0..count {
+            spread_row(values[(top + row) * stride..(top + row + 1) * stride], channels, channels, LANES, mut line.slice_mut(row * channels, line.len()))
         }
+        box_lines(mut line, mut spare, width, sizes)
+        for row in 0..count {
+            spread_row(line.view_of()[row * channels..], channels, LANES, channels, mut values[(top + row) * stride..(top + row + 1) * stride])
+        }
+        top += count
     }
+}
+
+/// Copies `channels` numbers for each place, which are `step` apart in `from` and `next` in `to`.
+@inline(always)
+priv fn spread_row(from: [f32], channels: u64, step: u64, next: u64, mut to: [f32]) {
+    let count = std.num.min((from.len() + step - channels) / step, (to.len() + next - channels) / next)
+    if channels == 4 {
+        for x in 0..count { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(from, x * step), mut to, x * next) }
+        return
+    }
+    for x in 0..count { for c in 0..channels { to[x * next + c] = from[x * step + c] } }
+}
+
+/// How many times `LANES` columns are copied at once, as memory is slow to give a little of each row.
+priv const BANDS: u64 = 4
+
+/// Averages along columns. All boxes for some columns come before the next ones, since going over
+/// everything for each box would only wait for memory.
+priv fn box_columns(mut values: [f32], stride: u64, sizes: [u64]) {
+    let height = values.len() / stride
+    let bands: Vec<Vec<f32>> = [Vec.filled(height * LANES, 0.0) for _ in 0..BANDS]
+    let spare: Vec<f32> = Vec.filled(height * LANES, 0.0)
+    let left: u64 = 0
+    while left < stride {
+        let count = std.num.min((stride - left + LANES - 1) / LANES, BANDS)
+        for y in 0..height {
+            for k in 0..count {
+                let (from, end) = (y * stride + left + k * LANES, std.num.min(left + (k + 1) * LANES, stride) - left - k * LANES)
+                copy_lanes(values[from..from + end], mut bands[k].slice_mut(y * LANES, y * LANES + end))
+            }
+        }
+        for k in 0..count { box_lines(mut bands[k], mut spare, height, sizes) }
+        for y in 0..height {
+            for k in 0..count {
+                let (to, end) = (y * stride + left + k * LANES, std.num.min(left + (k + 1) * LANES, stride) - left - k * LANES)
+                copy_lanes(bands[k].view_of()[y * LANES..y * LANES + end], mut values[to..to + end])
+            }
+        }
+        left += count * LANES
+    }
+}
+
+@inline(always)
+priv fn copy_lanes(from: [f32], mut to: [f32]) {
+    if from.len() == LANES {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(from, 0), mut to, 0)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(from, 8), mut to, 8)
+        return
+    }
+    for i in 0..from.len() { to[i] = from[i] }
 }
 
 /// Blurs rows of pixels, each with `channels` numbers. `radius` is the standard deviation.
 pub fn blur_values(mut values: Vec<f32>, width: u64, channels: u64, radius_x: f32, radius_y: f32) {
     if width == 0 || values.is_empty() { return }
-    let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
-    if radius_x > 0.05 {
-        for size in box_sizes(radius_x) {
-            if size < 2 { continue }
-            box_rows(values, mut spare.view_of_mut(), width, channels, size)
-            std.mem.swap(mut values, mut spare)
-        }
-    }
-    if radius_y > 0.05 {
-        for size in box_sizes(radius_y) {
-            if size < 2 { continue }
-            box_columns(values, mut spare.view_of_mut(), width * channels, size)
-            std.mem.swap(mut values, mut spare)
-        }
-    }
+    if radius_x > 0.05 { box_rows(mut values.view_of_mut(), width, channels, box_sizes(radius_x)) }
+    if radius_y > 0.05 { box_columns(mut values.view_of_mut(), width * channels, box_sizes(radius_y)) }
 }
+
+/// How far boxes one after another reach.
+priv fn boxes_reach(sizes: [u64]) -> u64 {
+    let sum: u64 = 0
+    for size in sizes { sum += size / 2 }
+    sum
+}
+
+/// `area` of the picture after boxes, one after another. What is outside of the picture is
+/// transparent. Columns come first, so that only the rows of `area` are left for the rows.
+fn Picture.box_part(p: Picture, area: Area, sizes: [u64]) -> Picture {
+    let reach = boxes_reach(sizes)
+    if reach == 0 || area.is_empty() { return p.part(area) }
+    let out = Picture.clear(area)
+    let from = area.grown(reach).common(p.area)
+    if from.is_empty() { return move out }
+    let tall = p.box_part_columns(from, area, reach, sizes)
+    let places = area.width + reach * 2
+    let (line, spare): (Vec<f32>, Vec<f32>) = (Vec.filled(places * LANES, 0.0), Vec.filled(places * LANES, 0.0))
+    let (stride, made, first) = (from.width * 4, area.width * 4, (from.x - area.x + reach.to_i64()).to_u64())
+    let top: u64 = 0
+    while top < area.height {
+        let count = std.num.min(LANES / 4, area.height - top)
+        for value in mut line { value = 0.0 }
+        for row in 0..count { spread_row(tall.view_of()[(top + row) * stride..(top + row + 1) * stride], 4, 4, LANES, mut line.slice_mut(first * LANES + row * 4, line.len())) }
+        box_lines(mut line, mut spare, places, sizes)
+        for row in 0..count { spread_row(line.view_of()[reach * LANES + row * 4..], 4, LANES, 4, mut out.pixels.slice_mut((top + row) * made, (top + row + 1) * made)) }
+        top += count
+    }
+    out
+}
+
+/// The columns of `from` after the boxes, but only the rows of `area`.
+priv fn Picture.box_part_columns(p: Picture, from: Area, area: Area, reach: u64, sizes: [u64]) -> Vec<f32> {
+    let places = area.height + reach * 2
+    let stride = from.width * 4
+    let out: Vec<f32> = Vec.filled(stride * area.height, 0.0)
+    let bands: Vec<Vec<f32>> = [Vec.filled(places * LANES, 0.0) for _ in 0..BANDS]
+    let spare: Vec<f32> = Vec.filled(places * LANES, 0.0)
+    let first = (from.y - area.y + reach.to_i64()).to_u64()
+    let left: u64 = 0
+    while left < stride {
+        let count = std.num.min((stride - left + LANES - 1) / LANES, BANDS)
+        let widths = [std.num.min(LANES, stride - left - std.num.min(k * LANES, stride - left)) for k in 0..count]
+        for k in 0..count { for value in mut bands[k] { value = 0.0 } }
+        for row in 0..from.height {
+            let start = p.area.index(from.x, from.y + row.to_i64()) * 4 + left
+            for k in 0..count { copy_lanes(p.pixels.view_of()[start + k * LANES..start + k * LANES + widths[k]], mut bands[k].slice_mut((first + row) * LANES, (first + row) * LANES + widths[k])) }
+        }
+        for k in 0..count { box_lines(mut bands[k], mut spare, places, sizes) }
+        for row in 0..area.height {
+            let to = row * stride + left
+            for k in 0..count { copy_lanes(bands[k].view_of()[(reach + row) * LANES..(reach + row) * LANES + widths[k]], mut out.slice_mut(to + k * LANES, to + k * LANES + widths[k])) }
+        }
+        left += count * LANES
+    }
+    out
+}
+
+/// `area` of the picture after a blur, where nothing is outside of the picture.
+fn Picture.blurred(p: Picture, area: Area, radius: f32) -> Picture { if radius <= 0.05 { p.part(area) } else { p.box_part(area, box_sizes(radius)) } }
 
 pub fn Mask.blur(mut m: Mask, radius: f32) { blur_values(mut m.values, m.area.width, 1, radius, radius) }
 

@@ -1,7 +1,7 @@
 /// Filters that make pictures softer.
 namespace paint
 
-fn Picture.box_blur(mut p: Picture, radius: f32) { average_squares(mut p.pixels, p.area.width, 4, whole(radius)) }
+fn Picture.box_blur(p: Picture, area: Area, radius: f32) -> Picture { p.box_part(area, [whole(radius) * 2 + 1]) }
 
 /// Rows become columns.
 fn Picture.turned_over(p: Picture) -> Picture {
@@ -223,50 +223,78 @@ fn Picture.lens_blur(mut p: Picture, inner: Area, radius: f32, blades: u64, roun
 
 /// Blurs each pixel by a share of `radius`, which `amount` gives for its place.
 @inline(always)
-fn Picture.blur_by(mut p: Picture, inner: Area, radius: f32, amount: (f64, f64) -> f32) {
-    if radius <= 0.05 { return }
+priv fn Picture.blur_by(p: Picture, area: Area, radius: f32, amount: (f64, f64) -> f32) -> Picture {
+    let out = p.part(area)
+    if radius <= 0.05 || area.is_empty() { return out }
     // Each level is twice as soft as the one before, from about a pixel on. A mix of levels that are
     // further apart would show both.
-    let levels: Vec<Picture> = [p.clone()]
     let radii: Vec<f32> = [radius]
     while radii[radii.len() - 1] > 1.5 { radii.push(radii[radii.len() - 1] * 0.5) }
     radii.push(0.0)
     radii.reverse()
-    for level in 1..radii.len() {
-        let soft = p.clone()
-        soft.blur(radii[level])
-        levels.push(move soft)
+    let count = radii.len()
+    // How much of which level each pixel needs, and where each level is needed at all.
+    let mixes: Vec<(u32, f32)> = Vec.with_capacity(area.pixels())
+    let parts: Vec<Area> = Vec.filled(count, Area {})
+    for y in area.y..area.bottom() {
+        // The first and last place in this row for each level.
+        let spans: Vec<(i64, i64)> = Vec.filled(count, (area.right(), area.x))
+        for x in area.x..area.right() {
+            let needed = unit(amount(x.to_f64() + 0.5, y.to_f64() + 0.5)) * radius
+            let level: u64 = 0
+            while level + 2 < count && needed > radii[level + 1] { level += 1 }
+            let t = (needed - radii[level]) / (radii[level + 1] - radii[level])
+            if t < 1.0 { spans[level] = (std.num.min(spans[level].0, x), x + 1) }
+            if t > 0.0 { spans[level + 1] = (std.num.min(spans[level + 1].0, x), x + 1) }
+            mixes.push((level.to_u32(), t))
+        }
+        for level in 0..count { parts[level] = parts[level].with(Area.between(spans[level].0, y, spans[level].1, y + 1)) }
     }
-    p.redraw(inner) { i, x, y =>
-        let needed = unit(amount(x.to_f64() + 0.5, y.to_f64() + 0.5)) * radius
-        let level: u64 = 0
-        while level + 2 < radii.len() && needed > radii[level + 1] { level += 1 }
-        let t = (needed - radii[level]) / (radii[level + 1] - radii[level])
-        let (a, b) = (levels[level].pixels.view_of(), levels[level + 1].pixels.view_of())
-        [a[i * 4] + (b[i * 4] - a[i * 4]) * t, a[i * 4 + 1] + (b[i * 4 + 1] - a[i * 4 + 1]) * t, a[i * 4 + 2] + (b[i * 4 + 2] - a[i * 4 + 2]) * t, a[i * 4 + 3] + (b[i * 4 + 3] - a[i * 4 + 3]) * t]
+    // Each level adds its share.
+    out = Picture.clear(area)
+    for level in 0..count {
+        let part = parts[level]
+        if part.is_empty() { continue }
+        let soft = p.blurred(part, radii[level])
+        let (to, from) = (out.pixels.view_of_mut(), soft.pixels.view_of())
+        for y in part.y..part.bottom() {
+            let (first, start) = (area.index(part.x, y), part.index(part.x, y))
+            for i in 0..part.width {
+                let (low, t) = mixes[first + i]
+                let share = if low.to_u64() == level { 1.0 - t } else if low.to_u64() + 1 == level { t } else { continue }
+                let sum = std.simd.f32x4.load_slice(to, (first + i) * 4) + std.simd.f32x4.load_slice(from, (start + i) * 4) * std.simd.f32x4.splat(share)
+                std.simd.f32x4.store_slice(sum, mut to, (first + i) * 4)
+            }
+        }
     }
+    for i in 0..mixes.len() {
+        let a = unit(out.pixels[i * 4 + 3])
+        for k in 0..3u64 { out.pixels[i * 4 + k] = std.num.max(std.num.min(out.pixels[i * 4 + k], a), 0.0) }
+        out.pixels[i * 4 + 3] = a
+    }
+    out
 }
 
 /// Only a band across the picture stays sharp. Sizes are in percent of the height.
-fn Picture.tilt_shift(mut p: Picture, frame: shape.Bounds, inner: Area, radius: f32, position: f32, angle: f32, size: f32, fade: f32) {
+fn Picture.tilt_shift(p: Picture, frame: shape.Bounds, area: Area, radius: f32, position: f32, angle: f32, size: f32, fade: f32) -> Picture {
     let middle = place_in_frame(frame, 50.0, position)
     let (sin, cos) = std.f64.sin_cos(angle.to_f64() * std.f64.PI / 180.0)
     let (half, way) = (frame.height() * size.to_f64() / 200.0, std.num.max(frame.height() * fade.to_f64() / 100.0, 1.0))
-    p.blur_by(inner, radius) { x, y => ((std.f64.abs((y - middle.y) * cos + (x - middle.x) * sin) - half) / way).to_f32() }
+    p.blur_by(area, radius) { x, y => ((std.f64.abs((y - middle.y) * cos + (x - middle.x) * sin) - half) / way).to_f32() }
 }
 
 /// Only an ellipse stays sharp. Its size is in percent of the frame.
-fn Picture.iris_blur(mut p: Picture, frame: shape.Bounds, inner: Area, radius: f32, center: shape.Point, width: f32, height: f32, fade: f32) {
+fn Picture.iris_blur(p: Picture, frame: shape.Bounds, area: Area, radius: f32, center: shape.Point, width: f32, height: f32, fade: f32) -> Picture {
     let (across, down) = (std.num.max(frame.width() * width.to_f64() / 200.0, 1.0), std.num.max(frame.height() * height.to_f64() / 200.0, 1.0))
     let way = std.num.max(fade.to_f64() / 100.0, 0.01)
-    p.blur_by(inner, radius) { x, y => ((shape.at((x - center.x) / across, (y - center.y) / down).length() - 1.0) / way).to_f32() }
+    p.blur_by(area, radius) { x, y => ((shape.at((x - center.x) / across, (y - center.y) / down).length() - 1.0) / way).to_f32() }
 }
 
 /// The blur changes from one place to another. `from` and `to` are its radii there.
-fn Picture.field_blur(mut p: Picture, inner: Area, start: shape.Point, from: f32, end: shape.Point, to: f32) {
+fn Picture.field_blur(p: Picture, area: Area, start: shape.Point, from: f32, end: shape.Point, to: f32) -> Picture {
     let radius = std.num.max(from, to)
-    if radius <= 0.05 { return }
+    if radius <= 0.05 { return p.part(area) }
     let way = end.minus(start)
     let square = std.num.max(way.dot(way), 0.000001)
-    p.blur_by(inner, radius) { x, y => (from + (to - from) * unit((shape.at(x, y).minus(start).dot(way) / square).to_f32())) / radius }
+    p.blur_by(area, radius) { x, y => (from + (to - from) * unit((shape.at(x, y).minus(start).dot(way) / square).to_f32())) / radius }
 }

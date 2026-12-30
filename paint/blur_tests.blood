@@ -57,3 +57,43 @@ test "what a blur leaves of nothing is no edge" {
     m.grow(3.0)
     assert m.at(1, 1) < 0.001
 }
+
+/// Averages squares one by one, with the nearest pixels for those outside.
+priv fn plain_averages(values: [f32], width: u64, channels: u64, half: i64) -> Vec<f32> {
+    let height = values.len() / channels / width
+    Vec.from_fn(values.len()) { i =>
+        let (x, y, c) = ((i / channels % width).to_i64(), (i / channels / width).to_i64(), i % channels)
+        let sum: f32 = 0.0
+        for dy in -half..half + 1 {
+            for dx in -half..half + 1 {
+                let (column, row) = (std.num.clamp(x + dx, 0, width.to_i64() - 1).to_u64(), std.num.clamp(y + dy, 0, height.to_i64() - 1).to_u64())
+                sum += values[(row * width + column) * channels + c]
+            }
+        }
+        sum / ((half * 2 + 1) * (half * 2 + 1)).to_f32()
+    }
+}
+
+test "averages of squares are right for any number of channels and any size" {
+    for (width, height, channels, half) in [(23u64, 21u64, 1u64, 3u64), (17, 9, 3, 2), (9, 7, 4, 1), (5, 3, 4, 8), (1, 1, 1, 4), (37, 5, 1, 1)] {
+        let values = Vec.from_fn(width * height * channels) { i => chance(i.to_i64(), 5) }
+        let plain = plain_averages(values, width, channels, half.to_i64())
+        average_squares(mut values, width, channels, half)
+        for i in 0..values.len() { assert std.f32.abs(values[i] - plain[i]) < 0.00001 }
+    }
+}
+
+test "a part of a blurred picture is the same as all of it" {
+    let p = Picture.clear(Area { x: -5, y: 9, width: 61, height: 47 })
+    for i in 0..p.pixels.len() { p.pixels[i] = chance(i.to_i64(), 3) }
+    for radius in [0.4f32, 1.0, 4.0, 11.0] {
+        let wide = p.part(p.area.grown(blur_reach(radius) + 30))
+        wide.blur(radius)
+        // In the middle, over a side, and all around.
+        for part in [Area { x: 10, y: 20, width: 7, height: 9 }, Area { x: 40, y: -3, width: 30, height: 30 }, p.area.grown(8)] {
+            let made = p.blurred(part, radius)
+            assert made.area == part && largest_change(made, wide, part) < 0.00001
+        }
+    }
+    assert p.blurred(Area { x: 500, y: 500, width: 4, height: 4 }, 3.0).is_clear() && p.blurred(Area {}, 3.0).pixels.is_empty()
+}

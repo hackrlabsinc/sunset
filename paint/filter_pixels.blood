@@ -26,13 +26,17 @@ fn Area.nine(a: Area, x: i64, y: i64) -> [u64; 9] {
 /// Colors that aren't multiplied by their alpha. Transparent pixels are black.
 fn Picture.divided(p: Picture) -> Picture {
     let out = p.clone()
-    let values = out.pixels.view_of_mut()
+    out.divide()
+    out
+}
+
+fn Picture.divide(mut p: Picture) {
+    let values = p.pixels.view_of_mut()
     for i in 0..values.len() / 4 {
         let a = values[i * 4 + 3]
         if a <= 0.0 || a == 1.0 { continue }
         for k in 0..3u64 { values[i * 4 + k] /= a }
     }
-    out
 }
 
 /// The three parts of a pixel's color.
@@ -60,6 +64,23 @@ fn Picture.repaint(mut p: Picture, inner: Area, f: (u64, i64, i64) -> [f32; 3]) 
             let a = values[(first + i) * 4 + 3]
             if a <= 0.0 { continue }
             let c = f(first + i, inner.x + i.to_i64(), y)
+            for k in 0..3u64 { values[(first + i) * 4 + k] = unit(c[k]) * a }
+        }
+    }
+}
+
+/// The same for filters that need the color of the pixel, which isn't multiplied by its alpha.
+@inline(always)
+fn Picture.recolor_places(mut p: Picture, inner: Area, f: (u64, i64, i64, [f32; 3]) -> [f32; 3]) {
+    let area = p.area
+    let values = p.pixels.view_of_mut()
+    for y in inner.y..inner.bottom() {
+        let first = area.index(inner.x, y)
+        for i in 0..inner.width {
+            let a = values[(first + i) * 4 + 3]
+            if a <= 0.0 { continue }
+            let own = rgb_at(values, first + i)
+            let c = f(first + i, inner.x + i.to_i64(), y, [own[0] / a, own[1] / a, own[2] / a])
             for k in 0..3u64 { values[(first + i) * 4 + k] = unit(c[k]) * a }
         }
     }
@@ -126,16 +147,15 @@ fn enough(length: f64) -> u64 { std.num.clamp(std.f64.ceil(length), 0.0, 1.0e9).
 /// Averages squares of `half` pixels on each side, for `channels` numbers per pixel.
 fn average_squares(mut values: Vec<f32>, width: u64, channels: u64, half: u64) {
     if half == 0 || width == 0 || values.is_empty() { return }
-    let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
-    box_rows(values, mut spare.view_of_mut(), width, channels, half * 2 + 1)
-    box_columns(spare, mut values.view_of_mut(), width * channels, half * 2 + 1)
+    box_rows(mut values.view_of_mut(), width, channels, [half * 2 + 1])
+    box_columns(mut values.view_of_mut(), width * channels, [half * 2 + 1])
 }
 
-/// A blurred copy whose colors aren't multiplied by their alpha.
-fn Picture.soft(p: Picture, radius: f32) -> Picture {
-    let out = p.clone()
-    out.blur(radius)
-    out.divided()
+/// `area` after a blur, whose colors aren't multiplied by their alpha.
+fn Picture.soft(p: Picture, area: Area, radius: f32) -> Picture {
+    let out = p.blurred(area, radius)
+    out.divide()
+    out
 }
 
 /// The luminance of colors that aren't multiplied by their alpha.
