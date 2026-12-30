@@ -114,22 +114,124 @@ pub fn Picture.transformed(p: Picture, back: shape.Matrix, area: Area, how: Samp
     let (across, down) = (shape.at(back.a, back.b).length(), shape.at(back.c, back.d).length())
     let columns = if how == .Nearest { 1 } else { std.num.clamp(std.f64.ceil(across - 0.01), 1.0, 16.0).to_u64() }
     let rows = if how == .Nearest { 1 } else { std.num.clamp(std.f64.ceil(down - 0.01), 1.0, 16.0).to_u64() }
+    if columns * rows == 1 && how == .Bicubic && back.b == 0.0 && back.c == 0.0 { return p.scaled_bicubic(back, area) }
     let share = 1.0 / (columns * rows).to_f32()
+    let shares = std.simd.f32x4.splat(share)
+    let values = out.pixels.view_of_mut()
     let i: u64 = 0
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
+            let sum = std.simd.f32x4.splat(0.0)
             for sy in 0..rows {
+                let down = y.to_f64() + (sy.to_f64() + 0.5) / rows.to_f64()
                 for sx in 0..columns {
-                    let to = shape.at(x.to_f64() + (sx.to_f64() + 0.5) / columns.to_f64(), y.to_f64() + (sy.to_f64() + 0.5) / rows.to_f64())
-                    let from = back.apply(to)
-                    let c = p.sample(from.x, from.y, how)
-                    for k in 0..4u64 { out.pixels[i + k] += c[k] * share }
+                    let across = x.to_f64() + (sx.to_f64() + 0.5) / columns.to_f64()
+                    let (u, v) = (back.a * across + back.c * down + back.e, back.b * across + back.d * down + back.f)
+                    sum = sum + p.sample_four(u, v, how) * shares
                 }
             }
+            std.simd.f32x4.store_slice(sum, mut values, i)
             i += 4
         }
     }
     out
+}
+
+/// The same with one bicubic sample for each pixel, where nothing turns. Then a row of the source is
+/// sampled along itself only once, for all rows of the result that need it.
+priv fn Picture.scaled_bicubic(p: Picture, back: shape.Matrix, area: Area) -> Picture {
+    let out = Picture.clear(area)
+    if area.is_empty() || p.area.is_empty() { return out }
+    let columns = cubic_steps(area.x, area.width, back.a, back.e - p.area.x.to_f64())
+    let rows = cubic_steps(area.y, area.height, back.d, back.f - p.area.y.to_f64())
+    let (stride, source) = (area.width * 4, p.area.width * 4)
+    // The last four rows of the source, each at its number modulo four.
+    let lines: Vec<f32> = Vec.filled(stride * 4, 0.0)
+    let kept: [i64; 4] = [-1; 4]
+    for i in 0..area.height {
+        let (first, weights) = rows[i]
+        let made = out.pixels.slice_mut(i * stride, (i + 1) * stride)
+        for k in 0..4u64 {
+            let row = first + k.to_i64()
+            if row < 0 || row >= p.area.height.to_i64() || weights[k] == 0.0 { continue }
+            let slot = row.to_u64() % 4
+            if kept[slot] != row {
+                kept[slot] = row
+                sample_line(p.pixels.view_of()[row.to_u64() * source..(row.to_u64() + 1) * source], columns, mut lines.slice_mut(slot * stride, (slot + 1) * stride))
+            }
+            add_faded(lines.view_of()[slot * stride..(slot + 1) * stride], weights[k], mut made)
+        }
+        for x in 0..area.width {
+            let whole = std.simd.f32x4.load_slice(made, x * 4)
+            let alpha = unit(std.simd.f32x4.lane(whole, 3))
+            std.simd.f32x4.store_slice(std.simd.f32x4.max(std.simd.f32x4.min(whole, std.simd.f32x4.splat(alpha)), std.simd.f32x4.splat(0.0)), mut made, x * 4)
+        }
+    }
+    out
+}
+
+/// For `count` pixels from `start` on, the first of the four pixels around each place, and how much of
+/// each to take.
+priv fn cubic_steps(start: i64, count: u64, scale: f64, offset: f64) -> Vec<(i64, [f32; 4])> {
+    let out: Vec<(i64, [f32; 4])> = Vec.with_capacity(count)
+    for i in 0..count {
+        let place = ((start + i.to_i64()).to_f64() + 0.5) * scale + offset - 0.5
+        let left = std.f64.floor(place)
+        out.push((left.to_i64() - 1, cubic_weights((place - left).to_f32())))
+    }
+    out
+}
+
+/// Samples a row of pixels at some places. Nothing is outside of it.
+priv fn sample_line(line: [f32], columns: [(i64, [f32; 4])], mut to: [f32]) {
+    let last = line.len().to_i64() / 4 - 4
+    for x in 0..columns.len() {
+        let (first, weights) = columns[x]
+        let sum = std.simd.f32x4.splat(0.0)
+        if first >= 0 && first <= last {
+            let four = line[first.to_u64() * 4..first.to_u64() * 4 + 16]
+            for k in 0..4u64 { sum = sum + std.simd.f32x4.load_slice(four, k * 4) * std.simd.f32x4.splat(weights[k]) }
+        } else {
+            for k in 0..4u64 {
+                let column = first + k.to_i64()
+                if column >= 0 && column < last + 4 { sum = sum + std.simd.f32x4.load_slice(line, column.to_u64() * 4) * std.simd.f32x4.splat(weights[k]) }
+            }
+        }
+        std.simd.f32x4.store_slice(sum, mut to, x * 4)
+    }
+}
+
+/// `Picture.sample`, faster for a bicubic one with all pixels around it.
+@inline(always)
+fn Picture.sample_four(p: Picture, x: f64, y: f64, how: Sampling) -> simd<f32, 4> {
+    let (u, v) = (x - 0.5 - p.area.x.to_f64(), y - 0.5 - p.area.y.to_f64())
+    if how != .Bicubic || u < 1.0 || v < 1.0 || u >= p.area.width.to_f64() - 2.0 || v >= p.area.height.to_f64() - 2.0 { return std.simd.f32x4.from_array(p.sample(x, y, how)) }
+    let (column, row) = (u.to_i64(), v.to_i64())
+    p.bicubic_at(column.to_u64(), row.to_u64(), (u - column.to_f64()).to_f32(), (v - row.to_f64()).to_f32())
+}
+
+/// The color between the pixel at `column` and `row` of the picture and the next ones, which must all
+/// have others around them.
+@inline(always)
+fn Picture.bicubic_at(p: Picture, column: u64, row: u64, tx: f32, ty: f32) -> simd<f32, 4> {
+    let stride = p.area.width * 4
+    let at = row * stride + column * 4
+    // A pixel that didn't move.
+    if tx == 0.0 && ty == 0.0 { return std.simd.f32x4.load_slice(p.pixels, at) }
+    let (wx, wy) = (cubic_weights(tx), cubic_weights(ty))
+    // Two pixels at a time.
+    let near = std.simd.f32x8.from_array([wx[0], wx[0], wx[0], wx[0], wx[1], wx[1], wx[1], wx[1]])
+    let far = std.simd.f32x8.from_array([wx[2], wx[2], wx[2], wx[2], wx[3], wx[3], wx[3], wx[3]])
+    let sum = std.simd.f32x8.splat(0.0)
+    for j in 0..4u64 {
+        let first = at + j * stride - stride - 4
+        let line = p.pixels.view_of()[first..first + 16]
+        sum = sum + (std.simd.f32x8.load_slice(line, 0) * near + std.simd.f32x8.load_slice(line, 8) * far) * std.simd.f32x8.splat(wy[j])
+    }
+    let parts = std.simd.f32x8.to_array(sum)
+    let whole = std.simd.f32x4.load_slice(parts, 0) + std.simd.f32x4.load_slice(parts, 4)
+    let alpha = unit(std.simd.f32x4.lane(whole, 3))
+    std.simd.f32x4.max(std.simd.f32x4.min(whole, std.simd.f32x4.splat(alpha)), std.simd.f32x4.splat(0.0))
 }
 
 /// The same for a mask, with `outside` around it.

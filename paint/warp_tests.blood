@@ -132,3 +132,27 @@ test "a warped layer has the same pixels as a warped picture" {
         }
     }
 }
+
+test "a picture that only gets another size is the same as one that turns by nothing" {
+    let p = waves(60, 50)
+    for i in 0..60 * 50u64 { let a = std.num.min((i % 60).to_f32() * 0.1, 1.0); for k in 0..4u64 { p.pixels[i * 4 + k] *= a } }
+    p.area = Area { x: -7, y: 9, ..p.area }
+    // The parts are partly or all outside, and the second one is flipped.
+    for (m, area) in [
+        (shape.Matrix { a: 0.7, d: 0.9, e: 3.3, f: -2.1 }, Area { x: -20, y: 5, width: 120, height: 80 })
+        (shape.Matrix { a: -1.0, d: 0.31, e: 20.0, f: 5.0 }, Area { x: 0, y: 0, width: 40, height: 150 })
+        (shape.Matrix { a: 1.0, d: 1.0, e: 0.5, f: 0.0 }, Area { x: 500, y: 0, width: 9, height: 9 })
+    ] {
+        let one = p.transformed(m, area, .Bicubic)
+        let other = p.transformed(shape.Matrix { b: 1.0e-12, ..m }, area, .Bicubic)
+        assert one.area == other.area
+        for i in 0..one.pixels.len() { assert is_almost(one.pixels[i], other.pixels[i], 0.00001) }
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let from = m.apply(shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
+                let (found, wanted) = (one.at(x, y), p.sample(from.x, from.y, .Bicubic))
+                for k in 0..4u64 { assert is_almost(found[k], wanted[k], 0.00001) }
+            }
+        }
+    }
+}
