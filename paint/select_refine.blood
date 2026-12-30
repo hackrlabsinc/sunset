@@ -1,0 +1,119 @@
+/// Puts the edges of a selection on those of the picture, down to hair.
+namespace paint
+
+/// How to refine an edge.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EdgeSettings {
+    /// How far from the edge to look for the true one, in pixels.
+    pub radius: f32 = 0.0
+    /// Rounds a rough edge, in pixels.
+    pub smooth: f32 = 0.0
+    pub feather: f32 = 0.0
+    /// Makes a soft edge harder, from 0 to 1.
+    pub contrast: f32 = 0.0
+    /// Moves a soft edge out, or in below 0. It goes from -1 to 1.
+    pub shift: f32 = 0.0
+}
+
+/// Refines the edge of a selection of a picture with the same area.
+pub fn refine_edge(m: Mask, p: Picture, settings: EdgeSettings) -> Mask needs { std.tasks.Tasks } {
+    let out = m.part(m.area)
+    if settings.radius > 0.0 {
+        let reach = std.num.max(std.f32.round(settings.radius), 1.0).to_u64()
+        // The second time, the edge is already close, so that it gets sharper.
+        let found = follow_edges(follow_edges(m, p, reach, 0.00001), p, std.num.max(reach / 2, 1), 0.00001)
+        // What is far from the edge stays as it is.
+        let near = m.values.clone()
+        mean_around(mut near, m.area.width, 1, reach)
+        for i in 0..near.len() { if near[i] > 0.001 && near[i] < 0.999 { out.values[i] = std.num.clamp((found.values[i] - 0.1) / 0.8, 0.0, 1.0) } }
+    }
+    out.smooth(settings.smooth)
+    out.feather(settings.feather)
+    let steep = 1.0 / std.num.max(1.0 - std.num.clamp(settings.contrast, 0.0, 1.0), 0.02)
+    let power = std.f32.exp2(-2.0 * std.num.clamp(settings.shift, -1.0, 1.0))
+    if steep > 1.0 || power != 1.0 {
+        for value in mut out.values {
+            if value <= 0.0 || value >= 1.0 { continue }
+            value = std.num.clamp((std.f32.pow(value, power) - 0.5) * steep + 0.5, 0.0, 1.0)
+        }
+    }
+    out
+}
+
+/// The side of the parts that are worked on by themselves.
+priv const EDGE_BLOCK: u64 = 256
+
+/// Makes a mask follow the colors of a picture within `reach` pixels (the guided filter of He et
+/// al.). A small `calm` follows weaker edges.
+fn follow_edges(m: Mask, p: Picture, reach: u64, calm: f32) -> Mask needs { std.tasks.Tasks } {
+    let blocks: Vec<Area> = []
+    for y in 0..(m.area.height + EDGE_BLOCK - 1) / EDGE_BLOCK {
+        for x in 0..(m.area.width + EDGE_BLOCK - 1) / EDGE_BLOCK {
+            blocks.push(Area { x: m.area.x + (x * EDGE_BLOCK).to_i64(), y: m.area.y + (y * EDGE_BLOCK).to_i64(), width: EDGE_BLOCK, height: EDGE_BLOCK }.common(m.area))
+        }
+    }
+    let parts = std.tasks.par_map_dynamic(blocks, 1) { block =>
+        let wide = block.grown(reach * 2).common(m.area)
+        let mask = m.part(wide)
+        // Most parts have no edge.
+        let is_even = for value in mask.values { if value != mask.values[0] { break false } } else { true }
+        if is_even { mask.part(block) } else { follow_part(mask, p.part(wide), reach, calm).part(block) }
+    }
+    let out = Mask.filled(m.area, 0.0)
+    for part in parts {
+        for y in part.area.y..part.area.bottom() {
+            let (from, to) = (part.area.index(part.area.x, y), m.area.index(part.area.x, y))
+            for i in 0..part.area.width { out.values[to + i] = part.values[from + i] }
+        }
+    }
+    out
+}
+
+/// Around each pixel, finds the sum of the three colors that comes closest to the mask.
+priv fn follow_part(m: Mask, p: Picture, reach: u64, calm: f32) -> Mask {
+    let count = m.area.pixels()
+    let sums: Vec<f32> = Vec.with_capacity(count * 13)
+    for i in 0..count {
+        let (r, g, b, v) = (p.pixels[i * 4], p.pixels[i * 4 + 1], p.pixels[i * 4 + 2], m.values[i])
+        for value in [r, g, b, v, r * v, g * v, b * v, r * r, r * g, r * b, g * g, g * b, b * b] { sums.push(value) }
+    }
+    mean_around(mut sums, m.area.width, 13, reach)
+    let fits: Vec<f32> = Vec.with_capacity(count * 4)
+    for i in 0..count {
+        let s = sums.view_of()[i * 13..i * 13 + 13]
+        let (x, y, z) = (s[4] - s[0] * s[3], s[5] - s[1] * s[3], s[6] - s[2] * s[3])
+        let (a, b, c) = (s[7] - s[0] * s[0] + calm, s[8] - s[0] * s[1], s[9] - s[0] * s[2])
+        let (d, e, f) = (s[10] - s[1] * s[1] + calm, s[11] - s[1] * s[2], s[12] - s[2] * s[2] + calm)
+        let (i0, i1, i2) = (d * f - e * e, c * e - b * f, b * e - c * d)
+        let by = 1.0 / std.num.max(a * i0 + b * i1 + c * i2, 0.0000000000000001)
+        let red = (i0 * x + i1 * y + i2 * z) * by
+        let green = (i1 * x + (a * f - c * c) * y + (b * c - a * e) * z) * by
+        let blue = (i2 * x + (b * c - a * e) * y + (a * d - b * b) * z) * by
+        fits.push(red)
+        fits.push(green)
+        fits.push(blue)
+        fits.push(s[3] - red * s[0] - green * s[1] - blue * s[2])
+    }
+    mean_around(mut fits, m.area.width, 4, reach)
+    let out = Mask.filled(m.area, 0.0)
+    for i in 0..count {
+        out.values[i] = std.num.clamp(fits[i * 4] * p.pixels[i * 4] + fits[i * 4 + 1] * p.pixels[i * 4 + 1] + fits[i * 4 + 2] * p.pixels[i * 4 + 2] + fits[i * 4 + 3], 0.0, 1.0)
+    }
+    out
+}
+
+/// Gives pixels at a soft edge the color of what is selected next to them, so that nothing of the
+/// old background shows. `amount` goes from 0 to 1. The alpha stays.
+pub fn decontaminate(p: Picture, m: Mask, amount: f32) -> Picture {
+    let out = p.part(p.area)
+    let inner = spread_inner(p, m)
+    for i in 0..m.values.len() {
+        let a = p.pixels[i * 4 + 3]
+        if m.values[i] <= 0.0 || m.values[i] >= SURELY || inner.pixels[i * 4 + 3] <= 0.0 { continue }
+        for k in 0..3u64 {
+            let clean = inner.pixels[i * 4 + k] / inner.pixels[i * 4 + 3] * a
+            out.pixels[i * 4 + k] += (std.num.clamp(clean, 0.0, a) - out.pixels[i * 4 + k]) * amount
+        }
+    }
+    out
+}

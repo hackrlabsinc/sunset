@@ -1,0 +1,88 @@
+namespace paint
+
+/// A noisy thing on a noisy ground, and which pixels it has.
+fn thing(width: u64, height: u64, is_thing: (f32, f32) -> bool) -> (Picture, Mask) {
+    let area = Area { width, height }
+    let (p, m) = (Picture.filled(area, WHITE), Mask.filled(area, 0.0))
+    for i in 0..width * height {
+        let (x, y) = ((i % width).to_i64(), (i / width).to_i64())
+        let is_in = is_thing(x.to_f32() + 0.5, y.to_f32() + 0.5)
+        let noise = (chance(x, y) - 0.5) * 0.16
+        let c = if is_in { [0.75f32, 0.35, 0.2] } else if grain_noise(x.to_f32() / 256.0, y.to_f32() / 256.0, 9, 3) > 0.5 { [0.25f32, 0.5, 0.3] } else { [0.3f32, 0.4, 0.6] }
+        for k in 0..3u64 { p.pixels[i * 4 + k] = std.num.clamp(c[k] + noise, 0.0, 1.0) }
+        if is_in { m.values[i] = 1.0 }
+    }
+    (move p, move m)
+}
+
+/// The share of what either has that both have.
+fn overlap(a: Mask, b: Mask) -> f32 {
+    let (both, any): (f32, f32) = (0.0, 0.0)
+    for i in 0..a.values.len() { both += std.num.min(a.values[i], b.values[i]); any += std.num.max(a.values[i], b.values[i]) }
+    both / std.num.max(any, 1.0)
+}
+
+test "a rough rectangle finds the thing in it" {
+    provide { std.tasks.PoolTasks } {
+        let (p, truth) = thing(400, 300) { x, y => std.f32.hypot((x - 200.0) / 1.4, y - 150.0) < 60.0 }
+        let found = select_object(p, Area { x: 90, y: 70, width: 220, height: 160 })
+        assert overlap(found, truth) > 0.95 && found.at(200, 150) > 0.99 && found.at(20, 20) == 0.0
+    }
+}
+
+test "the subject is what stands out from the sides" {
+    provide { std.tasks.PoolTasks } {
+        let (p, truth) = thing(360, 280) { x, y => (std.f32.hypot(x - 180.0, y - 90.0) < 35.0) || (std.f32.abs(x - 180.0) < 50.0 && y > 115.0 && y < 230.0) }
+        assert overlap(select_subject(p), truth) > 0.93
+        assert mask_sum(select_subject(Picture.filled(Area { width: 100, height: 100 }, WHITE))) == 0.0
+    }
+}
+
+test "a quick stroke selects the thing below it, and another one takes a part away" {
+    provide { std.tasks.PoolTasks } {
+        let (p, truth) = thing(300, 240) { x, y => x > 80.0 && x < 200.0 && y > 60.0 && y < 170.0 }
+        let stroke = block(p.area, Area { x: 110, y: 100, width: 60, height: 16 })
+        let found = quick_select(p, Mask.filled(p.area, 0.0), stroke, true)
+        assert overlap(found, truth) > 0.93
+        let less = quick_select(p, Mask.filled(p.area, 1.0), block(p.area, Area { x: 110, y: 100, width: 60, height: 16 }), false)
+        assert less.at(140, 110) < 0.01 && less.at(20, 20) == 1.0
+    }
+}
+
+test "refining moves a rough edge to the true one" {
+    provide { std.tasks.PoolTasks } {
+        let (p, truth) = thing(300, 300) { x, y => std.f32.hypot(x - 150.0, y - 150.0) < 80.0 }
+        let rough = mask_of_path(shape.regular_polygon(shape.at(150.0, 150.0), 86.0, 9, 0.0), p.area, 0.0, true)
+        let fine = refine_edge(rough, p, EdgeSettings { radius: 10.0 })
+        assert overlap(fine, truth) > overlap(rough, truth) + 0.02 && overlap(fine, truth) > 0.96
+        assert fine.at(150, 150) == 1.0 && fine.at(5, 5) == 0.0
+    }
+}
+
+test "contrast makes an edge harder, and shift moves it" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 80, height: 40 }, WHITE)
+        let soft = mask_of_path(shape.rectangle(shape.Bounds.of(-50.0, -50.0, 90.0, 140.0)), p.area, 5.0, true)
+        let hard = refine_edge(soft, p, EdgeSettings { contrast: 0.9 })
+        assert hard.at(35, 20) == 1.0 && hard.at(44, 20) == 0.0 && soft.at(35, 20) < 0.95
+        assert refine_edge(soft, p, EdgeSettings { shift: 0.5 }).at(42, 20) > soft.at(42, 20) + 0.1
+        assert refine_edge(soft, p, EdgeSettings { shift: -0.5 }).at(37, 20) < soft.at(37, 20) - 0.1
+    }
+}
+
+test "cleaning an edge takes out the color of the old background" {
+    let p = Picture.filled(Area { width: 40, height: 10 }, Color { g: 1.0 })
+    let m = Mask.filled(p.area, 0.0)
+    for y in 0..10u64 {
+        for x in 0..24u64 {
+            let i = y * 40 + x
+            let share: f32 = if x < 20 { 1.0 } else { 1.0 - (x - 19).to_f32() * 0.2 }
+            m.values[i] = share
+            p.pixels[i * 4] = share
+            p.pixels[i * 4 + 1] = 1.0 - share
+        }
+    }
+    let clean = decontaminate(p, m, 1.0)
+    for x in 0..24i64 { assert clean.at(x, 5)[0] > 0.99 && clean.at(x, 5)[1] < 0.01 }
+    assert clean.at(30, 5)[1] == 1.0
+}

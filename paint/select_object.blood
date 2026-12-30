@@ -1,0 +1,302 @@
+/// Selects things: what is in a rough rectangle, what a brush goes over, or what stands out. Colors
+/// and edges decide, with a cut like that of GrabCut by Rother et al.
+namespace paint
+
+/// The longer side of the picture that colors are compared at.
+priv const CUT_SIDE: u64 = 256
+/// How many kinds of colors describe each side of a cut.
+priv const COLOR_KINDS: u64 = 5
+/// How much neighbors want to stay together, compared to how much colors pull them apart.
+priv const COHESION: f32 = 7.0
+
+/// Colors that lie around a middle.
+@derive(Copy)
+priv struct ColorKind {
+    middle: [f32; 3] = [0.0; 3]
+    /// The inverse of how they spread: xx, xy, xz, yy, yz, zz.
+    inverse: [f32; 6] = [0.0; 6]
+    /// The logarithm of how common this kind is where it is densest.
+    base: f32 = 0.0
+}
+
+/// A small copy without alpha, and what is known about which side its pixels are on.
+priv struct Scene {
+    width: u64
+    height: u64
+    colors: Vec<[f32; 3]>
+    /// How likely each pixel is selected, from 0 to 1.
+    likely: Vec<f32>
+    /// 1 for pixels that must be selected, -1 for those that must not, and 0 for all others.
+    fixed: Vec<i8>
+}
+
+/// How many pixels become one in each direction.
+priv fn cut_step(area: Area) -> u64 { std.num.max((std.num.max(area.width, area.height) + CUT_SIDE - 1) / CUT_SIDE, 1) }
+
+priv fn Scene.of(p: Picture, area: Area) -> Scene {
+    let step = cut_step(area)
+    let (width, height) = ((area.width + step - 1) / step, (area.height + step - 1) / step)
+    let colors: Vec<[f32; 3]> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            let part = Area { x: area.x + (x * step).to_i64(), y: area.y + (y * step).to_i64(), width: step, height: step }.common(area)
+            let c = p.mean_color(part)
+            // Transparent parts are far from every color.
+            colors.push([c[0] * c[3] + (c[3] - 1.0) * 0.5, c[1] * c[3] + (c[3] - 1.0) * 0.5, c[2] * c[3] + (c[3] - 1.0) * 0.5])
+        }
+    }
+    Scene { width, height, colors: move colors, likely: Vec.filled(width * height, 0.5), fixed: Vec.filled(width * height, 0i8) }
+}
+
+@inline(always)
+priv fn square_gap(a: [f32; 3], b: [f32; 3]) -> f32 { (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]) }
+
+/// Groups colors around a few middles. Each color counts by its weight.
+priv fn color_kinds(colors: [[f32; 3]], weights: [f32]) -> Vec<ColorKind> {
+    let total: f32 = 0.0
+    let mean: [f32; 3] = [0.0; 3]
+    for i in 0..colors.len() { total += weights[i]; for k in 0..3u64 { mean[k] += colors[i][k] * weights[i] } }
+    if total < 1.0 { return [] }
+    for k in 0..3u64 { mean[k] /= total }
+    // Each next middle is a color that is far from those so far.
+    let middles: Vec<[f32; 3]> = [mean]
+    let gaps = [square_gap(color, mean) for color in colors]
+    while middles.len() < COLOR_KINDS {
+        let sum: f32 = 0.0
+        for i in 0..colors.len() { sum += gaps[i] * weights[i] }
+        if sum < 0.0001 * total { break }
+        let left = sum * (middles.len().to_f32() * 0.618034 % 1.0)
+        let chosen: u64 = 0
+        for i in 0..colors.len() { left -= gaps[i] * weights[i]; if left <= 0.0 && weights[i] > 0.0 { chosen = i; break } }
+        middles.push(colors[chosen])
+        for i in 0..colors.len() { gaps[i] = std.num.min(gaps[i], square_gap(colors[i], colors[chosen])) }
+    }
+    let kinds: Vec<u64> = Vec.filled(colors.len(), 0)
+    for _ in 0..8 {
+        let sums: Vec<[f32; 4]> = Vec.filled(middles.len(), [0.0; 4])
+        for i in 0..colors.len() {
+            if weights[i] <= 0.0 { continue }
+            let best: u64 = 0
+            for m in 1..middles.len() { if square_gap(colors[i], middles[m]) < square_gap(colors[i], middles[best]) { best = m } }
+            kinds[i] = best
+            for k in 0..3u64 { sums[best][k] += colors[i][k] * weights[i] }
+            sums[best][3] += weights[i]
+        }
+        for m in 0..middles.len() { if sums[m][3] > 0.0 { middles[m] = [sums[m][0] / sums[m][3], sums[m][1] / sums[m][3], sums[m][2] / sums[m][3]] } }
+    }
+    let spreads: Vec<[f32; 7]> = Vec.filled(middles.len(), [0.0; 7])
+    for i in 0..colors.len() {
+        if weights[i] <= 0.0 { continue }
+        let (m, w) = (kinds[i], weights[i])
+        let (x, y, z) = (colors[i][0] - middles[m][0], colors[i][1] - middles[m][1], colors[i][2] - middles[m][2])
+        let parts = [x * x, x * y, x * z, y * y, y * z, z * z, 1.0]
+        for k in 0..7u64 { spreads[m][k] += parts[k] * w }
+    }
+    let out: Vec<ColorKind> = []
+    for m in 0..middles.len() { if spreads[m][6] > 0.0 { out.push(color_kind(middles[m], spreads[m], total)) } }
+    out
+}
+
+priv fn color_kind(middle: [f32; 3], spread: [f32; 7], total: f32) -> ColorKind {
+    let by = 1.0 / spread[6]
+    // Noise that no photo is without keeps flat colors from being endlessly narrow.
+    let (a, b, c, d, e, f) = (spread[0] * by + 0.0004, spread[1] * by, spread[2] * by, spread[3] * by + 0.0004, spread[4] * by, spread[5] * by + 0.0004)
+    let determinant = a * (d * f - e * e) - b * (b * f - c * e) + c * (b * e - c * d)
+    let s = 1.0 / std.num.max(determinant, 0.00000000000001)
+    ColorKind {
+        middle, inverse: [(d * f - e * e) * s, (c * e - b * f) * s, (b * e - c * d) * s, (a * f - c * c) * s, (b * c - a * e) * s, (a * d - b * b) * s]
+        base: std.f32.ln(spread[6] / total) - 0.5 * std.f32.ln(std.num.max(determinant, 0.00000000000001))
+    }
+}
+
+/// The logarithm of how likely a color is one of these.
+priv fn color_fit(kinds: [ColorKind], color: [f32; 3]) -> f32 {
+    let best: f32 = -1.0e9
+    for kind in kinds {
+        let (x, y, z) = (color[0] - kind.middle[0], color[1] - kind.middle[1], color[2] - kind.middle[2])
+        let v = kind.inverse
+        best = std.num.max(best, kind.base - 0.5 * (x * x * v[0] + y * y * v[3] + z * z * v[5]) - (x * y * v[1] + x * z * v[2] + y * z * v[4]))
+    }
+    best
+}
+
+/// What it costs to separate neighbors: little across edges.
+priv fn Scene.links(s: Scene) -> Vec<f32> {
+    let (width, height) = (s.width.to_i64(), s.height.to_i64())
+    let sum: f32 = 0.0
+    for i in 1..s.colors.len() { if i % s.width != 0 { sum += square_gap(s.colors[i], s.colors[i - 1]) } }
+    let sharpness = 0.5 / std.num.max(sum / s.colors.len().to_f32(), 0.00001)
+    let out: Vec<f32> = Vec.filled(s.colors.len() * 8, 0.0)
+    for i in 0..s.colors.len() {
+        for d in 0..8u64 {
+            let (x, y) = (i.to_i64() % width + CUT_X[d], i.to_i64() / width + CUT_Y[d])
+            if x < 0 || y < 0 || x >= width || y >= height { continue }
+            let nearness: f32 = if d < 4 { 1.0 } else { 0.7071 }
+            out[i * 8 + d] = COHESION * nearness * (0.04 + std.f32.exp(-sharpness * square_gap(s.colors[i], s.colors[(y * width + x).to_u64()])))
+        }
+    }
+    out
+}
+
+/// Learns the colors of both sides, cuts between them, and goes on with the sides that this gives.
+/// `trust` is how much `likely` counts next to colors.
+priv fn Scene.split(s: Scene, trust: f32, rounds: u64) -> Vec<bool> {
+    let count = s.colors.len()
+    let links = s.links()
+    let inside = [if s.fixed[i] != 0 { s.fixed[i] > 0 } else { s.likely[i] > 0.5 } for i in 0..count]
+    for round in 0..rounds {
+        let is_first = round == 0
+        let inner = [if !inside[i] { 0.0f32 } else if is_first && s.fixed[i] == 0 { s.likely[i] } else { 1.0f32 } for i in 0..count]
+        let outer = [if inside[i] { 0.0f32 } else if is_first && s.fixed[i] == 0 { 1.0 - s.likely[i] } else { 1.0f32 } for i in 0..count]
+        let (inner_kinds, outer_kinds) = (color_kinds(s.colors, inner), color_kinds(s.colors, outer))
+        if inner_kinds.is_empty() || outer_kinds.is_empty() { return inside }
+        let pull = Vec.from_fn(count) { i =>
+            if s.fixed[i] != 0 { return s.fixed[i].to_f32() * 1000.0 }
+            let evidence = std.num.clamp(color_fit(inner_kinds, s.colors[i]) - color_fit(outer_kinds, s.colors[i]), -6.0, 6.0)
+            let likely = std.num.clamp(s.likely[i], 0.02, 0.98)
+            evidence + trust * std.f32.ln(likely / (1.0 - likely))
+        }
+        let next = cut_grid(s.width, s.height, move pull, links.clone())
+        let changed: u64 = 0
+        for i in 0..count { if next[i] != inside[i] { changed += 1 } }
+        inside = move next
+        if changed * 1000 < count { break }
+    }
+    inside
+}
+
+/// Numbers the parts that hang together, from 1, where `inside` is `value`. Returns the size of
+/// each, after a 0.
+priv fn number_parts(inside: [bool], width: u64, value: bool, mut numbers: Vec<u64>) -> Vec<u64> {
+    let sizes: Vec<u64> = [0]
+    let open: Vec<u64> = []
+    for start in 0..inside.len() {
+        if numbers[start] != 0 || inside[start] != value { continue }
+        let number = sizes.len()
+        numbers[start] = number
+        open.push(start)
+        let size: u64 = 0
+        while open.try_pop() is .Some(i) {
+            size += 1
+            for (exists, other) in [(i % width > 0, i.wrapping_sub(1)), (i % width + 1 < width, i + 1), (i >= width, i.wrapping_sub(width)), (i + width < inside.len(), i + width)] {
+                if exists && numbers[other] == 0 && inside[other] == value { numbers[other] = number; open.push(other) }
+            }
+        }
+        sizes.push(size)
+    }
+    sizes
+}
+
+/// Takes out parts that have much less of the likely pixels than the main one, and closes holes
+/// smaller than `hole` pixels.
+priv fn tidy_split(mut inside: Vec<bool>, width: u64, likely: [f32], hole: u64) {
+    let numbers: Vec<u64> = Vec.filled(inside.len(), 0)
+    let weights: Vec<f32> = Vec.filled(number_parts(inside, width, true, mut numbers).len(), 0.0)
+    for i in 0..inside.len() { if inside[i] { weights[numbers[i]] += likely[i] * likely[i] } }
+    let most: f32 = 0.0
+    for weight in weights { most = std.num.max(most, weight) }
+    for i in 0..inside.len() { if inside[i] && weights[numbers[i]] < most * 0.2 { inside[i] = false } }
+    let gaps: Vec<u64> = Vec.filled(inside.len(), 0)
+    let sizes = number_parts(inside, width, false, mut gaps)
+    for i in 0..inside.len() { if !inside[i] && sizes[gaps[i]] < hole { inside[i] = true } }
+}
+
+/// Brings a split to the full size of `area`, with its edges on those of the picture.
+priv fn Scene.enlarge(s: Scene, inside: [bool], p: Picture, area: Area) -> Mask needs { std.tasks.Tasks } {
+    let step = cut_step(area)
+    let small = Mask { area: Area { width: s.width, height: s.height }, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in inside] }
+    if step > 1 { soften(mut small.values, s.width, 1, 0.6) }
+    let out = Mask.filled(area, 0.0)
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let (u, v) = ((x.to_f32() + 0.5) / step.to_f32() - 0.5, (y.to_f32() + 0.5) / step.to_f32() - 0.5)
+            // The sides go on with the last pixel.
+            out.values[y * area.width + x] = tip_value(small, std.num.clamp(u, 0.0, (s.width - 1).to_f32()), std.num.clamp(v, 0.0, (s.height - 1).to_f32()))
+        }
+    }
+    let wide = follow_edges(out, p, step * 2 + 1, 0.0004)
+    let fine = follow_edges(wide, p, step + 1, 0.0001)
+    for value in mut fine.values { value = std.f32.smoothstep(0.12, 0.88, value) }
+    fine
+}
+
+/// Selects the thing in a rough rectangle. The mask has the area of the picture.
+pub fn select_object(p: Picture, box: Area) -> Mask needs { std.tasks.Tasks } {
+    let inner = box.common(p.area)
+    if inner.width < 4 || inner.height < 4 { return Mask.filled(p.area, 0.0) }
+    // What is around the rectangle shows what isn't part of it.
+    let area = inner.grown(std.num.max(inner.width, inner.height) * 3 / 10 + 4).common(p.area)
+    let s = Scene.of(p, area)
+    let step = cut_step(area).to_f32()
+    let (left, top) = ((inner.x - area.x).to_f32(), (inner.y - area.y).to_f32())
+    for i in 0..s.colors.len() {
+        let u = (((i % s.width).to_f32() + 0.5) * step - left) / inner.width.to_f32() * 2.0 - 1.0
+        let v = (((i / s.width).to_f32() + 0.5) * step - top) / inner.height.to_f32() * 2.0 - 1.0
+        if std.f32.abs(u) > 1.0 || std.f32.abs(v) > 1.0 { s.fixed[i] = -1; s.likely[i] = 0.0; continue }
+        s.likely[i] = 0.82 - 0.27 * (u * u + v * v)
+    }
+    let inside = s.split(0.7, 6)
+    tidy_split(mut inside, s.width, s.likely, s.colors.len() / 400)
+    s.enlarge(inside, p, area).part(p.area)
+}
+
+/// Selects what stands out from the sides of the picture.
+pub fn select_subject(p: Picture) -> Mask needs { std.tasks.Tasks } {
+    if p.area.width < 8 || p.area.height < 8 { return Mask.filled(p.area, 0.0) }
+    let s = Scene.of(p, p.area)
+    let (width, height) = (s.width, s.height)
+    let margin = std.num.max(std.num.min(width, height) / 14, 1)
+    let sides = Vec.from_fn(width * height) { i =>
+        let (x, y) = (i % width, i / width)
+        if x < margin || x + margin >= width || y < margin { 1.0f32 } else if y + margin >= height { 0.25f32 } else { 0.0f32 }
+    }
+    let kinds = color_kinds(s.colors, sides)
+    let raw = [std.f32.sqrt(std.num.clamp(8.0 - color_fit(kinds, color), 0.0, 30.0)) for color in s.colors]
+    soften(mut raw, width, 1, 2.0)
+    let (low, high): (f32, f32) = (1.0e9, 0.0)
+    for value in raw { low = std.num.min(low, value); high = std.num.max(high, value) }
+    // Nothing stands out from a picture that is even.
+    if high - low < 0.5 { return Mask.filled(p.area, 0.0) }
+    for i in 0..raw.len() {
+        let (u, v) = (((i % width).to_f32() + 0.5) / width.to_f32() * 2.0 - 1.0, ((i / width).to_f32() + 0.5) / height.to_f32() * 2.0 - 1.0)
+        let center = std.f32.exp(-1.2 * (u * u + v * v))
+        s.likely[i] = std.f32.smoothstep(0.1, 0.8, (raw[i] - low) / (high - low) * (0.35 + 0.65 * center))
+    }
+    let inside = s.split(1.5, 5)
+    tidy_split(mut inside, width, s.likely, s.colors.len() / 400)
+    s.enlarge(inside, p, p.area)
+}
+
+/// The area to read for a stroke of the quick selection brush.
+pub fn quick_area(stroke: Area, size: f32) -> Area { stroke.grown((std.num.max(size * 2.5, 24.0)).to_u64()) }
+
+/// Adds the thing below a stroke to a selection, or takes it away. All three have the same area,
+/// from `quick_area`.
+pub fn quick_select(p: Picture, selection: Mask, stroke: Mask, is_adding: bool) -> Mask needs { std.tasks.Tasks } {
+    let out = selection.part(p.area)
+    if stroke.used_area().is_empty() { return out }
+    let s = Scene.of(p, p.area)
+    let step = cut_step(p.area)
+    let far = stroke.distance()
+    let reach = std.num.max(p.area.width, p.area.height).to_f32() * 0.3
+    for i in 0..s.colors.len() {
+        let (x, y) = (i % s.width * step, i / s.width * step)
+        let at = std.num.min(y + step / 2, p.area.height - 1) * p.area.width + std.num.min(x + step / 2, p.area.width - 1)
+        let is_selected = (selection.values[at] >= 0.5) == is_adding
+        s.likely[i] = 0.62 * std.f32.exp(-far.values[at] / reach) + 0.05
+        // What the other side already has is only a hint, because it could be a mistake.
+        if stroke.values[at] >= 0.5 { s.fixed[i] = 1; s.likely[i] = 1.0 } else if is_adding && is_selected { s.fixed[i] = 1; s.likely[i] = 0.9 }
+        // The rim is most likely something else.
+        let is_rim = i % s.width == 0 || i % s.width + 1 == s.width || i < s.width || i + s.width >= s.colors.len()
+        if is_rim && s.fixed[i] == 0 { s.likely[i] = 0.02 }
+    }
+    let inside = s.split(0.8, 4)
+    // Only what hangs together with the stroke.
+    let numbers: Vec<u64> = Vec.filled(inside.len(), 0)
+    let is_touched: Vec<bool> = Vec.filled(number_parts(inside, s.width, true, mut numbers).len(), false)
+    for i in 0..inside.len() { if inside[i] && s.likely[i] >= 1.0 { is_touched[numbers[i]] = true } }
+    for i in 0..inside.len() { if inside[i] && !is_touched[numbers[i]] { inside[i] = false } }
+    let found = s.enlarge(inside, p, p.area)
+    out.combine(found, if is_adding { .Add } else { .Subtract })
+    out
+}

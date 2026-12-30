@@ -1,0 +1,44 @@
+namespace paint
+
+fn swing_of(i: u64) -> f32 { chance(i.to_i64(), 17) * 2.0 - 1.0 }
+
+priv fn cut_cost(width: u64, height: u64, pull: [f32], links: [f32], inside: (u64) -> bool) -> f32 {
+    let cost: f32 = 0.0
+    for i in 0..width * height {
+        if inside(i) { cost += std.num.max(-pull[i], 0.0) } else { cost += std.num.max(pull[i], 0.0) }
+        for d in 0..8u64 {
+            let x = (i % width).to_i64() + CUT_X[d]
+            let y = (i / width).to_i64() + CUT_Y[d]
+            if x < 0 || y < 0 || x >= width.to_i64() || y >= height.to_i64() { continue }
+            let other = y.to_u64() * width + x.to_u64()
+            if inside(i) && !inside(other) { cost += links[i * 8 + d] }
+        }
+    }
+    cost
+}
+
+test "a cut costs as little as the best of all splits" {
+    for round in 0..40u64 {
+        let pull = Vec.from_fn(12) { i => std.f32.round(swing_of(round * 1000 + i) * 40.0) / 8.0 }
+        let links = Vec.from_fn(12 * 8) { i => std.f32.round(std.f32.abs(swing_of(round * 1000 + 100 + i)) * 24.0) / 8.0 }
+        let split = cut_grid(4, 3, pull.clone(), links.clone())
+        let found = cut_cost(4, 3, pull, links) { i => split[i] }
+        let least = std.f32.MAX
+        for bits in 0..4096u64 { least = std.num.min(least, cut_cost(4, 3, pull, links) { i => (bits >> i) & 1 == 1 }) }
+        assert std.f32.abs(found - least) < 0.001
+    }
+}
+
+test "a cut follows weak links on a larger grid" {
+    // Two seeds, and a wall between columns 19 and 20.
+    let pull: Vec<f32> = Vec.filled(40 * 30, 0.0)
+    pull[15 * 40 + 3] = 100.0
+    pull[15 * 40 + 36] = -100.0
+    let links = Vec.from_fn(40 * 30 * 8) { i =>
+        let x = i / 8 % 40
+        let to = x.to_i64() + CUT_X[i % 8]
+        if (x == 19 && to == 20) || (x == 20 && to == 19) { 0.01f32 } else { 5.0f32 }
+    }
+    let split = cut_grid(40, 30, move pull, move links)
+    for i in 0..40u64 * 30 { assert split[i] == (i % 40 < 20) }
+}

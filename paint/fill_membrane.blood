@@ -149,3 +149,17 @@ pub fn BrushStroke.heal(s: BrushStroke, mut tiles: Tiles, selection: Option<view
     copied.area = area
     tiles.write(heal(before, copied, s.cover(area, selection)), mut journal)
 }
+
+/// From here on, a pixel is selected in full.
+priv const SURELY: f32 = 0.98
+
+/// The colors of what is selected in full, spread over what is selected in part.
+fn spread_inner(p: Picture, m: Mask) -> Picture {
+    let skin = Membrane {
+        width: p.area.width, height: p.area.height, values: p.pixels.clone()
+        spots: [if value >= SURELY { Spot.Known } else if value > 0.0 { Spot.Open } else { Spot.Absent } for value in m.values]
+    }
+    if !skin.spots.contains(.Known) || p.area.is_empty() { return p.part(p.area) }
+    skin.stretch()
+    Picture { area: p.area, pixels: move skin.values }
+}
