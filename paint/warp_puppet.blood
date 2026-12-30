@@ -1,0 +1,264 @@
+/// Bends a picture like a figure of rubber that is held by pins. Every part turns, but keeps its
+/// form as well as it can, after Sorkine and Alexa.
+namespace paint
+
+/// Holds the place `from` of the picture at `to`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pin { pub from: shape.Point, pub to: shape.Point }
+
+/// A net over everything that isn't transparent.
+pub struct Puppet {
+    spacing: f64
+    left: f64
+    top: f64
+    columns: u64
+    /// The node at each crossing of the net, or `NO_NODE`.
+    nodes: Vec<u32>
+    rest: Vec<shape.Point>
+    /// The nodes around each one: four to the sides, and four across.
+    around: Vec<[u32; 8]>
+    /// Which piece of the picture each node is on.
+    piece: Vec<u64>
+    /// The nodes of each square, from the top left clockwise.
+    squares: Vec<[u32; 4]>
+    pub pins: Vec<Pin> = []
+    /// Where the nodes are now.
+    points: Vec<shape.Point>
+}
+
+priv const NO_NODE: u32 = 0xffffffff
+priv const PIN_WEIGHT: f64 = 1000.0
+
+/// Makes the net for the alpha of a picture. `spacing` is the size of its squares in pixels.
+pub fn Puppet.of(alpha: Mask, spacing: f64) -> Puppet {
+    let used = alpha.used_area()
+    let size = std.num.max(spacing, 2.0)
+    let (left, top) = (used.x.to_f64() - size, used.y.to_f64() - size)
+    let (columns, rows) = (std.f64.ceil(used.width.to_f64() / size).to_u64() + 2, std.f64.ceil(used.height.to_f64() / size).to_u64() + 2)
+    let is_used: Vec<bool> = Vec.filled(columns * rows, false)
+    for y in used.y..used.bottom() {
+        for x in used.x..used.right() {
+            if alpha.values[alpha.area.index(x, y)] <= 0.0 { continue }
+            is_used[((y.to_f64() + 0.5 - top) / size).to_u64() * columns + ((x.to_f64() + 0.5 - left) / size).to_u64()] = true
+        }
+    }
+    let out = Puppet { spacing: size, left, top, columns, nodes: Vec.filled((columns + 1) * (rows + 1), NO_NODE), rest: [], around: [], piece: [], squares: [], points: [] }
+    if used.is_empty() { return out }
+    for i in 0..columns * rows {
+        // One more square around the picture, so that soft edges aren't cut.
+        let (x, y) = (i % columns, i / columns)
+        let is_near = for row in y.saturating_sub(1)..std.num.min(y + 2, rows) {
+            if (for column in x.saturating_sub(1)..std.num.min(x + 2, columns) { if is_used[row * columns + column] { break true } } else { false }) { break true }
+        } else { false }
+        if !is_near { continue }
+        out.squares.push([out.node_at(x, y), out.node_at(x + 1, y), out.node_at(x + 1, y + 1), out.node_at(x, y + 1)])
+    }
+    out.around = Vec.filled(out.rest.len(), [NO_NODE; 8])
+    for square in out.squares.clone() {
+        let (a, b, c, d) = (square[0], square[1], square[2], square[3])
+        out.join(a, b, 0, 1)
+        out.join(d, c, 0, 1)
+        out.join(a, d, 2, 3)
+        out.join(b, c, 2, 3)
+        out.join(a, c, 4, 5)
+        out.join(b, d, 6, 7)
+    }
+    out.find_pieces()
+    out.points = out.rest.clone()
+    out
+}
+
+priv fn Puppet.node_at(mut p: Puppet, x: u64, y: u64) -> u32 {
+    let i = y * (p.columns + 1) + x
+    if p.nodes[i] == NO_NODE {
+        p.nodes[i] = p.rest.len().to_u32()
+        p.rest.push(shape.at(p.left + x.to_f64() * p.spacing, p.top + y.to_f64() * p.spacing))
+    }
+    p.nodes[i]
+}
+
+priv fn Puppet.join(mut p: Puppet, a: u32, b: u32, there: u64, back: u64) {
+    p.around[a.to_u64()][there] = b
+    p.around[b.to_u64()][back] = a
+}
+
+priv fn Puppet.find_pieces(mut p: Puppet) {
+    p.piece = Vec.filled(p.rest.len(), 0)
+    let count: u64 = 0
+    for start in 0..p.rest.len() {
+        if p.piece[start] != 0 { continue }
+        count += 1
+        p.piece[start] = count
+        let open: Vec<u64> = [start]
+        while open.try_pop() is .Some(i) {
+            for other in p.around[i] { if other != NO_NODE && p.piece[other.to_u64()] == 0 { p.piece[other.to_u64()] = count; open.push(other.to_u64()) } }
+        }
+    }
+}
+
+/// The square that has a place of the picture, and how much each of its corners counts.
+priv fn Puppet.square_of(p: Puppet, place: shape.Point) -> Option<([u32; 4], [f64; 4])> {
+    let (u, v) = ((place.x - p.left) / p.spacing, (place.y - p.top) / p.spacing)
+    if u < 0.0 || v < 0.0 || p.rest.is_empty() { return .None }
+    let (x, y) = (u.to_u64(), v.to_u64())
+    let i = y * (p.columns + 1) + x
+    if x >= p.columns || i + p.columns + 2 >= p.nodes.len() { return .None }
+    let corners = [p.nodes[i], p.nodes[i + 1], p.nodes[i + p.columns + 2], p.nodes[i + p.columns + 1]]
+    for corner in corners { if corner == NO_NODE { return .None } }
+    let (s, t) = (u - x.to_f64(), v - y.to_f64())
+    .Some((corners, [(1.0 - s) * (1.0 - t), s * (1.0 - t), s * t, (1.0 - s) * t]))
+}
+
+/// Holds a place of the picture where it is. Nothing if the picture is transparent there.
+pub fn Puppet.add_pin(mut p: Puppet, place: shape.Point) -> Option<u64> {
+    let _ = p.square_of(place)?
+    p.pins.push(Pin { from: place, to: p.moved(place) })
+    .Some(p.pins.len() - 1)
+}
+
+/// Where a place of the picture is now.
+pub fn Puppet.moved(p: Puppet, place: shape.Point) -> shape.Point {
+    let .Some((corners, shares)) = p.square_of(place) else { return place }
+    let sum = shape.Point {}
+    for k in 0..4u64 { sum = sum.plus(p.points[corners[k].to_u64()].times(shares[k])) }
+    sum
+}
+
+/// The weight of each neighbor.
+@inline(always)
+priv fn bond(k: u64) -> f64 { if k < 4 { 1.0 } else { 0.5 } }
+
+/// Finds the form that the pins give. Call it after they changed. About 8 rounds are enough.
+pub fn Puppet.solve(mut p: Puppet, rounds: u64) {
+    let holds: Vec<(Pin, [u32; 4], [f64; 4])> = []
+    for pin in p.pins { if p.square_of(pin.from) is .Some((corners, shares)) { holds.push((pin, corners, shares)) } }
+    p.points = [p.first_guess(i, holds) for i in 0..p.rest.len()]
+    if holds.is_empty() { return }
+    let turns: Vec<shape.Point> = Vec.filled(p.rest.len(), shape.at(1.0, 0.0))
+    for _ in 0..rounds {
+        for i in 0..p.rest.len() {
+            let (along, across): (f64, f64) = (0.0, 0.0)
+            for k in 0..8u64 {
+                if p.around[i][k] == NO_NODE { continue }
+                let j = p.around[i][k].to_u64()
+                let (before, after) = (p.rest[i].minus(p.rest[j]), p.points[i].minus(p.points[j]))
+                along += bond(k) * before.dot(after)
+                across += bond(k) * before.cross(after)
+            }
+            let way = shape.at(along, across).unit()
+            turns[i] = if way == (shape.Point {}) { shape.at(1.0, 0.0) } else { way }
+        }
+        let wanted: Vec<shape.Point> = Vec.with_capacity(p.rest.len())
+        for i in 0..p.rest.len() {
+            let sum = shape.Point {}
+            for k in 0..8u64 {
+                if p.around[i][k] == NO_NODE { continue }
+                let j = p.around[i][k].to_u64()
+                let (turn, side) = (turns[i].plus(turns[j]).times(0.5 * bond(k)), p.rest[i].minus(p.rest[j]))
+                sum = sum.plus(shape.at(turn.x * side.x - turn.y * side.y, turn.y * side.x + turn.x * side.y))
+            }
+            wanted.push(sum)
+        }
+        for (pin, corners, shares) in holds {
+            for k in 0..4u64 { wanted[corners[k].to_u64()] = wanted[corners[k].to_u64()].plus(pin.to.times(shares[k] * PIN_WEIGHT)) }
+        }
+        p.settle(wanted, holds)
+    }
+}
+
+/// Where the pins on the same piece would bring a node if it had nothing around it (Schaefer et al.).
+priv fn Puppet.first_guess(p: Puppet, i: u64, holds: [(Pin, [u32; 4], [f64; 4])]) -> shape.Point {
+    let place = p.rest[i]
+    let total: f64 = 0.0
+    let (from, to) = (shape.Point {}, shape.Point {})
+    for (pin, corners, _) in holds {
+        if p.piece[corners[0].to_u64()] != p.piece[i] { continue }
+        let weight = 1.0 / (square_length(pin.from.minus(place)) + 0.01)
+        total += weight
+        from = from.plus(pin.from.times(weight))
+        to = to.plus(pin.to.times(weight))
+    }
+    if total <= 0.0 { return place }
+    from = from.times(1.0 / total)
+    to = to.times(1.0 / total)
+    let (along, across): (f64, f64) = (0.0, 0.0)
+    for (pin, corners, _) in holds {
+        if p.piece[corners[0].to_u64()] != p.piece[i] { continue }
+        let weight = 1.0 / (square_length(pin.from.minus(place)) + 0.01)
+        along += weight * pin.from.minus(from).dot(pin.to.minus(to))
+        across += weight * pin.from.minus(from).cross(pin.to.minus(to))
+    }
+    let way = shape.at(along, across).unit()
+    if way == (shape.Point {}) { way = shape.at(1.0, 0.0) }
+    let away = place.minus(from)
+    to.plus(shape.at(way.x * away.x - way.y * away.y, way.y * away.x + way.x * away.y))
+}
+
+priv fn square_length(p: shape.Point) -> f64 { p.dot(p) }
+
+/// How strongly each node is pulled, for a form of the net.
+priv fn Puppet.pull(p: Puppet, points: [shape.Point], holds: [(Pin, [u32; 4], [f64; 4])], mut out: Vec<shape.Point>) {
+    for i in 0..points.len() {
+        let sum = shape.Point {}
+        for k in 0..8u64 { if p.around[i][k] != NO_NODE { sum = sum.plus(points[i].minus(points[p.around[i][k].to_u64()]).times(bond(k))) } }
+        out[i] = sum
+    }
+    for (_, corners, shares) in holds {
+        let sum = shape.Point {}
+        for k in 0..4u64 { sum = sum.plus(points[corners[k].to_u64()].times(shares[k])) }
+        for k in 0..4u64 { out[corners[k].to_u64()] = out[corners[k].to_u64()].plus(sum.times(shares[k] * PIN_WEIGHT)) }
+    }
+}
+
+/// Moves the nodes until the pull is what is wanted, with conjugate gradients.
+priv fn Puppet.settle(mut p: Puppet, wanted: [shape.Point], holds: [(Pin, [u32; 4], [f64; 4])]) {
+    let count = wanted.len()
+    let scale: Vec<f64> = Vec.filled(count, 0.0)
+    for i in 0..count { for k in 0..8u64 { if p.around[i][k] != NO_NODE { scale[i] += bond(k) } } }
+    for (_, corners, shares) in holds { for k in 0..4u64 { scale[corners[k].to_u64()] += shares[k] * shares[k] * PIN_WEIGHT } }
+    let pulled: Vec<shape.Point> = Vec.filled(count, shape.Point {})
+    p.pull(p.points, holds, mut pulled)
+    let rest = [wanted[i].minus(pulled[i]) for i in 0..count]
+    let way = [rest[i].times(1.0 / scale[i]) for i in 0..count]
+    let left: f64 = 0.0
+    for i in 0..count { left += rest[i].dot(way[i]) }
+    let enough = 0.000001 * count.to_f64()
+    for _ in 0..200 {
+        if left <= enough { break }
+        p.pull(way, holds, mut pulled)
+        let against: f64 = 0.0
+        for i in 0..count { against += way[i].dot(pulled[i]) }
+        if against <= 0.0 { break }
+        let step = left / against
+        let next: f64 = 0.0
+        for i in 0..count {
+            p.points[i] = p.points[i].plus(way[i].times(step))
+            rest[i] = rest[i].minus(pulled[i].times(step))
+            next += rest[i].dot(rest[i]) / scale[i]
+        }
+        for i in 0..count { way[i] = rest[i].times(1.0 / scale[i]).plus(way[i].times(next / left)) }
+        left = next
+    }
+}
+
+/// The area that the picture takes up now.
+pub fn Puppet.area(p: Puppet) -> Area {
+    let b = shape.Bounds.nothing()
+    for point in p.points { b = b.with_point(point) }
+    Area.of_bounds(b)
+}
+
+pub fn Puppet.place_map(p: Puppet, area: Area) -> PlaceMap {
+    let out = PlaceMap.nowhere(area)
+    for square in p.squares {
+        let (a, b, c, d) = (square[0].to_u64(), square[1].to_u64(), square[2].to_u64(), square[3].to_u64())
+        out.add_triangle([p.points[a], p.points[b], p.points[c]], [p.rest[a], p.rest[b], p.rest[c]])
+        out.add_triangle([p.points[a], p.points[c], p.points[d]], [p.rest[a], p.rest[c], p.rest[d]])
+    }
+    out
+}
+
+/// The lines of the net, to show it over the picture.
+pub fn Puppet.lines(p: Puppet) -> Vec<shape.Polyline> {
+    [shape.Polyline { points: [p.points[i.to_u64()] for i in square], is_closed: true } for square in p.squares]
+}

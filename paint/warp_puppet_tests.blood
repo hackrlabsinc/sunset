@@ -1,0 +1,41 @@
+namespace paint
+
+/// A bar that is 200 wide and 40 high.
+fn bar() -> Mask { block(Area { width: 240, height: 80 }, Area { x: 20, y: 20, width: 200, height: 40 }) }
+
+test "a puppet with one pin moves, and with two it turns without a change of form" {
+    let p = Puppet.of(bar(), 10.0)
+    assert p.add_pin(shape.at(40.0, 40.0)) is .Some(0) && p.add_pin(shape.at(120.0, 79.5)) is .None
+    p.pins[0].to = shape.at(70.0, 100.0)
+    p.solve(4)
+    assert p.moved(shape.at(200.0, 50.0)).distance(shape.at(230.0, 110.0)) < 0.01
+    p.pins[0].to = shape.at(40.0, 40.0)
+    p.solve(4)
+    assert p.add_pin(shape.at(200.0, 40.0)) is .Some(1)
+    p.pins[1].to = shape.at(40.0, 200.0)
+    p.solve(8)
+    assert p.moved(shape.at(120.0, 40.0)).distance(shape.at(40.0, 120.0)) < 0.1
+    assert p.moved(shape.at(120.0, 55.0)).distance(shape.at(25.0, 120.0)) < 0.1
+}
+
+test "a bent puppet keeps its pins and nearly its area" {
+    provide { std.tasks.PoolTasks } {
+        let p = Puppet.of(bar(), 8.0)
+        for x in [30.0f64, 120.0, 210.0] { let _ = p.add_pin(shape.at(x, 40.0)) }
+        p.pins[2].to = shape.at(180.0, 110.0)
+        p.solve(12)
+        for pin in p.pins { assert p.moved(pin.from).distance(pin.to) < 0.3 }
+        let out = bar().warped(p.place_map(p.area()))
+        assert is_near(mask_sum(out), 8000.0, 500.0) && out.at(180, 110) > 0.99 && out.at(210, 30) == 0.0
+    }
+}
+
+test "pieces without a pin stay" {
+    let m = bar()
+    for y in 20..60i64 { for x in 90..150i64 { m.values[m.area.index(x, y)] = 0.0 } }
+    let p = Puppet.of(m, 10.0)
+    let _ = p.add_pin(shape.at(50.0, 40.0))
+    p.pins[0].to = shape.at(50.0, 90.0)
+    p.solve(3)
+    assert p.moved(shape.at(180.0, 40.0)) == shape.at(180.0, 40.0) && p.moved(shape.at(60.0, 40.0)).distance(shape.at(60.0, 90.0)) < 0.01
+}
