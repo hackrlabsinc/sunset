@@ -1,0 +1,137 @@
+/// Compute shaders on the graphics card, and the memory they work on.
+///
+/// Nothing here fails loudly. After an error, such as a lost device or no memory left, `is_lost` is
+/// true and all other calls do nothing. Whoever draws then goes on without the graphics card.
+namespace graphics
+
+/// Handles are pointers, which only this package makes and frees.
+pub extern service Native {
+    priv fn open(device: u64) -> u64 = "sunset_graphics_open"
+    priv fn open_own() -> u64 = "sunset_graphics_open_own"
+    priv fn close(gpu: u64) = "sunset_graphics_close"
+    priv fn is_lost(gpu: u64) -> u32 = "sunset_graphics_is_lost"
+    priv fn largest_buffer(gpu: u64) -> u64 = "sunset_graphics_largest_buffer"
+    priv fn buffer(gpu: u64, size: u64, is_uniform: u32) -> u64 = "sunset_graphics_buffer"
+    priv fn free_buffer(buffer: u64) = "sunset_graphics_free_buffer"
+    priv fn write16(gpu: u64, buffer: u64, offset: u64, data: [u16]) = "sunset_graphics_write16"
+    priv fn write32(gpu: u64, buffer: u64, offset: u64, data: [u32]) = "sunset_graphics_write32"
+    priv fn texture(gpu: u64, width: u32, height: u32) -> u64 = "sunset_graphics_texture"
+    priv fn free_texture(texture: u64) = "sunset_graphics_free_texture"
+    priv fn view(texture: u64) -> u64 = "sunset_graphics_view"
+    priv fn pipeline(gpu: u64, code: [u8]) -> u64 = "sunset_graphics_pipeline"
+    priv fn free_pipeline(pipeline: u64) = "sunset_graphics_free_pipeline"
+    priv fn move_bytes(gpu: u64, from: u64, to: u64, size: u64) = "sunset_graphics_copy"
+    priv fn dispatch(gpu: u64, pipeline: u64, bindings: [RawBinding], x: u32, y: u32) = "sunset_graphics_dispatch"
+    priv fn submit(gpu: u64) -> u32 = "sunset_graphics_submit"
+    priv fn wait(gpu: u64) = "sunset_graphics_wait"
+    priv fn read(gpu: u64, texture: u64, mut out: [u8]) -> u32 = "sunset_graphics_read"
+}
+
+/// `sunset_graphics_binding` in `native/graphics.c`.
+@repr(C)
+@derive(Copy)
+priv struct RawBinding { handle: u64, offset: u64 = 0, size: u64 = 0, kind: u32 = 0, unused: u32 = 0 }
+
+/// A device. Use it and all it made on one thread. Everything has to be released by its owner.
+@derive(Copy)
+pub struct Gpu { priv raw: u64 }
+
+/// Memory for numbers that shaders read. `size` is in bytes.
+@derive(Copy)
+pub struct Buffer { priv raw: u64, pub size: u64 }
+
+/// A picture with 8 bits for each channel, which shaders write and the window shows.
+@derive(Copy, Eq)
+pub struct Texture { priv raw: u64, pub width: u64, pub height: u64 }
+
+@derive(Copy)
+pub struct Pipeline { priv raw: u64 }
+
+/// What a shader gets for `@binding(0)`, `@binding(1)` and so on.
+@derive(Copy)
+pub enum Binding {
+    Storage(Buffer)
+    /// A part of a uniform buffer. `offset` is a multiple of `UNIFORM_STEP`.
+    Uniform { buffer: Buffer, offset: u64, size: u64 }
+    Target(Texture)
+}
+
+pub const UNIFORM_STEP: u64 = 256
+
+/// Uses the device of a window, from `bloodyui.SharedGpu.device`.
+pub fn Gpu.open(device: u64) -> Option<Gpu> needs { Native } { opened(Native.open(device)) }
+
+/// Uses a device of its own, for tests. The environment can choose one: `SUNSET_GPU` is `high`,
+/// `low` or `software`.
+pub fn Gpu.open_own() -> Option<Gpu> needs { Native } { opened(Native.open_own()) }
+
+priv fn opened(raw: u64) -> Option<Gpu> { if raw == 0 { .None } else { .Some(Gpu { raw }) } }
+
+pub fn Gpu.close(gpu: Gpu) needs { Native } { Native.close(gpu.raw) }
+
+pub fn Gpu.is_lost(gpu: Gpu) -> bool needs { Native } { Native.is_lost(gpu.raw) != 0 }
+
+/// The most bytes that a buffer can have.
+pub fn Gpu.largest_buffer(gpu: Gpu) -> u64 needs { Native } { Native.largest_buffer(gpu.raw) }
+
+pub fn Gpu.buffer(gpu: Gpu, size: u64) -> Option<Buffer> needs { Native } { made_buffer(Native.buffer(gpu.raw, size, 0), size) }
+
+pub fn Gpu.uniform_buffer(gpu: Gpu, size: u64) -> Option<Buffer> needs { Native } { made_buffer(Native.buffer(gpu.raw, size, 1), size) }
+
+priv fn made_buffer(raw: u64, size: u64) -> Option<Buffer> { if raw == 0 { .None } else { .Some(Buffer { raw, size }) } }
+
+/// Work that was submitted before can still use it.
+pub fn Buffer.release(b: Buffer) needs { Native } { Native.free_buffer(b.raw) }
+
+/// Writes before all work that wasn't submitted yet. `offset` is in bytes, and it and the size of
+/// `values` are multiples of 4 bytes.
+pub fn Gpu.write_words(gpu: Gpu, to: Buffer, offset: u64, values: [u32]) needs { Native } { Native.write32(gpu.raw, to.raw, offset, values) }
+
+pub fn Gpu.write_halves(gpu: Gpu, to: Buffer, offset: u64, values: [u16]) needs { Native } { Native.write16(gpu.raw, to.raw, offset, values) }
+
+/// Copies the start of a buffer to another one with the next work.
+pub fn Gpu.move_bytes(gpu: Gpu, from: Buffer, to: Buffer, size: u64) needs { Native } { Native.move_bytes(gpu.raw, from.raw, to.raw, size) }
+
+pub fn Gpu.texture(gpu: Gpu, width: u64, height: u64) -> Option<Texture> needs { Native } {
+    let raw = Native.texture(gpu.raw, width.to_u32(), height.to_u32())
+    if raw == 0 { .None } else { .Some(Texture { raw, width, height }) }
+}
+
+pub fn Texture.release(t: Texture) needs { Native } { Native.free_texture(t.raw) }
+
+/// For `bloodyui.show_gpu_texture`.
+pub fn Texture.view(t: Texture) -> u64 needs { Native } { Native.view(t.raw) }
+
+/// Compiles the function `main` of a shader in WGSL.
+pub fn Gpu.pipeline(gpu: Gpu, code: str) -> Option<Pipeline> needs { Native } {
+    let raw = Native.pipeline(gpu.raw, std.bytes.of_str(code).view_of())
+    if raw == 0 { .None } else { .Some(Pipeline { raw }) }
+}
+
+pub fn Pipeline.release(p: Pipeline) needs { Native } { Native.free_pipeline(p.raw) }
+
+/// Adds work for the next `submit`: `across` times `down` groups of the shader.
+pub fn Gpu.dispatch(gpu: Gpu, pipeline: Pipeline, bindings: [Binding], across: u64, down: u64) needs { Native } {
+    let raw: Vec<RawBinding> = []
+    for binding in bindings {
+        raw.push(match binding {
+            .Storage(buffer) => RawBinding { handle: buffer.raw }
+            .Uniform { buffer, offset, size } => RawBinding { handle: buffer.raw, offset, size, kind: 1 }
+            .Target(texture) => RawBinding { handle: texture.raw, kind: 2 }
+        })
+    }
+    Native.dispatch(gpu.raw, pipeline.raw, raw, across.to_u32(), down.to_u32())
+}
+
+/// Starts the work, and returns whether that was possible. It doesn't wait for the end.
+pub fn Gpu.submit(gpu: Gpu) -> bool needs { Native } { Native.submit(gpu.raw) != 0 }
+
+/// Waits until everything that was submitted is done, for measuring.
+pub fn Gpu.wait(gpu: Gpu) needs { Native } { Native.wait(gpu.raw) }
+
+/// Submits, waits and copies the bytes of a texture. For tests, as it takes long.
+pub fn Gpu.read(gpu: Gpu, from: Texture) -> Option<Vec<u8>> needs { Native } {
+    let out: Vec<u8> = Vec.filled(from.width * from.height * 4, 0)
+    if Native.read(gpu.raw, from.raw, mut out.view_of_mut()) == 0 { return .None }
+    .Some(move out)
+}

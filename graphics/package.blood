@@ -1,0 +1,11 @@
+/// Runs compute shaders on the graphics card.
+Package {
+    name: "graphics"
+    version: "0.1.0"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["sunset_graphics_*"]
+        common: Link { c_sources: ["native/graphics.c"], c_flags: ["-std=c23"] }
+        linux: Link { libs: ["optional=wgpu_native"] }
+    } }
+}

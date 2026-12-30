@@ -1,0 +1,47 @@
+namespace graphics
+
+priv const DOUBLE: str = r#"
+struct Job { add: u32 }
+@group(0) @binding(0) var<uniform> job: Job;
+@group(0) @binding(1) var<storage, read> values: array<u32>;
+@group(0) @binding(2) var target_image: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3<u32>) {
+    if (at.x >= 100u || at.y >= 3u) { return; }
+    let value = values[at.y * 100u + at.x] * 2u + job.add;
+    textureStore(target_image, at.xy, vec4<f32>(f32(value & 255u) / 255.0, f32(value >> 8u) / 255.0, 0.0, 1.0));
+}
+"#
+
+test "a shader reads a buffer and writes a texture" {
+    provide { Native } {
+        let .Some(gpu) = Gpu.open_own() else { return }
+        defer gpu.close()
+        let .Some(pipeline) = gpu.pipeline(DOUBLE) else { assert false; return }
+        let .Some(small) = gpu.buffer(1200) else { assert false; return }
+        gpu.write_words(small, 0, [i.to_u32() for i in 0..300u64])
+        // A larger copy, as when memory grows.
+        let .Some(values) = gpu.buffer(4800) else { assert false; return }
+        gpu.move_bytes(small, values, 1200)
+        small.release()
+        let .Some(jobs) = gpu.uniform_buffer(512) else { assert false; return }
+        gpu.write_words(jobs, 256, [7, 0, 0, 0])
+        let .Some(picture) = gpu.texture(100, 3) else { assert false; return }
+        gpu.dispatch(pipeline, [.Uniform { buffer: jobs, offset: 256, size: 16 }, .Storage(values), .Target(picture)], 13, 1)
+        let .Some(bytes) = gpu.read(picture) else { assert false; return }
+        for i in 0..300u64 { assert bytes[i * 4].to_u64() + bytes[i * 4 + 1].to_u64() * 256 == i * 2 + 7 }
+        assert picture.view() != 0
+        assert !gpu.is_lost()
+    }
+}
+
+test "after an error, everything else does nothing" {
+    provide { Native } {
+        let .Some(gpu) = Gpu.open_own() else { return }
+        defer gpu.close()
+        assert gpu.pipeline("this is no shader") is .None
+        assert gpu.is_lost()
+        assert gpu.buffer(16) is .None
+        assert gpu.texture(4, 4) is .None
+        assert !gpu.submit()
+    }
+}

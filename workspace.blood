@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.26"
-    members: ["shape", "paint", "lettering", "document", "files", "app"]
+    members: ["shape", "graphics", "paint", "lettering", "document", "files", "app"]
 }
