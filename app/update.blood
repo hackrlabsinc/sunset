@@ -72,6 +72,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         if ends_it || msg is .Do(.Finish) { return move cmds }
     }
     app.record(msg)
+    app.follow_pointer()
     match move msg {
         .Viewer(event) => if app.has_tab() {
             let options = app.viewer_options()

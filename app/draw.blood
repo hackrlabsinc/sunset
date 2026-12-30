@@ -84,7 +84,22 @@ pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
     bloodyui.ViewerOptions {
         label: "Document", picture: ui.Size { w: width.to_f32(), h: height.to_f32() }, device_scale: app.scale, pad: 32.0, max_ratio: 64.0
         has_tool: app.tools.tool != .Hand || app.operation is .Some(_), wheel_pans: true, is_free: true, cursor: .Some(app.cursor())
+        ignores_hover: !app.shows_pointer()
     }
+}
+
+/// Whether something in the window follows the pointer while no button is down.
+fn App.shows_pointer(app: App) -> bool {
+    if app.shell.has_rulers || app.tools.pen is .Some(_) || !app.tools.corners.is_empty() { return true }
+    app.tools.tool.has_brush() || (app.operation is .Some(op) && op.kind == .Liquify)
+}
+
+/// Finds the pointer again after the viewer kept its moves to itself.
+fn App.follow_pointer(mut app: App) {
+    if !app.has_tab() || app.shows_pointer() { return }
+    let place = app.tabs[app.current].viewer.hovered()
+    app.tools.is_over = place is .Some(_)
+    if place is .Some(at) { app.tools.at = shape.at(at.x.to_f64(), at.y.to_f64()) }
 }
 
 /// How the pointer looks over the document.

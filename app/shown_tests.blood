@@ -63,3 +63,21 @@ test "selected points of a path are deleted and the others stay" {
     let rest = tab.path_of(id) ?? shape.Path {}
     assert(rest.contours[0].anchors.len() == 2 && rest.contours[0].anchors[0].point.y == 30.0)
 }
+
+test "moves of the pointer only reach the app while something follows it" {
+    let app = App {}
+    app.open_document(one_square(), "")
+    app.set_tool(.Move)
+    assert(app.viewer_options().ignores_hover)
+    app.set_tool(.Brush)
+    assert(!app.viewer_options().ignores_hover)
+    app.set_tool(.PolygonLasso)
+    assert(app.viewer_options().ignores_hover)
+    // A line goes from the last corner to the pointer.
+    app.tools.corners = [shape.at(1.0, 1.0)]
+    assert(!app.viewer_options().ignores_hover)
+    app.set_tool(.Move)
+    app.tools.corners.clear()
+    app.shell.has_rulers = true
+    assert(!app.viewer_options().ignores_hover)
+}
