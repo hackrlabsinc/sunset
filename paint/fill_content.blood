@@ -298,3 +298,9 @@ priv fn FillLevel.vote(mut level: FillLevel, places: FillPlaces, is_last: bool) 
     }
     level.pixels = move next
 }
+
+/// Takes away what `hole` covers: fills it with pieces of its surroundings, and fits their light
+/// and color in. All have the same area, for example that of `content_area`.
+pub fn remove_spot(p: Picture, hole: Mask, usable: Option<view Mask>, seed: u64) -> Picture needs { std.tasks.Tasks } {
+    heal(p, fill_content(p, hole, usable, seed), hole)
+}

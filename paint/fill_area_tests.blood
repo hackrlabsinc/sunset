@@ -1,0 +1,53 @@
+namespace paint
+
+test "the bucket fills one region with its mode and opacity" {
+    let t = Tiles.of(squares())
+    let journal: Vec<TileChange> = []
+    let m = Wand { is_smooth: false }.select(t.read(Area { width: 100, height: 50 }), 15, 15)
+    t.fill(m, Color { b: 1.0 }, Coat { opacity: 0.5 }, mut journal)
+    let c = t.color_at(15, 15)
+    assert is_near(c.r, 0.5, 0.001) && is_near(c.b, 0.5, 0.001) && t.color_at(70, 15).b == 0.0 && t.color_at(5, 5) == WHITE
+    t.fill(m, Color { r: 0.5, g: 0.5, b: 0.5 }, Coat { mode: .Multiply }, mut journal)
+    assert is_near(t.color_at(15, 15).r, 0.25, 0.001) && journal.len() == 1
+}
+
+test "a fill can leave transparent parts alone" {
+    let t = paper(20, 20, BLACK)
+    let journal: Vec<TileChange> = []
+    t.fill(Mask.filled(Area { width: 40, height: 20 }, 1.0), WHITE, Coat { keeps_alpha: true }, mut journal)
+    assert t.color_at(10, 10) == WHITE && t.color_at(30, 10).a == 0.0
+}
+
+test "a gradient goes over a layer in a selection that lies elsewhere" {
+    let t = paper(300, 20, WHITE)
+    let selection = Tiles.of_mask(Mask.filled(Area { x: 100, width: 200, height: 20 }, 1.0))
+    let journal: Vec<TileChange> = []
+    let g = Gradient { has_dither: false, ..Gradient {} }
+    t.fill_gradient(Area { width: 300, height: 20 }, g, shape.at(0.0, 0.0), shape.at(300.0, 0.0), .Some(selection), 50, 0, Coat {}, mut journal)
+    assert t.color_at(40, 10) == WHITE && t.color_at(260, 10) == WHITE
+    assert is_near(t.color_at(150, 10).r, 0.5, 0.01) && is_near(t.color_at(60, 10).r, 0.2, 0.01)
+}
+
+test "a gradient on a mask" {
+    let t = Tiles.mask(1.0)
+    let journal: Vec<TileChange> = []
+    t.fill_gradient(Area { width: 100, height: 100 }, Gradient { has_dither: false, ..Gradient {} }, shape.at(0.0, 0.0), shape.at(0.0, 100.0), .None, 0, 0, Coat {}, mut journal)
+    assert is_near(t.value_at(50, 25), 0.255, 0.005) && t.value_at(200, 50) == 1.0
+}
+
+test "erasing a color leaves the rest" {
+    let t = Tiles.of(squares())
+    let journal: Vec<TileChange> = []
+    t.erase(Wand { is_contiguous: false }.select(squares(), 0, 0), 1.0, mut journal)
+    assert t.color_at(0, 0).a == 0.0 && t.color_at(15, 15).a == 1.0 && t.color_at(65, 15).a == 1.0
+}
+
+test "a removed spot takes the light of its surroundings" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 120, height: 100 }, WHITE)
+        for i in 0..120 * 100u64 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.2 + (i % 120).to_f32() / 200.0 } }
+        let hole = block(p.area, Area { x: 50, y: 40, width: 18, height: 18 })
+        let (largest, _) = gaps(remove_spot(spoiled(p, hole), hole, .None, 1), p, hole)
+        assert largest < 0.03
+    }
+}

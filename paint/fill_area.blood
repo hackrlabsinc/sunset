@@ -1,0 +1,72 @@
+/// Fills parts of a layer or a mask with a color, a gradient or other pixels.
+namespace paint
+
+/// How a fill goes over what is there.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Coat {
+    pub mode: Blend = .Normal
+    pub opacity: f32 = 1.0
+    /// Leaves transparent parts as they are.
+    pub keeps_alpha: bool = false
+}
+
+/// Fills what `where_in` covers. A mask gets the luminance of the color.
+pub fn Tiles.fill(mut t: Tiles, where_in: Mask, color: Color, coat: Coat, mut journal: Vec<TileChange>) {
+    t.cover_with(where_in.used_area(), coat, mut journal) { area => (Picture.filled(area, color), where_in.part(area)) }
+}
+
+/// Fills `area` with a gradient from one place to another. `selection` has its own pixels `x` to
+/// the right and `y` below those of the tiles.
+pub fn Tiles.fill_gradient(mut t: Tiles, area: Area, g: Gradient, from: shape.Point, to: shape.Point, selection: Option<view Tiles>, x: i64, y: i64, coat: Coat, mut journal: Vec<TileChange>) {
+    t.cover_with(area, coat, mut journal) { part =>
+        (g.draw(part, from, to), if selection is .Some(chosen) { moved_mask(chosen.read_mask(part.moved(x, y)), part) } else { Mask.filled(part, 1.0) })
+    }
+}
+
+/// Puts a picture over what is there, where `where_in` covers.
+pub fn Tiles.put(mut t: Tiles, above: Picture, where_in: Mask, coat: Coat, mut journal: Vec<TileChange>) {
+    t.cover_with(where_in.used_area().common(above.area), coat, mut journal) { area => (above.part(area), where_in.part(area)) }
+}
+
+/// Takes away what `where_in` covers. With a mask from `Wand.select`, this erases all of a color.
+pub fn Tiles.erase(mut t: Tiles, where_in: Mask, opacity: f32, mut journal: Vec<TileChange>) {
+    for key in keys_in(where_in.used_area()) {
+        let area = key.area().common(where_in.area)
+        let limits = where_in.part(area)
+        if t.get(key) is .None || limits.used_area().is_empty() { continue }
+        if t.channels == 1 {
+            let m = t.read_mask(area)
+            for i in 0..m.values.len() { m.values[i] *= 1.0 - limits.values[i] * opacity }
+            t.write_mask(m, mut journal)
+            continue
+        }
+        let p = t.read(area)
+        for value in mut limits.values { value = 1.0 - value * opacity }
+        p.fade_by(limits)
+        t.write(p, mut journal)
+    }
+}
+
+priv fn moved_mask(move m: Mask, area: Area) -> Mask { Mask { area, values: std.mem.take(mut m.values) } }
+
+/// Goes through an area a tile at a time, and leaves out those that nothing covers.
+priv fn Tiles.cover_with(mut t: Tiles, area: Area, coat: Coat, mut journal: Vec<TileChange>, make: (Area) -> (Picture, Mask)) {
+    for key in keys_in(area) {
+        let part = key.area().common(area)
+        let (above, limits) = make(part)
+        if limits.used_area().is_empty() { continue }
+        if t.channels == 1 {
+            let m = t.read_mask(part)
+            for i in 0..m.values.len() {
+                let c = Color.from_pixel([above.pixels[i * 4], above.pixels[i * 4 + 1], above.pixels[i * 4 + 2], above.pixels[i * 4 + 3]])
+                m.values[i] += (c.luminance() - m.values[i]) * c.a * limits.values[i] * coat.opacity
+            }
+            t.write_mask(m, mut journal)
+            continue
+        }
+        above.fade_by(limits)
+        let p = t.read(part)
+        p.blend(above, coat.mode, coat.opacity, coat.keeps_alpha)
+        t.write(p, mut journal)
+    }
+}
