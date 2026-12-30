@@ -1,0 +1,60 @@
+namespace shape
+
+fn is_close(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "areas are exact, and holes are taken off" {
+    assert is_near(rectangle(Bounds.of(1000.0, 2000.0, 10.0, 20.0)).area(), 200.0)
+    assert is_near(rectangle(Bounds.of(0.0, 0.0, 10.0, 20.0)).reversed().area(), -200.0)
+    // The curve y = 3t(1 - t)h over a width of 10 has an area of 2/3 * 10 * 7.5.
+    let path = Path {}
+    path.move_to(at(0.0, 0.0))
+    path.curve_to(at(10.0 / 3.0, 10.0), at(20.0 / 3.0, 10.0), at(10.0, 0.0))
+    path.close()
+    assert is_near(std.f64.abs(path.area()), 50.0)
+    let ring = rectangle(Bounds.of(0.0, 0.0, 10.0, 10.0))
+    ring.append(rectangle(Bounds.of(2.0, 2.0, 5.0, 5.0)).reversed())
+    assert is_near(ring.area(), 75.0)
+}
+
+test "an open contour has the area it has when closed" {
+    let path = Path {}
+    path.move_to(at(5.0, 5.0))
+    path.line_to(at(15.0, 5.0))
+    path.line_to(at(15.0, 15.0))
+    assert is_near(path.area(), 50.0)
+    let middle = path.centroid()
+    assert is_near(middle.x, 35.0 / 3.0) && is_near(middle.y, 25.0 / 3.0)
+}
+
+test "the length of a circle is its circumference" {
+    assert is_close(ellipse(Bounds.of(0.0, 0.0, 200.0, 200.0)).length(), 200.0 * std.f64.PI, 0.2)
+    assert is_near(line(at(0.0, 0.0), at(3.0, 4.0)).length(), 5.0)
+}
+
+test "the centroid of a half disc is above its middle" {
+    let path = Path {}
+    path.move_to(at(-10.0, 0.0))
+    path.curve_to(at(-10.0, 10.0 * QUARTER), at(-10.0 * QUARTER, 10.0), at(0.0, 10.0))
+    path.curve_to(at(10.0 * QUARTER, 10.0), at(10.0, 10.0 * QUARTER), at(10.0, 0.0))
+    path.close()
+    let middle = path.centroid()
+    assert is_close(middle.x, 0.0, 0.0001) && is_close(middle.y, 40.0 / (3.0 * std.f64.PI), 0.005)
+}
+
+test "a ruler finds places by their distance" {
+    let c = rectangle(Bounds.of(0.0, 0.0, 10.0, 20.0)).contours[0].clone()
+    let ruler = Ruler.of(c)
+    assert is_near(ruler.length, 60.0)
+    let .Some(place) = ruler.place_at(15.0) else { assert false; return }
+    assert is_near(place.point.x, 10.0) && is_near(place.point.y, 5.0) && is_near(place.ahead.y, 1.0)
+    let .Some(around) = ruler.place_at(65.0) else { assert false; return }
+    assert is_near(around.point.x, 5.0) && is_near(around.point.y, 0.0)
+    let round = ellipse(Bounds.of(0.0, 0.0, 100.0, 100.0)).contours[0].clone()
+    let .Some(found) = round.place_at(100.0) else { assert false; return }
+    assert is_near(round.distance_to(found.curve, found.t), 100.0)
+}
+
+test "curvature is one over the radius" {
+    let q = ellipse(Bounds.of(0.0, 0.0, 40.0, 40.0)).contours[0].curve(0)
+    assert is_close(q.curvature(0.5), 1.0 / 20.0, 0.0005)
+}

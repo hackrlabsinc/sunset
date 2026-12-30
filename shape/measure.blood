@@ -1,0 +1,186 @@
+/// How long, how large and where paths are.
+namespace shape
+
+/// Where a curve is at five places that give the exact sum of polynomials up to degree 9.
+priv const GAUSS: [(f64, f64); 5] = [
+    (0.04691007703066800, 0.11846344252809454)
+    (0.23076534494715845, 0.23931433524968324)
+    (0.5, 0.28444444444444444)
+    (0.76923465505284155, 0.23931433524968324)
+    (0.95308992296933200, 0.11846344252809454)
+]
+
+/// How the place changes with `t`. Unlike `slope`, it can be 0.
+pub fn Cubic.velocity(q: Cubic, t: f64) -> Point {
+    let u = 1.0 - t
+    q.b.minus(q.a).times(3.0 * u * u).plus(q.c.minus(q.b).times(6.0 * u * t)).plus(q.d.minus(q.c).times(3.0 * t * t))
+}
+
+/// How the velocity changes with `t`.
+pub fn Cubic.bending(q: Cubic, t: f64) -> Point {
+    q.a.minus(q.b.times(2.0)).plus(q.c).times(6.0 * (1.0 - t)).plus(q.b.minus(q.c.times(2.0)).plus(q.d).times(6.0 * t))
+}
+
+/// One over the radius of the circle that fits best at `t`. It is above 0 when turning from x towards y.
+pub fn Cubic.curvature(q: Cubic, t: f64) -> f64 {
+    let velocity = q.velocity(t)
+    let speed = velocity.length()
+    if speed < 0.000000001 { 0.0 } else { velocity.cross(q.bending(t)) / (speed * speed * speed) }
+}
+
+pub fn Cubic.length(q: Cubic) -> f64 { if q.is_straight() { q.a.distance(q.d) } else { q.length_between(0.0, 1.0) } }
+
+/// The length from `from` to `to`.
+pub fn Cubic.length_between(q: Cubic, from: f64, to: f64) -> f64 { q.halved_length(from, to, q.quick_length(from, to), 0) }
+
+priv fn Cubic.quick_length(q: Cubic, from: f64, to: f64) -> f64 {
+    let sum: f64 = 0.0
+    for (at, weight) in GAUSS { sum += q.velocity(from + (to - from) * at).length() * weight }
+    sum * (to - from)
+}
+
+/// Halves the part until that doesn't change the length any more.
+priv fn Cubic.halved_length(q: Cubic, from: f64, to: f64, whole: f64, depth: u64) -> f64 {
+    let middle = (from + to) * 0.5
+    let (first, second) = (q.quick_length(from, middle), q.quick_length(middle, to))
+    if depth >= 12 || std.f64.abs(first + second - whole) <= 0.00000001 { return first + second }
+    q.halved_length(from, middle, first, depth + 1) + q.halved_length(middle, to, second, depth + 1)
+}
+
+pub fn Contour.length(c: Contour) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..c.len() { sum += c.curve(i).length() }
+    sum
+}
+
+pub fn Path.length(p: Path) -> f64 {
+    let sum: f64 = 0.0
+    for contour in p.contours { sum += contour.length() }
+    sum
+}
+
+/// The area between the curve and the origin, which is above 0 when it goes from x towards y.
+pub fn Cubic.swept_area(q: Cubic) -> f64 {
+    (6.0 * (q.a.cross(q.b) + q.c.cross(q.d)) + 3.0 * (q.a.cross(q.c) + q.b.cross(q.c) + q.b.cross(q.d)) + q.a.cross(q.d)) / 20.0
+}
+
+/// The exact area inside, as if it were closed. It is above 0 for clockwise contours. Where it
+/// goes around twice, the area counts twice.
+pub fn Contour.area(c: Contour) -> f64 {
+    let count = c.anchors.len()
+    if count < 2 { return 0.0 }
+    // Close to the origin, large numbers don't cancel each other out.
+    let home = Matrix.moving(c.anchors[0].point.times(-1.0))
+    let sum: f64 = 0.0
+    for i in 0..c.len() { sum += c.curve(i).transformed(home).swept_area() }
+    sum
+}
+
+/// The areas of all contours together. Holes that go the other way around are taken off.
+pub fn Path.area(p: Path) -> f64 {
+    let sum: f64 = 0.0
+    for contour in p.contours { sum += contour.area() }
+    sum
+}
+
+/// The point that a shape made of cardboard balances on. Lines without an area give the middle of
+/// their bounds.
+pub fn Path.centroid(p: Path) -> Point {
+    let bounds = p.bounds()
+    if bounds.is_nothing() { return Point {} }
+    let home = Matrix.moving(bounds.center().times(-1.0))
+    let (area, x, y): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for contour in p.contours {
+        if contour.anchors.len() < 2 { continue }
+        for i in 0..contour.anchors.len() {
+            let whole = if i < contour.len() { contour.curve(i) } else { Cubic.line(contour.anchors[i].point, contour.anchors[0].point) }
+            let q = whole.transformed(home)
+            area += q.swept_area()
+            for (at, weight) in GAUSS {
+                let (place, velocity) = (q.at(at), q.velocity(at))
+                x += place.x * place.x * velocity.y * weight * 0.5
+                y -= place.y * place.y * velocity.x * weight * 0.5
+            }
+        }
+    }
+    if std.f64.abs(area) < 0.000000001 { bounds.center() } else { bounds.center().plus(Point { x: x / area, y: y / area }) }
+}
+
+/// A place on a contour, found by its distance from the start.
+@derive(Copy, Show)
+pub struct Place {
+    pub curve: u64
+    pub t: f64
+    pub point: Point
+    /// The direction there, with a length of 1.
+    pub ahead: Point
+}
+
+/// Measures a contour once, to find many places on it quickly.
+pub struct Ruler {
+    curves: Vec<Cubic>
+    /// The distance from the start to each mark. Every curve has the same number of marks.
+    marks: Vec<f64>
+    pub length: f64
+    pub is_closed: bool
+}
+
+priv const MARKS: u64 = 16
+
+pub fn Ruler.of(c: Contour) -> Ruler {
+    let curves = c.curves()
+    let marks: Vec<f64> = Vec.with_capacity(curves.len() * MARKS + 1)
+    marks.push(0.0)
+    let length: f64 = 0.0
+    for curve in curves {
+        for i in 0..MARKS {
+            length += curve.length_between(i.to_f64() / MARKS.to_f64(), (i + 1).to_f64() / MARKS.to_f64())
+            marks.push(length)
+        }
+    }
+    Ruler { curves: move curves, marks: move marks, length, is_closed: c.is_closed }
+}
+
+/// The place after going this far. On closed contours it goes around again, and on open ones it
+/// stops at the ends. None for a contour without curves.
+pub fn Ruler.place_at(r: Ruler, distance: f64) -> Option<Place> {
+    if r.curves.is_empty() { return .None }
+    let along = if r.is_closed && r.length > 0.0 { std.f64.rem_euclid(distance, r.length) } else { std.num.clamp(distance, 0.0, r.length) }
+    let (low, high): (u64, u64) = (0, r.marks.len() - 1)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if r.marks[middle] <= along { low = middle } else { high = middle }
+    }
+    let curve = low / MARKS
+    let q = r.curves[curve]
+    let from = (low % MARKS).to_f64() / MARKS.to_f64()
+    let t = q.go_on(from, from + 1.0 / MARKS.to_f64(), along - r.marks[low], r.marks[low + 1] - r.marks[low])
+    .Some(Place { curve, t, point: q.at(t), ahead: q.slope(t).unit() })
+}
+
+/// The `t` that is `distance` after `from`, in a part that is `length` long.
+priv fn Cubic.go_on(q: Cubic, from: f64, to: f64, distance: f64, length: f64) -> f64 {
+    if distance <= 0.0 || length <= 0.0 { return from }
+    if distance >= length { return to }
+    let (low, high) = (from, to)
+    let t = from + (to - from) * distance / length
+    for _ in 0..40 {
+        let off = q.quick_length(from, t) - distance
+        if std.f64.abs(off) < 0.0000000001 { break }
+        if off > 0.0 { high = t } else { low = t }
+        let speed = q.velocity(t).length()
+        let next = if speed > 0.0 { t - off / speed } else { low }
+        t = if next > low && next < high { next } else { (low + high) * 0.5 }
+    }
+    t
+}
+
+/// The place after going this far along a contour. Use a `Ruler` to find many of them.
+pub fn Contour.place_at(c: Contour, distance: f64) -> Option<Place> { Ruler.of(c).place_at(distance) }
+
+/// How far along the contour a place on one of its curves is.
+pub fn Contour.distance_to(c: Contour, curve: u64, t: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..curve { sum += c.curve(i).length() }
+    sum + c.curve(curve).length_between(0.0, t)
+}
