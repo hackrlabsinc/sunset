@@ -1,0 +1,139 @@
+/// A net of curves to bend a picture by hand.
+namespace paint
+
+/// A rectangle in patches of smooth curves. Each patch has 4 by 4 points, and shares those on its
+/// sides with its neighbors.
+@derive(Eq, Show, std.Json)
+pub struct WarpMesh {
+    pub source: shape.Bounds
+    pub columns: u64
+    pub rows: u64
+    /// Rows of `columns * 3 + 1` points. Every third one is an anchor, and those between are handles.
+    pub points: Vec<shape.Point>
+}
+
+/// A mesh that doesn't bend anything yet.
+pub fn WarpMesh.of(source: shape.Bounds, columns: u64, rows: u64) -> WarpMesh {
+    let (wide, high) = (std.num.max(columns, 1), std.num.max(rows, 1))
+    let points: Vec<shape.Point> = []
+    for y in 0..high * 3 + 1 {
+        for x in 0..wide * 3 + 1 {
+            points.push(shape.at(source.left + source.width() * x.to_f64() / (wide * 3).to_f64(), source.top + source.height() * y.to_f64() / (high * 3).to_f64()))
+        }
+    }
+    WarpMesh { source, columns: wide, rows: high, points: move points }
+}
+
+priv fn WarpMesh.stride(m: WarpMesh) -> u64 { m.columns * 3 + 1 }
+
+pub fn WarpMesh.index(m: WarpMesh, column: u64, row: u64) -> u64 { row * m.stride() + column }
+
+/// Whether a point is where patches meet, and not a handle.
+pub fn WarpMesh.is_anchor(m: WarpMesh, index: u64) -> bool { index % m.stride() % 3 == 0 && index / m.stride() % 3 == 0 }
+
+/// Moves a point. An anchor takes the handles around it along.
+pub fn WarpMesh.move_point(mut m: WarpMesh, index: u64, by: shape.Point) {
+    if index >= m.points.len() { return }
+    if !m.is_anchor(index) { m.points[index] = m.points[index].plus(by); return }
+    let (column, row) = (index % m.stride(), index / m.stride())
+    for y in row.saturating_sub(1)..std.num.min(row + 2, m.rows * 3 + 1) {
+        for x in column.saturating_sub(1)..std.num.min(column + 2, m.stride()) {
+            let i = m.index(x, y)
+            m.points[i] = m.points[i].plus(by)
+        }
+    }
+}
+
+/// Moves the net so that the place `(u, v)` follows the pointer. Points close to it move most.
+pub fn WarpMesh.drag(mut m: WarpMesh, u: f64, v: f64, by: shape.Point) {
+    let (column, s) = patch_place(u, m.columns)
+    let (row, t) = patch_place(v, m.rows)
+    let (across, down) = (bernstein(s), bernstein(t))
+    let squares: f64 = 0.0
+    for i in 0..16u64 { squares += across[i % 4] * down[i / 4] * (across[i % 4] * down[i / 4]) }
+    for i in 0..16u64 {
+        let at = m.index(column * 3 + i % 4, row * 3 + i / 4)
+        m.points[at] = m.points[at].plus(by.times(across[i % 4] * down[i / 4] / squares))
+    }
+}
+
+/// Which patch a place from 0 to 1 is in, and where in it.
+priv fn patch_place(u: f64, count: u64) -> (u64, f64) {
+    let at = std.num.clamp(u, 0.0, 1.0) * count.to_f64()
+    let patch = std.num.min(at.to_u64(), count - 1)
+    (patch, at - patch.to_f64())
+}
+
+@inline(always)
+priv fn bernstein(t: f64) -> [f64; 4] {
+    let s = 1.0 - t
+    [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
+}
+
+/// Where a place of the rectangle shows, both from 0 to 1.
+pub fn WarpMesh.at(m: WarpMesh, u: f64, v: f64) -> shape.Point {
+    let (column, s) = patch_place(u, m.columns)
+    let (row, t) = patch_place(v, m.rows)
+    let (across, down) = (bernstein(s), bernstein(t))
+    let sum = shape.Point {}
+    for j in 0..4u64 { for i in 0..4u64 { sum = sum.plus(m.points[m.index(column * 3 + i, row * 3 + j)].times(across[i] * down[j])) } }
+    sum
+}
+
+/// The place that shows closest to a point, both from 0 to 1. Nothing if the point is outside.
+pub fn WarpMesh.place_of(m: WarpMesh, p: shape.Point) -> Option<(f64, f64)> {
+    let (u, v, nearest): (f64, f64, f64) = (0.0, 0.0, 1.0e300)
+    let (columns, rows) = (m.columns * 8, m.rows * 8)
+    for i in 0..(columns + 1) * (rows + 1) {
+        let (a, b) = ((i % (columns + 1)).to_f64() / columns.to_f64(), (i / (columns + 1)).to_f64() / rows.to_f64())
+        let away = m.at(a, b).distance(p)
+        if away < nearest { nearest = away; u = a; v = b }
+    }
+    for _ in 0..8 {
+        let small: f64 = 0.0001
+        let here = m.at(u, v)
+        // Goes the other way at the far sides.
+        let (du, dv) = (if u > 0.5 { -small } else { small }, if v > 0.5 { -small } else { small })
+        let (a, b, away) = (m.at(u + du, v).minus(here).times(1.0 / du), m.at(u, v + dv).minus(here).times(1.0 / dv), p.minus(here))
+        let below = a.cross(b)
+        if std.f64.abs(below) < 0.000000001 { break }
+        u = std.num.clamp(u + away.cross(b) / below, 0.0, 1.0)
+        v = std.num.clamp(v + a.cross(away) / below, 0.0, 1.0)
+    }
+    if m.at(u, v).distance(p) < 0.5 { .Some((u, v)) } else { .None }
+}
+
+/// The same bend with other patches, for more or fewer points. More patches only come close to it.
+pub fn WarpMesh.divided(m: WarpMesh, columns: u64, rows: u64) -> WarpMesh {
+    let out = WarpMesh.of(m.source, columns, rows)
+    let (wide, high) = (out.columns, out.rows)
+    // Each patch goes through 16 places of the old surface.
+    for row in 0..high {
+        for column in 0..wide {
+            let lines: Vec<shape.Point> = []
+            for j in 0..4u64 {
+                let v = (row.to_f64() + j.to_f64() / 3.0) / high.to_f64()
+                for point in curve_through([m.at((column.to_f64() + i.to_f64() / 3.0) / wide.to_f64(), v) for i in 0..4u64]) { lines.push(point) }
+            }
+            for i in 0..4u64 {
+                let line = curve_through([lines[i + j * 4] for j in 0..4u64])
+                for j in 0..4u64 { out.points[row * 3 * (wide * 3 + 1) + j * (wide * 3 + 1) + column * 3 + i] = line[j] }
+            }
+        }
+    }
+    out
+}
+
+/// The handles of a curve that goes through four points at even steps.
+priv fn curve_through(p: [shape.Point]) -> [shape.Point; 4] {
+    let b = p[0].times(-5.0).plus(p[1].times(18.0)).plus(p[2].times(-9.0)).plus(p[3].times(2.0)).times(1.0 / 6.0)
+    let c = p[0].times(2.0).plus(p[1].times(-9.0)).plus(p[2].times(18.0)).plus(p[3].times(-5.0)).times(1.0 / 6.0)
+    [p[0], b, c, p[3]]
+}
+
+/// The bent rectangle, to draw pictures with.
+pub fn WarpMesh.grid(m: WarpMesh) -> BentGrid {
+    // Whole steps in each patch keep the sides of patches exact.
+    let (columns, rows) = ((grid_steps(m.source.width()) + m.columns - 1) / m.columns * m.columns, (grid_steps(m.source.height()) + m.rows - 1) / m.rows * m.rows)
+    BentGrid.of(m.source, columns, rows) { u, v => m.at(u, v) }
+}

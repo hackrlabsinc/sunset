@@ -1,0 +1,40 @@
+namespace paint
+
+test "a mesh follows its points, and patches stay together" {
+    let m = WarpMesh.of(shape.Bounds.of(0.0, 0.0, 300.0, 200.0), 3, 2)
+    assert m.points.len() == 70 && m.at(0.37, 0.61).distance(shape.at(111.0, 122.0)) < 0.000001
+    let middle = m.index(3, 3)
+    m.move_point(middle, shape.at(20.0, 10.0))
+    assert m.at(1.0 / 3.0, 0.5).distance(shape.at(120.0, 110.0)) < 0.000001 && m.points[m.index(4, 3)].x > 150.0
+    assert m.at(1.0, 1.0) == shape.at(300.0, 200.0)
+    assert m.at(1.0 / 3.0 - 0.0000001, 0.3).distance(m.at(1.0 / 3.0 + 0.0000001, 0.3)) < 0.001
+    let before = m.at(0.8, 0.3)
+    m.drag(0.8, 0.3, shape.at(-7.0, 12.0))
+    assert m.at(0.8, 0.3).distance(before.plus(shape.at(-7.0, 12.0))) < 0.000001
+    let .Some((u, v)) = m.place_of(m.at(0.41, 0.77)) else { assert false; return }
+    assert std.f64.abs(u - 0.41) < 0.0001 && std.f64.abs(v - 0.77) < 0.0001 && m.place_of(shape.at(900.0, 0.0)) is .None
+}
+
+test "a mesh with more patches has the same form" {
+    let m = WarpMesh.of(shape.Bounds.of(0.0, 0.0, 300.0, 200.0), 1, 1)
+    m.move_point(m.index(1, 1), shape.at(60.0, -40.0))
+    m.move_point(m.index(3, 3), shape.at(30.0, 30.0))
+    let fine = m.divided(3, 2)
+    assert fine.points.len() == 70
+    for i in 0..36u64 { let (u, v) = ((i % 6).to_f64() / 5.0, (i / 6).to_f64() / 5.0); assert fine.at(u, v).distance(m.at(u, v)) < 0.0001 }
+}
+
+test "a mesh draws the picture where its points are" {
+    provide { std.tasks.PoolTasks } {
+        let p = waves(150, 120)
+        let m = WarpMesh.of(p.area.bounds(), 2, 2)
+        m.move_point(m.index(3, 3), shape.at(15.0, -12.0))
+        let grid = m.grid()
+        let out = p.warped(grid.place_map(grid.area()), .Bicubic)
+        for (u, v) in [(0.5f64, 0.5f64), (0.3, 0.6), (0.8, 0.2)] {
+            let (to, from) = (m.at(u, v), shape.at(u * 150.0, v * 120.0))
+            let (found, wanted) = (out.sample(to.x, to.y, .Bilinear), p.sample(from.x, from.y, .Bilinear))
+            for k in 0..4u64 { assert is_near(found[k], wanted[k], 0.02) }
+        }
+    }
+}
