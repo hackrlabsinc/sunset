@@ -163,6 +163,16 @@ priv fn read_shift(shifts: [[f32; 2]], columns: u64, rows: u64, x: f64, y: f64) 
     out
 }
 
+/// Draws the tiles again that an area touches, after the brush changed it. A tile without anything
+/// in it is none.
+pub fn Liquify.changed_tiles(l: Liquify, p: Picture, area: Area) -> Vec<TileChange> needs { std.tasks.Tasks } {
+    let keys = keys_in(area)
+    let whole = Area {}
+    for key in keys { whole = whole.with(key.area()) }
+    let drawn = p.warped_tiles(l.place_map(whole.common(l.area)), .Bicubic)
+    [drawn.swap(TileChange { key, tile: .None }) for key in keys]
+}
+
 /// The map to draw a part of the result. The sides of the area stay full: they show the pixels next
 /// to them instead of nothing.
 pub fn Liquify.place_map(l: Liquify, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
