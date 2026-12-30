@@ -251,12 +251,22 @@ priv fn Row.write(r: Row, line: [f32], shares: [f32], mut out: [u8]) {
     for i in 0..shares.len() {
         let alpha = line[i * 4 + 3]
         let share = if r.has_boards { alpha } else { shares[i] * r.share }
+        if share >= 1.0 && alpha >= 1.0 { write_opaque(line, i * 4, mut out); continue }
         if share <= 0.0 { continue }
         // A checkerboard shows through what is transparent.
         let back: f32 = if alpha >= share { 0.0 } else { (share - alpha) * (if ((r.x + i.to_i64()) / CHECK % 2 == 0) == is_even { 1.0 } else { 0.87 }) }
         for k in 0..3u64 { out[i * 4 + k] = byte((line[i * 4 + k] + back) / share) }
         out[i * 4 + 3] = byte(share)
     }
+}
+
+/// Most pixels are like this.
+@inline(always)
+priv fn write_opaque(line: [f32], at: u64, mut out: [u8]) {
+    let color = std.simd.f32x4.max(std.simd.f32x4.min(std.simd.f32x4.load_slice(line, at), std.simd.f32x4.splat(1.0)), std.simd.f32x4.splat(0.0))
+    let whole = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(color * std.simd.f32x4.splat(255.0) + std.simd.f32x4.splat(0.5)))
+    for k in 0..3u64 { out[at + k] = whole[k].to_u8() }
+    out[at + 3] = 255
 }
 
 /// The pixel of the document under one of the screen.
@@ -268,19 +278,23 @@ priv fn outline_selection(selection: paint.Tiles, area: paint.Area, all: paint.A
     if shown.is_empty() { return }
     // One pixel more on each side, to compare with.
     let xs = [source_pixel(x, ratio) for x in shown.x - 1..shown.right() + 1]
+    let at = source_pixel(shown.y, ratio)
     let above = selection.covers(xs, source_pixel(shown.y - 1, ratio))
-    let row = selection.covers(xs, source_pixel(shown.y, ratio))
+    let row = selection.covers(xs, at)
+    let bytes = out.view_of_mut()
     for y in shown.y..shown.bottom() {
-        let below = selection.covers(xs, source_pixel(y + 1, ratio))
-        for i in 1..xs.len() - 1 {
-            if !row[i] || (row[i - 1] && row[i + 1] && above[i] && below[i]) { continue }
-            let x = shown.x + i.to_i64() - 1
-            let ink: u8 = if floor_mod(x + y, 2 * DASH) < DASH { 0 } else { 255 }
-            let to = area.index(x, y) * 4
-            for k in 0..3u64 { out[to + k] = ink }
-            out[to + 3] = 255
+        let next = source_pixel(y + 1, ratio)
+        // Large pixels have several rows of the screen.
+        let below = if next == at { row.clone() } else { selection.covers(xs, next) }
+        at = next
+        let first = area.index(shown.x, y) * 4
+        for i in 0..shown.width {
+            if !row[i + 1] || (row[i] && row[i + 2] && above[i + 1] && below[i + 1]) { continue }
+            let ink: u8 = if floor_mod(shown.x + i.to_i64() + y, 2 * DASH) < DASH { 0 } else { 255 }
+            for k in 0..3u64 { bytes[first + i * 4 + k] = ink }
+            bytes[first + i * 4 + 3] = 255
         }
-        above = std.mem.replace(mut row, below)
+        above = std.mem.replace(mut row, move below)
     }
 }
 
