@@ -227,7 +227,7 @@ fn Tab.selected_mask(tab: Tab) -> paint.Mask {
 }
 
 /// Fills a mask of the document with a color, on a new layer if there is none to fill.
-fn Tab.fill_mask(mut tab: Tab, name: str, mask: paint.Mask, color: paint.Color) {
+fn Tab.fill_mask(mut tab: Tab, name: str, mask: paint.Mask, color: paint.Color) needs { std.tasks.Tasks } {
     tab.document.begin(name)
     let (id, layer, _, _) = if tab.pixel_target() is .Some(target) { target } else { tab.add_pixels() }
     tab.document.edit_tiles(id, layer, mask.area) { mut tiles, x, y, mut journal =>
@@ -239,7 +239,7 @@ fn Tab.fill_mask(mut tab: Tab, name: str, mask: paint.Mask, color: paint.Color) 
 }
 
 /// Erases what is selected in the active layer. Returns whether there was something to erase.
-fn Tab.clear_selected(mut tab: Tab) -> bool {
+fn Tab.clear_selected(mut tab: Tab) -> bool needs { std.tasks.Tasks } {
     if tab.document.selection is .None { return false }
     let .Some((id, layer, _, _)) = tab.pixel_target() else { return false }
     let mask = tab.selected_mask()
@@ -266,7 +266,7 @@ fn Tab.wand(tab: Tab, wand: paint.Wand, at: shape.Point) -> paint.Mask needs { l
     wand.select(document.render_all(tab.document), std.f64.floor(at.x).to_i64(), std.f64.floor(at.y).to_i64())
 }
 
-fn App.release_gradient(mut app: App, touch: Touch) {
+fn App.release_gradient(mut app: App, touch: Touch) needs { std.tasks.Tasks } {
     let i = app.current
     let to = if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }
     let gradient = paint.Gradient { kind: app.tools.options.gradient, is_reversed: app.tools.options.is_reversed, ..paint.Gradient.between(app.colors.front, app.colors.back) }

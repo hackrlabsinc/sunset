@@ -11,62 +11,98 @@ pub struct Coat {
 }
 
 /// Fills what `where_in` covers. A mask gets the luminance of the color.
-pub fn Tiles.fill(mut t: Tiles, where_in: Mask, color: Color, coat: Coat, mut journal: Vec<TileChange>) {
-    t.cover_with(where_in.used_area(), coat, mut journal) { area => (Picture.filled(area, color), where_in.part(area)) }
+pub fn Tiles.fill(mut t: Tiles, where_in: Mask, color: Color, coat: Coat, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
+    let area = where_in.used_area()
+    let made = std.tasks.par_map_dynamic(keys_in(area), 1) { key =>
+        let part = key.area().common(area)
+        t.covered(key, Picture.filled(part, color), where_in.part(part), coat)
+    }
+    t.take_tiles(move made, mut journal)
 }
 
 /// Fills `area` with a gradient from one place to another. `selection` has its own pixels `x` to
 /// the right and `y` below those of the tiles.
-pub fn Tiles.fill_gradient(mut t: Tiles, area: Area, g: Gradient, from: shape.Point, to: shape.Point, selection: Option<view Tiles>, x: i64, y: i64, coat: Coat, mut journal: Vec<TileChange>) {
-    t.cover_with(area, coat, mut journal) { part =>
-        (g.draw(part, from, to), if selection is .Some(chosen) { moved_mask(chosen.read_mask(part.moved(x, y)), part) } else { Mask.filled(part, 1.0) })
+pub fn Tiles.fill_gradient(mut t: Tiles, area: Area, g: Gradient, from: shape.Point, to: shape.Point, selection: Option<view Tiles>, x: i64, y: i64, coat: Coat, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
+    let made = std.tasks.par_map_dynamic(keys_in(area), 1) { key =>
+        let part = key.area().common(area)
+        t.covered(key, g.draw(part, from, to), if selection is .Some(chosen) { moved_mask(chosen.read_mask(part.moved(x, y)), part) } else { Mask.filled(part, 1.0) }, coat)
     }
+    t.take_tiles(move made, mut journal)
 }
 
 /// Puts a picture over what is there, where `where_in` covers.
-pub fn Tiles.put(mut t: Tiles, above: Picture, where_in: Mask, coat: Coat, mut journal: Vec<TileChange>) {
-    t.cover_with(where_in.used_area().common(above.area), coat, mut journal) { area => (above.part(area), where_in.part(area)) }
+pub fn Tiles.put(mut t: Tiles, above: Picture, where_in: Mask, coat: Coat, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
+    let area = where_in.used_area().common(above.area)
+    let made = std.tasks.par_map_dynamic(keys_in(area), 1) { key =>
+        let part = key.area().common(area)
+        t.covered(key, above.part(part), where_in.part(part), coat)
+    }
+    t.take_tiles(move made, mut journal)
 }
 
 /// Takes away what `where_in` covers. With a mask from `Wand.select`, this erases all of a color.
-pub fn Tiles.erase(mut t: Tiles, where_in: Mask, opacity: f32, mut journal: Vec<TileChange>) {
-    for key in keys_in(where_in.used_area()) {
-        let area = key.area().common(where_in.area)
-        let limits = where_in.part(area)
-        if t.get(key) is .None || limits.used_area().is_empty() { continue }
-        if t.channels == 1 {
-            let m = t.read_mask(area)
-            for i in 0..m.values.len() { m.values[i] *= 1.0 - limits.values[i] * opacity }
-            t.write_mask(m, mut journal)
-            continue
-        }
-        let p = t.read(area)
-        for value in mut limits.values { value = 1.0 - value * opacity }
-        p.fade_by(limits)
-        t.write(p, mut journal)
-    }
+pub fn Tiles.erase(mut t: Tiles, where_in: Mask, opacity: f32, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
+    let made = std.tasks.par_map_dynamic(keys_in(where_in.used_area()), 1) { key => t.erased(key, where_in.part(key.area().common(where_in.area)), opacity) }
+    t.take_tiles(move made, mut journal)
 }
 
 priv fn moved_mask(move m: Mask, area: Area) -> Mask { Mask { area, values: std.mem.take(mut m.values) } }
 
-/// Goes through an area a tile at a time, and leaves out those that nothing covers.
-priv fn Tiles.cover_with(mut t: Tiles, area: Area, coat: Coat, mut journal: Vec<TileChange>, make: (Area) -> (Picture, Mask)) {
-    for key in keys_in(area) {
-        let part = key.area().common(area)
-        let (above, limits) = make(part)
-        if limits.used_area().is_empty() { continue }
-        if t.channels == 1 {
-            let m = t.read_mask(part)
-            for i in 0..m.values.len() {
-                let c = Color.from_pixel([above.pixels[i * 4], above.pixels[i * 4 + 1], above.pixels[i * 4 + 2], above.pixels[i * 4 + 3]])
-                m.values[i] += (c.luminance() - m.values[i]) * c.a * limits.values[i] * coat.opacity
-            }
-            t.write_mask(m, mut journal)
-            continue
+/// A tile with a picture over it where `limits` covers. None if that is nowhere.
+priv fn Tiles.covered(t: Tiles, key: TileKey, move above: Picture, limits: Mask, coat: Coat) -> Option<TileChange> {
+    if limits.used_area().is_empty() { return .None }
+    let one = t.alone(key)
+    let none: Vec<TileChange> = []
+    let area = limits.area
+    if t.channels == 1 {
+        let m = one.read_mask(area)
+        for i in 0..m.values.len() {
+            let c = Color.from_pixel([above.pixels[i * 4], above.pixels[i * 4 + 1], above.pixels[i * 4 + 2], above.pixels[i * 4 + 3]])
+            m.values[i] += (c.luminance() - m.values[i]) * c.a * limits.values[i] * coat.opacity
         }
+        one.write_mask(m, mut none)
+    } else {
         above.fade_by(limits)
-        let p = t.read(part)
+        let p = one.read(area)
         p.blend(above, coat.mode, coat.opacity, coat.keeps_alpha)
-        t.write(p, mut journal)
+        one.write(p, mut none)
+    }
+    .Some(one.swap(TileChange { key, tile: .None }))
+}
+
+/// A tile without what `limits` covers. None if nothing is there to take away.
+priv fn Tiles.erased(t: Tiles, key: TileKey, move limits: Mask, opacity: f32) -> Option<TileChange> {
+    if t.get(key) is .None || limits.used_area().is_empty() { return .None }
+    let one = t.alone(key)
+    let none: Vec<TileChange> = []
+    let area = limits.area
+    for value in mut limits.values { value = 1.0 - value * opacity }
+    if t.channels == 1 {
+        let m = one.read_mask(area)
+        for i in 0..m.values.len() { m.values[i] *= limits.values[i] }
+        one.write_mask(m, mut none)
+    } else {
+        let p = one.read(area)
+        p.fade_by(limits)
+        one.write(p, mut none)
+    }
+    .Some(one.swap(TileChange { key, tile: .None }))
+}
+
+/// Tiles with only a copy of this one, for a thread to change.
+priv fn Tiles.alone(t: Tiles, key: TileKey) -> Tiles {
+    let one = Tiles { channels: t.channels, empty: t.empty }
+    let _ = one.swap(TileChange { key, tile: t.by_key.get_cloned(key) })
+    one
+}
+
+/// Puts tiles in that threads made. `journal` gets those that were there, as with `prepare`.
+priv fn Tiles.take_tiles(mut t: Tiles, move made: Vec<Option<TileChange>>, mut journal: Vec<TileChange>) {
+    for found in move made {
+        let .Some(next) = move found else { continue }
+        let key = next.key
+        let old = t.swap(move next)
+        let is_known = for one in journal { if one.key == key { break true } } else { false }
+        if !is_known { journal.push(move old) }
     }
 }
