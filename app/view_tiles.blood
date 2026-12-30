@@ -24,6 +24,9 @@ pub struct ViewTiles {
     before: Vec<ShownTile> = []
     /// Whether the graphics card draws, if there is one. It doesn't when it has too little memory.
     is_on_gpu: bool = true
+    /// Whether the document is one for the graphics card, and whether it changed since that was found out.
+    suits_gpu: bool = true
+    has_old_choice: bool = true
     /// About how many nanoseconds a pixel took lately, with all threads at work.
     cost: f64 = 8.0
 }
@@ -57,8 +60,9 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
     if ratio <= 0.0 { return true }
     let damage = tab.document.take_damage()
     if ratio != tab.tiles.ratio { tab.tiles.start_zoom(ratio, mut window) } else { tab.tiles.mark(damage, ratio) }
-    for g in mut gpu { g.follow(tab.key, tab.document, damage, ratio) }
-    tab.cache.has_gpu = !gpu.is_empty() && tab.tiles.is_on_gpu
+    let is_for_gpu = !gpu.is_empty() && tab.choose_gpu(damage)
+    for g in mut gpu { if is_for_gpu { g.follow(tab.key, tab.document, damage, ratio) } else { g.leave() } }
+    tab.cache.has_gpu = is_for_gpu && tab.tiles.is_on_gpu
     tab.cache.prepare(mut tab.document, ratio)
     let wanted = wanted_tiles(ratio, part)
     tab.tiles.drop_far(wanted, mut window)
@@ -71,10 +75,10 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
     let started = std.perf.now_ns()
     let has_missing = !missing.is_empty()
     let is_done = true
-    if !gpu.is_empty() && has_missing {
+    if is_for_gpu && has_missing {
         tab.tiles.is_on_gpu = gpu[0].has_room(tab.cache, tab.document, [tile_area(key) for key in wanted], ratio, paper, tab.tiles.is_on_gpu)
     }
-    if !gpu.is_empty() && tab.tiles.is_on_gpu {
+    if is_for_gpu && tab.tiles.is_on_gpu {
         let rest: Vec<StalePart> = []
         let sent: u64 = 0
         while is_done && sent < missing.len() && std.perf.now_ns() - started < BUDGET {
@@ -109,6 +113,16 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
     let is_new = has_missing || !tab.tiles.before.is_empty()
     tab.tiles.release_before(mut window)
     is_new
+}
+
+/// Whether the graphics card draws the document. It stays with one for as long as a drag goes on.
+priv fn Tab.choose_gpu(mut tab: Tab, damage: document.Damage) -> bool {
+    if damage.is_all || !damage.area.is_empty() { tab.tiles.has_old_choice = true }
+    if tab.tiles.has_old_choice && !tab.document.is_open() {
+        tab.tiles.suits_gpu = tab.document.suits_gpu(tab.tiles.suits_gpu)
+        tab.tiles.has_old_choice = false
+    }
+    tab.tiles.suits_gpu
 }
 
 /// A part of a tile to draw, in pixels of the screen.

@@ -22,7 +22,7 @@ pub struct GpuView {
     scratch_size: u64 = 0
     /// The last frame that needed it.
     scratch_used: u64 = 0
-    /// Which document this is about, from the app.
+    /// Which document this is about, from the app, or 0.
     owner: u64 = 0
     /// The size of the page and how many patterns there are, which pictures can depend on.
     page: [u64; 3] = [0; 3]
@@ -76,6 +76,15 @@ pub fn GpuView.take_sent(mut g: GpuView) -> u64 { std.mem.replace(mut g.store.se
 pub fn GpuView.is_lost(g: GpuView) -> bool needs { graphics.Native } { g.gpu.is_lost() }
 
 pub fn GpuView.gpu(g: GpuView) -> graphics.Gpu { g.gpu }
+
+/// Gives back the memory of a document that the CPU draws.
+pub fn GpuView.leave(mut g: GpuView) needs { graphics.Native } {
+    if g.owner == 0 { return }
+    g.owner = 0
+    g.pictures.clear()
+    g.made.clear()
+    g.store.reset()
+}
 
 /// Forgets what changed. Call it before each `Cache.prepare`, with the damage since the last call.
 /// `owner` tells documents apart.

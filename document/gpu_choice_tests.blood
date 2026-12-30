@@ -1,0 +1,39 @@
+namespace document
+
+priv fn page_of(count: u64, side: f64, effects: Effects) -> Document {
+    let d = Document.new(2000, 1400)
+    for i in 0..count {
+        let path = shape.rectangle(shape.Bounds.of((i * 37 % 1100).to_f64(), (i * 91 % 700).to_f64(), side, side))
+        let _ = d.apply(.Insert { parent: 0, index: i, node: Node { id: i + 1, props: Props { effects: effects.clone() }, content: .Shape(Drawing { path, marks: [Mark.fill(paint.Color {})] }) } })
+    }
+    d
+}
+
+test "the graphics card gets documents with more work for it than pictures" {
+    let shadow = Effects { drop_shadows: [Shadow { size: 28.0, distance: 17.0 }] }
+    let small_shadow = Effects { drop_shadows: [Shadow { size: 3.0, distance: 1.0 }] }
+    for is_used in [true, false] {
+        assert Document.new(2000, 1400).suits_gpu(is_used)
+        assert page_of(5, 20.0, Effects {}).suits_gpu(is_used)
+        assert !page_of(300, 20.0, Effects {}).suits_gpu(is_used)
+        assert !page_of(8, 700.0, Effects {}).suits_gpu(is_used)
+        assert page_of(20, 700.0, shadow).suits_gpu(is_used)
+        assert !page_of(100, 20.0, small_shadow).suits_gpu(is_used)
+    }
+}
+
+test "moving nodes doesn't change who draws" {
+    let shadow = Effects { drop_shadows: [Shadow { size: 28.0, distance: 17.0 }] }
+    for (count, side) in [(1u64, 600.0f64), (9, 30.0), (12, 90.0), (4, 400.0)] {
+        for effects in [Effects {}, shadow.clone()] {
+            let d = page_of(count, side, effects)
+            let before = d.suits_gpu(true)
+            for step in 1..30u64 {
+                d.begin("Move")
+                d.transform([id for id in 1..count + 1], shape.Matrix.moving(shape.at(step.to_f64() * 13.7, step.to_f64() * -5.3)), false, true)
+                d.commit()
+                assert d.suits_gpu(before) == before
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+/// Whether the graphics card or the CPU draws a document. The card is much faster at effects, filters
+/// and at mixing layers. But it needs pictures of shapes and text, which the CPU draws and sends, and
+/// that takes longer than drawing them where they show.
+namespace document
+
+/// What the card has to get and what it saves, both in the time that one tile of a picture takes.
+@derive(Copy)
+priv struct WorkShares { pictures: f64 = 0.0, saved: f64 = 0.0 }
+
+/// The page is measured as if it had this many pixels on its longer side, so that a zoom changes nothing.
+priv const PAGE_SIDE: f64 = 2048.0
+/// What the card saves with any document.
+priv const START: f64 = 13.0
+/// What an effect or a filter takes the CPU for each tile that it covers, and another layer of pixels.
+priv const EFFECT: f64 = 6.0
+priv const LAYER: f64 = 0.03
+/// The CPU works out feathered and vector masks for itself too, so only sending them counts.
+priv const MASK: f64 = 0.05
+
+/// Whether the graphics card is the faster one. It takes no look at where nodes are, so that moving them
+/// doesn't change it. `is_used` is what this said before, which needs a clear reason to change.
+pub fn Document.suits_gpu(d: Document, is_used: bool) -> bool {
+    let work = WorkShares {}
+    d.add_work(d.nodes, PAGE_SIDE / std.num.max(std.num.max(d.width, d.height), 1).to_f64(), mut work)
+    work.pictures <= (START + work.saved) * (if is_used { 1.2 } else { 1.0 })
+}
+
+priv fn Document.add_work(d: Document, nodes: [Node], scale: f64, mut work: WorkShares) {
+    for node in nodes {
+        if !node.props.is_visible { continue }
+        d.add_work(node.children, scale, mut work)
+        let plan = node.plan(scale)
+        let is_layer = node.content is .Pixels(_) | .Placed(_) | .Adjustment(_)
+        let has_picture = plan.has_content || plan.is_made()
+        if !has_picture && !plan.has_mask && !is_layer { continue }
+        let (across, down) = d.shown_size(node, scale)
+        if across <= 0.0 || down <= 0.0 { continue }
+        // How many tiles it touches on average, wherever it is.
+        let tiles = (across + 1.0) * (down + 1.0)
+        if has_picture { work.pictures += tiles }
+        if plan.has_mask { work.pictures += tiles * MASK }
+        if plan.makes_effects { work.saved += across * down * EFFECT }
+        if plan.makes_filters { work.saved += across * down * EFFECT }
+        if is_layer { work.saved += across * down * LAYER }
+    }
+}
+
+/// The width and height of a node in tiles. Only as much as the page has can show.
+priv fn Document.shown_size(d: Document, node: Node, scale: f64) -> (f64, f64) {
+    let (width, height) = (d.width.to_f64(), d.height.to_f64())
+    let (across, down) = if node.reach() is .Some(b) { if b.is_nothing() { return (0.0, 0.0) }; (std.num.min(b.width(), width), std.num.min(b.height(), height)) } else { (width, height) }
+    let by = scale / paint.SIDE.to_f64()
+    (across * by, down * by)
+}
