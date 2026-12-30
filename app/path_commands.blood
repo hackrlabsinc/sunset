@@ -35,6 +35,7 @@ fn path_actions(has: bool) -> Vec<Action> {
         operation(.Corners, has)
         Action { label: "Distort", actions: [operation(kind, has) for kind in [OperationKind.Zigzag, OperationKind.Roughen, OperationKind.Bloat, OperationKind.Twist]] }
         operation(.Blend, has)
+        Action { label: "Brush", actions: [operation(kind, has) for kind in [OperationKind.Calligraphy, OperationKind.StretchAlong, OperationKind.RepeatAlong, OperationKind.ScatterAlong]] }
         grouped(convert_action(.Join, has))
         convert_action(.Average, has)
         convert_action(.AverageAcross, has)

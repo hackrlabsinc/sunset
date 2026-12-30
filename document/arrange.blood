@@ -352,3 +352,10 @@ pub fn Document.crop(mut d: Document, area: paint.Area, m: shape.Matrix, name: s
     d.change(.Size { width: area.width, height: area.height })
     d.commit()
 }
+
+/// The same document without its history.
+pub fn Document.copied(d: Document) -> Document {
+    let out = Document { name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: [node.clone() for node in d.nodes], setup: d.setup.clone(), patterns: [pattern.clone() for pattern in d.patterns] }
+    out.reserve_ids()
+    out
+}

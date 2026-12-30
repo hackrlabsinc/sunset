@@ -65,7 +65,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
         ActionMenu { title: "File", actions: file_actions(has) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
         ActionMenu { title: "Image", actions: image_actions(has) }
-        ActionMenu { title: "Object", actions: object_actions(has, has_nodes) }
+        ActionMenu { title: "Object", actions: object_actions(app, has, has_nodes) }
         ActionMenu { title: "Path", actions: path_actions(has_nodes) }
         ActionMenu { title: "Select", actions: select_actions(app, has, has_nodes) }
         ActionMenu { title: "Adjust", actions: [Action { label: a.title(), msg: .Some(.AddAdjustment(a.clone())), is_disabled: !has } for a in paint.adjustments()] }
@@ -126,7 +126,7 @@ priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
     ]
 }
 
-priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
+priv fn object_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
     [
         command("Group", .Group, letter('g', CTRL), has_nodes)
         command("Ungroup", .Ungroup, letter('g', CTRL_SHIFT), has_nodes)
@@ -146,7 +146,15 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
             command("Across", .Distribute { is_across: true }, .None, has_nodes)
             command("Down", .Distribute { is_across: false }, .None, has_nodes)
         ] }
-        grouped(Action { label: "Transform", actions: [operation(kind, has_nodes) for kind in [OperationKind.Bend, OperationKind.Distort, OperationKind.Mesh, OperationKind.Puppet, OperationKind.Liquify, OperationKind.CarveResize]] })
+        grouped(operation(.Transform, has_nodes))
+        Action { label: "Turn and flip", actions: [
+            command("Turn right", .TurnNodes(.Right), .None, has_nodes)
+            command("Turn left", .TurnNodes(.Left), .None, has_nodes)
+            command("Turn 180°", .TurnNodes(.Half), .None, has_nodes)
+            grouped(command("Flip horizontally", .TurnNodes(.Across), .None, has_nodes))
+            command("Flip vertically", .TurnNodes(.Down), .None, has_nodes)
+        ] }
+        Action { label: "Warp", actions: [operation(kind, has_nodes) for kind in [OperationKind.Bend, OperationKind.Distort, OperationKind.Mesh, OperationKind.Puppet, OperationKind.Liquify, OperationKind.CarveResize]] }
         Action { label: "Repeat", actions: [operation(kind, has_nodes) for kind in [OperationKind.RepeatAround, OperationKind.RepeatGrid, OperationKind.Steps, OperationKind.Mirror]] }
         grouped(Action { label: "Add effect", actions: [Action { label: kind.title(), msg: .Some(.Panel(.AddEffect(kind))), is_disabled: !has_nodes } for kind in document.EFFECT_KINDS] })
         Action { label: "Color layer", msg: .Some(.AddFill { is_gradient: false }), is_disabled: !has }
@@ -161,6 +169,7 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
         convert_action(.Rasterize, has_nodes)
         convert_action(.Pattern, has_nodes)
         command("Convert to smart object", .MakeSmart, .None, has_nodes)
+        command("Edit smart object", .EditInside, .None, has && app.active_node() is .Some(node) && node.content is .Placed(_))
     ]
 }
 

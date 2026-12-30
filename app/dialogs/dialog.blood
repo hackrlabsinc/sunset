@@ -190,6 +190,10 @@ priv fn App.save_and_go_on(mut app: App, tab: u64, path: str, mut cmds: ui.Cmds<
 fn App.save(mut app: App, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     let tab = app.current
     let path = app.tabs[tab].path.clone()
+    if app.save_inside(tab) {
+        if app.dialogs.then_closes { app.dialogs.then_closes = false; app.close_now(tab) }
+        return app.go_on_quitting(mut cmds)
+    }
     if has_ending(path, "sunset") { app.save_and_go_on(tab, path, mut cmds) } else { app.open_dialog(.SaveAs, mut cmds) }
 }
 

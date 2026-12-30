@@ -50,6 +50,8 @@ pub struct Tab {
     pub path: str = ""
     /// The position of the history that is on the disk.
     pub saved_at: u64 = 0
+    /// The tab and the smart object that it is the inside of. Saving puts it back there.
+    pub inside: Option<(u64, u64)> = .None
 }
 
 /// A point of a path of a node.
@@ -156,4 +158,27 @@ pub fn App.open_document(mut app: App, move d: document.Document, path: str) {
 /// Shows a short message.
 pub fn App.tell(mut app: App, tone: bloodyui.Tone, title: str, mut cmds: ui.Cmds<Msg>) {
     app.toasts.update(.Show(bloodyui.Toast { tone, title: title.clone() }), { move event => Msg.Toasts(move event) }, mut cmds)
+}
+
+/// Opens the inside of the active smart object in a tab of its own.
+pub fn App.edit_inside(mut app: App) {
+    let (key, id) = (app.tabs[app.current].key, app.tabs[app.current].active())
+    for i in 0..app.tabs.len() { if app.tabs[i].inside == .Some((key, id)) { app.current = i; return } }
+    let source: Option<document.Document> = if app.active_node() is .Some(node) && node.content is .Placed(placed) { .Some(placed.source.view().copied()) } else { .None }
+    let .Some(inside) = move source else { return }
+    let name = if app.active_node() is .Some(node) { node.props.name.clone() } else { "" }
+    app.open_document(move inside, name)
+    app.tabs[app.current].inside = .Some((key, id))
+}
+
+/// Puts a document back into the smart object that it came from. False if that is gone.
+pub fn App.save_inside(mut app: App, tab: u64) -> bool {
+    let .Some((key, id)) = app.tabs[tab].inside else { return false }
+    let outer = for i in 0..app.tabs.len() { if app.tabs[i].key == key { break i } } else { return false }
+    let matrix = if app.tabs[outer].document.find(id) is .Some(node) && node.content is .Placed(placed) { placed.matrix } else { return false }
+    let source = app.tabs[tab].document.copied()
+    let version = app.tabs[outer].document.take_id()
+    app.tabs[outer].document.make("Edit smart object", [.Content { id, content: .Placed(document.Placed { source: Box.new(move source), version, matrix }) }])
+    app.tabs[tab].saved_at = app.tabs[tab].document.history.position
+    true
 }

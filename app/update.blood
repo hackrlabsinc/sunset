@@ -11,6 +11,9 @@ pub enum Command {
     Undo, Redo
     Duplicate, Delete, DeleteNodes, PickAll
     Group, Ungroup, Merge, Flatten, MakeSmart
+    /// Opens what is in a smart object as a document.
+    EditInside
+    TurnNodes(CanvasTurn)
     Reorder(document.Order)
     Nudge { x: f64, y: f64 }
     Escape, Finish
@@ -191,6 +194,13 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .Merge => app.merge(picked, mut cmds)
         .Flatten => { let id = app.tabs[i].document.flatten(); app.tabs[i].pick([id]) }
         .MakeSmart => if app.tabs[i].document.make_smart(picked) is .Some(id) { app.tabs[i].pick([id]) }
+        .EditInside => return app.edit_inside()
+        .TurnNodes(how) => {
+            let center = app.tabs[i].document.bounds_of(picked).center()
+            app.tabs[i].document.begin(if how is .Across | .Down { "Flip" } else { "Turn" })
+            app.tabs[i].document.transform(picked, how.matrix().around(center), true, true)
+            app.tabs[i].document.commit()
+        }
         .Reorder(order) => app.tabs[i].document.reorder(picked, order)
         .Nudge { x, y } => app.tabs[i].nudge(shape.at(x, y))
         .Path(what) => app.run_path(what, mut cmds)
