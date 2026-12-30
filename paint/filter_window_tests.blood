@@ -1,0 +1,90 @@
+/// Filters of squares must give what looking at every pixel of each square gives.
+namespace paint
+
+/// Noise with flat parts and holes, wide enough for more than one band of columns.
+priv fn noisy(width: u64, height: u64) -> Picture {
+    let p = Picture.clear(Area { x: 3, y: -8, width, height })
+    for i in 0..p.area.pixels() {
+        let (x, y) = ((i % width).to_i64(), (i / width).to_i64())
+        let a: f32 = if chance(x / 5, y / 4) < 0.2 { 0.0 } else if x % 3 == 0 { 0.5 } else { 1.0 }
+        for k in 0..3u64 { p.pixels[i * 4 + k] = (if x / 20 % 2 == 0 { chance(x * 3 + k.to_i64(), y) } else { 0.3 + chance(x, y * 3 + k.to_i64()) * 0.1 }) * a }
+        p.pixels[i * 4 + 3] = a
+    }
+    p
+}
+
+/// The values of a channel in the square around a pixel, from low to high, without transparent ones.
+priv fn values_around(from: Picture, x: i64, y: i64, half: i64, k: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for row in y - half..y + half + 1 { for column in x - half..x + half + 1 { let c = from.at(column, row); if c[3] > 0.0 { out.push(c[k]) } } }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+priv fn closest_bin(value: f32) -> i64 { (value * 255.0 + 0.5).to_i64() }
+
+test "a median is the middle of the colors around, for any size" {
+    let p = noisy(290, 24)
+    let from = p.divided()
+    for half in [1i64, 2, 9] {
+        let out = filtered(.Median { radius: half.to_f32() }, p, p.area).divided()
+        for y in p.area.y..p.area.bottom() {
+            for x in p.area.x..p.area.right() {
+                if x % 7 != 0 && x < 250 || from.at(x, y)[3] <= 0.0 { continue }
+                for k in 0..3u64 {
+                    let around = values_around(from, x, y, half, k)
+                    let bin = closest_bin(around[(around.len() - 1) / 2])
+                    let (sum, count): (f32, f32) = (0.0, 0.0)
+                    for value in around { if closest_bin(value) == bin { sum += value; count += 1.0 } }
+                    assert std.f32.abs(out.at(x, y)[k] - sum / count) < 0.0001
+                }
+            }
+        }
+    }
+}
+
+test "a surface blur averages the colors around that are alike" {
+    let p = noisy(270, 20)
+    let from = p.divided()
+    for (half, threshold) in [(2i64, 10.0f32), (11, 60.0)] {
+        let out = filtered(.SurfaceBlur { radius: half.to_f32(), threshold }, p, p.area).divided()
+        for y in p.area.y..p.area.bottom() {
+            for x in p.area.x..p.area.right() {
+                if x % 7 != 0 && x < 250 || from.at(x, y)[3] <= 0.0 { continue }
+                for k in 0..3u64 {
+                    let own = from.at(x, y)[k] * 255.0
+                    let (sum, total): (f32, f32) = (0.0, 0.0)
+                    for value in values_around(from, x, y, half, k) {
+                        let weight = std.num.max(1.0 - std.f32.abs(closest_bin(value).to_f32() - own) / (threshold * 2.5), 0.0)
+                        sum += value * weight
+                        total += weight
+                    }
+                    assert std.f32.abs(out.at(x, y)[k] - sum / total) < 0.0002
+                }
+            }
+        }
+    }
+}
+
+test "the highest and lowest values are those of all pixels in the shape" {
+    let p = noisy(270, 22)
+    let from = p.divided()
+    for (radius, is_round) in [(1.0f32, true), (1.0, false), (3.4, true), (4.0, false), (13.0, true), (17.0, false)] {
+        let (high, low) = (filtered(.Maximum { radius, is_round }, p, p.area).divided(), filtered(.Minimum { radius, is_round }, p, p.area).divided())
+        let half = whole(radius).to_i64()
+        for y in p.area.y..p.area.bottom() {
+            for x in p.area.x..p.area.right() {
+                if x % 7 != 0 && x < 250 || from.at(x, y)[3] <= 0.0 { continue }
+                let (most, least): (f32, f32) = (0.0, 1.0)
+                for dy in -half..half + 1 {
+                    for dx in -half..half + 1 {
+                        if is_round && (dx * dx + dy * dy).to_f32() > (radius + 0.5) * (radius + 0.5) { continue }
+                        let c = from.at(x + dx, y + dy)
+                        if c[3] > 0.0 { most = std.num.max(most, c[1]); least = std.num.min(least, c[1]) }
+                    }
+                }
+                assert std.f32.abs(high.at(x, y)[1] - most) < 0.00001 && std.f32.abs(low.at(x, y)[1] - least) < 0.00001
+            }
+        }
+    }
+}

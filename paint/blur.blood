@@ -58,8 +58,20 @@ priv fn box_line(from: [f32], mut to: [f32], count: u64, size: u64) {
     }
 }
 
-/// Averages along rows, several of them at once.
+/// Averages along rows.
 priv fn box_rows(mut values: [f32], width: u64, channels: u64, sizes: [u64]) {
+    along_rows(mut values, width, channels) { mut line, mut spare, count => box_lines(mut line, mut spare, count, sizes) }
+}
+
+/// Averages along columns.
+priv fn box_columns(mut values: [f32], stride: u64, sizes: [u64]) {
+    along_columns(mut values, stride) { mut line, mut spare, count => box_lines(mut line, mut spare, count, sizes) }
+}
+
+/// Lets `change` work on rows, `LANES` numbers at once. It gets the numbers of all places, room for as
+/// many, and how many places there are.
+@inline(always)
+fn along_rows(mut values: [f32], width: u64, channels: u64, change: (mut Vec<f32>, mut Vec<f32>, u64) -> ()) {
     let stride = width * channels
     let height = values.len() / stride
     let together = LANES / channels
@@ -71,7 +83,7 @@ priv fn box_rows(mut values: [f32], width: u64, channels: u64, sizes: [u64]) {
         for row in 0..count {
             spread_row(values[(top + row) * stride..(top + row + 1) * stride], channels, channels, LANES, mut line.slice_mut(row * channels, line.len()))
         }
-        box_lines(mut line, mut spare, width, sizes)
+        change(mut line, mut spare, width)
         for row in 0..count {
             spread_row(line.view_of()[row * channels..], channels, LANES, channels, mut values[(top + row) * stride..(top + row + 1) * stride])
         }
@@ -93,9 +105,10 @@ priv fn spread_row(from: [f32], channels: u64, step: u64, next: u64, mut to: [f3
 /// How many times `LANES` columns are copied at once, as memory is slow to give a little of each row.
 priv const BANDS: u64 = 4
 
-/// Averages along columns. All boxes for some columns come before the next ones, since going over
-/// everything for each box would only wait for memory.
-priv fn box_columns(mut values: [f32], stride: u64, sizes: [u64]) {
+/// The same for columns. Everything about some columns comes before the next ones, since going over all
+/// of them for each step would only wait for memory.
+@inline(always)
+fn along_columns(mut values: [f32], stride: u64, change: (mut Vec<f32>, mut Vec<f32>, u64) -> ()) {
     let height = values.len() / stride
     let bands: Vec<Vec<f32>> = [Vec.filled(height * LANES, 0.0) for _ in 0..BANDS]
     let spare: Vec<f32> = Vec.filled(height * LANES, 0.0)
@@ -108,7 +121,11 @@ priv fn box_columns(mut values: [f32], stride: u64, sizes: [u64]) {
                 copy_lanes(values[from..from + end], mut bands[k].slice_mut(y * LANES, y * LANES + end))
             }
         }
-        for k in 0..count { box_lines(mut bands[k], mut spare, height, sizes) }
+        for k in 0..count {
+            let line = std.mem.take(mut bands[k])
+            change(mut line, mut spare, height)
+            bands[k] = move line
+        }
         for y in 0..height {
             for k in 0..count {
                 let (to, end) = (y * stride + left + k * LANES, std.num.min(left + (k + 1) * LANES, stride) - left - k * LANES)

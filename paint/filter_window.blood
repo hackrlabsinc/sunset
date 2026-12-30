@@ -1,8 +1,180 @@
 /// Filters that sort or count the colors in a square around each pixel.
 namespace paint
 
-/// The colors in a square, by their value. Each channel has 256 bins, which keep the sum of what is
-/// in them, so that results are more exact than the bins.
+/// Each channel of a color has 256 bins, in groups of 16. A bin counts its pixels, and adds up how
+/// far they are from the middle of the bin, so that results are more exact than the bins. All are
+/// whole numbers, because taking a pixel out again has to leave nothing behind.
+priv const BINS: u64 = 16
+priv const GROUP: u64 = BINS * 2
+/// The counts of the 16 groups come first.
+priv const CHANNEL: u64 = BINS + BINS * GROUP
+priv const COLUMN: u64 = CHANNEL * 3
+/// What the middles of two bins are apart, as a value of 1 is 65535.
+priv const BIN_STEP: i32 = 257
+/// With more pixels, the distances from the middle could get too large to add.
+priv const MOST_EXACT: u64 = 16_000_000
+
+/// How many columns get their colors counted at once. More don't fit in the cache.
+priv const BAND: u64 = 256
+
+/// The colors in a square, after Perreault and Hébert. Each column of pixels has counts of its own, so
+/// that the square moves by adding one column and taking one away, whatever its size is. A group of
+/// bins only moves along when someone needs it.
+struct Window {
+    columns: Vec<i32>
+    square: Vec<i32> = Vec.filled(COLUMN, 0)
+    side: u64
+    /// The first column of the square.
+    left: u64 = 0
+    /// Where the square was when each group was right the last time, for all channels.
+    moved: [u64; 48] = [NEVER; 48]
+}
+
+priv const NEVER: u64 = 0xffffffff
+
+/// Adds a part of a column to the square, or takes it away.
+@inline(always)
+priv fn Window.add(mut w: Window, column: u64, at: u64) {
+    for i in [0u64, 8] { std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(w.square, at + i), std.simd.i32x8.load_slice(w.columns, column * COLUMN + at + i)), mut w.square, at + i) }
+}
+
+@inline(always)
+priv fn Window.take(mut w: Window, column: u64, at: u64) {
+    for i in [0u64, 8] { std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_sub(std.simd.i32x8.load_slice(w.square, at + i), std.simd.i32x8.load_slice(w.columns, column * COLUMN + at + i)), mut w.square, at + i) }
+}
+
+/// Starts a new row at the first column.
+priv fn Window.start(mut w: Window) {
+    w.left = 0
+    w.moved = [NEVER; 48]
+    for k in 0..3u64 {
+        for i in 0..BINS { w.square[k * CHANNEL + i] = 0 }
+        for column in 0..w.side { w.add(column, k * CHANNEL) }
+    }
+}
+
+/// Moves the square to the right by a pixel.
+@inline(always)
+priv fn Window.step(mut w: Window) {
+    for k in 0..3u64 { w.add(w.left + w.side, k * CHANNEL); w.take(w.left, k * CHANNEL) }
+    w.left += 1
+}
+
+/// Brings the bins of a group to where the square is. Returns where they start.
+@inline(always)
+priv fn Window.follow(mut w: Window, channel: u64, group: u64) -> u64 {
+    let at = channel * CHANNEL + BINS + group * GROUP
+    let from = w.moved[channel * BINS + group]
+    if from == w.left { return at }
+    w.moved[channel * BINS + group] = w.left
+    if from == NEVER || (w.left - from) * 2 > w.side {
+        for i in 0..GROUP { w.square[at + i] = 0 }
+        for column in w.left..w.left + w.side { w.add(column, at); w.add(column, at + BINS) }
+        return at
+    }
+    for left in from..w.left {
+        w.add(left + w.side, at)
+        w.add(left + w.side, at + BINS)
+        w.take(left, at)
+        w.take(left, at + BINS)
+    }
+    at
+}
+
+/// The color with as many darker as brighter ones, for each channel.
+@inline(always)
+priv fn Window.median(mut w: Window) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let all: i32 = 0
+        for i in 0..BINS { all += w.square[k * CHANNEL + i] }
+        // How many are darker.
+        let left = (all - 1) / 2
+        let group: u64 = 0
+        while group < BINS - 1 && w.square[k * CHANNEL + group] <= left { left -= w.square[k * CHANNEL + group]; group += 1 }
+        let at = w.follow(k, group)
+        let bin: u64 = 0
+        while bin < BINS - 1 && w.square[at + bin] <= left { left -= w.square[at + bin]; bin += 1 }
+        let count = std.num.max(w.square[at + bin], 1)
+        out[k] = (((group * BINS + bin).to_i32() * BIN_STEP).to_f32() + w.square[at + BINS + bin].to_f32() / count.to_f32()) / 65535.0
+    }
+    out
+}
+
+/// Where each pixel of an area is counted in its column, how far it is from the middle of the bin for
+/// each channel, and whether it counts at all. Transparent ones don't.
+priv struct Spots { places: Vec<[u16; 4]>, offsets: Vec<[i16; 4]> }
+
+priv fn Spots.of(p: Picture, is_exact: bool) -> Spots {
+    let out = Spots { places: Vec.with_capacity(p.area.pixels()), offsets: Vec.with_capacity(p.area.pixels()) }
+    let values = p.pixels.view_of()
+    for i in 0..p.area.pixels() {
+        let a = values[i * 4 + 3]
+        let (place, offset): ([u16; 4], [i16; 4]) = ([0; 4], [0; 4])
+        if a > 0.0 {
+            for k in 0..3u64 {
+                let value = unit(values[i * 4 + k] / a)
+                let bin = (value * 255.0 + 0.5).to_i32()
+                place[k] = (k * CHANNEL + BINS).to_u16() + (bin / 16 * 32 + bin % 16).to_u16()
+                if is_exact { offset[k] = ((value * 65535.0 + 0.5).to_i32() - bin * BIN_STEP).to_i16() }
+            }
+            place[3] = 1
+        }
+        out.places.push(place)
+        out.offsets.push(offset)
+    }
+    out
+}
+
+/// Counts a pixel in its column, or takes it out for a `sign` of -1.
+@inline(always)
+priv fn Window.count(mut w: Window, column: u64, spots: Spots, pixel: u64, sign: i32) {
+    let (place, offset) = (spots.places[pixel], spots.offsets[pixel])
+    let by = place[3].to_i32() * sign
+    let bins = w.columns.slice_mut(column * COLUMN, (column + 1) * COLUMN)
+    for k in 0..3u64 {
+        let at = place[k].to_u64()
+        bins[at] += by
+        bins[at + BINS] += offset[k].to_i32() * sign
+        bins[k * CHANNEL + (at - std.num.min(k * CHANNEL + BINS, at)) / GROUP] += by
+    }
+}
+
+/// Repaints `inner` with what `f` makes of the square around each pixel and its own color.
+@inline(always)
+priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (mut Window, [f32; 3]) -> [f32; 3]) {
+    if half == 0 || inner.is_empty() { return }
+    let (width, side) = (p.area.width, half * 2 + 1)
+    let spots = Spots.of(p, std.num.min(side * side, p.area.pixels()) <= MOST_EXACT)
+    let start: u64 = 0
+    while start < inner.width {
+        let across = std.num.min(BAND, inner.width - start)
+        let w = Window { columns: Vec.filled((across + half * 2) * COLUMN, 0), side }
+        let corner = p.area.index(inner.x, inner.y) - half * width - half + start
+        for row in 0..side - 1 { for column in 0..across + half * 2 { w.count(column, spots, corner + row * width + column, 1) } }
+        for row in 0..inner.height {
+            for column in 0..across + half * 2 { w.count(column, spots, corner + (row + side - 1) * width + column, 1) }
+            w.start()
+            for n in 0..across {
+                if n > 0 { w.step() }
+                let at = corner + (row + half) * width + half + n
+                let a = p.pixels[at * 4 + 3]
+                if a <= 0.0 { continue }
+                let own = rgb_at(p.pixels, at)
+                let c = f(mut w, [own[0] / a, own[1] / a, own[2] / a])
+                for k in 0..3u64 { p.pixels[at * 4 + k] = unit(c[k]) * a }
+            }
+            for column in 0..across + half * 2 { w.count(column, spots, corner + row * width + column, -1) }
+        }
+        start += across
+    }
+}
+
+fn Picture.median(mut p: Picture, inner: Area, radius: f32) { p.slide(inner, whole(radius)) { mut w, _ => w.median() } }
+
+/// The same as a `Window` for one that moves pixel by pixel, which takes longer the larger it is. Its
+/// sums aren't whole numbers. `remove_dust` needs them as they are, since many colors of a picture with
+/// 8 bits are just as far from the median as its threshold, and their last bits decide.
 struct Bins {
     counts: Vec<f32> = Vec.filled(768, 0.0)
     sums: Vec<f32> = Vec.filled(768, 0.0)
@@ -43,7 +215,7 @@ priv fn Bins.median(b: Bins) -> [f32; 3] {
 
 /// Repaints `inner` with what `f` makes of the square around each pixel and its own color.
 @inline(always)
-priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (Bins, [f32; 3]) -> [f32; 3]) {
+priv fn Picture.slide_by_pixels(mut p: Picture, inner: Area, half: u64, f: (Bins, [f32; 3]) -> [f32; 3]) {
     if half == 0 || inner.is_empty() { return }
     let from = p.divided()
     let values = from.pixels.view_of()
@@ -69,12 +241,10 @@ priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (Bins, [f32; 3]
     }
 }
 
-fn Picture.median(mut p: Picture, inner: Area, radius: f32) { p.slide(inner, whole(radius)) { bins, _ => bins.median() } }
-
 /// The median only where it is far from the color, as at a speck of dust. `threshold` is from 0 to 255.
 fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
     let limit = threshold / 255.0
-    p.slide(inner, whole(radius)) { bins, c =>
+    p.slide_by_pixels(inner, whole(radius)) { bins, c =>
         let middle = bins.median()
         let away = std.num.max(std.f32.abs(middle[0] - c[0]), std.num.max(std.f32.abs(middle[1] - c[1]), std.f32.abs(middle[2] - c[2])))
         if away > limit { middle } else { c }
@@ -84,24 +254,33 @@ fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32)
 /// Averages only colors that are like that of the pixel, so edges stay.
 fn Picture.surface_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
     let reach = std.num.max(threshold, 1.0) * 2.5
-    p.slide(inner, whole(radius)) { bins, c => bins.average_like(c, reach, true) }
+    p.slide(inner, whole(radius)) { mut w, c => w.average_like(c, reach, true) }
 }
 
 /// The average of the bins up to `reach` away, where closer ones count more if it is `soft`.
 @inline(always)
-priv fn Bins.average_like(b: Bins, c: [f32; 3], reach: f32, is_soft: bool) -> [f32; 3] {
+priv fn Window.average_like(mut w: Window, c: [f32; 3], reach: f32, is_soft: bool) -> [f32; 3] {
     let out = c
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let (none, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
     for k in 0..3u64 {
-        let value = c[k] * 255.0
+        let value = unit(c[k]) * 255.0
         let (first, last) = (std.num.max(value - reach, 0.0).to_u64(), std.num.min(std.f32.ceil(value + reach), 255.0).to_u64())
-        let (sum, total): (f32, f32) = (0.0, 0.0)
-        for bin in first..last + 1 {
-            let away = std.f32.abs(bin.to_f32() - value)
-            let weight = if is_soft { std.num.max(1.0 - away / reach, 0.0) } else if away <= reach + 0.5 { 1.0 } else { 0.0 }
-            sum += b.sums[k * 256 + bin] * weight
-            total += b.counts[k * 256 + bin] * weight
+        let (sum, total) = (none, none)
+        for group in first / BINS..last / BINS + 1 {
+            let at = w.follow(k, group)
+            for part in [0u64, 8] {
+                let bin = steps + std.simd.f32x8.splat((group * BINS + part).to_f32())
+                let away = std.simd.f32x8.abs(bin - std.simd.f32x8.splat(value))
+                let weight = if is_soft { std.simd.f32x8.max(one - away / std.simd.f32x8.splat(reach), none) } else { std.simd.f32x8.select(away <= std.simd.f32x8.splat(reach + 0.5), one, none) }
+                let count = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.square, at + part)) * weight
+                let offset = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(w.square, at + BINS + part)) * weight
+                total = total + count
+                sum = sum + count * bin * std.simd.f32x8.splat(BIN_STEP.to_f32()) + offset
+            }
         }
-        if total > 0.0 { out[k] = sum / total }
+        let all = std.simd.f32x8.reduce_add(total)
+        if all > 0.0 { out[k] = std.simd.f32x8.reduce_add(sum) / all / 65535.0 }
     }
     out
 }
@@ -115,7 +294,7 @@ pub fn SmartBlurMode.title(m: SmartBlurMode) -> str { match m { .Normal => "Norm
 
 /// Averages colors that differ by at most `threshold`, and can show where they differ by more.
 fn Picture.smart_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32, mode: SmartBlurMode) {
-    p.slide(inner, whole(radius)) { bins, c => bins.average_like(c, std.num.max(threshold, 0.5), false) }
+    p.slide(inner, whole(radius)) { mut w, c => w.average_like(c, std.num.max(threshold, 0.5), false) }
     if mode == .Normal { return }
     let from = p.divided()
     let lights = from.lights()
@@ -208,62 +387,115 @@ fn Picture.spread_extremes(mut p: Picture, inner: Area, radius: f32, is_lowest: 
     let half = whole(radius)
     if half == 0 || inner.is_empty() { return }
     // Lowest values are the highest ones of the opposite colors. Transparent pixels never win.
-    let from = p.divided()
+    let from: Vec<f32> = Vec.filled(p.pixels.len(), ABSENT)
     for i in 0..p.area.pixels() {
-        let is_there = from.pixels[i * 4 + 3] > 0.0
-        for k in 0..3u64 { from.pixels[i * 4 + k] = if !is_there { -1.0 } else if is_lowest { 1.0 - from.pixels[i * 4 + k] } else { from.pixels[i * 4 + k] } }
+        let a = p.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        for k in 0..3u64 { let value = p.pixels[i * 4 + k] / a; from[i * 4 + k] = if is_lowest { 1.0 - value } else { value } }
     }
-    let width = p.area.width
-    let out: Vec<f32> = Vec.filled(from.pixels.len(), -1.0)
-    if is_round {
-        let line: Vec<f32> = Vec.filled(width * 4, 0.0)
-        for j in 0..half * 2 + 1 {
-            let away = j.to_f32() - half.to_f32()
-            let across = std.f32.sqrt(std.num.max((radius + 0.5) * (radius + 0.5) - away * away, 0.0)).to_u64()
-            for row in 0..p.area.height {
-                if row + j < half || row + j - half >= p.area.height { continue }
-                highest_in_row(from.pixels.view_of()[(row + j - half) * width * 4..(row + j - half + 1) * width * 4], mut line.view_of_mut(), std.num.min(across, half))
-                for i in 0..width * 4 { out[row * width * 4 + i] = std.num.max(out[row * width * 4 + i], line[i]) }
+    let highest = Picture { area: p.area, pixels: move from }
+    if is_round { highest = highest.highest_in_circles(inner, radius) } else {
+        let values = highest.pixels.view_of_mut()
+        along_columns(mut values, p.area.width * 4) { mut line, mut spare, count => highest_line(mut line, mut spare, count, half) }
+        along_rows(mut values, p.area.width, 4) { mut line, mut spare, count => highest_line(mut line, mut spare, count, half) }
+    }
+    p.repaint(inner) { _, x, y =>
+        let c = rgb_at(highest.pixels, highest.area.index(x, y))
+        if is_lowest { [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]] } else { c }
+    }
+}
+
+/// Lower than any color.
+priv const ABSENT: f32 = -1.0
+
+/// The highest value up to `half` places away, for `LANES` lines at once. It goes over blocks from both
+/// sides, after van Herk, so the time is the same for any size.
+priv fn highest_line(mut line: [f32], mut spare: [f32], count: u64, half: u64) {
+    let side = half * 2 + 1
+    let absent = std.simd.f32x8.splat(ABSENT)
+    for part in [0u64, 8] {
+        // From each place to the end of its block, where places begin `half` before the line.
+        let highest = absent
+        for n in 0..count + half * 2 {
+            let i = count + half * 2 - 1 - n
+            if i % side == side - 1 { highest = absent }
+            if i >= half && i - half < count { highest = std.simd.f32x8.max(highest, std.simd.f32x8.load_slice(line, (i - half) * LANES + part)) }
+            if i < count { std.simd.f32x8.store_slice(highest, mut spare, i * LANES + part) }
+        }
+        // From the start of each block.
+        highest = absent
+        for i in 0..count + half * 2 {
+            if i % side == 0 { highest = absent }
+            if i >= half && i - half < count { highest = std.simd.f32x8.max(highest, std.simd.f32x8.load_slice(line, (i - half) * LANES + part)) }
+            if i >= side - 1 {
+                let to = (i - (side - 1)) * LANES + part
+                std.simd.f32x8.store_slice(std.simd.f32x8.max(highest, std.simd.f32x8.load_slice(spare, to)), mut line, to)
             }
         }
-    } else {
-        highest_in_rows(from.pixels, mut out.view_of_mut(), width * 4, half)
-        let turned = Picture { area: p.area, pixels: move out }.turned_over()
-        let rows = Picture.clear(turned.area)
-        highest_in_rows(turned.pixels, mut rows.pixels.view_of_mut(), turned.area.width * 4, half)
-        out = rows.turned_over().pixels
     }
-    p.repaint(inner) { i, _, _ => if is_lowest { [1.0 - out[i * 4], 1.0 - out[i * 4 + 1], 1.0 - out[i * 4 + 2]] } else { rgb_at(out, i) } }
 }
 
-priv fn highest_in_rows(from: [f32], mut to: [f32], stride: u64, half: u64) {
-    for row in 0..from.len() / stride { highest_in_row(from[row * stride..(row + 1) * stride], mut to[row * stride..(row + 1) * stride], half) }
+/// How many pixels of a row are worked on at once, so that all rows of a circle stay in the cache.
+priv const CIRCLE_PART: u64 = 256
+
+/// The highest values in a circle around each pixel of `inner`, which is far enough from the sides.
+/// A circle is a row of some length in each row. For one row of pixels, `tables` has the highest of the
+/// next 1, 2, 4 and so on, and two of those cover any length, after Urbach and Wilkinson.
+priv fn Picture.highest_in_circles(p: Picture, inner: Area, radius: f32) -> Picture {
+    let half = whole(radius)
+    let out = Picture { area: inner, pixels: Vec.filled(inner.pixels() * 4, ABSENT) }
+    // How far each row of the circle goes to the sides, and which table it needs.
+    let reaches: Vec<u64> = []
+    let levels: Vec<u64> = []
+    for j in 0..half * 2 + 1 {
+        let away = j.to_f32() - half.to_f32()
+        let across = std.num.min(std.f32.sqrt(std.num.max((radius + 0.5) * (radius + 0.5) - away * away, 0.0)).to_u64(), half)
+        let level: u64 = 0
+        while (2 << level) <= across * 2 + 1 { level += 1 }
+        reaches.push(across)
+        levels.push(level)
+    }
+    let tables: Vec<Vec<f32>> = [Vec.filled((CIRCLE_PART + half * 2) * 4, ABSENT) for _ in 0..levels[half] + 1]
+    let start: u64 = 0
+    while start < inner.width {
+        let count = std.num.min(CIRCLE_PART, inner.width - start)
+        let wide = count + half * 2
+        for row in 0..inner.height + half * 2 {
+            let first = (p.area.index(inner.x, inner.y) + start + row * p.area.width - half * p.area.width - half) * 4
+            copy_values(p.pixels.view_of()[first..first + wide * 4], mut tables[0].slice_mut(0, wide * 4))
+            for level in 1..tables.len() {
+                let step = 1u64 << (level - 1)
+                let next = std.mem.take(mut tables[level])
+                highest_of_two(tables[level - 1], 0, step * 4, mut next.slice_mut(0, (wide + 1 - step * 2) * 4))
+                tables[level] = move next
+            }
+            // This row is the one at `j` in the circles of these pixels.
+            for j in row.saturating_sub(inner.height - 1)..std.num.min(row, half * 2) + 1 {
+                let to = ((row - j) * inner.width + start) * 4
+                let left = half - reaches[j]
+                let right = half + reaches[j] + 1 - (1u64 << levels[j])
+                raise_to_two(tables[levels[j]], left * 4, right * 4, mut out.pixels.slice_mut(to, to + count * 4))
+            }
+        }
+        start += count
+    }
+    out
 }
 
-/// The highest value up to `half` pixels away in a row of pixels. It goes over blocks from both
-/// sides, after van Herk, so the time is the same for any size.
-priv fn highest_in_row(from: [f32], mut to: [f32], half: u64) {
-    let width = from.len() / 4
-    let side = half * 2 + 1
-    if half == 0 { for i in 0..from.len() { to[i] = from[i] }; return }
-    // Up to each place from the start of its block, and from each place to the end of its block.
-    let count = width + 2 * half
-    let ahead: Vec<f32> = Vec.filled(count * 4, -1.0)
-    let back: Vec<f32> = Vec.filled(count * 4, -1.0)
-    for i in 0..count {
-        let is_there = i >= half && i - half < width
-        for k in 0..4u64 {
-            let value = if is_there { from[(i - half) * 4 + k] } else { -1.0 }
-            ahead[i * 4 + k] = if i % side == 0 { value } else { std.num.max(ahead[(i - 1) * 4 + k], value) }
-        }
+/// The higher ones of the values from two places on.
+priv fn highest_of_two(from: [f32], one: u64, two: u64, mut to: [f32]) {
+    let (a, b) = (from[one..one + to.len()], from[two..two + to.len()])
+    for i in 0..to.len() { to[i] = if a[i] > b[i] { a[i] } else { b[i] } }
+}
+
+/// The same, but keeps what is higher than both.
+priv fn raise_to_two(from: [f32], one: u64, two: u64, mut to: [f32]) {
+    let (a, b) = (from[one..one + to.len()], from[two..two + to.len()])
+    let i: u64 = 0
+    while i + 8 <= to.len() {
+        let higher = std.simd.f32x8.max(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(higher, std.simd.f32x8.load_slice(to, i)), mut to, i)
+        i += 8
     }
-    for n in 0..count {
-        let i = count - 1 - n
-        let is_there = i >= half && i - half < width
-        for k in 0..4u64 {
-            let value = if is_there { from[(i - half) * 4 + k] } else { -1.0 }
-            back[i * 4 + k] = if i % side == side - 1 || i == count - 1 { value } else { std.num.max(back[(i + 1) * 4 + k], value) }
-        }
-    }
-    for x in 0..width { for k in 0..4u64 { to[x * 4 + k] = std.num.max(back[x * 4 + k], ahead[(x + side - 1) * 4 + k]) } }
+    while i < to.len() { to[i] = std.num.max(to[i], std.num.max(a[i], b[i])); i += 1 }
 }
