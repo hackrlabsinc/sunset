@@ -91,6 +91,8 @@
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nativeBuildInputs = [pkgs.makeWrapper];
+          # The build has no fonts of its own, and tests lay out text.
+          FONTCONFIG_FILE = fontsConf pkgs;
           postFixup = ''
             for program in "$out"/bin/*; do
               wrapProgram "$program" \
