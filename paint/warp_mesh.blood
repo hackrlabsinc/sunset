@@ -80,6 +80,10 @@ pub fn WarpMesh.at(m: WarpMesh, u: f64, v: f64) -> shape.Point {
     sum
 }
 
+impl Mover for WarpMesh {
+    fn moved_place(m: WarpMesh, at: shape.Point) -> shape.Point { m.at((at.x - m.source.left) / std.num.max(m.source.width(), 0.001), (at.y - m.source.top) / std.num.max(m.source.height(), 0.001)) }
+}
+
 /// The place that shows closest to a point, both from 0 to 1. Nothing if the point is outside.
 pub fn WarpMesh.place_of(m: WarpMesh, p: shape.Point) -> Option<(f64, f64)> {
     let (u, v, nearest): (f64, f64, f64) = (0.0, 0.0, 1.0e300)
@@ -132,8 +136,8 @@ priv fn curve_through(p: [shape.Point]) -> [shape.Point; 4] {
 }
 
 /// The bent rectangle, to draw pictures with.
-pub fn WarpMesh.grid(m: WarpMesh) -> BentGrid {
+pub fn WarpMesh.grid(m: WarpMesh) -> BentGrid needs { std.tasks.Tasks } {
     // Whole steps in each patch keep the sides of patches exact.
     let (columns, rows) = ((grid_steps(m.source.width()) + m.columns - 1) / m.columns * m.columns, (grid_steps(m.source.height()) + m.rows - 1) / m.rows * m.rows)
-    BentGrid.of(m.source, columns, rows) { u, v => m.at(u, v) }
+    BentGrid.of(m.source, columns, rows, m.source, 1.0, m)
 }

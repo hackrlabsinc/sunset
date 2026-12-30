@@ -198,11 +198,32 @@ pub struct BentGrid {
     spans: Vec<(f64, f64)>
 }
 
-/// Bends a rectangle by a function that takes places in it from 0 to 1.
-pub fn BentGrid.of(source: shape.Bounds, columns: u64, rows: u64, place: (f64, f64) -> shape.Point) -> BentGrid {
+/// Moves places smoothly. A trait, since threads can't share a closure that they get.
+pub trait Mover { fn moved_place(mover: Self, at: shape.Point) -> shape.Point; }
+
+impl Mover for shape.Matrix { fn moved_place(m: shape.Matrix, at: shape.Point) -> shape.Point { m.apply(at) } }
+
+impl Mover for shape.Homography { fn moved_place(h: shape.Homography, at: shape.Point) -> shape.Point { h.apply(at) } }
+
+/// Places that it can't move stay.
+impl Mover for Homography { fn moved_place(h: Homography, at: shape.Point) -> shape.Point { h.apply(at) ?? at } }
+
+/// Rows of points that a thread moves at once.
+priv const GRID_ROWS: u64 = 8
+
+/// Bends a rectangle. `mover` gets places in `box`, which the rectangle stands for, and `scale` changes what
+/// it returns to the size of the rectangle.
+pub fn BentGrid.of<M: Mover + std.Shareable>(source: shape.Bounds, columns: u64, rows: u64, box: shape.Bounds, scale: f64, mover: M) -> BentGrid needs { std.tasks.Tasks } {
     let stride = columns + 3
     let points: Vec<shape.Point> = Vec.filled(stride * (rows + 3), shape.Point {})
-    for y in 1..rows + 2 { for x in 1..columns + 2 { points[y * stride + x] = place((x - 1).to_f64() / columns.to_f64(), (y - 1).to_f64() / rows.to_f64()) } }
+    std.tasks.par_for_chunks_mut<shape.Point>(mut points.slice_mut(stride, (rows + 2) * stride), stride * GRID_ROWS) { part, mut points =>
+        for i in 0..points.len() {
+            let (x, y) = (i % stride, part * GRID_ROWS + i / stride)
+            if x == 0 || x > columns + 1 { continue }
+            let (u, v) = ((x - 1).to_f64() / columns.to_f64(), y.to_f64() / rows.to_f64())
+            points[i] = mover.moved_place(shape.at(box.left + u * box.width(), box.top + v * box.height())).times(scale)
+        }
+    }
     // The outer ones go straight on, so that the edge of the picture is as soft as elsewhere.
     for y in 1..rows + 2 {
         points[y * stride] = points[y * stride + 1].mix(points[y * stride + 2], -1.0)
@@ -227,9 +248,17 @@ pub fn grid_steps(size: f64) -> u64 { std.num.clamp(std.f64.ceil(size / 8.0), 12
 
 /// The area that the bent rectangle takes up.
 pub fn BentGrid.area(g: BentGrid) -> Area {
-    let b = shape.Bounds.nothing()
-    for y in 1..g.rows + 2 { for x in 1..g.columns + 2 { b = b.with_point(g.points[y * (g.columns + 3) + x]) } }
-    Area.of_bounds(b).grown(1)
+    let stride = g.columns + 3
+    let (left, top, right, bottom): (f64, f64, f64, f64) = (1.0e300, 1.0e300, -1.0e300, -1.0e300)
+    for y in 1..g.rows + 2 {
+        for p in g.points.view_of()[y * stride + 1..(y + 1) * stride - 1] {
+            left = std.num.min(left, p.x)
+            top = std.num.min(top, p.y)
+            right = std.num.max(right, p.x)
+            bottom = std.num.max(bottom, p.y)
+        }
+    }
+    Area.of_bounds(shape.Bounds { left, top, right, bottom }).grown(1)
 }
 
 /// Draws an area of a picture that was bent like the grid.

@@ -29,7 +29,7 @@ test "a draft of a bent layer looks like the whole, where it shows" {
             d.begin("Bend")
             for draft in [Option<Draft>.None, .Some(Draft { step: 3, area: paint.Area { x: 120, y: 90, width: 360, height: 270 } }), .None] {
                 d.rewind()
-                if is_puppet { d.bend_puppet(1, mut source, draft, net) } else { d.bend([1], mut source, draft) { p => turn.apply(p) } }
+                if is_puppet { d.bend_puppet(1, mut source, draft, net) } else { d.bend([1], mut source, draft, turn) }
                 assert(d.find(1) is .Some(node) && node.content is .Pixels(pixels) && (pixels.lift is .Some(_)) == (draft is .Some(_)))
                 parts.push(render_part(d, shown, 1.0 / 3.0))
             }

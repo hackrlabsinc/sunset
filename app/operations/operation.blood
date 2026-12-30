@@ -403,24 +403,18 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
         }
         .Bend => {
             let warp = paint.Warp { style: paint.pick(paint.WARP_STYLES, op.controls[0].value), bend: op.value(1) / 100.0, horizontal: op.value(2) / 100.0, vertical: op.value(3) / 100.0, is_vertical: op.is_on(4) }
-            let bounds = op.bounds
-            tab.document.bend(op.ids, mut op.bent, op.draft) { p => warp.apply(bounds, p) }
+            tab.document.bend(op.ids, mut op.bent, op.draft, paint.WarpInBox { warp, bounds: op.bounds })
         }
         .Distort => {
             let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]
             let b = op.bounds
             if corners == b.corners() { return }
-            if op.is_on(0) && shape.Homography.to_corners(b, corners) is .Some(h) { tab.document.bend(op.ids, mut op.bent, op.draft) { p => h.apply(p) } } else {
-                tab.document.bend(op.ids, mut op.bent, op.draft) { p =>
-                    let (x, y) = ((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001))
-                    corners[0].mix(corners[1], x).mix(corners[3].mix(corners[2], x), y)
-                }
-            }
+            if op.is_on(0) && shape.Homography.to_corners(b, corners) is .Some(h) { tab.document.bend(op.ids, mut op.bent, op.draft, h) } else { tab.document.bend(op.ids, mut op.bent, op.draft, BetweenCorners { corners, box: b }) }
         }
         .Mesh => if op.mesh is .Some(mesh) {
             let b = op.bounds
             if mesh == paint.WarpMesh.of(b, mesh.columns, mesh.rows) { return }
-            tab.document.bend(op.ids, mut op.bent, op.draft) { p => mesh.at((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001)) }
+            tab.document.bend(op.ids, mut op.bent, op.draft, mesh)
         }
         .Puppet => if op.puppet is .Some(net) && !net.pins.is_empty() { tab.document.bend_puppet(op.ids[0], mut op.bent, op.draft, net) }
         .CarveResize => if op.source is .Some(picture) {
@@ -439,17 +433,13 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             let m = grid.plane(paint.pick([shape.GridPlane.Left, shape.GridPlane.Right, shape.GridPlane.Ground], op.controls[0].value))
             let b = op.bounds
             let (share, away, up) = (op.value(1) / 100.0 / grid.cell, op.value(2), op.value(3))
-            // Nothing can go behind the eye, where places turn around.
-            tab.document.bend(op.ids, mut op.bent, op.draft) { p =>
-                let q = shape.at((p.x - b.left) * share + away, (b.bottom - p.y) * share + up)
-                if m.depth(q) > 0.01 { m.apply(q) } else { p }
-            }
+            tab.document.bend(op.ids, mut op.bent, op.draft, OntoPlane { plane: m, box: b, share, away, up })
         }
         .PerspectiveCrop => if is_final {
             let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]
             let (width, height) = paint.cropped_size(corners)
             let .Some(h) = paint.Homography.between(corners, (paint.Area { width, height }).bounds().corners()) else { return }
-            tab.document.bend([node.id for node in tab.document.nodes], mut op.bent, op.draft) { p => h.apply(p) ?? p }
+            tab.document.bend([node.id for node in tab.document.nodes], mut op.bent, op.draft, h)
             tab.document.change(.Selection(.None))
             tab.document.change(.Size { width, height })
         }
@@ -472,6 +462,29 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
         }
         // `show_liquid` only draws what the brush touched.
         .Liquify => ()
+    }
+}
+
+/// Moves what is in a box between four corners.
+@derive(Copy)
+priv struct BetweenCorners { corners: [shape.Point; 4], box: shape.Bounds }
+
+impl paint.Mover for BetweenCorners {
+    fn moved_place(b: BetweenCorners, at: shape.Point) -> shape.Point {
+        let (x, y) = ((at.x - b.box.left) / std.num.max(b.box.width(), 0.001), (at.y - b.box.top) / std.num.max(b.box.height(), 0.001))
+        b.corners[0].mix(b.corners[1], x).mix(b.corners[3].mix(b.corners[2], x), y)
+    }
+}
+
+/// Puts what is in a box on a plane of the perspective grid.
+@derive(Copy)
+priv struct OntoPlane { plane: shape.Homography, box: shape.Bounds, share: f64, away: f64, up: f64 }
+
+impl paint.Mover for OntoPlane {
+    fn moved_place(o: OntoPlane, at: shape.Point) -> shape.Point {
+        let q = shape.at((at.x - o.box.left) * o.share + o.away, (o.box.bottom - at.y) * o.share + o.up)
+        // Nothing can go behind the eye, where places turn around.
+        if o.plane.depth(q) > 0.01 { o.plane.apply(q) } else { at }
     }
 }
 

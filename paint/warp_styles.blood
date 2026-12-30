@@ -76,9 +76,15 @@ priv fn Warp.bent(w: Warp, x: f64, y: f64, half_width: f64, half_height: f64) ->
 }
 
 /// The bent rectangle, to draw pictures with.
-pub fn Warp.grid(w: Warp, bounds: shape.Bounds) -> BentGrid {
-    BentGrid.of(bounds, grid_steps(bounds.width()), grid_steps(bounds.height())) { u, v => w.apply(bounds, shape.at(bounds.left + u * bounds.width(), bounds.top + v * bounds.height())) }
+pub fn Warp.grid(w: Warp, bounds: shape.Bounds) -> BentGrid needs { std.tasks.Tasks } {
+    BentGrid.of(bounds, grid_steps(bounds.width()), grid_steps(bounds.height()), bounds, 1.0, WarpInBox { warp: w, bounds })
 }
+
+/// A warp of what is in a rectangle.
+@derive(Copy)
+pub struct WarpInBox { pub warp: Warp, pub bounds: shape.Bounds }
+
+impl Mover for WarpInBox { fn moved_place(w: WarpInBox, at: shape.Point) -> shape.Point { w.warp.apply(w.bounds, at) } }
 
 /// Bends the curves of a path that is in a rectangle.
 pub fn Warp.bend_path(w: Warp, path: shape.Path, bounds: shape.Bounds) -> shape.Path { bend_path(path) { p => w.apply(bounds, p) } }

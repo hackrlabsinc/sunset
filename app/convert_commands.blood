@@ -226,6 +226,13 @@ priv fn Tab.change_paths(mut tab: Tab, what: ConvertCommand) -> Option<str> {
     .None
 }
 
+/// Moves what is in a box into an envelope.
+priv struct IntoEnvelope { envelope: shape.Envelope, box: shape.Bounds }
+
+impl paint.Mover for IntoEnvelope {
+    fn moved_place(e: IntoEnvelope, at: shape.Point) -> shape.Point { e.envelope.place((at.x - e.box.left) / e.box.width(), (at.y - e.box.top) / e.box.height()) }
+}
+
 priv fn Tab.bend_into_front(mut tab: Tab, title: str, ids: [u64]) -> Option<str> needs { lettering.Native, std.tasks.Tasks } {
     let shapes = tab.picked_shapes()
     if shapes.is_empty() || ids.len() < 2 { return .Some("Select a shape with what is below it first") }
@@ -236,7 +243,7 @@ priv fn Tab.bend_into_front(mut tab: Tab, title: str, ids: [u64]) -> Option<str>
     if b.is_nothing() || b.width() <= 0.0 || b.height() <= 0.0 { return .Some("There is nothing to bend") }
     tab.document.begin(title)
     let source = document.BendSource {}
-    tab.document.bend(others, mut source, .None) { p => envelope.place((p.x - b.left) / b.width(), (p.y - b.top) / b.height()) }
+    tab.document.bend(others, mut source, .None, IntoEnvelope { envelope: move envelope, box: b })
     tab.document.change(.Remove { id: front })
     tab.document.commit()
     tab.pick(others)

@@ -84,27 +84,27 @@ pub fn BendSource.read(mut s: BendSource, d: Document, id: u64, step: u64) needs
     if step > 1 && !s.small.contains(id) && s.whole.get_view(id) is .Some(picture) { s.small.insert(id, picture.reduced(step)) }
 }
 
-/// Moves every place of some nodes by a smooth function, in the open step. A draft is only good to
+/// Moves every place of some nodes, in the open step. A draft is only good to
 /// look at. The nodes have to be the same each time that `source` is used.
-pub fn Document.bend(mut d: Document, ids: [u64], mut source: BendSource, draft: Option<Draft>, place: (shape.Point) -> shape.Point) needs { lettering.Native, std.tasks.Tasks } {
+pub fn Document.bend<M: paint.Mover + std.Shareable>(mut d: Document, ids: [u64], mut source: BendSource, draft: Option<Draft>, mover: M) needs { lettering.Native, std.tasks.Tasks } {
     d.outline_text(ids)
     for id in d.with_children(ids) {
         if d.find(id) is .Some(node) && node.content is .Placed(_) { d.rasterize(id) }
-        let next: Option<Drawing> = if d.find(id) is .Some(node) && node.content is .Shape(old) { .Some(old.bent(place)) } else { .None }
+        let next: Option<Drawing> = if d.find(id) is .Some(node) && node.content is .Shape(old) { .Some(old.bent() { p => mover.moved_place(p) }) } else { .None }
         let .Some(drawing) = move next else {
-            d.bend_pixels(id, mut source, draft, place)
+            d.bend_pixels(id, mut source, draft, mover)
             continue
         }
         d.change(.Content { id, content: .Shape(move drawing) })
     }
 }
 
-priv fn Document.bend_pixels(mut d: Document, id: u64, mut source: BendSource, draft: Option<Draft>, place: (shape.Point) -> shape.Point) needs { std.tasks.Tasks } {
+priv fn Document.bend_pixels<M: paint.Mover + std.Shareable>(mut d: Document, id: u64, mut source: BendSource, draft: Option<Draft>, mover: M) needs { std.tasks.Tasks } {
     let .Some(plan) = d.plan_bend(id, mut source, draft) else { return }
     let .Some(picture) = source.of_size(id, plan.size) else { return }
     let (box, size) = (plan.box, plan.size)
     let inner = if size == 1.0 { box } else { shape.Bounds.of(0.0, 0.0, box.width() / size, box.height() / size) }
-    let grid = paint.BentGrid.of(inner, paint.grid_steps(inner.width()), paint.grid_steps(inner.height())) { u, v => place(shape.at(box.left + u * box.width(), box.top + v * box.height())).times(1.0 / size) }
+    let grid = paint.BentGrid.of(inner, paint.grid_steps(inner.width()), paint.grid_steps(inner.height()), box, 1.0 / size, mover)
     d.put_bent(id, grid.tiles(picture, grid.area().common(plan.limit)), size)
 }
 

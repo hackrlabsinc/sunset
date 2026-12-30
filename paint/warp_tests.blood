@@ -121,7 +121,7 @@ test "a warped layer has the same pixels as a warped picture" {
         let p = dot_at(100, 100)
         p.area = p.area.moved(-90, 170)
         let turn = shape.Matrix.turning(0.3).around(shape.at(10.0, 270.0))
-        let g = BentGrid.of(p.area.bounds(), 20, 20) { u, v => turn.apply(shape.at(p.area.x.to_f64() + u * 200.0, p.area.y.to_f64() + v * 200.0)) }
+        let g = BentGrid.of(p.area.bounds(), 20, 20, p.area.bounds(), 1.0, turn)
         // Much larger than the picture, so that some tiles are empty.
         let map = PlaceMap.nowhere(g.area().grown(300))
         g.add_places(Area { width: map.area.width + 1, height: map.area.height + 1, ..map.area }, mut map.places.view_of_mut())
