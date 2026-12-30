@@ -1,0 +1,116 @@
+/// Selections: masks from shapes, and what can be done with them.
+namespace paint
+
+/// What a new selection does with the one before.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Combine { Replace, Add, Subtract, Intersect }
+
+pub const COMBINES: [Combine; 4] = [.Replace, .Add, .Subtract, .Intersect]
+
+pub fn Combine.title(c: Combine) -> str {
+    match c { .Replace => "New selection", .Add => "Add to selection", .Subtract => "Subtract from selection", .Intersect => "Intersect with selection" }
+}
+
+/// How much of each pixel in `area` a path covers. `feather` is how soft the edge gets, in pixels.
+/// Without `is_smooth`, pixels are selected or not.
+pub fn mask_of_path(path: shape.Path, area: Area, feather: f32, is_smooth: bool) -> Mask {
+    // What is next to the area also gets into its soft edge.
+    let wide = area.grown(blur_reach(feather))
+    let out = Mask.filled(wide, 0.0)
+    if wide.is_empty() { return out }
+    shape.Edges.of(path.flatten(shape.Matrix {}, 0.01)).cover(.NonZero, wide.x, wide.y, wide.width, mut out.values.view_of_mut())
+    if !is_smooth { out.harden() }
+    if feather <= 0.05 { return out }
+    out.feather(feather)
+    out.part(area)
+}
+
+/// Changes a mask by another one. What is outside of `other` isn't in it.
+pub fn Mask.combine(mut m: Mask, other: Mask, how: Combine) {
+    for y in m.area.y..m.area.bottom() {
+        for x in m.area.x..m.area.right() {
+            let i = m.area.index(x, y)
+            m.values[i] = combined_value(m.values[i], other.at(x, y), how)
+        }
+    }
+}
+
+@inline(always)
+priv fn combined_value(old: f32, new: f32, how: Combine) -> f32 {
+    match how {
+        .Replace => new
+        .Add => std.num.max(old, new)
+        .Subtract => std.num.min(old, 1.0 - new)
+        .Intersect => std.num.min(old, new)
+    }
+}
+
+/// The selection of a document after a new one. Without an old one, everything was selected, so
+/// adding to it starts a new one.
+pub fn combined_selection(old: Option<view Tiles>, new: Mask, how: Combine) -> Tiles {
+    let out = if old is .Some(tiles) && how != .Replace {
+        let area = match how { .Intersect => new.area, .Subtract => tiles.area(), _ => new.area.with(tiles.area()) }
+        let mask = tiles.read_mask(area)
+        mask.combine(new, how)
+        Tiles.of_mask(mask)
+    } else if how == .Subtract {
+        let mask = new.part(new.area)
+        mask.invert()
+        Tiles.of_mask(mask)
+    } else { Tiles.of_mask(new) }
+    let journal: Vec<TileChange> = []
+    out.drop_empty(mut journal)
+    out
+}
+
+pub fn Mask.invert(mut m: Mask) { for value in mut m.values { value = 1.0 - value } }
+
+/// Selects pixels in full or not at all.
+pub fn Mask.harden(mut m: Mask) { for value in mut m.values { value = if value >= 0.5 { 1.0 } else { 0.0 } } }
+
+pub fn Mask.feather(mut m: Mask, radius: f32) { soften(mut m.values, m.area.width, 1, radius) }
+
+/// Rounds corners, and takes out dots and gaps that are smaller than `radius`.
+pub fn Mask.smooth(mut m: Mask, radius: f32) {
+    if radius <= 0.0 { return }
+    soften(mut m.values, m.area.width, 1, radius)
+    // Makes the edge about one pixel wide again.
+    let steep = std.num.max(radius * 2.5, 1.0)
+    for value in mut m.values { value = std.num.clamp((value - 0.5) * steep + 0.5, 0.0, 1.0) }
+}
+
+pub fn Mask.expand(mut m: Mask, by: f32) { m.grow(std.num.max(by, 0.0)) }
+
+/// Makes it smaller. With `is_from_sides`, also where it touches the sides of its area.
+pub fn Mask.contract(mut m: Mask, by: f32, is_from_sides: bool) {
+    if !is_from_sides { m.grow(-std.num.max(by, 0.0)); return }
+    let wide = m.part(m.area.grown(std.f32.ceil(by).to_u64() + 2))
+    wide.grow(-std.num.max(by, 0.0))
+    m = wide.part(m.area)
+}
+
+/// Only keeps a band with this width along the edge.
+pub fn Mask.border(mut m: Mask, width: f32) {
+    let inner = m.part(m.area)
+    m.grow(width * 0.5)
+    inner.grow(-width * 0.5)
+    for i in 0..m.values.len() { m.values[i] = std.num.min(m.values[i], 1.0 - inner.values[i]) }
+}
+
+/// The smallest area with everything that is selected.
+pub fn Mask.used_area(m: Mask) -> Area {
+    let (left, top, right, bottom) = (m.area.right(), m.area.bottom(), m.area.x, m.area.y)
+    for y in m.area.y..m.area.bottom() {
+        let start = m.area.index(m.area.x, y)
+        let line = m.values.view_of()[start..start + m.area.width]
+        for i in 0..line.len() {
+            if line[i] <= 0.0 { continue }
+            let x = m.area.x + i.to_i64()
+            left = std.num.min(left, x)
+            right = std.num.max(right, x + 1)
+            top = std.num.min(top, y)
+            bottom = y + 1
+        }
+    }
+    Area.between(left, top, right, bottom)
+}
