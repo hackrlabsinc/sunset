@@ -45,17 +45,20 @@ fn Picture.film_grain(mut p: Picture, inner: Area, amount: f32, size: f32, rough
 
 /// Averages colors with those around that differ about as much as noise does. The brightness and
 /// the color get their own strength, all in percent.
-fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32, color: f32, radius: f32) {
+fn Picture.reduce_noise(p: Picture, inner: Area, strength: f32, details: f32, color: f32, radius: f32) -> Picture {
     let half = whole(radius)
-    if half == 0 || (strength <= 0.0 && color <= 0.0) || inner.is_empty() { return }
-    let from = p.divided()
+    let out = p.part(inner)
+    if half == 0 || (strength <= 0.0 && color <= 0.0) || inner.is_empty() { return out }
+    let near = inner.grown(half)
+    let from = p.part(near)
+    from.divide()
     // Colors are compared with a soft version, so that a single wrong pixel doesn't keep its color.
-    let soft = p.soft(p.area, std.num.max(radius * 0.3, 0.5))
+    let soft = p.soft(near, std.num.max(radius * 0.3, 0.5))
     let planes = NoisePlanes.of(from, soft)
     let spread = std.num.max(share_of(strength) * (0.25 - share_of(details) * 0.17), 0.0001)
     let color_spread = std.num.max(share_of(color) * 0.2, 0.0001)
     let (narrow, wide) = (1.0 / (spread * spread), 1.0 / (color_spread * color_spread))
-    let (width, side) = (p.area.width, half * 2 + 1)
+    let (width, side) = (near.width, half * 2 + 1)
     // How far each pixel around is, and how much it counts for that.
     let around: Vec<(u64, f32)> = []
     for j in 0..side {
@@ -71,7 +74,7 @@ fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32
         let start: u64 = 0
         while start < inner.width {
             let count = std.num.min(NOISE_PART, inner.width - start)
-            let first = p.area.index(inner.x, y) + start
+            let first = near.index(inner.x, y) + start
             for value in mut sums { value = 0.0 }
             for (place, fall) in around {
                 let other = first - half * width - half + place
@@ -79,19 +82,20 @@ fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32
                 if color > 0.0 { planes.add_tints(first, other, fall, wide, count, mut sums.view_of_mut()) }
             }
             for i in 0..count {
-                let at = first + i
-                let a = p.pixels[at * 4 + 3]
+                let (at, to_at) = (first + i, (inner.index(inner.x, y) + start + i) * 4)
+                let a = out.pixels[to_at + 3]
                 if a < TRACE { continue }
                 let light = planes.lights[at]
                 let to = if strength > 0.0 { sums[i] / sums[NOISE_PART + i] } else { light }
                 for k in 0..3u64 {
                     let c = if color <= 0.0 { from.pixels[at * 4 + k] - light + to } else { to + sums[NOISE_PART * (2 + k) + i] / sums[NOISE_PART * 5 + i] }
-                    p.pixels[at * 4 + k] = unit(c) * a
+                    out.pixels[to_at + k] = unit(c) * a
                 }
             }
             start += count
         }
     }
+    out
 }
 
 /// How many pixels of a row look at the same neighbor at once.
@@ -167,14 +171,15 @@ priv fn NoisePlanes.add_tints(s: NoisePlanes, first: u64, other: u64, fall: f32,
 }
 
 /// Removes single wrong pixels away from edges.
-fn Picture.despeckle(mut p: Picture, inner: Area) {
-    let from = p.divided()
-    let clean = p.clone()
-    clean.median(p.area.within(1), 1.0)
-    let calm = clean.divided()
-    p.repaint(inner) { i, x, y =>
+fn Picture.despeckle(p: Picture, inner: Area) -> Picture {
+    let out = p.part(inner)
+    let calm = p.median(inner.grown(1), 1.0)
+    calm.divide()
+    out.recolor_places(inner) { _, x, y, c =>
+        let i = calm.area.index(x, y)
         // The edges of the clean version, as a speck would look like one itself.
         let share = 1.0 - std.f32.smoothstep(0.08, 0.3, highest(calm.edges_at(i, x, y)))
-        mix_rgb(rgb_at(from.pixels, i), rgb_at(calm.pixels, i), share)
+        mix_rgb(c, rgb_at(calm.pixels, i), share)
     }
+    out
 }

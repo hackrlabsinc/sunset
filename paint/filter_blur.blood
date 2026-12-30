@@ -3,82 +3,91 @@ namespace paint
 
 fn Picture.box_blur(p: Picture, area: Area, radius: f32) -> Picture { p.box_part(area, [whole(radius) * 2 + 1]) }
 
-/// Rows become columns.
-fn Picture.turned_over(p: Picture) -> Picture {
-    let area = Area { x: p.area.y, y: p.area.x, width: p.area.height, height: p.area.width }
-    let out = Picture.clear(area)
-    for y in 0..p.area.height {
-        for x in 0..p.area.width {
-            let (from, to) = ((y * p.area.width + x) * 4, (x * area.width + y) * 4)
-            for k in 0..4u64 { out.pixels[to + k] = p.pixels[from + k] }
-        }
+fn Area.turned_over(a: Area) -> Area { Area { x: a.y, y: a.x, width: a.height, height: a.width } }
+
+/// `area` of the picture, whose rows become columns.
+priv fn Picture.turned_part(p: Picture, area: Area) -> Picture {
+    let out = Picture.clear(area.turned_over())
+    let to = out.pixels.view_of_mut()
+    for y in 0..area.height {
+        let first = p.area.index(area.x, area.y + y.to_i64()) * 4
+        let row = p.pixels.view_of()[first..first + area.width * 4]
+        for x in 0..area.width { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, x * 4), mut to, (x * area.height + y) * 4) }
     }
     out
 }
 
 /// Averages along a line in the direction of `angle`, in degrees against the clock.
-fn Picture.motion_blur(mut p: Picture, angle: f32, distance: f32) {
-    if distance <= 0.5 || p.area.is_empty() { return }
+fn Picture.motion_blur(p: Picture, area: Area, angle: f32, distance: f32) -> Picture {
+    if distance <= 0.5 || area.is_empty() { return p.part(area) }
     let turn = angle.to_f64() * std.f64.PI / 180.0
     let (x, y) = (std.f64.cos(turn), -std.f64.sin(turn))
-    if std.f64.abs(x) >= std.f64.abs(y) { return p.blur_along(y / x, distance * std.f64.abs(x).to_f32() * 0.5) }
-    let turned = p.turned_over()
-    turned.blur_along(x / y, distance * std.f64.abs(y).to_f32() * 0.5)
-    p.pixels = turned.turned_over().pixels
+    if std.f64.abs(x) >= std.f64.abs(y) { return p.blur_along(area, y / x, distance * std.f64.abs(x).to_f32() * 0.5) }
+    let half = distance * std.f64.abs(y).to_f32() * 0.5
+    let turned = p.turned_part(area.grown(enough(half.to_f64()) + 2).common(p.area)).blur_along(area.turned_over(), x / y, half)
+    turned.turned_part(turned.area)
 }
 
-/// Averages `half` pixels to both sides along lines that go down by `slope` for each pixel.
-priv fn Picture.blur_along(mut p: Picture, slope: f64, half: f32) {
-    let area = p.area
-    let width = area.width
+/// Averages `half` pixels to both sides along lines that go down by `slope` for each pixel. That is 1 at
+/// most.
+priv fn Picture.blur_along(p: Picture, area: Area, slope: f64, half: f32) -> Picture {
+    let wide = area.grown(half.to_u64() + 1).common(p.area)
     // Each line starts at another row of column 0, so the same lines are used for any part.
     let (steps, parts): (Vec<i64>, Vec<f32>) = ([], [])
-    for i in 0..width {
-        let drop = slope * (area.x + i.to_i64()).to_f64()
+    for x in wide.x..wide.right() {
+        let drop = slope * x.to_f64()
         steps.push(std.f64.floor(drop).to_i64())
         parts.push((drop - std.f64.floor(drop)).to_f32())
     }
-    let first = area.y - std.num.max(steps[0], steps[width - 1]) - 1
-    let last = area.bottom() - std.num.min(steps[0], steps[width - 1])
-    let count = (last - first + 1).to_u64()
-    let lines: Vec<f32> = Vec.filled(count * width * 4, 0.0)
-    let line: Vec<f32> = Vec.filled(width * 4, 0.0)
-    let stride = width * 4
-    let averages = lines.view_of_mut()
+    let left = (area.x - wide.x).to_u64()
+    let (one, other) = (steps[left], steps[left + area.width - 1])
+    // The lines that `area` needs.
+    let first = area.y - std.num.max(one, other) - 1
+    let count = (area.bottom() - std.num.min(one, other) - first).to_u64()
+    let stride = area.width * 4
+    let lines: Vec<f32> = Vec.filled(count * stride, 0.0)
+    let line: Vec<f32> = Vec.filled(wide.width * 4, 0.0)
+    let none = std.simd.f32x4.splat(0.0)
     for n in 0..count {
-        for i in 0..width {
-            let row = first + n.to_i64() + steps[i] - area.y
-            let t = parts[i]
-            for k in 0..4u64 { line[i * 4 + k] = 0.0 }
-            if row >= 0 && row < area.height.to_i64() { for k in 0..4u64 { line[i * 4 + k] = p.pixels[row.to_u64() * stride + i * 4 + k] * (1.0 - t) } }
-            if row >= -1 && row + 1 < area.height.to_i64() { for k in 0..4u64 { line[i * 4 + k] += p.pixels[(row + 1).to_u64() * stride + i * 4 + k] * t } }
+        for i in 0..wide.width {
+            let row = first + n.to_i64() + steps[i]
+            let at = row - p.area.y
+            let (above, below) = (at >= 0 && at < p.area.height.to_i64(), at >= -1 && at + 1 < p.area.height.to_i64())
+            let from = (wide.x - p.area.x + i.to_i64()).to_u64()
+            let upper = if above { std.simd.f32x4.load_slice(p.pixels, (at.to_u64() * p.area.width + from) * 4) } else { none }
+            let lower = if below { std.simd.f32x4.load_slice(p.pixels, ((at + 1).to_u64() * p.area.width + from) * 4) } else { none }
+            std.simd.f32x4.store_slice(upper * std.simd.f32x4.splat(1.0 - parts[i]) + lower * std.simd.f32x4.splat(parts[i]), mut line, i * 4)
         }
-        average_line(line, mut averages[n * stride..(n + 1) * stride], half)
+        average_line(line, left, mut lines.slice_mut(n * stride, (n + 1) * stride), half)
     }
+    let out = Picture.clear(area)
     for y in 0..area.height {
-        for i in 0..width {
-            let at = ((area.y - first + y.to_i64() - steps[i]).to_u64() * width + i) * 4
-            let t = parts[i]
-            for k in 0..4u64 { p.pixels[y * stride + i * 4 + k] = lines[at - stride + k] * t + lines[at + k] * (1.0 - t) }
+        for i in 0..area.width {
+            let at = ((area.y - first + y.to_i64() - steps[left + i]).to_u64() * area.width + i) * 4
+            let t = std.simd.f32x4.splat(parts[left + i])
+            let mixed = std.simd.f32x4.load_slice(lines, at - stride) * t + std.simd.f32x4.load_slice(lines, at) * (std.simd.f32x4.splat(1.0) - t)
+            std.simd.f32x4.store_slice(mixed, mut out.pixels, y * stride + i * 4)
         }
     }
+    out
 }
 
-/// Averages `half` pixels to both sides, where the outermost ones count in part.
-priv fn average_line(from: [f32], mut to: [f32], half: f32) {
+/// Averages `half` pixels to both sides of those from `left` on, where the outermost ones count in part.
+priv fn average_line(from: [f32], left: u64, mut to: [f32], half: f32) {
     let width = from.len() / 4
     let inside = half.to_u64()
-    let part = half - inside.to_f32()
-    let share = 1.0 / (2.0 * half + 1.0)
-    let sum: [f32; 4] = [0.0; 4]
-    for i in 0..std.num.min(inside, width) { for k in 0..4u64 { sum[k] += from[i * 4 + k] } }
-    for x in 0..width {
-        if x + inside < width { for k in 0..4u64 { sum[k] += from[(x + inside) * 4 + k] } }
-        for k in 0..4u64 {
-            let ends = (if x > inside { from[(x - inside - 1) * 4 + k] } else { 0.0 }) + if x + inside + 1 < width { from[(x + inside + 1) * 4 + k] } else { 0.0 }
-            to[x * 4 + k] = (sum[k] + ends * part) * share
-        }
-        if x >= inside { for k in 0..4u64 { sum[k] -= from[(x - inside) * 4 + k] } }
+    let part = std.simd.f32x4.splat(half - inside.to_f32())
+    let share = std.simd.f32x4.splat(1.0 / (2.0 * half + 1.0))
+    let none = std.simd.f32x4.splat(0.0)
+    let sum = none
+    for i in left.saturating_sub(inside)..std.num.min(left + inside, width) { sum = sum + std.simd.f32x4.load_slice(from, i * 4) }
+    for i in 0..to.len() / 4 {
+        let x = left + i
+        if x + inside < width { sum = sum + std.simd.f32x4.load_slice(from, (x + inside) * 4) }
+        let before = if x > inside { std.simd.f32x4.load_slice(from, (x - inside - 1) * 4) } else { none }
+        let after = if x + inside + 1 < width { std.simd.f32x4.load_slice(from, (x + inside + 1) * 4) } else { none }
+        std.simd.f32x4.store_slice((sum + (before + after) * part) * share, mut to, i * 4)
+        if x >= inside { sum = sum - std.simd.f32x4.load_slice(from, (x - inside) * 4) }
     }
 }
 

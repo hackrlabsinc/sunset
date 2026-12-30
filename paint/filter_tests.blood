@@ -178,3 +178,22 @@ test "what a blur leaves where nothing shows doesn't change filters" {
     }
     assert std.text.join(wrong, ", ") == ""
 }
+
+test "filters read no further than their reach, wherever a part lies in the picture" {
+    let layer = test_layer()
+    let frame = FRAME.bounds()
+    for group in filter_groups() {
+        for f in group.filters {
+            if !f.reads_around() { continue }
+            // One is inside of the picture with all it needs, the others go over its sides.
+            for part in [Area { x: 55, y: 33, width: 19, height: 8 }, Area { x: 4, y: -12, width: 21, height: 30 }, Area { x: 118, y: 70, width: 30, height: 25 }] {
+                let wide = layer.part(FRAME.grown(200))
+                let only = layer.part(part.grown(f.reach(frame)))
+                let drawn = f.drawn(layer, part, frame)
+                assert drawn.area == part
+                assert largest_change(drawn, f.drawn(wide, part, frame), part) < 0.0001
+                assert largest_change(drawn, f.drawn(only, part, frame), part) < 0.0001
+            }
+        }
+    }
+}

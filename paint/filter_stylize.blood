@@ -86,31 +86,39 @@ fn Picture.diffuse(mut p: Picture, inner: Area, distance: f32, mode: DiffuseMode
 }
 
 /// Bright pixels leave streaks of up to `length` pixels, by chance for each row.
-fn Picture.wind(mut p: Picture, inner: Area, length: f32, strength: f32, is_to_left: bool) {
+fn Picture.wind(p: Picture, inner: Area, length: f32, strength: f32, is_to_left: bool) -> Picture {
     let reach = whole(length)
-    if reach == 0 || inner.is_empty() { return }
-    let from = p.divided()
+    let out = p.part(inner)
+    if reach == 0 || inner.is_empty() { return out }
     let by = share_of(strength)
     let count = inner.width + reach
     for y in inner.y..inner.bottom() {
         // How bright the streak still is that reaches each pixel, and its color.
         let left: f32 = 0.0
         let carried: [f32; 3] = [0.0; 3]
-        let first = p.area.index(inner.x, y)
+        // Gusts are a few rows high, and each row has its own length.
+        let gust = chance_of(0, y / 3, 82) * 0.4
+        let (place, loss) = (std.i64.MIN, 0.0f32)
         for n in 0..count {
-            let i = if is_to_left { first + inner.width - 1 + reach - n } else { first + n - reach }
-            let x = p.area.x + (i % p.area.width).to_i64()
-            let c = rgb_at(from.pixels, i)
-            // Gusts are a few rows high, and each row has its own length.
-            let gust = chance_of(x / 7, y, 81) * 0.6 + chance_of(0, y / 3, 82) * 0.4
-            left -= 1.0 / (reach.to_f32() * (0.15 + 0.85 * gust))
-            let light = if from.pixels[i * 4 + 3] > 0.0 { luminance(c) } else { 0.0 }
+            let x = if is_to_left { inner.right() - 1 + reach.to_i64() - n.to_i64() } else { inner.x + n.to_i64() - reach.to_i64() }
+            if x / 7 != place {
+                place = x / 7
+                loss = 1.0 / (reach.to_f32() * (0.15 + 0.85 * (chance_of(place, y, 81) * 0.6 + gust)))
+            }
+            left -= loss
+            let i = p.area.index(x, y)
+            let a = p.pixels[i * 4 + 3]
+            let is_shown = a >= TRACE
+            let c: [f32; 3] = if is_shown { times_rgb(rgb_at(p.pixels, i), 1.0 / a) } else { [0.0; 3] }
+            let light = luminance(c)
             if light >= left { left = light; carried = c }
-            if n < reach || from.pixels[i * 4 + 3] <= 0.0 { continue }
+            if n < reach || !is_shown { continue }
             let share = unit((left - light) * 8.0) * by
-            for k in 0..3u64 { p.pixels[i * 4 + k] = unit(c[k] + (carried[k] - c[k]) * share) * from.pixels[i * 4 + 3] }
+            let to = inner.index(x, y) * 4
+            for k in 0..3u64 { out.pixels[to + k] = unit(c[k] + (carried[k] - c[k]) * share) * a }
         }
     }
+    out
 }
 
 /// Cuts the picture in squares and moves each by up to `offset` percent of its size.

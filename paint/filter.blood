@@ -188,18 +188,11 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
     let inner = p.area.within(reach)
     if f.stays_in_frame() { return p.replace(f.bend(p, frame, p.area.within_frame(reach, frame))) }
     if f.softens() { return p.replace(f.soften(p, inner, frame)) }
+    if f.reads_around() { return p.replace(f.repainted(p, inner)) }
     match f {
-        .MotionBlur { angle, distance } => p.motion_blur(angle, distance)
-        .SurfaceBlur { radius, threshold } => p.surface_blur(inner, radius, threshold)
-        .SmartBlur { radius, threshold, mode } => p.smart_blur(p.area.within(whole(radius)), radius, threshold, mode)
         .LensBlur { radius, blades, roundness, angle, glow, threshold } => p.lens_blur(inner, radius, whole(blades), share_of(roundness), angle, share_of(glow), threshold / 255.0)
-        .ShadowsHighlights { shadows, highlights, width, radius, color, contrast } => p.even_light(inner, shadows, highlights, width, radius, color, contrast)
         .AddNoise { amount, is_gaussian, is_mono } => p.add_noise(inner, amount, is_gaussian, is_mono)
         .FilmGrain { amount, size, roughness, highlights } => p.film_grain(inner, amount, size, roughness, highlights)
-        .ReduceNoise { strength, details, color, radius } => p.reduce_noise(inner, strength, details, color, radius)
-        .Median { radius } => p.median(inner, radius)
-        .DustAndScratches { radius, threshold } => p.remove_dust(inner, radius, threshold)
-        .Despeckle => p.despeckle(inner)
         .Mosaic { size } => p.mosaic(inner, size)
         .Crystallize { size } => p.crystallize(inner, size)
         .Pointillize { size, paper } => p.pointillize(inner, size, paper)
@@ -215,7 +208,6 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .TraceContour { level, is_upper } => p.trace_contour(inner, level, is_upper)
         .Emboss { angle, height, amount } => p.emboss(inner, angle, height, amount)
         .Diffuse { distance, mode } => p.diffuse(inner, distance, mode)
-        .Wind { length, strength, is_to_left } => p.wind(inner, length, strength, is_to_left)
         .Solarize => p.recolor() { c => [std.num.min(c[0], 1.0 - c[0]), std.num.min(c[1], 1.0 - c[1]), std.num.min(c[2], 1.0 - c[2])] }
         .Tiles { size, offset, gaps } => p.cut_tiles(inner, size, offset, gaps)
         .OilPaint { radius, levels } => p.oil_paint(inner, radius, levels)
@@ -226,8 +218,6 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .StainedGlass { size, border, light, lead } => p.stained_glass(frame, inner, size, border, light, lead)
         .MosaicTiles { size, grout, brightness } => p.mosaic_tiles(inner, size, grout, brightness)
         .Texturizer { texture, size, relief, angle } => p.texturize(inner, texture, size, relief, angle)
-        .Minimum { radius, is_round } => p.spread_extremes(inner, radius, true, is_round)
-        .Maximum { radius, is_round } => p.spread_extremes(inner, radius, false, is_round)
         .Custom { weights, scale, offset } => p.convolve(inner, weights, scale, offset)
         _ => ()
     }
@@ -239,6 +229,10 @@ pub fn Filter.drawn(f: Filter, p: Picture, area: Area, frame: shape.Bounds) -> P
     if f.stays_in_frame() { return f.bend(p, frame, area) }
     if f.softens() { return f.soften(p, area, frame) }
     let reach = f.reach(frame)
+    if f.reads_around() {
+        let wide = area.grown(reach)
+        return if wide.common(p.area) == wide { f.repainted(p, area) } else { f.repainted(p.part(wide), area) }
+    }
     let out = p.part(area.grown(reach))
     f.apply(mut out, frame)
     if reach == 0 { out } else { out.part(area) }
@@ -252,7 +246,33 @@ priv fn Filter.softens(f: Filter) -> bool {
         .NeonGlow { .. } | .PlasticWrap { .. }
 }
 
+/// Whether the filter takes what it needs from a picture that has `reach` more pixels on each side of
+/// an area, so that nobody has to copy them for it.
+fn Filter.reads_around(f: Filter) -> bool {
+    f is .MotionBlur { .. } | .SurfaceBlur { .. } | .SmartBlur { .. } | .ShadowsHighlights { .. } | .ReduceNoise { .. } | .Median { .. } | .DustAndScratches { .. } |
+        .Despeckle | .Wind { .. } | .Minimum { .. } | .Maximum { .. }
+}
+
 /// Draws `area` for those filters.
+priv fn Filter.repainted(f: Filter, p: Picture, area: Area) -> Picture {
+    if area.is_empty() { return p.part(area) }
+    match f {
+        .MotionBlur { angle, distance } => p.motion_blur(area, angle, distance)
+        .SurfaceBlur { radius, threshold } => p.surface_blur(area, radius, threshold)
+        .SmartBlur { radius, threshold, mode } => p.smart_blur(area, radius, threshold, mode)
+        .ShadowsHighlights { shadows, highlights, width, radius, color, contrast } => p.even_light(area, shadows, highlights, width, radius, color, contrast)
+        .ReduceNoise { strength, details, color, radius } => p.reduce_noise(area, strength, details, color, radius)
+        .Median { radius } => p.median(area, radius)
+        .DustAndScratches { radius, threshold } => p.remove_dust(area, radius, threshold)
+        .Despeckle => p.despeckle(area)
+        .Wind { length, strength, is_to_left } => p.wind(area, length, strength, is_to_left)
+        .Minimum { radius, is_round } => p.extremes(area, radius, true, is_round)
+        .Maximum { radius, is_round } => p.extremes(area, radius, false, is_round)
+        _ => p.part(area)
+    }
+}
+
+/// Draws `area` for the filters that start with a blur.
 priv fn Filter.soften(f: Filter, p: Picture, area: Area, frame: shape.Bounds) -> Picture {
     match f {
         .GaussianBlur { radius } => p.blurred(area, radius)

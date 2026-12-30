@@ -113,59 +113,78 @@ fn Picture.sharpen_edges(p: Picture, area: Area, amount: f32) -> Picture {
     out
 }
 
-/// Smooths the luminance along its edges, after the guided filter of He and others. `half` is the
-/// size of its squares.
-fn Picture.guided_light(p: Picture, half: u64, flatness: f32) -> Vec<f32> {
-    let width = p.area.width
-    let count = p.area.pixels()
-    // Light, its square and the alpha, all with the alpha as weight.
-    let sums: Vec<f32> = Vec.with_capacity(count * 3)
-    for i in 0..count {
-        let (a, light) = (p.pixels[i * 4 + 3], luminance(rgb_at(p.pixels, i)))
-        sums.push(light)
-        sums.push(if a > 0.0 { light * light / a } else { 0.0 })
-        sums.push(a)
+/// The luminance of `area`, smoothed along its edges, after the guided filter of He and others. `half` is
+/// the size of its squares, and the picture has to go on for twice that around the area.
+fn Picture.guided_light(p: Picture, area: Area, half: u64, flatness: f32) -> Vec<f32> {
+    // Light, its square and the alpha, all with the alpha as weight. The fourth number stays empty, as
+    // four go at once.
+    let wide = area.grown(half * 2)
+    let sums: Vec<f32> = Vec.filled(wide.pixels() * 4, 0.0)
+    for y in wide.y..wide.bottom() {
+        let first = p.area.index(wide.x, y) * 4
+        let from = p.pixels.view_of()[first..first + wide.width * 4]
+        let to = sums.slice_mut(wide.index(wide.x, y) * 4, wide.index(wide.x, y) * 4 + wide.width * 4)
+        for i in 0..wide.width {
+            let (a, light) = (from[i * 4 + 3], luminance(rgb_at(from, i)))
+            to[i * 4] = light
+            to[i * 4 + 1] = if a > 0.0 { light * light / a } else { 0.0 }
+            to[i * 4 + 2] = a
+        }
     }
-    average_squares(mut sums, width, 3, half)
-    let lines: Vec<f32> = Vec.with_capacity(count * 3)
-    for i in 0..count {
-        let a = sums[i * 3 + 2]
-        if a <= 0.0001 { for _ in 0..3u64 { lines.push(0.0) }; continue }
-        let light = sums[i * 3] / a
-        let spread = std.num.max(sums[i * 3 + 1] / a - light * light, 0.0)
+    let near = area.grown(half)
+    let lines = average_inside(move sums, wide, half)
+    for i in 0..near.pixels() {
+        let line = lines.slice_mut(i * 4, i * 4 + 4)
+        let a = line[2]
+        if a <= 0.0001 { line[0] = 0.0; line[1] = 0.0; line[2] = 0.0; continue }
+        let light = line[0] / a
+        let spread = std.num.max(line[1] / a - light * light, 0.0)
         let slope = spread / (spread + flatness)
-        lines.push(slope * a)
-        lines.push(light * (1.0 - slope) * a)
-        lines.push(a)
+        line[0] = slope * a
+        line[1] = light * (1.0 - slope) * a
     }
-    average_squares(mut lines, width, 3, half)
-    let out: Vec<f32> = Vec.with_capacity(count)
-    for i in 0..count {
-        let (a, b) = (p.pixels[i * 4 + 3], lines[i * 3 + 2])
-        out.push(if a > 0.0 && b > 0.0 { (lines[i * 3] * luminance(rgb_at(p.pixels, i)) / a + lines[i * 3 + 1]) / b } else { 0.0 })
+    let means = average_inside(move lines, near, half)
+    let out: Vec<f32> = Vec.with_capacity(area.pixels())
+    for y in area.y..area.bottom() {
+        let first = p.area.index(area.x, y)
+        for i in 0..area.width {
+            let at = out.len() * 4
+            let (a, b) = (p.pixels[(first + i) * 4 + 3], means[at + 2])
+            out.push(if a > 0.0 && b > 0.0 { (means[at] * luminance(rgb_at(p.pixels, first + i)) / a + means[at + 1]) / b } else { 0.0 })
+        }
     }
     out
 }
 
+/// Averages squares of `half` pixels on each side, for four numbers per pixel. Only what is `half`
+/// pixels inside of `area` is left, as the rest would need more around it.
+priv fn average_inside(move values: Vec<f32>, area: Area, half: u64) -> Vec<f32> {
+    if half == 0 { return move values }
+    let (stride, inner) = (area.width * 4, area.within(half))
+    box_columns(mut values.view_of_mut(), stride, [half * 2 + 1])
+    box_rows(mut values.slice_mut(half * stride, (half + inner.height) * stride), area.width, 4, [half * 2 + 1])
+    Picture { area, pixels: move values }.part(inner).pixels
+}
+
 /// Lightens what is in the shade and darkens what is in the light, with the contrast of details.
 /// All but `radius` are in percent. `width` is how many of the tones count as shadows or highlights.
-fn Picture.even_light(mut p: Picture, inner: Area, shadows: f32, highlights: f32, width: f32, radius: f32, color: f32, contrast: f32) {
-    let base = p.guided_light(whole(radius * 0.5), 0.01)
-    let from = p.divided()
+fn Picture.even_light(p: Picture, inner: Area, shadows: f32, highlights: f32, width: f32, radius: f32, color: f32, contrast: f32) -> Picture {
+    let base = p.guided_light(inner, whole(radius * 0.5), 0.01)
+    let out = p.part(inner)
     let reach = std.num.max(share_of(width), 0.01)
-    p.repaint(inner) { i, _, _ =>
+    out.recolor_places(inner) { i, _, _, c =>
         let around = unit(base[i])
         let (dark, bright) = (unit(1.0 - around / reach), unit(1.0 - (1.0 - around) / reach))
         let change = share_of(shadows) * dark * dark * (3.0 - 2.0 * dark) - share_of(highlights) * bright * bright * (3.0 - 2.0 * bright)
-        let c = rgb_at(from.pixels, i)
         let light = luminance(c)
         // A gamma moves the tones without cutting off black or white.
         let bent = std.f32.pow(unit(light), std.f32.exp2(-change * 1.5))
         let to = unit(bent + (bent - 0.5) * share_of(contrast) * 4.0 * bent * (1.0 - bent))
         let gain = to / std.num.max(light, 0.0001)
         let strength = 1.0 + share_of(color) * std.f32.abs(change)
-        let out: [f32; 3] = [0.0; 3]
-        for k in 0..3u64 { out[k] = to + (c[k] - light) * gain * strength }
-        with_luminance(out, to)
+        let made: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { made[k] = to + (c[k] - light) * gain * strength }
+        with_luminance(made, to)
     }
+    out
 }

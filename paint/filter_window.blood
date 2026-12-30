@@ -138,23 +138,29 @@ priv fn Window.median(mut w: Window) -> [f32; 3] {
 /// each channel, and whether it counts at all. Transparent ones don't.
 priv struct Spots { places: Vec<[u16; 4]>, offsets: Vec<[i16; 4]> }
 
-priv fn Spots.of(p: Picture, is_exact: bool) -> Spots {
-    let out = Spots { places: Vec.with_capacity(p.area.pixels()), offsets: Vec.with_capacity(p.area.pixels()) }
-    let values = p.pixels.view_of()
-    for i in 0..p.area.pixels() {
-        let a = values[i * 4 + 3]
-        let (place, offset): ([u16; 4], [i16; 4]) = ([0; 4], [0; 4])
-        if a >= TRACE {
-            for k in 0..3u64 {
-                let value = unit(values[i * 4 + k] / a)
-                let bin = (value * 255.0 + 0.5).to_i32()
-                place[k] = (k * CHANNEL + BINS).to_u16() + (bin / 16 * 32 + bin % 16).to_u16()
-                if is_exact { offset[k] = ((value * 65535.0 + 0.5).to_i32() - bin * BIN_STEP).to_i16() }
+/// Those of `area`, which has to be in the picture.
+priv fn Spots.of(p: Picture, area: Area, is_exact: bool) -> Spots {
+    let out = Spots { places: Vec.with_capacity(area.pixels()), offsets: Vec.with_capacity(area.pixels()) }
+    let (none, one, half) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(0.5))
+    for y in area.y..area.bottom() {
+        let first = p.area.index(area.x, y) * 4
+        let values = p.pixels.view_of()[first..first + area.width * 4]
+        for i in 0..area.width {
+            let a = values[i * 4 + 3]
+            let (place, offset): ([u16; 4], [i16; 4]) = ([0; 4], [0; 4])
+            if a >= TRACE {
+                let value = std.simd.f32x4.min(std.simd.f32x4.max(std.simd.f32x4.load_slice(values, i * 4) / std.simd.f32x4.splat(a), none), one)
+                let bins = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(value * std.simd.f32x4.splat(255.0) + half))
+                let exact = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(value * std.simd.f32x4.splat(65535.0) + half))
+                for k in 0..3u64 {
+                    place[k] = (k * CHANNEL + BINS).to_u16() + (bins[k] / 16 * 32 + bins[k] % 16).to_u16()
+                    if is_exact { offset[k] = (exact[k] - bins[k] * BIN_STEP).to_i16() }
+                }
+                place[3] = 1
             }
-            place[3] = 1
+            out.places.push(place)
+            out.offsets.push(offset)
         }
-        out.places.push(place)
-        out.offsets.push(offset)
     }
     out
 }
@@ -183,41 +189,44 @@ priv fn Window.count(mut w: Window, column: u64, spots: Spots, pixel: u64, sign:
     }
 }
 
-/// Repaints `inner` with what `f` makes of the square around each pixel and its own color.
+/// `inner` with what `f` makes of the square around each pixel and its own color. The picture has to
+/// go on for `half` pixels around it.
 @inline(always)
-priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, has_sums: bool, f: (mut Window, [f32; 3]) -> [f32; 3]) {
-    if half == 0 || inner.is_empty() { return }
-    let (width, side) = (p.area.width, half * 2 + 1)
-    let spots = Spots.of(p, std.num.min(side * side, p.area.pixels()) <= MOST_EXACT)
+priv fn Picture.slide(p: Picture, inner: Area, half: u64, has_sums: bool, f: (mut Window, [f32; 3]) -> [f32; 3]) -> Picture {
+    let out = p.part(inner)
+    if half == 0 || inner.is_empty() { return out }
+    let wide = inner.grown(half)
+    let (width, side) = (wide.width, half * 2 + 1)
+    let spots = Spots.of(p, wide, std.num.min(side * side, wide.pixels()) <= MOST_EXACT)
     let start: u64 = 0
     while start < inner.width {
         let across = std.num.min(BAND, inner.width - start)
         let w = Window { columns: Vec.filled((across + half * 2) * COLUMN, 0), side }
         if has_sums { w.column_sums = Vec.filled((across + half * 2) * ALL_SUMS, 0) }
-        let corner = p.area.index(inner.x, inner.y) - half * width - half + start
-        for row in 0..side - 1 { for column in 0..across + half * 2 { w.count(column, spots, corner + row * width + column, 1) } }
+        for row in 0..side - 1 { for column in 0..across + half * 2 { w.count(column, spots, start + row * width + column, 1) } }
         for row in 0..inner.height {
-            for column in 0..across + half * 2 { w.count(column, spots, corner + (row + side - 1) * width + column, 1) }
+            for column in 0..across + half * 2 { w.count(column, spots, start + (row + side - 1) * width + column, 1) }
             w.start()
             for n in 0..across {
                 if n > 0 { w.step() }
-                let at = corner + (row + half) * width + half + n
-                let a = p.pixels[at * 4 + 3]
+                let at = row * inner.width + start + n
+                let a = out.pixels[at * 4 + 3]
                 if a < TRACE { continue }
-                let own = rgb_at(p.pixels, at)
+                let own = rgb_at(out.pixels, at)
                 let c = f(mut w, [own[0] / a, own[1] / a, own[2] / a])
-                for k in 0..3u64 { p.pixels[at * 4 + k] = unit(c[k]) * a }
+                for k in 0..3u64 { out.pixels[at * 4 + k] = unit(c[k]) * a }
             }
-            for column in 0..across + half * 2 { w.count(column, spots, corner + row * width + column, -1) }
+            for column in 0..across + half * 2 { w.count(column, spots, start + row * width + column, -1) }
         }
         start += across
     }
+    out
 }
 
-fn Picture.median(mut p: Picture, inner: Area, radius: f32) { p.slide(inner, whole(radius), false) { mut w, _ => w.median() } }
+fn Picture.median(p: Picture, inner: Area, radius: f32) -> Picture { p.slide(inner, whole(radius), false) { mut w, _ => w.median() } }
 
 /// The median only where it is far from the color, as at a speck of dust. `threshold` is from 0 to 255.
-fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
+fn Picture.remove_dust(p: Picture, inner: Area, radius: f32, threshold: f32) -> Picture {
     // Many colors of a picture with 8 bits are exactly this far from the median, and rounding must not
     // decide about them.
     let limit = (threshold + 0.001) / 255.0
@@ -229,13 +238,13 @@ fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32)
 }
 
 /// Averages only colors that are like that of the pixel, so edges stay.
-fn Picture.surface_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
+fn Picture.surface_blur(p: Picture, inner: Area, radius: f32, threshold: f32) -> Picture {
     let reach = std.num.max(threshold, 1.0) * 2.5
     p.average_alike(inner, whole(radius), reach, true)
 }
 
 /// Averages colors that are at most `reach` away, from 0 to 255.
-priv fn Picture.average_alike(mut p: Picture, inner: Area, half: u64, reach: f32, is_soft: bool) {
+priv fn Picture.average_alike(p: Picture, inner: Area, half: u64, reach: f32, is_soft: bool) -> Picture {
     let side = half * 2 + 1
     // Without a few groups in between, there is nothing to save. A soft average looks closer at one more.
     if reach < (if is_soft { 50.0 } else { 35.0 }) || side * side > MOST_SUMMED { p.slide(inner, half, false) { mut w, c => w.average_like(c, reach, is_soft) } } else {
@@ -339,19 +348,22 @@ pub const SMART_BLUR_MODES: [SmartBlurMode; 3] = [.Normal, .EdgesOnly, .WithEdge
 pub fn SmartBlurMode.title(m: SmartBlurMode) -> str { match m { .Normal => "Normal", .EdgesOnly => "Only edges", .WithEdges => "With edges" } }
 
 /// Averages colors that differ by at most `threshold`, and can show where they differ by more.
-fn Picture.smart_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32, mode: SmartBlurMode) {
-    p.average_alike(inner, whole(radius), std.num.max(threshold, 0.5), false)
-    if mode == .Normal { return }
-    let from = p.divided()
-    let lights = from.lights()
+fn Picture.smart_blur(p: Picture, inner: Area, radius: f32, threshold: f32, mode: SmartBlurMode) -> Picture {
+    if mode == .Normal { return p.average_alike(inner, whole(radius), std.num.max(threshold, 0.5), false) }
     // The edges need the result one pixel further out, which `Filter.reach` counts.
+    let from = p.average_alike(inner.grown(1), whole(radius), std.num.max(threshold, 0.5), false)
+    let out = from.part(inner)
+    from.divide()
+    let lights = from.lights()
     let limit = std.num.max(threshold, 0.5) / 255.0
-    p.repaint(inner.within(1)) { i, x, y =>
+    out.repaint(inner) { _, x, y =>
+        let i = from.area.index(x, y)
         let near = from.area.nine(x, y)
         let is_edge = false
         for n in [1u64, 3, 5, 7] { if from.pixels[near[n] * 4 + 3] > 0.0 && lights[i] - lights[near[n]] > limit { is_edge = true } }
         if is_edge { [1.0; 3] } else if mode == .EdgesOnly { [0.0; 3] } else { rgb_at(from.pixels, i) }
     }
+    out
 }
 
 /// Paints with dabs of the most common brightness around. `levels` is how many are told apart. As in a
@@ -471,26 +483,41 @@ fn Picture.flatten(mut p: Picture, inner: Area, half: u64) {
 }
 
 /// The darkest or brightest value of each channel around, in a square or a circle.
-fn Picture.spread_extremes(mut p: Picture, inner: Area, radius: f32, is_lowest: bool, is_round: bool) {
+fn Picture.extremes(p: Picture, inner: Area, radius: f32, is_lowest: bool, is_round: bool) -> Picture {
     let half = whole(radius)
-    if half == 0 || inner.is_empty() { return }
+    let out = p.part(inner)
+    if half == 0 || inner.is_empty() { return out }
     // Lowest values are the highest ones of the opposite colors. Transparent pixels never win.
-    let from: Vec<f32> = Vec.filled(p.pixels.len(), ABSENT)
-    for i in 0..p.area.pixels() {
-        let a = p.pixels[i * 4 + 3]
-        if a < TRACE { continue }
-        for k in 0..3u64 { let value = p.pixels[i * 4 + k] / a; from[i * 4 + k] = if is_lowest { 1.0 - value } else { value } }
+    let highest = p.part(inner.grown(half))
+    let (none, one, absent) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(ABSENT))
+    let from = highest.pixels.view_of_mut()
+    for i in 0..from.len() / 4 {
+        let a = from[i * 4 + 3]
+        let value = std.simd.f32x4.load_slice(from, i * 4) / std.simd.f32x4.splat(a)
+        std.simd.f32x4.store_slice(if a < TRACE { absent } else if is_lowest { one - value } else { value }, mut from, i * 4)
     }
-    let highest = Picture { area: p.area, pixels: move from }
     if is_round { highest = highest.highest_in_circles(inner, radius) } else {
+        let stride = highest.area.width * 4
         let values = highest.pixels.view_of_mut()
-        along_columns(mut values, p.area.width * 4) { mut line, mut spare, count => highest_line(mut line, mut spare, count, half) }
-        along_rows(mut values, p.area.width, 4) { mut line, mut spare, count => highest_line(mut line, mut spare, count, half) }
+        along_columns(mut values, stride) { mut line, mut spare, count => highest_line(mut line, mut spare, count, half) }
+        // Only these rows are needed from here on.
+        let rows = highest.pixels.slice_mut(half * stride, (half + inner.height) * stride)
+        along_rows(mut rows, highest.area.width, 4) { mut line, mut spare, count => highest_line(mut line, mut spare, count, half) }
     }
-    p.repaint(inner) { _, x, y =>
-        let c = rgb_at(highest.pixels, highest.area.index(x, y))
-        if is_lowest { [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]] } else { c }
+    for y in inner.y..inner.bottom() {
+        let first = highest.area.index(inner.x, y) * 4
+        let row = highest.pixels.view_of()[first..first + inner.width * 4]
+        let to = out.pixels.slice_mut(inner.index(inner.x, y) * 4, inner.index(inner.x, y) * 4 + inner.width * 4)
+        for i in 0..inner.width {
+            let a = to[i * 4 + 3]
+            if a < TRACE { continue }
+            let value = std.simd.f32x4.load_slice(row, i * 4)
+            let color = if is_lowest { one - value } else { value }
+            std.simd.f32x4.store_slice(std.simd.f32x4.min(std.simd.f32x4.max(color, none), one) * std.simd.f32x4.splat(a), mut to, i * 4)
+            to[i * 4 + 3] = a
+        }
     }
+    out
 }
 
 /// Lower than any color.
