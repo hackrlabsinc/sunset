@@ -92,7 +92,7 @@ fn App.play_on(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lette
         let (start, ending) = ("${path[0..dot]} edited", app.dialogs.export_ending())
         let to = "${start}.${ending}"
         let number: u64 = 2
-        while std.sys.Fs.exists(to) ?? false { to = "${start} ${number}.${ending}"; number += 1 }
+        while app.exports.is_for(to) || (std.sys.Fs.exists(to) ?? false) { to = "${start} ${number}.${ending}"; number += 1 }
         app.export_to(to, mut cmds)
         app.close_now(app.current)
     }

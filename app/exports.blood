@@ -107,6 +107,9 @@ priv fn write_packed(move p: Packed) -> Written needs { lettering.Native, files.
     Written { path: move path, batch, problem: move problem }
 }
 
+/// Whether a file with this path is still on its way.
+fn Exports.is_for(e: Exports, path: str) -> bool { e.waiting.any { file => file.path == path } || e.sent.any { file => file.path == path } }
+
 /// Starts an export of `count` files, and returns the number to add them with. `title` is for when
 /// all of them are written.
 fn App.begin_export(mut app: App, title: str, name: str, count: u64, mut cmds: ui.Cmds<Msg>) -> u64 {
@@ -121,10 +124,10 @@ fn App.begin_export(mut app: App, title: str, name: str, count: u64, mut cmds: u
 fn App.add_export(mut app: App, batch: u64, path: str, move work: ExportWork) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     let packed = Packed { path: path.clone(), work: move work, batch }
     let pixels = packed.work.pixels()
-    let is_waiting = false
+    let is_waiting = app.exports.is_for(path)
     let is_only = app.exports.waiting.is_empty() && app.exports.sent.is_empty()
-    for other in app.exports.waiting { pixels += other.work.pixels(); if other.path == path { is_waiting = true } }
-    for other in app.exports.sent { pixels += other.pixels; if other.path == path { is_waiting = true } }
+    for other in app.exports.waiting { pixels += other.work.pixels() }
+    for other in app.exports.sent { pixels += other.pixels }
     // The later one of two with the same name has to win.
     if app.exports.has_worker && (is_only || is_waiting || pixels <= MOST_WAITING) { app.exports.waiting.push(move packed); return }
     app.exports.done.push(write_packed(move packed))

@@ -74,3 +74,20 @@ test "recorded steps play on files without touching them" {
         assert(std.f32.abs(alpha - 0.5) < 0.01)
     }
 }
+
+test "playing on files keeps away from an export that isn't written yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = std.r#test.TempDir.new()?
+        let start = std.path.join(folder.path(), "one")
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_square(4.0)
+        app.export_to("$start.png", mut cmds)
+        app.exports.has_worker = true
+        app.export_to("$start edited.png", mut cmds)
+        app.play_on(["$start.png"], mut cmds)
+        let (took_other, took_same) = (std.sys.Fs.exists("$start edited 2.png") ?? false, std.sys.Fs.exists("$start edited.png") ?? true)
+        let _ = try folder.close()
+        assert(took_other && !took_same)
+    }
+}
