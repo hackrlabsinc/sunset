@@ -88,6 +88,20 @@ priv fn draw_export(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.T
     segments.push(bloodyui.Segment { label: "SVG" })
     bloodyui.segmented(mut v, t, "format", "Format", segments, s.export_kind, bloodyui.SegmentedOptions {}) { kind => .Dialog(.ExportKind(kind)) }
     if s.export_kind >= files.FORMATS.len() { return }
+    let parts: [ExportPart; 4] = [.Document, .Artboards, .Layers, .Animation]
+    let titles = [bloodyui.Segment { label: "Document" }, bloodyui.Segment { label: "Each artboard" }, bloodyui.Segment { label: "Each selected layer" }, bloodyui.Segment { label: "Animation of layers" }]
+    let now = paint.place_in(parts, s.export_part).to_u64()
+    bloodyui.segmented(mut v, t, "part", "What to export", titles[0..if s.export.format == .Gif { 4 } else { 3 }], now, bloodyui.SegmentedOptions {}) { k => .Dialog(.ExportPart(parts[k])) }
     number(app, mut v, t, .Dialog(.Scale), "Scale", bloodyui.NumberFieldOptions { unit: "%", min: .Some(1.0), max: .Some(1000.0) })
-    if s.export.format is .Jpeg | .Webp { number(app, mut v, t, .Dialog(.Quality), "Quality", bloodyui.NumberFieldOptions { min: .Some(1.0), max: .Some(100.0) }) }
+    if s.export_part == .Animation { number(app, mut v, t, .Dialog(.FrameTime), "Time of each layer", bloodyui.NumberFieldOptions { unit: "ms", min: .Some(20.0), max: .Some(60000.0) }) }
+    let e = s.export
+    if e.format is .Jpeg || (e.format == .Webp && !e.is_lossless) { number(app, mut v, t, .Dialog(.Quality), "Quality", bloodyui.NumberFieldOptions { min: .Some(1.0), max: .Some(100.0) }) }
+    if e.format is .Png | .Gif { number(app, mut v, t, .Dialog(.Colors), "Colors, 0 for all", bloodyui.NumberFieldOptions { min: .Some(0.0), max: .Some(256.0) }) }
+    let options: Vec<(ExportOption, str, bool)> = match e.format {
+        .Png | .Tiff => [(.Deep, "16 bits per color", e.bits == 16)]
+        .Webp => [(.Lossless, "Lossless", e.is_lossless)]
+        .Jpeg => [(.Progressive, "Shows early while it loads", e.is_progressive), (.FullColor, "Sharp color edges", e.has_full_color)]
+        _ => []
+    }
+    for (option, title, is_on) in options { bloodyui.switch(mut v, t, "$option", title, is_on, .Dialog(.ExportOption(option))) }
 }

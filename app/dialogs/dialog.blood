@@ -12,7 +12,21 @@ pub enum DialogKind {
 
 /// A number in a dialog.
 @derive(Copy, Eq, Show)
-pub enum DialogField { Width, Height, Resolution, Scale, Quality }
+pub enum DialogField { Width, Height, Resolution, Scale, Quality, Colors, FrameTime }
+
+/// What an export makes files of.
+@derive(Copy, Eq, Show)
+pub enum ExportPart {
+    Document
+    /// One file for each.
+    Artboards, Layers
+    /// A GIF that shows the selected layers one after the other.
+    Animation
+}
+
+/// Something about an export that is on or off.
+@derive(Copy, Eq, Show)
+pub enum ExportOption { Deep, Lossless, Progressive, FullColor }
 
 pub struct DialogState {
     pub kind: DialogKind = .None
@@ -32,6 +46,8 @@ pub struct DialogState {
     /// A place in `files.FORMATS`, or after them for SVG.
     pub export_kind: u64 = 0
     pub export: files.Export = files.Export {}
+    pub export_part: ExportPart = .Document
+    pub animation: files.Animation = files.Animation {}
     /// Whether a tab closes once it is saved, and the app once no changes are left.
     pub then_closes: bool = false
     pub then_quits: bool = false
@@ -45,6 +61,8 @@ pub enum DialogMsg {
     Clear(bool)
     Anchor(u64)
     ExportKind(u64)
+    ExportPart(ExportPart)
+    ExportOption(ExportOption)
     /// Does what the dialog is for.
     Confirm
     Discard
@@ -77,7 +95,7 @@ pub fn DialogState.browser_options(s: DialogState) -> bloodyui.FileBrowserOption
 fn DialogState.export_ending(s: DialogState) -> str { if s.export_kind < files.FORMATS.len() { files.FORMATS[s.export_kind].ending() } else { "svg" } }
 
 fn DialogState.value(s: DialogState, field: DialogField) -> f64 {
-    match field { .Width => s.width, .Height => s.height, .Resolution => s.resolution, .Scale => s.export.scale * 100.0, .Quality => s.export.quality.to_f64() }
+    match field { .Width => s.width, .Height => s.height, .Resolution => s.resolution, .Scale => s.export.scale * 100.0, .Quality => s.export.quality.to_f64(), .Colors => s.export.colors.to_f64(), .FrameTime => s.animation.milliseconds.to_f64() }
 }
 
 fn DialogState.set(mut s: DialogState, field: DialogField, value: f64) {
@@ -87,6 +105,8 @@ fn DialogState.set(mut s: DialogState, field: DialogField, value: f64) {
         .Resolution => s.resolution = value
         .Scale => s.export.scale = value / 100.0
         .Quality => s.export.quality = value.to_u64()
+        .Colors => s.export.colors = value.to_u64()
+        .FrameTime => s.animation.milliseconds = value.to_u64()
     }
 }
 
@@ -136,6 +156,16 @@ fn App.update_dialog(mut app: App, move msg: DialogMsg, mut cmds: ui.Cmds<Msg>) 
         .Clear(is_on) => app.dialogs.is_clear = is_on
         .Anchor(place) => app.dialogs.anchor = place
         .ExportKind(kind) => { app.dialogs.export_kind = kind; if kind < files.FORMATS.len() { app.dialogs.export.format = files.FORMATS[kind] } }
+        .ExportPart(part) => {
+            app.dialogs.export_part = part
+            if part == .Animation { app.dialogs.export_kind = paint.place_in(files.FORMATS, files.Format.Gif).to_u64(); app.dialogs.export.format = .Gif }
+        }
+        .ExportOption(option) => match option {
+            .Deep => app.dialogs.export.bits = if app.dialogs.export.bits == 8 { 16 } else { 8 }
+            .Lossless => app.dialogs.export.is_lossless = !app.dialogs.export.is_lossless
+            .Progressive => app.dialogs.export.is_progressive = !app.dialogs.export.is_progressive
+            .FullColor => app.dialogs.export.has_full_color = !app.dialogs.export.has_full_color
+        }
         .Confirm => app.confirm_dialog(mut cmds)
         .Discard => if app.dialogs.kind is .Unsaved { tab } {
             app.dialogs.kind = .None
