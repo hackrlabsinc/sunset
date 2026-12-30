@@ -278,7 +278,7 @@ pub fn quick_select(p: Picture, selection: Mask, stroke: Mask, is_adding: bool) 
     if stroke.used_area().is_empty() { return out }
     let s = Scene.of(p, p.area)
     let step = cut_step(p.area)
-    let far = stroke.distance()
+    let far = stroke.distance_all()
     let reach = std.num.max(p.area.width, p.area.height).to_f32() * 0.3
     for i in 0..s.colors.len() {
         let (x, y) = (i % s.width * step, i / s.width * step)

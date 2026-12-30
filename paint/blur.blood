@@ -324,6 +324,19 @@ pub fn Mask.distance(m: Mask) -> Mask {
     out
 }
 
+/// The same with all threads.
+pub fn Mask.distance_all(m: Mask) -> Mask needs { std.tasks.Tasks } {
+    let out = Mask.filled(m.area, 0.0)
+    if m.area.is_empty() { return out }
+    let width = m.area.width
+    let blocks = std.tasks.par_map_dynamic(block_starts(width), 1) { left => m.near_in_columns(left, false) }
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), width * 16) { i, mut part =>
+        let row = DistanceRow.new(width)
+        for y in 0..part.len() / width { row.measure(blocks, i * 16 + y, FAR, mut part[y * width..(y + 1) * width]) }
+    }
+    out
+}
+
 /// Makes what is covered larger by this many pixels, or smaller if it is below 0, with round corners.
 pub fn Mask.grow(mut m: Mask, by: f32) {
     if by == 0.0 || m.area.is_empty() { return }

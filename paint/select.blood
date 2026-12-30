@@ -27,11 +27,19 @@ pub fn mask_of_path(path: shape.Path, area: Area, feather: f32, is_smooth: bool)
 
 /// Changes a mask by another one. What is outside of `other` isn't in it.
 pub fn Mask.combine(mut m: Mask, other: Mask, how: Combine) {
+    let shared = m.area.common(other.area)
     for y in m.area.y..m.area.bottom() {
-        for x in m.area.x..m.area.right() {
-            let i = m.area.index(x, y)
-            m.values[i] = combined_value(m.values[i], other.at(x, y), how)
-        }
+        let start = m.area.index(m.area.x, y)
+        let line = m.values.slice_mut(start, start + m.area.width)
+        let has_row = !shared.is_empty() && y >= shared.y && y < shared.bottom()
+        let left = if has_row { (shared.x - m.area.x).to_u64() } else { line.len() }
+        let right = if has_row { left + shared.width } else { left }
+        for i in 0..left { line[i] = combined_value(line[i], 0.0, how) }
+        for i in right..line.len() { line[i] = combined_value(line[i], 0.0, how) }
+        if !has_row { continue }
+        let from = other.area.index(shared.x, y)
+        let new = other.values.view_of()[from..from + shared.width]
+        for i in 0..shared.width { line[left + i] = combined_value(line[left + i], new[i], how) }
     }
 }
 

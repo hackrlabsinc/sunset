@@ -111,6 +111,7 @@ test "distances and growing are right for any picture" {
                 let from = m.part(m.area)
                 if is_opposite { from.invert() }
                 let distances = from.distance()
+                assert from.distance_all().values == distances.values
                 let plain = Mask.filled(m.area, 0.0)
                 for i in 0..m.values.len() {
                     let least: f32 = 1.0e12

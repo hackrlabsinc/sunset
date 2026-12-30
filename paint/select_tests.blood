@@ -131,3 +131,20 @@ test "the sharp part of a picture" {
         assert m.at(95, 30) > 0.95 && m.at(20, 30) == 0.0
     }
 }
+
+test "combining works for any two areas" {
+    let areas = [Area { x: 0, y: 0, width: 12, height: 9 }, Area { x: -3, y: 4, width: 6, height: 20 }, Area { x: 4, y: 2, width: 3, height: 3 }, Area { x: 40, y: 0, width: 5, height: 5 }, Area {}]
+    for area in areas {
+        let other = Mask { area, values: [chance(i.to_i64(), 1) for i in 0..area.pixels()] }
+        for how in COMBINES {
+            let m = Mask { area: areas[0], values: [chance(i.to_i64(), 2) for i in 0..areas[0].pixels()] }
+            let before = m.part(m.area)
+            m.combine(other, how)
+            for y in 0..9i64 { for x in 0..12i64 {
+                let (old, new) = (before.at(x, y), other.at(x, y))
+                let expected = match how { .Replace => new, .Add => std.num.max(old, new), .Subtract => std.num.min(old, 1.0 - new), .Intersect => std.num.min(old, new) }
+                assert m.at(x, y) == expected
+            } }
+        }
+    }
+}

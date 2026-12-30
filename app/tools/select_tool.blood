@@ -17,20 +17,13 @@ pub fn Tab.select_mask(mut tab: Tab, name: str, mask: paint.Mask, how: SelectHow
         .New => .Some(mask.part(mask.area))
         .Add => if tab.document.selection is .Some(tiles) {
             let out = tiles.read_mask(tiles.used_area().with(mask.area))
-            for y in mask.area.y..mask.area.bottom() { for x in mask.area.x..mask.area.right() {
-                let i = out.area.index(x, y)
-                out.values[i] = std.num.max(out.values[i], mask.values[mask.area.index(x, y)])
-            } }
+            out.combine(mask, .Add)
             .Some(move out)
         } else { .Some(mask.part(mask.area)) }
         .Subtract | .Intersect => {
             // Without a selection, everything is selected.
             let out = if tab.document.selection is .Some(tiles) { tiles.read_mask(tiles.used_area()) } else { paint.Mask.filled(all, 1.0) }
-            for y in out.area.y..out.area.bottom() { for x in out.area.x..out.area.right() {
-                let i = out.area.index(x, y)
-                let other = mask.at(x, y)
-                out.values[i] = std.num.min(out.values[i], if how == .Subtract { 1.0 - other } else { other })
-            } }
+            out.combine(mask, if how == .Subtract { .Subtract } else { .Intersect })
             .Some(move out)
         }
     }
