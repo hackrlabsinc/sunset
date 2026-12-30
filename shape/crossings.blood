@@ -110,7 +110,7 @@ fn solve(p0: f64, p1: f64, p2: f64, p3: f64, value: f64, from: f64, to: f64) -> 
 }
 
 /// The `t` where it has this x, or this y.
-priv fn Strand.meet(s: Strand, is_x: bool, value: f64, from: f64, to: f64) -> f64 {
+fn Strand.meet(s: Strand, is_x: bool, value: f64, from: f64, to: f64) -> f64 {
     let q = s.curve
     if s.is_line {
         let (a, d) = if is_x { (q.a.x, q.d.x) } else { (q.a.y, q.d.y) }

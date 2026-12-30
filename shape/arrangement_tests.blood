@@ -1,0 +1,102 @@
+namespace shape
+
+/// Whole numbers now and then, so that places meet exactly.
+priv fn random_points(count: u64, size: f64, seed: u64) -> Vec<Point> {
+    let state = seed
+    let out: Vec<Point> = []
+    for i in 0..count {
+        state = std.hash.mix64(state.wrapping_add(0x9E3779B97F4A7C15))
+        let (x, y) = ((state % 10007).to_f64() / 10007.0 * size, ((state >> 24) % 10009).to_f64() / 10009.0 * size)
+        out.push(if i % 3 == 0 { at(std.f64.floor(x), std.f64.floor(y)) } else { at(x, y) })
+    }
+    out
+}
+
+/// Lines and curves that cross themselves.
+priv fn random_path(count: u64, size: f64, seed: u64) -> Path {
+    let points = random_points(count * 3, size, seed)
+    let curves: Vec<Cubic> = []
+    for i in 0..count {
+        let (from, to) = (points[i * 3], points[(i * 3 + 3) % points.len()])
+        curves.push(if i % 2 == 0 { Cubic.line(from, to) } else { Cubic { a: from, b: points[i * 3 + 1], c: points[i * 3 + 2], d: to } })
+    }
+    Path { contours: [Contour.from_curves(curves, true)] }
+}
+
+/// Counts what a ray from the longest link of each loop crosses, by looking at every link.
+priv fn plain_windings(a: Arrangement) -> Vec<i32> {
+    let out: Vec<i32> = Vec.filled(a.loop_count * a.paths, 0)
+    let longest: Vec<u64> = Vec.filled(a.loop_count, 0)
+    let lengths: Vec<f64> = Vec.filled(a.loop_count, -1.0)
+    for side in 0..a.loops.len() {
+        let b = a.links[side / 2].bounds
+        let length = std.num.max(b.right - b.left, b.bottom - b.top)
+        if length > lengths[a.loops[side]] { lengths[a.loops[side]] = length; longest[a.loops[side]] = side }
+    }
+    for i in 0..a.loop_count {
+        let own = a.links[longest[i] / 2]
+        let is_down = own.bounds.right - own.bounds.left >= own.bounds.bottom - own.bounds.top
+        let from = if own.is_line { own.curve.a.mix(own.curve.d, 0.5) } else { own.curve.at(0.5) }
+        for k in 0..a.links.len() {
+            let (link, b) = (a.links[k], a.links[k].bounds)
+            let q = link.curve
+            let turn: i32 = if if is_down { q.d.x < q.a.x } else { q.d.y > q.a.y } { 1 } else { -1 }
+            let is_crossed = if k == longest[i] / 2 { (turn == 1) == (longest[i] % 2 == 0) } else if is_down {
+                from.x >= b.left && from.x < b.right && b.bottom >= from.y && (b.top > from.y || place_across(link, true, from.x) > from.y)
+            } else { from.y >= b.top && from.y < b.bottom && b.right >= from.x && (b.left > from.x || place_across(link, false, from.y) > from.x) }
+            if !is_crossed { continue }
+            for u in link.first_use..link.first_use + link.uses { out[i * a.paths + a.uses[u].path] += a.uses[u].winding * turn }
+        }
+    }
+    out
+}
+
+priv fn place_across(link: Link, is_x: bool, value: f64) -> f64 {
+    let q = link.curve
+    if link.is_line {
+        return if is_x { q.a.y + (value - q.a.x) / (q.d.x - q.a.x) * (q.d.y - q.a.y) } else { q.a.x + (value - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) }
+    }
+    if is_x { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, value, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, value, 0.0, 1.0)).x }
+}
+
+test "windings are what a ray across all links counts" (seed: u64) {
+    let path = random_path(14, 100.0, seed)
+    let clean = path.cleaned(.NonZero)
+    // Outlines next to each other nearly touch in many places, where lines don't always fit together.
+    let raw = Stroke { width: 8.0, join: .Round }.raw_outline(clean)
+    let all = [path.clone(), random_path(6, 60.0, seed ^ 5), move clean, raw.path.clone(), raw.patches.clone(), Path {}]
+    let a = Arrangement.of(all, false)
+    assert a.loop_count > 10 && a.windings == plain_windings(a)
+    let divided = Arrangement.of([path.clone(), Path { contours: [Contour { is_closed: false, ..random_path(4, 100.0, seed ^ 9).contours[0].clone() }] }], true)
+    assert divided.windings == plain_windings(divided)
+}
+
+test "strands are cut at all places that they pass" (seed: u64) {
+    for size in [1.0f64, 100.0] {
+        let strands: Vec<Strand> = []
+        let sources: Vec<Cubic> = []
+        for path in [random_path(12, size, seed), Path.of(rectangle(Bounds.of(0.0, 0.0, size, size)).contours[0].clone())] {
+            for curve in path.contours[0].curves() { add_strands(curve, 0, 1, mut strands, mut sources) }
+        }
+        let near: f64 = 0.0001
+        let places = random_points(40, size, seed ^ 3)
+        // Just close enough, and just too far away.
+        for i in 0..strands.len() {
+            for share in [0.0f64, 0.3, 1.0] {
+                let p = strands[i].at(share)
+                places.push(p)
+                places.push(p.plus(at(near * 0.99, 0.0)))
+                places.push(p.plus(at(0.0, -near * 0.99)))
+                places.push(p.plus(at(near * 1.5, near)))
+            }
+        }
+        let (found, expected): (Vec<Cut>, Vec<Cut>) = ([], [])
+        cut_at_nodes(strands, places, near, mut found)
+        let by_x: Vec<u64> = [i for i in 0..places.len()]
+        by_x.sort_by { (i: u64, j: u64) -> std.Ordering => order(places[i].x, places[j].x) }
+        for i in by_x { for j in 0..strands.len() { if strands[j].find(places[i], near) is .Some(t) { expected.push(Cut { strand: j, t, point: places[i] }) } } }
+        let (one, other) = (sorted_cuts(found, strands.len()), sorted_cuts(expected, strands.len()))
+        assert one.len() == other.len() && one.len() > strands.len() * 6
+        for i in 0..one.len() { assert one[i].strand == other[i].strand && one[i].t == other[i].t && one[i].point == other[i].point }
+    }
+}

@@ -132,29 +132,105 @@ priv fn Snippet.ends(s: Snippet) -> (u64, u64) { (std.num.min(s.start, s.end), s
 
 /// Cuts strands at the crossings of others that they pass, so that no line goes through a crossing
 /// without ending there.
-priv fn cut_at_nodes(strands: [Strand], points: [Point], near: f64, mut cuts: Vec<Cut>) {
-    let by_left: Vec<u64> = [i for i in 0..strands.len()]
-    by_left.sort_by { (a: u64, b: u64) -> std.Ordering => order(strands[a].bounds.left, strands[b].bounds.left) }
+fn cut_at_nodes(strands: [Strand], points: [Point], near: f64, mut cuts: Vec<Cut>) {
     let by_x: Vec<u64> = [i for i in 0..points.len()]
     by_x.sort_by { (a: u64, b: u64) -> std.Ordering => order(points[a].x, points[b].x) }
-    let open: Vec<u64> = []
-    let next: u64 = 0
+    let grid = StrandGrid.of(strands, points.len(), near)
     for i in by_x {
         let p = points[i]
-        while next < by_left.len() && strands[by_left[next]].bounds.left <= p.x + near { open.push(by_left[next]); next += 1 }
-        open.retain { j => strands[j].bounds.right >= p.x - near }
-        for j in open { if strands[j].find(p, near) is .Some(t) { cuts.push(Cut { strand: j, t, point: p }) } }
+        for index in grid.around(p) {
+            let j = index.to_u64()
+            if strands[j].find(p, near) is .Some(t) { cuts.push(Cut { strand: j, t, point: p }) }
+        }
     }
 }
 
-priv fn cut_strands(strands: [Strand], near: f64, mut nodes: Nodes) -> Vec<Snippet> {
-    let cuts = find_cuts(strands, near)
-    for cut in cuts { nodes.find(cut.point) }
-    cut_at_nodes(strands, nodes.points, near, mut cuts)
-    cuts.sort_by { (a: Cut, b: Cut) -> std.Ordering =>
-        if a.strand != b.strand { return a.strand.cmp(b.strand) }
-        order(a.t, b.t)
+/// Strands by the squares that they pass, to find those at a place.
+priv struct StrandGrid {
+    bounds: Bounds
+    /// How many rows there are, and as many columns.
+    side: u64
+    /// Where the strands of each square start in `strands`, with the end of the last one.
+    first: Vec<u64>
+    strands: Vec<u32>
+}
+
+priv fn StrandGrid.of(strands: [Strand], places: u64, near: f64) -> StrandGrid {
+    let bounds = Bounds.nothing()
+    for strand in strands { bounds = bounds.with(strand.bounds) }
+    // More squares take longer to fill, but leave fewer strands to look at for each place.
+    let side = std.num.clamp(std.f64.sqrt((strands.len() + places).to_f64()).to_u64() / 2, 1, 512)
+    let out = StrandGrid { bounds, side, first: Vec.filled(side * side + 1, 0), strands: [] }
+    let passes: Vec<(u64, u32)> = []
+    for i in 0..strands.len() { out.pass(strands[i], i.to_u32(), near, mut passes) }
+    for (square, _) in passes { out.first[square + 1] += 1 }
+    for i in 0..side * side { out.first[i + 1] += out.first[i] }
+    let filled = out.first.clone()
+    out.strands = Vec.filled(passes.len(), 0)
+    for (square, strand) in passes {
+        out.strands[filled[square]] = strand
+        filled[square] += 1
     }
+    out
+}
+
+/// The row or column of a place. Places outside are in the first or the last one.
+@inline
+priv fn StrandGrid.line_of(g: StrandGrid, at: f64, from: f64, to: f64) -> u64 {
+    if to > from { std.num.clamp((at - from) / (to - from) * g.side.to_f64(), 0.0, (g.side - 1).to_f64()).to_u64() } else { 0 }
+}
+
+priv fn StrandGrid.around(g: StrandGrid, p: Point) -> [u32] {
+    let square = g.line_of(p.y, g.bounds.top, g.bounds.bottom) * g.side + g.line_of(p.x, g.bounds.left, g.bounds.right)
+    g.strands.view_of()[g.first[square]..g.first[square + 1]]
+}
+
+/// Adds the squares that are not further than `near` from a strand, and maybe a few more. As a strand
+/// only goes one way, it is between its two ends in each row.
+priv fn StrandGrid.pass(g: StrandGrid, s: Strand, index: u32, near: f64, mut out: Vec<(u64, u32)>) {
+    let (b, room) = (s.bounds, near * 4.0)
+    let height = (g.bounds.bottom - g.bounds.top) / g.side.to_f64()
+    let (low, high) = (g.line_of(b.top - room, g.bounds.top, g.bounds.bottom), g.line_of(b.bottom + room, g.bounds.top, g.bounds.bottom))
+    for row in low..=high {
+        let top = g.bounds.top + row.to_f64() * height
+        let (left, right) = (b.left, b.right)
+        if low != high && b.bottom > b.top {
+            let from = s.at(s.meet(false, std.num.clamp(top - room, b.top, b.bottom), 0.0, 1.0)).x
+            let to = s.at(s.meet(false, std.num.clamp(top + height + room, b.top, b.bottom), 0.0, 1.0)).x
+            left = std.num.min(from, to)
+            right = std.num.max(from, to)
+        }
+        for column in g.line_of(left - room, g.bounds.left, g.bounds.right)..=g.line_of(right + room, g.bounds.left, g.bounds.right) { out.push((row * g.side + column, index)) }
+    }
+}
+
+/// Puts cuts in the order of their strands, and those of each strand in the order along it.
+fn sorted_cuts(cuts: [Cut], count: u64) -> Vec<Cut> {
+    let first: Vec<u64> = Vec.filled(count + 1, 0)
+    for cut in cuts { first[cut.strand + 1] += 1 }
+    for i in 0..count { first[i + 1] += first[i] }
+    let out: Vec<Cut> = Vec.with_capacity(cuts.len())
+    let filled = first.clone()
+    let indices: Vec<u64> = Vec.filled(cuts.len(), 0)
+    for i in 0..cuts.len() {
+        indices[filled[cuts[i].strand]] = i
+        filled[cuts[i].strand] += 1
+    }
+    let some: Vec<Cut> = []
+    for strand in 0..count {
+        some.clear()
+        for k in first[strand]..first[strand + 1] { some.push(cuts[indices[k]]) }
+        some.sort_by { (a: Cut, b: Cut) -> std.Ordering => order(a.t, b.t) }
+        for cut in some { out.push(cut) }
+    }
+    out
+}
+
+priv fn cut_strands(strands: [Strand], near: f64, mut nodes: Nodes) -> Vec<Snippet> {
+    let found = find_cuts(strands, near)
+    for cut in found { nodes.find(cut.point) }
+    cut_at_nodes(strands, nodes.points, near, mut found)
+    let cuts = sorted_cuts(found, strands.len())
     let out: Vec<Snippet> = []
     let next: u64 = 0
     for i in 0..strands.len() {
@@ -308,51 +384,93 @@ priv fn Arrangement.angle_of(a: Arrangement, side: u64, radius: f64) -> f64 {
     std.f64.atan2(p.y - q.a.y, p.x - q.a.x)
 }
 
-/// Links by where they are along one axis, to find those that a ray across it can meet.
-priv struct Lanes {
-    start: f64
-    /// Lanes for each unit of length.
-    share: f64
-    /// Where the links of each lane start in `links`, with the end of the last one.
+/// Boxes by the squares that they touch, to find those around a place.
+struct BoxGrid {
+    left: f64
+    top: f64
+    /// Columns and rows for each unit of length.
+    across: f64
+    down: f64
+    /// How many of both there are.
+    side: u64
+    /// Where the boxes of each square start in `boxes`, with the end of the last one.
     first: Vec<u64>
-    links: Vec<u32>
+    boxes: Vec<u32>
 }
 
-priv const MOST_LANES: u64 = 1024
-
-/// Lanes along x, or along y. Every link is in all lanes that it touches.
-priv fn Lanes.of(links: [Link], is_x: bool) -> Lanes {
-    let (start, end): (f64, f64) = (std.f64.INFINITY, -std.f64.INFINITY)
-    for link in links {
-        let (low, high) = if is_x { (link.bounds.left, link.bounds.right) } else { (link.bounds.top, link.bounds.bottom) }
-        start = std.num.min(start, low)
-        end = std.num.max(end, high)
+fn BoxGrid.of(boxes: [Bounds]) -> BoxGrid {
+    let whole = Bounds.nothing()
+    for b in boxes { whole = whole.with(b) }
+    // About as many squares as boxes, but fewer if large boxes would be in too many of them.
+    let side = std.num.clamp(std.f64.sqrt(boxes.len().to_f64()).to_u64(), 1, 2048)
+    while side > 1 {
+        let (across, down) = (share_of(side, whole.left, whole.right), share_of(side, whole.top, whole.bottom))
+        let entries: f64 = 0.0
+        for b in boxes { entries += ((b.right - b.left) * across + 1.0) * ((b.bottom - b.top) * down + 1.0) }
+        if entries <= boxes.len().to_f64() * 6.0 { break }
+        side = side / 2
     }
-    let count = std.num.clamp(links.len() / 8, 1, MOST_LANES)
-    let out = Lanes { start, share: if end > start { count.to_f64() / (end - start) } else { 0.0 }, first: Vec.filled(count + 1, 0), links: [] }
-    let spans = [if is_x { (out.lane(link.bounds.left), out.lane(link.bounds.right)) } else { (out.lane(link.bounds.top), out.lane(link.bounds.bottom)) } for link in links]
-    for (low, high) in spans { for lane in low..=high { out.first[lane + 1] += 1 } }
-    for lane in 0..count { out.first[lane + 1] += out.first[lane] }
+    let out = BoxGrid {
+        left: whole.left, top: whole.top, across: share_of(side, whole.left, whole.right), down: share_of(side, whole.top, whole.bottom)
+        side, first: Vec.filled(side * side + 1, 0), boxes: []
+    }
+    for b in boxes { for square in out.squares(b) { out.first[square + 1] += 1 } }
+    for i in 0..side * side { out.first[i + 1] += out.first[i] }
     let filled = out.first.clone()
-    out.links = Vec.filled(out.first[count], 0)
-    for i in 0..links.len() {
-        for lane in spans[i].0..=spans[i].1 {
-            out.links[filled[lane]] = i.to_u32()
-            filled[lane] += 1
+    out.boxes = Vec.filled(out.first[side * side], 0)
+    for i in 0..boxes.len() {
+        for square in out.squares(boxes[i]) {
+            out.boxes[filled[square]] = i.to_u32()
+            filled[square] += 1
         }
     }
     out
 }
 
-/// The lane of a place. Places outside are in the first or the last one.
-priv fn Lanes.lane(l: Lanes, at: f64) -> u64 { std.num.clamp((at - l.start) * l.share, 0.0, (l.first.len() - 2).to_f64()).to_u64() }
+/// How many of `count` parts are in each unit of a length.
+priv fn share_of(count: u64, from: f64, to: f64) -> f64 { if to > from { count.to_f64() / (to - from) } else { 0.0 } }
 
-priv fn Lanes.around(l: Lanes, at: f64) -> [u32] {
-    let lane = l.lane(at)
-    l.links.view_of()[l.first[lane]..l.first[lane + 1]]
+/// Places outside are in the first or the last column.
+@inline
+priv fn BoxGrid.column(g: BoxGrid, x: f64) -> u64 { std.num.clamp((x - g.left) * g.across, 0.0, (g.side - 1).to_f64()).to_u64() }
+
+@inline
+priv fn BoxGrid.row(g: BoxGrid, y: f64) -> u64 { std.num.clamp((y - g.top) * g.down, 0.0, (g.side - 1).to_f64()).to_u64() }
+
+priv fn BoxGrid.squares(g: BoxGrid, b: Bounds) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in g.row(b.top)..=g.row(b.bottom) { for column in g.column(b.left)..=g.column(b.right) { out.push(row * g.side + column) } }
+    out
 }
 
-/// Counts how many times each path goes around each loop, seen from the longest link of the loop.
+/// The boxes that can contain a place, in order.
+fn BoxGrid.around(g: BoxGrid, p: Point) -> [u32] {
+    let square = g.row(p.y) * g.side + g.column(p.x)
+    g.boxes.view_of()[g.first[square]..g.first[square + 1]]
+}
+
+/// A straight line from the middle of a side, down or to the right, that never ends.
+@derive(Copy)
+priv struct Ray { link: u64, is_down: bool, from: Point, here: f64, ahead: f64 }
+
+priv fn Arrangement.ray_of(a: Arrangement, side: u64) -> Ray {
+    let link = a.links[side / 2]
+    let is_down = link.bounds.right - link.bounds.left >= link.bounds.bottom - link.bounds.top
+    let from = if link.is_line { link.curve.a.mix(link.curve.d, 0.5) } else { link.curve.at(0.5) }
+    let (here, ahead) = if is_down { (from.x, from.y) } else { (from.y, from.x) }
+    Ray { link: side / 2, is_down, from, here, ahead }
+}
+
+/// The sides of a box as a ray sees them: those next to it, then the closer and the farther one.
+@inline
+priv fn Bounds.along(b: Bounds, is_down: bool) -> (f64, f64, f64, f64) { if is_down { (b.left, b.right, b.top, b.bottom) } else { (b.top, b.bottom, b.left, b.right) } }
+
+/// How the uses of a link count for a ray that crosses it.
+@inline
+priv fn Link.turn(l: Link, is_down: bool) -> i32 { if if is_down { l.curve.d.x < l.curve.a.x } else { l.curve.d.y > l.curve.a.y } { 1 } else { -1 } }
+
+/// Counts how many times each path goes around each loop, by what a ray from the longest link of the
+/// loop crosses.
 priv fn Arrangement.count_windings(mut a: Arrangement) {
     let longest: Vec<u64> = Vec.filled(a.loop_count, NO_NODE)
     let lengths: Vec<f64> = Vec.filled(a.loop_count, -1.0)
@@ -362,37 +480,106 @@ priv fn Arrangement.count_windings(mut a: Arrangement) {
         if length > lengths[a.loops[side]] { lengths[a.loops[side]] = length; longest[a.loops[side]] = side }
     }
     a.windings = Vec.filled(a.loop_count * a.paths, 0)
-    let (columns, rows) = (Lanes.of(a.links, true), Lanes.of(a.links, false))
-    for i in 0..a.loop_count { a.count_around(longest[i], i * a.paths, columns, rows) }
+    let rays = [a.ray_of(side) for side in longest]
+    let grid = BoxGrid.of([link.bounds for link in a.links])
+    for i in 0..rays.len() {
+        a.cross_near(rays[i], i * a.paths, grid)
+        // Rounding can put the start of the ray just before its own link, which `cross_far` then counts.
+        let (low, high, start, _) = a.links[rays[i].link].bounds.along(rays[i].is_down)
+        if start > rays[i].ahead && rays[i].here >= low && rays[i].here < high { a.add_windings(rays[i].link, i * a.paths, -a.links[rays[i].link].turn(rays[i].is_down)) }
+        // The ray starts on one side of its own link. The other side is across it.
+        let turn = a.links[rays[i].link].turn(rays[i].is_down)
+        if (turn == 1) == (longest[i] % 2 == 0) { a.add_windings(rays[i].link, i * a.paths, turn) }
+    }
+    let by_path: Vec<Vec<(u64, i32)>> = [[] for _ in 0..a.paths]
+    for i in 0..a.links.len() {
+        for k in a.links[i].first_use..a.links[i].first_use + a.links[i].uses { if a.uses[k].winding != 0 { by_path[a.uses[k].path].push((i, a.uses[k].winding)) } }
+    }
+    for is_down in [true, false] {
+        // The farthest start first, as fewest links are beyond it.
+        let order_of = [i for i in 0..rays.len() if rays[i].is_down == is_down]
+        order_of.sort_by { (i: u64, j: u64) -> std.Ordering => order(rays[j].ahead, rays[i].ahead) }
+        for path in 0..a.paths { a.cross_far(rays, order_of, by_path[path], path, is_down) }
+    }
 }
 
-/// Follows a straight ray from the middle of a side, and adds up what it crosses.
-priv fn Arrangement.count_around(mut a: Arrangement, side: u64, out: u64, columns: Lanes, rows: Lanes) {
-    let own = side / 2
-    let link = a.links[own]
-    let width = link.bounds.right - link.bounds.left
-    let is_down = width >= link.bounds.bottom - link.bounds.top
-    let from = if link.is_line { link.curve.a.mix(link.curve.d, 0.5) } else { link.curve.at(0.5) }
-    let (here, ahead) = if is_down { (from.x, from.y) } else { (from.y, from.x) }
-    for near in if is_down { columns.around(here) } else { rows.around(here) } {
+/// Adds the links that a ray crosses among those that start before it does.
+priv fn Arrangement.cross_near(mut a: Arrangement, ray: Ray, out: u64, grid: BoxGrid) {
+    let here = ray.here
+    for near in grid.around(ray.from) {
         let i = near.to_u64()
-        let other = a.links[i].bounds
-        let (low, high, end, start) = if is_down { (other.left, other.right, other.bottom, other.top) } else { (other.top, other.bottom, other.right, other.left) }
-        if here < low || here >= high || end < ahead || i == own { continue }
+        let (low, high, start, end) = a.links[i].bounds.along(ray.is_down)
+        if here < low || here >= high || end < ray.ahead || start > ray.ahead || i == ray.link { continue }
         let q = a.links[i].curve
-        if start <= ahead {
-            let place = if a.links[i].is_line {
-                if is_down { q.a.y + (here - q.a.x) / (q.d.x - q.a.x) * (q.d.y - q.a.y) } else { q.a.x + (here - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) }
-            } else if is_down { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, here, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, here, 0.0, 1.0)).x }
-            if place <= ahead { continue }
-        }
-        let is_towards = if is_down { q.d.x < q.a.x } else { q.d.y > q.a.y }
-        a.add_windings(i, out, if is_towards { 1 } else { -1 })
+        let place = if a.links[i].is_line {
+            if ray.is_down { q.a.y + (here - q.a.x) / (q.d.x - q.a.x) * (q.d.y - q.a.y) } else { q.a.x + (here - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) }
+        } else if ray.is_down { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, here, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, here, 0.0, 1.0)).x }
+        if place > ray.ahead { a.add_windings(i, out, a.links[i].turn(ray.is_down)) }
     }
-    // The ray starts on one side of its own link. The other side is across it.
-    let is_towards = if is_down { link.curve.d.x < link.curve.a.x } else { link.curve.d.y > link.curve.a.y }
-    let is_across = is_towards == (side % 2 == 0)
-    if is_across { a.add_windings(own, out, if is_towards { 1 } else { -1 }) }
+}
+
+/// Adds the links of a path that are beyond the start of each ray, where only their place across the
+/// ray counts. `uses` has the links with their windings, and `order_of` the rays with the farthest
+/// start first.
+priv fn Arrangement.cross_far(mut a: Arrangement, rays: [Ray], order_of: [u64], uses: [(u64, i32)], path: u64, is_down: bool) {
+    // Each link counts from one place up to another.
+    let places: Vec<f64> = []
+    let by_start: Vec<(f64, u64)> = []
+    for i in 0..uses.len() {
+        let (low, high, start, _) = a.links[uses[i].0].bounds.along(is_down)
+        if low >= high { continue }
+        places.push(low)
+        places.push(high)
+        by_start.push((start, i))
+    }
+    if by_start.is_empty() { return }
+    places.sort_by { (p: f64, q: f64) -> std.Ordering => order(p, q) }
+    by_start.sort_by { (p: (f64, u64), q: (f64, u64)) -> std.Ordering => order(q.0, p.0) }
+    let sums = Sums { parts: Vec.filled(places.len() + 1, 0) }
+    let next: u64 = 0
+    for i in order_of {
+        let ray = rays[i]
+        while next < by_start.len() && by_start[next].0 > ray.ahead {
+            let (index, winding) = uses[by_start[next].1]
+            let (low, high, _, _) = a.links[index].bounds.along(is_down)
+            let by = winding * a.links[index].turn(is_down)
+            sums.add(count_up_to(places, low), by)
+            sums.add(count_up_to(places, high), -by)
+            next += 1
+        }
+        if next > 0 && ray.here >= places[0] && ray.here < places[places.len() - 1] { a.windings[i * a.paths + path] += sums.up_to(count_up_to(places, ray.here)) }
+    }
+}
+
+/// How many of some sorted numbers are at most `value`.
+priv fn count_up_to(sorted: [f64], value: f64) -> u64 {
+    let (low, high): (u64, u64) = (0, sorted.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if sorted[middle] <= value { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Numbers that can be changed and added up quickly, counted from 1. Each part has the sum of as many
+/// numbers as its lowest bit says, up to its own.
+priv struct Sums { parts: Vec<i32> }
+
+priv fn Sums.add(mut s: Sums, at: u64, by: i32) {
+    let i = at
+    while i < s.parts.len() {
+        s.parts[i] += by
+        i += i & (~i + 1)
+    }
+}
+
+priv fn Sums.up_to(s: Sums, at: u64) -> i32 {
+    let (i, sum): (u64, i32) = (at, 0)
+    while i > 0 {
+        sum += s.parts[i]
+        i = i & (i - 1)
+    }
+    sum
 }
 
 priv fn Arrangement.add_windings(mut a: Arrangement, link: u64, out: u64, by: i32) {
