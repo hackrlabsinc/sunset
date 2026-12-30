@@ -29,6 +29,9 @@ struct GpuSlot {
 
 /// The bytes of a mask tile. A tile with colors takes four of these in a row.
 const UNIT: u64 = 131072
+/// The bytes of tiles that go to the graphics card in one frame, which takes about 6 ms. The first look
+/// at a large document can need several hundred megabytes.
+const MOST_SENT: u64 = 48 * 1024 * 1024
 priv const FIRST_SIZE: u64 = 64 * 1024 * 1024
 
 struct GpuStore {
@@ -51,6 +54,9 @@ struct GpuStore {
     count: u64 = 0
     /// The bytes that went to the graphics card, for measuring.
     sent: u64 = 0
+    /// Those of tiles in this frame, and whether some have to wait for the next one.
+    sent_now: u64 = 0
+    is_waiting: bool = false
 }
 
 fn GpuStore.new(gpu: graphics.Gpu, budget: u64) -> Option<GpuStore> needs { graphics.Native } {
@@ -118,7 +124,9 @@ fn GpuStore.place(mut s: GpuStore, key: GpuKey, tile: [u16]) -> Option<u64> need
         if slot.used != frame { let _ = s.slots.modify(key) { mut slot => slot.used = frame } }
         return .Some(place)
     }
+    if s.sent_now >= MOST_SENT { s.is_waiting = true; return .None }
     let place = s.room(is_mask)?
+    s.sent_now += tile.len() * 2
     s.gpu.write_halves(s.memory, place * UNIT, tile)
     s.sent += tile.len() * 2
     s.slots.insert(key, GpuSlot { place, is_mask, used: frame })
@@ -134,10 +142,10 @@ fn GpuStore.start_count(mut s: GpuStore) {
     s.count = 0
 }
 
-/// Whether all that `place` was asked for since `start_count` fits at once.
-fn GpuStore.end_count(mut s: GpuStore) -> bool {
+/// The bytes of all that `place` was asked for since `start_count`.
+fn GpuStore.end_count(mut s: GpuStore) -> u64 {
     s.is_counting = false
-    s.count * UNIT <= s.budget
+    s.count * UNIT
 }
 
 priv fn GpuStore.room(mut s: GpuStore, is_mask: bool) -> Option<u64> needs { graphics.Native } {

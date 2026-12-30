@@ -57,7 +57,7 @@ fn gpu_difference(mut g: GpuView, mut d: Document, mut cache: Cache, area: paint
     let .Some(texture) = g.gpu.texture(area.width, area.height) else { return (999, 999) }
     // With boards, transparent parts stay transparent.
     let paper = Paper { canvas: d.area(), right: 0.0, bottom: 0.0, has_boards: true }
-    if !g.draw(cache, d, [GpuTarget { texture, area, stale: area }], scale, paper) { return (998, 998) }
+    if g.draw(cache, d, [GpuTarget { texture, area, stale: area }], scale, paper) != .Done { return (998, 998) }
     let .Some(shown) = g.gpu.read(texture) else { return (997, 997) }
     texture.release()
     let p = cache.render(d, area, scale)
@@ -374,4 +374,25 @@ priv fn check_room() needs { graphics.Native, lettering.Native, std.tasks.Tasks 
 
 test "tiles that don't fit make others leave" {
     provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_room() }
+}
+
+/// The first look at a large document sends its tiles in several frames.
+priv fn check_waiting() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(g) = open_view() else { return }
+    let d = stack_of([colorful(1, 0, 0, 1), colorful(2, 60, 40, 2)])
+    let cache = Cache {}
+    cache.prepare(mut d, 1.0)
+    let area = d.area()
+    let .Some(texture) = g.gpu.texture(area.width, area.height) else { return }
+    let paper = Paper { canvas: area, right: 0.0, bottom: 0.0, has_boards: true }
+    // As if most of what goes in one frame was sent already.
+    g.store.sent_now = MOST_SENT - 1024 * 1024
+    assert g.draw(cache, d, [GpuTarget { texture, area, stale: area }], 1.0, paper) == .Waiting
+    let (most, count) = gpu_difference(mut g, mut d, mut cache, area, 1.0)
+    assert problem(most <= 1, "$most, $count") == ""
+    texture.release()
+}
+
+test "tiles that wait for the next frame come then" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_waiting() }
 }

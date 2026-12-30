@@ -59,7 +59,7 @@ priv fn check_full() needs { graphics.Native } {
     let .Some(store) = GpuStore.new(gpu, 1024 * 4 * UNIT) else { assert false; return }
     let color: Vec<u16> = Vec.filled(paint.SIDE * paint.SIDE * 4, 9)
     let count = store.memory.size / (4 * UNIT)
-    for id in 0..count { assert store.place(color_key(id), color) is .Some(_) }
+    for id in 0..count { store.sent_now = 0; assert store.place(color_key(id), color) is .Some(_) }
     store.frame += 1
     gpu.fill()
     assert store.place(color_key(count), color) is .Some(_)
@@ -67,7 +67,7 @@ priv fn check_full() needs { graphics.Native } {
     assert store.budget == count * 4 * UNIT && store.memory.size == store.budget
     // Another document can try again.
     store.reset()
-    for id in 0..count + 1 { assert store.place(color_key(id), color) is .Some(_) }
+    for id in 0..count + 1 { store.sent_now = 0; assert store.place(color_key(id), color) is .Some(_) }
     assert store.memory.size > count * 4 * UNIT
     gpu.fill()
     assert gpu.texture(8, 8) is .None

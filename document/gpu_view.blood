@@ -81,6 +81,7 @@ pub fn GpuView.gpu(g: GpuView) -> graphics.Gpu { g.gpu }
 /// `owner` tells documents apart.
 pub fn GpuView.follow(mut g: GpuView, owner: u64, d: Document, damage: Damage, scale: f64) needs { graphics.Native } {
     g.store.frame += 1
+    g.store.sent_now = 0
     if owner != g.owner {
         g.owner = owner
         g.pictures.clear()
@@ -148,9 +149,27 @@ priv fn GpuView.forget_pictures(mut g: GpuView, id: u64) {
     g.store.forget_all() { key => key.id == id && key.kind is .Picture { .. } }
 }
 
-/// Draws parts of a prepared document, at most `MAX_TARGETS`, and doesn't wait for them. Returns
-/// false if it can't, and then nothing changed.
-pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarget], scale: f64, paper: Paper) -> bool needs { graphics.Native, std.tasks.Tasks } {
+/// Whether all that shows fits on the graphics card at once. If not, it would get the same tiles again
+/// in every frame, and the CPU is faster than that. `is_used` is what this said before. Without that
+/// there has to be some more room, so that it doesn't go back and forth.
+pub fn GpuView.has_room(mut g: GpuView, cache: Cache, d: Document, areas: [paint.Area], scale: f64, paper: Paper, is_used: bool) -> bool needs { graphics.Native } {
+    // There was room for everything so far.
+    if !g.store.is_full() { return true }
+    let scene = Scene { cache, patterns: d.patterns, scale, page: d.bounds() }
+    g.store.start_count()
+    let targets = [GpuTarget { texture: graphics.Texture.none(), area, stale: area } for area in areas]
+    let is_possible = g.write_jobs(scene, d, targets, paper)
+    let needed = g.store.end_count()
+    is_possible && needed <= (if is_used { g.store.budget } else { g.store.budget / 8 * 7 })
+}
+
+/// What came of drawing. `Waiting` is for tiles of layers that don't all go to the graphics card in one
+/// frame, and the next one can go on. After that and `Failed`, nothing changed.
+@derive(Copy, Eq)
+pub enum GpuResult { Done, Waiting, Failed }
+
+/// Draws parts of a prepared document, at most `MAX_TARGETS`, and doesn't wait for them.
+pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarget], scale: f64, paper: Paper) -> GpuResult needs { graphics.Native, std.tasks.Tasks } {
     let scene = Scene { cache, patterns: d.patterns, scale, page: d.bounds() }
     g.draw_missing(scene, d, targets, paper)
     // What was sent for earlier parts can leave, as they are submitted.
@@ -159,19 +178,20 @@ pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarg
         // Sending tiles only to find out that others don't fit takes long.
         g.store.start_count()
         let is_possible = g.write_jobs(scene, d, targets, paper)
-        if !g.store.end_count() || !is_possible { return false }
+        if g.store.end_count() > g.store.budget || !is_possible { return .Failed }
     }
+    g.store.is_waiting = false
     if g.write_jobs(scene, d, targets, paper) && g.run_tasks() {
         g.drawn += g.fresh.len()
         for (id, key) in g.fresh { let _ = g.made.modify(id) { mut made => let _ = made.done.insert(key) } }
-        return true
+        return .Done
     }
     // Nobody wrote to these.
     for (id, key) in g.fresh {
         let count = if g.made.get_view(id) is .Some(made) { made.blends.len() + 1 } else { 0 }
         for place in 0..count { g.store.forget(made_key(id, place, key)) }
     }
-    false
+    if g.store.is_waiting { .Waiting } else { .Failed }
 }
 
 /// Writes `words` and `tasks`. Returns false if the graphics card can't draw it.

@@ -104,6 +104,9 @@ pub fn Gpu.texture(gpu: Gpu, width: u64, height: u64) -> Option<Texture> needs {
     if raw == 0 { .None } else { .Some(Texture { raw, width, height }) }
 }
 
+/// Stands for one where nothing is drawn.
+pub fn Texture.none() -> Texture { Texture { raw: 0, width: 0, height: 0 } }
+
 pub fn Texture.release(t: Texture) needs { Native } { Native.free_texture(t.raw) }
 
 /// For `bloodyui.show_gpu_texture`.
