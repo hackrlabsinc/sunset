@@ -34,6 +34,15 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .DustAndScratches { radius: 3.0, threshold: 20.0 }
             .Despeckle
         ] }
+        FilterGroup { title: "Pixelate", filters: [
+            .Mosaic { size: 10.0 }
+            .Crystallize { size: 12.0 }
+            .Pointillize { size: 8.0, paper: WHITE }
+            .ColorHalftone { size: 8.0, cyan: 15.0, magenta: 75.0, yellow: 0.0, black: 45.0 }
+            .Mezzotint { kind: .Dots, size: 1.0 }
+            .Facet { size: 1.0 }
+            .Fragment { distance: 4.0 }
+        ] }
     ]
 }
 
@@ -156,6 +165,26 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
         }
         .Median { radius } => [pixels("Radius", radius, 1.0, 100.0)]
         .DustAndScratches { radius, threshold } => [pixels("Radius", radius, 1.0, 100.0), tone("Threshold", threshold)]
+        .Mosaic { size } => [pixels("Cell size", size, 2.0, 200.0)]
+        .Crystallize { size } => [pixels("Cell size", size, 3.0, 300.0)]
+        .Pointillize { size, paper } => [pixels("Cell size", size, 3.0, 300.0), color_of("Paper", paper)]
+        .ColorHalftone { size, cyan, magenta, yellow, black } => {
+            [
+                pixels("Dot size", size, 4.0, 127.0)
+                degrees("Cyan angle", cyan, 0.0, 360.0)
+                degrees("Magenta angle", magenta, 0.0, 360.0)
+                degrees("Yellow angle", yellow, 0.0, 360.0)
+                degrees("Black angle", black, 0.0, 360.0)
+            ]
+        }
+        .Mezzotint { kind, size } => {
+            [
+                choice("Type", place_in(MEZZOTINT_KINDS, kind), [x.title() for x in MEZZOTINT_KINDS])
+                pixels("Size", size, 1.0, 20.0)
+            ]
+        }
+        .Facet { size } => [pixels("Size", size, 1.0, 10.0)]
+        .Fragment { distance } => [pixels("Distance", distance, 1.0, 50.0)]
         .Despeckle => []
     }
 }
@@ -184,6 +213,13 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .ReduceNoise { .. } => .ReduceNoise { strength: v[0], details: v[1], color: v[2], radius: v[3] }
         .Median { .. } => .Median { radius: v[0] }
         .DustAndScratches { .. } => .DustAndScratches { radius: v[0], threshold: v[1] }
+        .Mosaic { .. } => .Mosaic { size: v[0] }
+        .Crystallize { .. } => .Crystallize { size: v[0] }
+        .Pointillize { paper, .. } => .Pointillize { size: v[0], paper: color_from(paper, v[1]) }
+        .ColorHalftone { .. } => .ColorHalftone { size: v[0], cyan: v[1], magenta: v[2], yellow: v[3], black: v[4] }
+        .Mezzotint { .. } => .Mezzotint { kind: pick(MEZZOTINT_KINDS, v[0]), size: v[1] }
+        .Facet { .. } => .Facet { size: v[0] }
+        .Fragment { .. } => .Fragment { distance: v[0] }
         .Despeckle => f.clone()
     }
 }

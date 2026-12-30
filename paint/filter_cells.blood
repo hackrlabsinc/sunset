@@ -1,0 +1,292 @@
+/// Filters that make larger pieces out of pixels.
+namespace paint
+
+/// A grid over the plane, and how many pixels of a picture touch its columns and rows.
+@derive(Copy)
+priv struct Grid { size: f64, column: i64, row: i64, columns: u64, rows: u64 }
+
+priv fn Grid.over(area: Area, size: f32) -> Grid {
+    let side = std.num.max(size, 1.0).to_f64()
+    // One more on each side for points that belong to the next cell.
+    let (column, row) = (std.f64.floor(area.x.to_f64() / side).to_i64() - 1, std.f64.floor(area.y.to_f64() / side).to_i64() - 1)
+    let (last, bottom) = (std.f64.floor(area.right().to_f64() / side).to_i64() + 1, std.f64.floor(area.bottom().to_f64() / side).to_i64() + 1)
+    Grid { size: side, column, row, columns: (last - column + 1).to_u64(), rows: (bottom - row + 1).to_u64() }
+}
+
+@inline(always)
+priv fn Grid.place(g: Grid, x: f64, y: f64) -> (i64, i64) { (std.f64.floor(x / g.size).to_i64(), std.f64.floor(y / g.size).to_i64()) }
+
+@inline(always)
+priv fn Grid.index(g: Grid, column: i64, row: i64) -> u64 { (row - g.row).to_u64() * g.columns + (column - g.column).to_u64() }
+
+fn Picture.mosaic(mut p: Picture, inner: Area, size: f32) {
+    if size <= 1.0 { return }
+    let grid = Grid.over(p.area, size)
+    let sums: Vec<[f32; 5]> = Vec.filled(grid.columns * grid.rows, [0.0; 5])
+    let i: u64 = 0
+    for y in p.area.y..p.area.bottom() {
+        for x in p.area.x..p.area.right() {
+            let (column, row) = grid.place(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let at = grid.index(column, row)
+            for k in 0..4u64 { sums[at][k] += p.pixels[i + k] }
+            sums[at][4] += 1.0
+            i += 4
+        }
+    }
+    p.redraw(inner) { _, x, y =>
+        let (column, row) = grid.place(x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let s = sums[grid.index(column, row)]
+        [s[0] / s[4], s[1] / s[4], s[2] / s[4], s[3] / s[4]]
+    }
+}
+
+/// Points at about the same distance from each other, one for each cell of a grid.
+priv struct Points { grid: Grid, places: Vec<[f32; 2]> }
+
+/// `looseness` is how far from the middle of its cell a point can be, up to 1.
+priv fn Points.over(area: Area, size: f32, looseness: f32, seed: u32) -> Points {
+    let grid = Grid.over(area.grown(whole(size) + 1), size)
+    let places: Vec<[f32; 2]> = []
+    for row in grid.row..grid.row + grid.rows.to_i64() {
+        for column in grid.column..grid.column + grid.columns.to_i64() {
+            let x = (column.to_f64() + 0.5 + ((chance_of(column, row, seed) - 0.5) * looseness).to_f64()) * grid.size - area.x.to_f64()
+            let y = (row.to_f64() + 0.5 + ((chance_of(column, row, seed + 1) - 0.5) * looseness).to_f64()) * grid.size - area.y.to_f64()
+            places.push([x.to_f32(), y.to_f32()])
+        }
+    }
+    Points { grid, places: move places }
+}
+
+/// The point closest to a pixel, how far it is, and how far the pixel is from the border with the
+/// next one.
+@derive(Copy)
+priv struct Nearest { point: u64, away: f32, inside: f32 }
+
+@inline(always)
+priv fn Points.nearest(s: Points, area: Area, x: i64, y: i64) -> Nearest {
+    let (column, row) = s.grid.place(x.to_f64() + 0.5, y.to_f64() + 0.5)
+    let (px, py) = ((x - area.x).to_f32() + 0.5, (y - area.y).to_f32() + 0.5)
+    let (best, other): (u64, u64) = (0, 0)
+    let (least, second): (f32, f32) = (1.0e30, 1.0e30)
+    for j in 0..3i64 {
+        let first = s.grid.index(column - 1, row + j - 1)
+        for i in 0..3u64 {
+            let place = s.places[first + i]
+            let (dx, dy) = (place[0] - px, place[1] - py)
+            let square = dx * dx + dy * dy
+            if square < least { second = least; other = best; least = square; best = first + i } else if square < second { second = square; other = first + i }
+        }
+    }
+    let (a, b) = (s.places[best], s.places[other])
+    let apart = std.f32.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]))
+    Nearest { point: best, away: std.f32.sqrt(least), inside: (second - least) / (2.0 * std.num.max(apart, 0.001)) }
+}
+
+/// The average color of the pixels closest to each point.
+priv fn Points.colors(s: Points, p: Picture) -> Vec<[f32; 3]> {
+    let sums: Vec<[f32; 4]> = Vec.filled(s.places.len(), [0.0; 4])
+    let i: u64 = 0
+    for y in p.area.y..p.area.bottom() {
+        for x in p.area.x..p.area.right() {
+            if p.pixels[i + 3] > 0.0 {
+                let point = s.nearest(p.area, x, y).point
+                for k in 0..4u64 { sums[point][k] += p.pixels[i + k] }
+            }
+            i += 4
+        }
+    }
+    [if sum[3] > 0.0 { [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]] } else { [0.0; 3] } for sum in sums]
+}
+
+/// Pieces with straight edges, each in one color.
+fn Picture.crystallize(mut p: Picture, inner: Area, size: f32) {
+    if size <= 1.0 { return }
+    let points = Points.over(p.area, size, 0.9, 21)
+    let colors = points.colors(p)
+    let area = p.area
+    p.repaint(inner) { _, x, y => colors[points.nearest(area, x, y).point] }
+}
+
+/// Loose dots of paint on paper.
+fn Picture.pointillize(mut p: Picture, inner: Area, size: f32, paper: Color) {
+    if size <= 1.0 { return }
+    let points = Points.over(p.area, size, 0.8, 31)
+    let colors = points.colors(p)
+    let area = p.area
+    p.repaint(inner) { _, x, y =>
+        let near = points.nearest(area, x, y)
+        mix_rgb(paper.parts(), colors[near.point], unit(size * 0.56 - near.away + 0.5))
+    }
+}
+
+/// Pieces of glass in lead of the width `border`. `light` in percent shines from behind the middle.
+fn Picture.stained_glass(mut p: Picture, frame: shape.Bounds, inner: Area, size: f32, border: f32, light: f32, lead: Color) {
+    if size <= 1.0 { return }
+    let points = Points.over(p.area, size, 0.9, 41)
+    let colors = points.colors(p)
+    let area = p.area
+    let (middle, reach) = (place_in_frame(frame, 50.0, 50.0), std.num.max(half_diagonal(frame), 1.0))
+    p.repaint(inner) { _, x, y =>
+        let near = points.nearest(area, x, y)
+        let away = (shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).distance(middle) / reach).to_f32()
+        let glass = times_rgb(colors[near.point], 1.0 + share_of(light) * std.num.max(1.0 - away, 0.0))
+        mix_rgb(lead.parts(), glass, unit(near.inside - border * 0.5 + 0.5))
+    }
+}
+
+/// Almost square stones with grout between them. `brightness` of the grout is in percent.
+fn Picture.mosaic_tiles(mut p: Picture, inner: Area, size: f32, grout: f32, brightness: f32) {
+    if size <= 1.0 { return }
+    let points = Points.over(p.area, size, 0.35, 51)
+    let from = p.divided()
+    let area = p.area
+    p.repaint(inner) { i, x, y =>
+        let near = points.nearest(area, x, y)
+        let c = rgb_at(from.pixels, i)
+        let stone = unit(near.inside - grout * 0.5 + 0.5)
+        // The upper left edges of a stone get light, and the lower right ones are in the shade.
+        let place = points.places[near.point]
+        let side = ((x - area.x).to_f32() + 0.5 - place[0] + (y - area.y).to_f32() + 0.5 - place[1]) / size
+        let bevel = unit(1.0 - (near.inside - grout * 0.5) / std.num.max(size * 0.1, 1.0)) * std.num.clamp(-side, -1.0, 1.0) * 0.25
+        mix_rgb(times_rgb(c, share_of(brightness)), [c[0] + bevel, c[1] + bevel, c[2] + bevel], stone)
+    }
+}
+
+/// Four copies side by side, as if seen while shaking.
+fn Picture.fragment(mut p: Picture, inner: Area, distance: f32) {
+    let by = whole(distance)
+    if by == 0 { return }
+    let from = p.clone()
+    let width = p.area.width
+    p.redraw(inner) { i, _, _ =>
+        let out: [f32; 4] = [0.0; 4]
+        for at in [i - by * width - by, i - by * width + by, i + by * width - by, i + by * width + by] { for k in 0..4u64 { out[k] += from.pixels[at * 4 + k] * 0.25 } }
+        out
+    }
+}
+
+/// How much of a square with a side of 1 a dot in its middle covers.
+priv fn dot_cover(radius: f32) -> f32 {
+    if radius <= 0.5 { return std.f32.PI * radius * radius }
+    if radius >= 0.70711 { return 1.0 }
+    let side = std.f32.sqrt(radius * radius - 0.25)
+    std.f32.PI * radius * radius - 4.0 * (radius * radius * std.f32.acos(0.5 / radius) - 0.5 * side)
+}
+
+/// The radii of dots that cover 0 to 64 of 64 parts.
+priv fn dot_radii() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..65u64 {
+        let (low, high): (f32, f32) = (0.0, 0.7072)
+        for _ in 0..24u64 {
+            let middle = (low + high) * 0.5
+            if dot_cover(middle) < i.to_f32() / 64.0 { low = middle } else { high = middle }
+        }
+        // Without ink there is no dot, and with all of it no gap.
+        out.push(if i == 0 { -0.5 } else if i == 64 { 1.0 } else { high })
+    }
+    out
+}
+
+/// Dots of cyan, magenta, yellow and black ink, as in print. The angles are in degrees.
+fn Picture.color_halftone(mut p: Picture, inner: Area, size: f32, angles: [f32; 4]) {
+    if size <= 1.0 { return }
+    let soft = p.clone()
+    average_squares(mut soft.pixels, p.area.width, 4, whole(size * 0.4))
+    // The inks of the averages.
+    for i in 0..p.area.pixels() {
+        let a = soft.pixels[i * 4 + 3]
+        // Averages of nothing can be a tiny bit more than nothing.
+        if a <= 0.001 { for k in 0..4u64 { soft.pixels[i * 4 + k] = 0.0 }; continue }
+        let c = rgb_at(soft.pixels, i)
+        // Black takes over from the other inks only in the dark, so that light colors keep theirs.
+        let shared = 1.0 - unit(highest(c) / a)
+        let black = shared * shared
+        for k in 0..3u64 { soft.pixels[i * 4 + k] = if black < 1.0 { unit(1.0 - unit(c[k] / a) / (1.0 - black)) } else { 0.0 } }
+        soft.pixels[i * 4 + 3] = black
+    }
+    let radii = dot_radii()
+    let turns: [[f64; 2]; 4] = [[0.0; 2]; 4]
+    for k in 0..4u64 {
+        let (sin, cos) = std.f64.sin_cos(angles[k].to_f64() * std.f64.PI / 180.0)
+        turns[k] = [sin, cos]
+    }
+    let cell = size.to_f64()
+    p.repaint(inner) { _, x, y =>
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let inks: [f32; 4] = [0.0; 4]
+        for k in 0..4u64 {
+            let (sin, cos) = (turns[k][0], turns[k][1])
+            let (u, v) = ((px * cos + py * sin) / cell, (py * cos - px * sin) / cell)
+            let (column, row) = (std.f64.floor(u - 0.5) + 0.5, std.f64.floor(v - 0.5) + 0.5)
+            for n in 0..4u64 {
+                let (cu, cv) = (column + (n % 2).to_f64(), row + (n / 2).to_f64())
+                let (cx, cy) = ((cu * cos - cv * sin) * cell, (cu * sin + cv * cos) * cell)
+                let ink = soft.pixels[soft.area.nearest(std.f64.floor(cx).to_i64(), std.f64.floor(cy).to_i64()) * 4 + k] * 64.0
+                let low = std.num.min(ink.to_u64(), 63)
+                let radius = radii[low] + (radii[low + 1] - radii[low]) * (ink - low.to_f32())
+                let away = std.f64.sqrt((u - cu) * (u - cu) + (v - cv) * (v - cv)).to_f32()
+                inks[k] = std.num.max(inks[k], unit((radius - away) * size + 0.5))
+            }
+        }
+        let light = 1.0 - inks[3]
+        [(1.0 - inks[0]) * light, (1.0 - inks[1]) * light, (1.0 - inks[2]) * light]
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MezzotintKind { Dots, Lines, Strokes }
+
+pub const MEZZOTINT_KINDS: [MezzotintKind; 3] = [.Dots, .Lines, .Strokes]
+
+pub fn MezzotintKind.title(k: MezzotintKind) -> str { match k { .Dots => "Dots", .Lines => "Lines", .Strokes => "Strokes" } }
+
+/// Each channel is all or nothing by chance, so that it has the same average as before.
+fn Picture.mezzotint(mut p: Picture, inner: Area, kind: MezzotintKind, size: f32) {
+    let from = p.divided()
+    let cell = std.num.max(size, 1.0).to_f64()
+    p.repaint(inner) { i, x, y =>
+        let c = rgb_at(from.pixels, i)
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        for k in 0..3u64 {
+            let seed = 61 + k.to_u32()
+            let limit = match kind {
+                .Dots => chance_of(std.f64.floor(px / cell).to_i64(), std.f64.floor(py / cell).to_i64(), seed)
+                // Each row starts its lines somewhere else.
+                .Lines => chance_of(std.f64.floor(px / (cell * 8.0) + chance_of(y, 0, seed).to_f64()).to_i64(), y, seed)
+                .Strokes => {
+                    let (along, across) = (px + py, std.f64.floor((px - py) / (cell * 1.5)).to_i64())
+                    chance_of(std.f64.floor(along / (cell * 12.0) + chance_of(across, 0, seed).to_f64()).to_i64(), across, seed)
+                }
+            }
+            c[k] = if c[k] > limit { 1.0 } else { 0.0 }
+        }
+        c
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HalftoneShape { Dots, Lines, Circles }
+
+pub const HALFTONE_SHAPES: [HalftoneShape; 3] = [.Dots, .Lines, .Circles]
+
+pub fn HalftoneShape.title(s: HalftoneShape) -> str { match s { .Dots => "Dots", .Lines => "Lines", .Circles => "Circles" } }
+
+/// Two colors in a pattern that follows the luminance. `contrast` is in percent.
+fn Picture.halftone_pattern(mut p: Picture, frame: shape.Bounds, inner: Area, size: f32, contrast: f32, pattern: HalftoneShape, dark: Color, light: Color) {
+    let from = p.divided()
+    let middle = place_in_frame(frame, 50.0, 50.0)
+    let turn = 2.0 * std.f64.PI / std.num.max(size, 2.0).to_f64()
+    let hardness = 1.0 + share_of(contrast) * 9.0
+    p.repaint(inner) { i, x, y =>
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let limit = match pattern {
+            .Dots => 0.5 + 0.25 * (std.f64.cos((px + py) * turn * 0.7071) + std.f64.cos((px - py) * turn * 0.7071))
+            // Every height is as common, so half of the lines are dark for the gray in the middle.
+            .Lines => std.f64.abs(std.f64.rem_euclid(py * turn / std.f64.PI, 2.0) - 1.0)
+            .Circles => std.f64.abs(std.f64.rem_euclid(shape.at(px, py).distance(middle) * turn / std.f64.PI, 2.0) - 1.0)
+        }
+        let share = (luminance(rgb_at(from.pixels, i)) - limit.to_f32()) * hardness + 0.5
+        mix_rgb(dark.parts(), light.parts(), unit(share))
+    }
+}

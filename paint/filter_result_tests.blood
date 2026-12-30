@@ -138,6 +138,11 @@ test "medians remove dots and keep edges and exact colors" {
     assert on(.DustAndScratches { radius: 2.0, threshold: 30.0 }, faint).at(20, 20)[0] == 0.55
 }
 
+test "a mosaic has the average of each cell" {
+    let out = on(.Mosaic { size: 10.0 }, white_dot())
+    assert is_close(out.at(20, 20)[0], 0.01, 0.00001) && is_close(out.at(29, 29)[0], 0.01, 0.00001) && out.at(19, 20)[0] == 0.0 && out.at(30, 20)[0] == 0.0
+}
+
 /// A picture whose red and green tell where a pixel came from.
 fn places() -> Picture {
     let p = Picture.filled(SQUARE, WHITE)

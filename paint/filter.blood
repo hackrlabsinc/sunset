@@ -28,6 +28,13 @@ pub enum Filter {
     Median { radius: f32 }
     DustAndScratches { radius: f32, threshold: f32 }
     Despeckle
+    Mosaic { size: f32 }
+    Crystallize { size: f32 }
+    Pointillize { size: f32, paper: Color }
+    ColorHalftone { size: f32, cyan: f32, magenta: f32, yellow: f32, black: f32 }
+    Mezzotint { kind: MezzotintKind, size: f32 }
+    Facet { size: f32 }
+    Fragment { distance: f32 }
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -38,7 +45,9 @@ pub fn Filter.title(f: Filter) -> str {
         .UnsharpMask { .. } => "Unsharp mask", .SmartSharpen { .. } => "Smart sharpen", .HighPass { .. } => "High pass"
         .SharpenEdges { .. } => "Sharpen edges", .ShadowsHighlights { .. } => "Shadows and highlights", .AddNoise { .. } => "Add noise"
         .FilmGrain { .. } => "Film grain", .ReduceNoise { .. } => "Reduce noise", .Median { .. } => "Median"
-        .DustAndScratches { .. } => "Dust and scratches", .Despeckle => "Despeckle"
+        .DustAndScratches { .. } => "Dust and scratches", .Despeckle => "Despeckle", .Mosaic { .. } => "Mosaic", .Crystallize { .. } => "Crystallize"
+        .Pointillize { .. } => "Pointillize", .ColorHalftone { .. } => "Color halftone", .Mezzotint { .. } => "Mezzotint", .Facet { .. } => "Facet"
+        .Fragment { .. } => "Fragment"
     }
 }
 
@@ -65,7 +74,13 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
         .Median { radius } => whole(radius)
         .DustAndScratches { radius, .. } => whole(radius)
         .Despeckle => 2
-        .AddNoise { .. } | .FilmGrain { .. } => 0
+        .Mosaic { size } => enough(size.to_f64()) + 1
+        .Crystallize { size } => enough(size.to_f64() * 3.0) + 2
+        .Pointillize { size, .. } => enough(size.to_f64() * 3.0) + 2
+        .ColorHalftone { size, .. } => enough(size.to_f64() * 1.5) + whole(size * 0.4) + 1
+        .Facet { size } => whole(size) * 2
+        .Fragment { distance } => whole(distance)
+        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } => 0
     }
 }
 
@@ -109,6 +124,13 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Median { radius } => p.median(inner, radius)
         .DustAndScratches { radius, threshold } => p.remove_dust(inner, radius, threshold)
         .Despeckle => p.despeckle(inner)
+        .Mosaic { size } => p.mosaic(inner, size)
+        .Crystallize { size } => p.crystallize(inner, size)
+        .Pointillize { size, paper } => p.pointillize(inner, size, paper)
+        .ColorHalftone { size, cyan, magenta, yellow, black } => p.color_halftone(inner, size, [cyan, magenta, yellow, black])
+        .Mezzotint { kind, size } => p.mezzotint(inner, kind, size)
+        .Facet { size } => p.flatten(inner, whole(size))
+        .Fragment { distance } => p.fragment(inner, distance)
     }
 }
 
