@@ -12,3 +12,10 @@ test "alpha that is almost nothing mixes to numbers" {
         }
     }
 }
+
+test "a gray that is a bit off stays gray" {
+    let area = Area { width: 1, height: 1 }
+    let below = Picture { area, pixels: [0.5, 0.5000001, 0.5, 1.0] }
+    below.blend(Picture { area, pixels: [1.0, 0.0, 0.0, 1.0] }, .Saturation, 1.0, false)
+    for k in 0..3u64 { assert std.f32.abs(below.pixels[k] - 0.5) < 0.001 }
+}

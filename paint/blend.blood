@@ -55,7 +55,8 @@ fn with_luminance(c: [f32; 3], light: f32) -> [f32; 3] {
 fn with_saturation(c: [f32; 3], to: f32) -> [f32; 3] {
     let low = std.num.min(c[0], std.num.min(c[1], c[2]))
     let range = saturation_of(c)
-    if range <= 0.0 { return [0.0; 3] }
+    // Gray has no hue. What rounding leaves would become a strong color.
+    if range <= 0.00001 { return [0.0; 3] }
     [(c[0] - low) / range * to, (c[1] - low) / range * to, (c[2] - low) / range * to]
 }
 
