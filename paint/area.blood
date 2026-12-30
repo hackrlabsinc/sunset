@@ -1,0 +1,49 @@
+/// Rectangles of whole pixels.
+namespace paint
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Area { pub x: i64 = 0, pub y: i64 = 0, pub width: u64 = 0, pub height: u64 = 0 }
+
+pub fn Area.is_empty(a: Area) -> bool { a.width == 0 || a.height == 0 }
+pub fn Area.right(a: Area) -> i64 { a.x + a.width.to_i64() }
+pub fn Area.bottom(a: Area) -> i64 { a.y + a.height.to_i64() }
+pub fn Area.pixels(a: Area) -> u64 { a.width * a.height }
+
+/// The rectangle between two corners, or an empty one if they are the wrong way around.
+pub fn Area.between(left: i64, top: i64, right: i64, bottom: i64) -> Area {
+    if right <= left || bottom <= top { return Area { x: left, y: top } }
+    Area { x: left, y: top, width: (right - left).to_u64(), height: (bottom - top).to_u64() }
+}
+
+/// The whole pixels that these edges touch.
+pub fn Area.around(left: f64, top: f64, right: f64, bottom: f64) -> Area {
+    if right <= left || bottom <= top { return Area {} }
+    Area.between(std.f64.floor(left).to_i64(), std.f64.floor(top).to_i64(), std.f64.ceil(right).to_i64(), std.f64.ceil(bottom).to_i64())
+}
+
+pub fn Area.common(a: Area, b: Area) -> Area {
+    Area.between(std.num.max(a.x, b.x), std.num.max(a.y, b.y), std.num.min(a.right(), b.right()), std.num.min(a.bottom(), b.bottom()))
+}
+
+/// The smallest area with both. An empty one adds nothing.
+pub fn Area.with(a: Area, b: Area) -> Area {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Area.between(std.num.min(a.x, b.x), std.num.min(a.y, b.y), std.num.max(a.right(), b.right()), std.num.max(a.bottom(), b.bottom()))
+}
+
+pub fn Area.grown(a: Area, by: u64) -> Area {
+    if a.is_empty() { return a }
+    let pad = by.to_i64()
+    Area { x: a.x - pad, y: a.y - pad, width: a.width + 2 * by, height: a.height + 2 * by }
+}
+
+pub fn Area.moved(a: Area, x: i64, y: i64) -> Area { Area { x: a.x + x, y: a.y + y, ..a } }
+
+pub fn Area.contains(a: Area, x: i64, y: i64) -> bool { x >= a.x && y >= a.y && x < a.right() && y < a.bottom() }
+
+pub fn Area.overlaps(a: Area, b: Area) -> bool { !a.common(b).is_empty() }
+
+/// Where the pixel at `(x, y)` is in a list of rows.
+@inline(always)
+pub fn Area.index(a: Area, x: i64, y: i64) -> u64 { (y - a.y).to_u64() * a.width + (x - a.x).to_u64() }

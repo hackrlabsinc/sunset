@@ -1,0 +1,51 @@
+namespace paint
+
+test "what was written can be read back, across tiles" {
+    let area = Area { x: -10, y: 250, width: 300, height: 20 }
+    let t = Tiles.of(Picture.filled(area, Color { r: 1.0, g: 0.5, b: 0.0, a: 0.5 }))
+    assert t.used_area() == area
+    let p = t.read(area.grown(1))
+    assert p.at(-11, 250)[3] == 0.0
+    assert std.f32.abs(p.at(200, 260)[0] - 0.5) < 0.0001 && std.f32.abs(p.at(200, 260)[1] - 0.25) < 0.0001
+}
+
+test "swapping changes back undoes a write" {
+    let t = Tiles.of(Picture.filled(Area { width: 10, height: 10 }, BLACK))
+    let journal: Vec<TileChange> = []
+    t.write(Picture.filled(Area { x: 5, y: 5, width: 400, height: 4 }, WHITE), mut journal)
+    t.write(Picture.filled(Area { x: 0, y: 0, width: 4, height: 4 }, WHITE), mut journal)
+    assert journal.len() == 2
+    for change in move journal { let _ = t.swap(move change) }
+    assert t.used_area() == (Area { width: 10, height: 10 })
+    assert t.color_at(6, 6) == BLACK
+}
+
+test "a mask has its value where there are no tiles" {
+    let t = Tiles.mask(1.0)
+    let journal: Vec<TileChange> = []
+    t.write_mask(Mask.filled(Area { width: 2, height: 2 }, 0.0), mut journal)
+    assert t.value_at(1, 1) == 0.0 && t.value_at(2, 2) == 1.0 && t.value_at(-900, 5) == 1.0
+}
+
+test "every mode keeps white paper opaque and colors in range" {
+    for group in BLENDS {
+        for mode in group {
+            let below = Picture.filled(Area { width: 1, height: 1 }, Color { r: 0.2, g: 0.6, b: 0.9 })
+            below.blend(Picture.filled(Area { width: 1, height: 1 }, Color { r: 0.8, g: 0.1, b: 0.4, a: 0.7 }), mode, 1.0, false)
+            assert std.f32.abs(below.pixels[3] - 1.0) < 0.0001
+            for value in below.pixels { assert value >= -0.0001 && value <= 1.0001 }
+        }
+    }
+}
+
+test "a clipped layer doesn't show outside of its base" {
+    let below = Picture.clear(Area { width: 1, height: 1 })
+    below.blend(Picture.filled(Area { width: 1, height: 1 }, WHITE), .Normal, 1.0, true)
+    assert below.pixels[3] == 0.0
+}
+
+test "multiplying makes the product" {
+    let below = Picture.filled(Area { width: 1, height: 1 }, Color { r: 0.5, g: 0.5, b: 0.5 })
+    below.blend(Picture.filled(Area { width: 1, height: 1 }, Color { r: 0.5, g: 1.0, b: 0.0 }), .Multiply, 1.0, false)
+    assert std.f32.abs(below.pixels[0] - 0.25) < 0.0001 && std.f32.abs(below.pixels[1] - 0.5) < 0.0001 && below.pixels[2] < 0.0001
+}

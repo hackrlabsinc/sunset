@@ -1,0 +1,164 @@
+/// How the colors of a layer mix with those below it.
+namespace paint
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Blend {
+    /// Only for groups: what is in them mixes with what is below the group.
+    PassThrough
+    Normal, Dissolve
+    Darken, Multiply, ColorBurn, LinearBurn, DarkerColor
+    Lighten, Screen, ColorDodge, LinearDodge, LighterColor
+    Overlay, SoftLight, HardLight, VividLight, LinearLight, PinLight, HardMix
+    Difference, Exclusion, Subtract, Divide
+    Hue, Saturation, Color, Luminosity
+}
+
+/// In the order of menus, with a group for each kind of effect.
+pub const BLENDS: [[Blend; 7]; 6] = [
+    [.Normal, .Dissolve, .Normal, .Normal, .Normal, .Normal, .Normal]
+    [.Darken, .Multiply, .ColorBurn, .LinearBurn, .DarkerColor, .Normal, .Normal]
+    [.Lighten, .Screen, .ColorDodge, .LinearDodge, .LighterColor, .Normal, .Normal]
+    [.Overlay, .SoftLight, .HardLight, .VividLight, .LinearLight, .PinLight, .HardMix]
+    [.Difference, .Exclusion, .Subtract, .Divide, .Normal, .Normal, .Normal]
+    [.Hue, .Saturation, .Color, .Luminosity, .Normal, .Normal, .Normal]
+]
+
+pub fn Blend.title(b: Blend) -> str {
+    match b {
+        .PassThrough => "Pass through", .Normal => "Normal", .Dissolve => "Dissolve", .Darken => "Darken", .Multiply => "Multiply"
+        .ColorBurn => "Color burn", .LinearBurn => "Linear burn", .DarkerColor => "Darker color", .Lighten => "Lighten", .Screen => "Screen"
+        .ColorDodge => "Color dodge", .LinearDodge => "Linear dodge (add)", .LighterColor => "Lighter color", .Overlay => "Overlay"
+        .SoftLight => "Soft light", .HardLight => "Hard light", .VividLight => "Vivid light", .LinearLight => "Linear light"
+        .PinLight => "Pin light", .HardMix => "Hard mix", .Difference => "Difference", .Exclusion => "Exclusion", .Subtract => "Subtract"
+        .Divide => "Divide", .Hue => "Hue", .Saturation => "Saturation", .Color => "Color", .Luminosity => "Luminosity"
+    }
+}
+
+@inline(always)
+pub fn luminance(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+fn saturation_of(c: [f32; 3]) -> f32 { std.num.max(c[0], std.num.max(c[1], c[2])) - std.num.min(c[0], std.num.min(c[1], c[2])) }
+
+/// Moves a color to another luminance, and back into range towards gray.
+fn with_luminance(c: [f32; 3], to: f32) -> [f32; 3] {
+    let change = to - luminance(c)
+    let out = [c[0] + change, c[1] + change, c[2] + change]
+    let low = std.num.min(out[0], std.num.min(out[1], out[2]))
+    let high = std.num.max(out[0], std.num.max(out[1], out[2]))
+    if low < 0.0 { for k in 0..3u64 { out[k] = to + (out[k] - to) * to / (to - low) } }
+    if high > 1.0 { for k in 0..3u64 { out[k] = to + (out[k] - to) * (1.0 - to) / (high - to) } }
+    out
+}
+
+fn with_saturation(c: [f32; 3], to: f32) -> [f32; 3] {
+    let low = std.num.min(c[0], std.num.min(c[1], c[2]))
+    let range = saturation_of(c)
+    if range <= 0.0 { return [0.0; 3] }
+    [(c[0] - low) / range * to, (c[1] - low) / range * to, (c[2] - low) / range * to]
+}
+
+/// The mix of one channel, for the modes that work on each by itself.
+@inline(always)
+fn blend_channel(mode: Blend, below: f32, above: f32) -> f32 {
+    match mode {
+        .Darken => std.num.min(below, above)
+        .Multiply => below * above
+        .ColorBurn => if below >= 1.0 { 1.0 } else if above <= 0.0 { 0.0 } else { 1.0 - std.num.min((1.0 - below) / above, 1.0) }
+        .LinearBurn => std.num.max(below + above - 1.0, 0.0)
+        .Lighten => std.num.max(below, above)
+        .Screen => below + above - below * above
+        .ColorDodge => if below <= 0.0 { 0.0 } else if above >= 1.0 { 1.0 } else { std.num.min(below / (1.0 - above), 1.0) }
+        .LinearDodge => std.num.min(below + above, 1.0)
+        .Overlay => if below <= 0.5 { 2.0 * below * above } else { 1.0 - 2.0 * (1.0 - below) * (1.0 - above) }
+        .HardLight => if above <= 0.5 { 2.0 * below * above } else { 1.0 - 2.0 * (1.0 - below) * (1.0 - above) }
+        .SoftLight => if above <= 0.5 { below - (1.0 - 2.0 * above) * below * (1.0 - below) } else {
+            let bent = if below <= 0.25 { ((16.0 * below - 12.0) * below + 4.0) * below } else { std.f32.sqrt(below) }
+            below + (2.0 * above - 1.0) * (bent - below)
+        }
+        .VividLight => if above <= 0.5 { blend_channel_burn(below, 2.0 * above) } else { blend_channel_dodge(below, 2.0 * above - 1.0) }
+        .LinearLight => std.num.clamp(below + 2.0 * above - 1.0, 0.0, 1.0)
+        .PinLight => if above <= 0.5 { std.num.min(below, 2.0 * above) } else { std.num.max(below, 2.0 * above - 1.0) }
+        .HardMix => if below + above >= 1.0 { 1.0 } else { 0.0 }
+        .Difference => std.f32.abs(below - above)
+        .Exclusion => below + above - 2.0 * below * above
+        .Subtract => std.num.max(below - above, 0.0)
+        .Divide => if above <= 0.0 { 1.0 } else { std.num.min(below / above, 1.0) }
+        _ => above
+    }
+}
+
+fn blend_channel_burn(below: f32, above: f32) -> f32 {
+    if below >= 1.0 { 1.0 } else if above <= 0.0 { 0.0 } else { 1.0 - std.num.min((1.0 - below) / above, 1.0) }
+}
+
+fn blend_channel_dodge(below: f32, above: f32) -> f32 {
+    if below <= 0.0 { 0.0 } else if above >= 1.0 { 1.0 } else { std.num.min(below / (1.0 - above), 1.0) }
+}
+
+/// The mix of two solid colors.
+@inline(always)
+pub fn blend_colors(mode: Blend, below: [f32; 3], above: [f32; 3]) -> [f32; 3] {
+    match mode {
+        .DarkerColor => if luminance(above) < luminance(below) { above } else { below }
+        .LighterColor => if luminance(above) > luminance(below) { above } else { below }
+        .Hue => with_luminance(with_saturation(above, saturation_of(below)), luminance(below))
+        .Saturation => with_luminance(with_saturation(below, saturation_of(above)), luminance(below))
+        .Color => with_luminance(above, luminance(below))
+        .Luminosity => with_luminance(below, luminance(above))
+        _ => [blend_channel(mode, below[0], above[0]), blend_channel(mode, below[1], above[1]), blend_channel(mode, below[2], above[2])]
+    }
+}
+
+/// Puts `above` over `below`, which have the same area. `keeps_alpha` leaves transparent parts of
+/// `below` as they are, for clipped layers.
+pub fn Picture.blend(mut below: Picture, above: Picture, mode: Blend, opacity: f32, keeps_alpha: bool) {
+    if opacity <= 0.0 { return }
+    let count = below.area.pixels()
+    let (to, from) = (below.pixels.view_of_mut(), above.pixels.view_of())
+    if mode == .Dissolve { return dissolve(mut to, from, below.area, opacity, keeps_alpha) }
+    if (mode == .Normal || mode == .PassThrough) && !keeps_alpha {
+        for i in 0..count {
+            let left = 1.0 - from[i * 4 + 3] * opacity
+            for k in 0..4u64 { to[i * 4 + k] = to[i * 4 + k] * left + from[i * 4 + k] * opacity }
+        }
+        return
+    }
+    for i in 0..count { blend_pixel(mut to, from, i * 4, mode, opacity, keeps_alpha) }
+}
+
+@inline(always)
+priv fn blend_pixel(mut to: [f32], from: [f32], i: u64, mode: Blend, opacity: f32, keeps_alpha: bool) {
+    let (raw, under) = (from[i + 3], to[i + 3])
+    let over = raw * opacity
+    if over <= 0.0 { return }
+    let above = [from[i] / raw, from[i + 1] / raw, from[i + 2] / raw]
+    let below: [f32; 3] = if under > 0.0 { [to[i] / under, to[i + 1] / under, to[i + 2] / under] } else { [0.0; 3] }
+    let mixed = if under > 0.0 { blend_colors(mode, below, above) } else { above }
+    if keeps_alpha {
+        for k in 0..3u64 { to[i + k] = under * (below[k] + (mixed[k] - below[k]) * over) }
+        return
+    }
+    for k in 0..3u64 { to[i + k] = (1.0 - over) * under * below[k] + over * ((1.0 - under) * above[k] + under * mixed[k]) }
+    to[i + 3] = over + under - over * under
+}
+
+/// Every pixel is there or not, by chance.
+priv fn dissolve(mut to: [f32], from: [f32], area: Area, opacity: f32, keeps_alpha: bool) {
+    for i in 0..area.pixels() {
+        let a = from[i * 4 + 3]
+        let (x, y) = (area.x + (i % area.width).to_i64(), area.y + (i / area.width).to_i64())
+        if a <= 0.0 || chance(x, y) >= a * opacity { continue }
+        let under = if keeps_alpha { to[i * 4 + 3] } else { 1.0 }
+        for k in 0..3u64 { to[i * 4 + k] = from[i * 4 + k] / a * under }
+        to[i * 4 + 3] = under
+    }
+}
+
+/// A number from 0 to 1 that is always the same for a pixel.
+@overflow(wrap)
+pub fn chance(x: i64, y: i64) -> f32 {
+    let h = x.to_u32() * 0x9E3779B1 + y.to_u32() * 0x85EBCA77
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D
+    h = (h ^ (h >> 12)) * 0x297A2D39
+    (h ^ (h >> 15)).to_f32() / 4294967296.0
+}

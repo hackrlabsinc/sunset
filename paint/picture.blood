@@ -1,0 +1,112 @@
+/// Pixels to work on. Colors are the numbers that a file has, not linear light, from 0 to 1.
+namespace paint
+
+/// Rows of red, green, blue and alpha. Colors are multiplied by their alpha, so blurs and
+/// resampling don't pull in the color of transparent pixels.
+pub struct Picture {
+    pub area: Area = Area {}
+    pub pixels: Vec<f32> = []
+}
+
+/// One number for each pixel: a selection, a mask, or how much a shape covers.
+pub struct Mask {
+    pub area: Area = Area {}
+    pub values: Vec<f32> = []
+}
+
+pub fn Picture.clear(area: Area) -> Picture { Picture { area, pixels: Vec.filled(area.pixels() * 4, 0.0) } }
+
+/// Every pixel has the same color, which isn't multiplied yet.
+pub fn Picture.filled(area: Area, color: Color) -> Picture {
+    let c = color.multiplied()
+    let out = Picture.clear(area)
+    for i in 0..area.pixels() { for k in 0..4u64 { out.pixels[i * 4 + k] = c[k] } }
+    out
+}
+
+pub fn Mask.filled(area: Area, value: f32) -> Mask { Mask { area, values: Vec.filled(area.pixels(), value) } }
+
+/// The pixel at `(x, y)`, or nothing outside of the picture.
+pub fn Picture.at(p: Picture, x: i64, y: i64) -> [f32; 4] {
+    if !p.area.contains(x, y) { return [0.0; 4] }
+    let i = p.area.index(x, y) * 4
+    [p.pixels[i], p.pixels[i + 1], p.pixels[i + 2], p.pixels[i + 3]]
+}
+
+pub fn Mask.at(m: Mask, x: i64, y: i64) -> f32 { if m.area.contains(x, y) { m.values[m.area.index(x, y)] } else { 0.0 } }
+
+/// The part in `area`. What is outside of the picture is transparent.
+pub fn Picture.part(p: Picture, area: Area) -> Picture {
+    let out = Picture.clear(area)
+    let shared = area.common(p.area)
+    for y in shared.y..shared.bottom() {
+        let (from, to) = (p.area.index(shared.x, y) * 4, area.index(shared.x, y) * 4)
+        for i in 0..shared.width * 4 { out.pixels[to + i] = p.pixels[from + i] }
+    }
+    out
+}
+
+pub fn Mask.part(m: Mask, area: Area) -> Mask {
+    let out = Mask.filled(area, 0.0)
+    let shared = area.common(m.area)
+    for y in shared.y..shared.bottom() {
+        let (from, to) = (m.area.index(shared.x, y), area.index(shared.x, y))
+        for i in 0..shared.width { out.values[to + i] = m.values[from + i] }
+    }
+    out
+}
+
+/// Fades every pixel by its place in `mask`, which has the same area.
+pub fn Picture.fade_by(mut p: Picture, mask: Mask) {
+    for i in 0..mask.values.len() { for k in 0..4u64 { p.pixels[i * 4 + k] *= mask.values[i] } }
+}
+
+pub fn Picture.fade(mut p: Picture, by: f32) { if by != 1.0 { for value in mut p.pixels { value *= by } } }
+
+pub fn Picture.alpha(p: Picture) -> Mask { Mask { area: p.area, values: [p.pixels[i * 4 + 3] for i in 0..p.area.pixels()] } }
+
+pub fn Picture.is_clear(p: Picture) -> bool {
+    for i in 0..p.area.pixels() { if p.pixels[i * 4 + 3] > 0.0 { return false } }
+    true
+}
+
+/// Goes from `p` to `other` by `share`, and by a mask with the same area if there is one.
+pub fn Picture.mix(mut p: Picture, other: Picture, share: f32, mask: Option<view Mask>) {
+    for i in 0..p.area.pixels() {
+        let t = share * if mask is .Some(m) { m.values[i] } else { 1.0 }
+        for k in 0..4u64 { p.pixels[i * 4 + k] += (other.pixels[i * 4 + k] - p.pixels[i * 4 + k]) * t }
+    }
+}
+
+/// A color that isn't multiplied by its alpha. All parts go from 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Color { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 1.0 }
+
+pub const BLACK: Color = Color {}
+pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0 }
+
+/// From a number like `0x3366FF`.
+pub fn Color.from_rgb(rgb: u32) -> Color {
+    Color { r: (rgb / 65536 % 256).to_f32() / 255.0, g: (rgb / 256 % 256).to_f32() / 255.0, b: (rgb % 256).to_f32() / 255.0 }
+}
+
+priv fn byte_of(x: f32) -> u32 { (std.num.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+pub fn Color.rgb(c: Color) -> u32 { byte_of(c.r) * 65536 + byte_of(c.g) * 256 + byte_of(c.b) }
+
+pub fn Color.multiplied(c: Color) -> [f32; 4] { [c.r * c.a, c.g * c.a, c.b * c.a, c.a] }
+
+/// From a pixel of a `Picture`.
+pub fn Color.from_pixel(p: [f32; 4]) -> Color {
+    if p[3] <= 0.0 { return Color { a: 0.0 } }
+    Color { r: p[0] / p[3], g: p[1] / p[3], b: p[2] / p[3], a: p[3] }
+}
+
+pub fn Color.with_alpha(c: Color, a: f32) -> Color { Color { a, ..c } }
+
+pub fn Color.mix(c: Color, other: Color, t: f32) -> Color {
+    Color { r: c.r + (other.r - c.r) * t, g: c.g + (other.g - c.g) * t, b: c.b + (other.b - c.b) * t, a: c.a + (other.a - c.a) * t }
+}
+
+/// How bright it looks, from 0 to 1.
+pub fn Color.luminance(c: Color) -> f32 { luminance([c.r, c.g, c.b]) }

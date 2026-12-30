@@ -1,0 +1,214 @@
+/// Pixels of any size, in squares that only exist where something was painted. Layers, masks and
+/// selections keep theirs in one of these.
+namespace paint
+
+/// The pixels on each side of a tile.
+pub const SIDE: u64 = 256
+priv const SIDE_I: i64 = 256
+priv const HIGHEST: f32 = 65535.0
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TileKey { pub column: i64, pub row: i64 }
+
+pub fn TileKey.area(k: TileKey) -> Area { Area { x: k.column * SIDE_I, y: k.row * SIDE_I, width: SIDE, height: SIDE } }
+
+/// Values have 16 bits. With 4 channels they are red, green, blue and alpha, and a color isn't
+/// multiplied by its alpha, so what is erased a little can come back. Masks have 1 channel.
+pub struct Tiles {
+    pub channels: u64 = 4
+    /// The value of every pixel without a tile. Only masks have one other than 0.
+    pub empty: u16 = 0
+    by_key: Map<TileKey, Vec<u16>> = Map.new()
+}
+
+/// A tile as it was before a change, or nothing if there was none.
+pub struct TileChange { pub key: TileKey, pub tile: Option<Vec<u16>> }
+
+pub fn Tiles.colors() -> Tiles { Tiles {} }
+
+/// A mask that has `value` everywhere, from 0 to 1.
+pub fn Tiles.mask(value: f32) -> Tiles { Tiles { channels: 1, empty: to_word(value) } }
+
+@inline(always)
+pub fn to_word(value: f32) -> u16 { (std.num.clamp(value, 0.0, 1.0) * HIGHEST + 0.5).to_u16() }
+
+@inline(always)
+pub fn from_word(value: u16) -> f32 { value.to_f32() * (1.0 / HIGHEST) }
+
+pub fn Tiles.get(t: Tiles, key: TileKey) -> Option<view Vec<u16>> { t.by_key.get_view(key) }
+pub fn Tiles.keys(t: Tiles) -> [TileKey] { t.by_key.keys_view() }
+pub fn Tiles.is_empty(t: Tiles) -> bool { t.by_key.len() == 0 }
+
+/// The bytes that the tiles take, to limit the history.
+pub fn Tiles.size(t: Tiles) -> u64 { t.by_key.len() * SIDE * SIDE * t.channels * 2 }
+
+/// Puts a tile in, or takes it out, and returns the one that was there.
+pub fn Tiles.swap(mut t: Tiles, move change: TileChange) -> TileChange {
+    let TileChange { key, tile } = move change
+    let old = t.by_key.remove(key)
+    if move tile is .Some(kept) { t.by_key.insert(key, move kept) }
+    TileChange { key, tile: move old }
+}
+
+/// The tiles that an area touches.
+pub fn keys_in(area: Area) -> Vec<TileKey> {
+    let out: Vec<TileKey> = []
+    if area.is_empty() { return out }
+    for row in floor_div(area.y)..floor_div(area.bottom() - 1) + 1 {
+        for column in floor_div(area.x)..floor_div(area.right() - 1) + 1 { out.push(TileKey { column, row }) }
+    }
+    out
+}
+
+fn floor_div(x: i64) -> i64 { if x >= 0 { x / SIDE_I } else { -((SIDE_I - 1 - x) / SIDE_I) } }
+
+/// The area of all tiles, which can be larger than what was painted.
+pub fn Tiles.area(t: Tiles) -> Area {
+    let out = Area {}
+    for key in t.by_key.keys_view() { out = out.with(key.area()) }
+    out
+}
+
+/// The smallest area with every pixel that isn't empty. For colors, that is any alpha above 0.
+pub fn Tiles.used_area(t: Tiles) -> Area {
+    let out = Area {}
+    let last = t.channels - 1
+    for key in t.by_key.keys_view() {
+        let .Some(tile) = t.by_key.get_view(key) else { continue }
+        // A tile inside of the area so far can't make it larger.
+        if out.common(key.area()) == key.area() { continue }
+        let (left, top, right, bottom): (u64, u64, u64, u64) = (SIDE, SIDE, 0, 0)
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                if tile[(y * SIDE + x) * t.channels + last] == t.empty { continue }
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+                top = std.num.min(top, y)
+                bottom = y + 1
+            }
+        }
+        if right > left { out = out.with(Area { x: key.column * SIDE_I + left.to_i64(), y: key.row * SIDE_I + top.to_i64(), width: right - left, height: bottom - top }) }
+    }
+    out
+}
+
+/// The color at a pixel, which isn't multiplied by its alpha.
+pub fn Tiles.color_at(t: Tiles, x: i64, y: i64) -> Color {
+    let key = TileKey { column: floor_div(x), row: floor_div(y) }
+    let .Some(tile) = t.by_key.get_view(key) else { return Color { a: 0.0 } }
+    let i = key.area().index(x, y) * 4
+    Color { r: from_word(tile[i]), g: from_word(tile[i + 1]), b: from_word(tile[i + 2]), a: from_word(tile[i + 3]) }
+}
+
+pub fn Tiles.value_at(t: Tiles, x: i64, y: i64) -> f32 {
+    let key = TileKey { column: floor_div(x), row: floor_div(y) }
+    let .Some(tile) = t.by_key.get_view(key) else { return from_word(t.empty) }
+    from_word(tile[key.area().index(x, y)])
+}
+
+/// Copies the colors in `area`.
+pub fn Tiles.read(t: Tiles, area: Area) -> Picture {
+    let out = Picture.clear(area)
+    for key in keys_in(area) {
+        let .Some(tile) = t.by_key.get_view(key) else { continue }
+        let words = tile.view_of()
+        let shared = key.area().common(area)
+        for y in shared.y..shared.bottom() {
+            let (from, to) = (key.area().index(shared.x, y) * 4, area.index(shared.x, y) * 4)
+            for i in 0..shared.width {
+                let a = from_word(words[from + i * 4 + 3])
+                if a == 0.0 { continue }
+                for k in 0..3u64 { out.pixels[to + i * 4 + k] = from_word(words[from + i * 4 + k]) * a }
+                out.pixels[to + i * 4 + 3] = a
+            }
+        }
+    }
+    out
+}
+
+/// Copies a mask in `area`.
+pub fn Tiles.read_mask(t: Tiles, area: Area) -> Mask {
+    let out = Mask.filled(area, from_word(t.empty))
+    for key in keys_in(area) {
+        let .Some(tile) = t.by_key.get_view(key) else { continue }
+        let words = tile.view_of()
+        let shared = key.area().common(area)
+        for y in shared.y..shared.bottom() {
+            let (from, to) = (key.area().index(shared.x, y), area.index(shared.x, y))
+            for i in 0..shared.width { out.values[to + i] = from_word(words[from + i]) }
+        }
+    }
+    out
+}
+
+/// The tile to write to, after a copy of it went to `journal` if there wasn't one there yet.
+priv fn Tiles.prepare(mut t: Tiles, key: TileKey, mut journal: Vec<TileChange>) {
+    for change in journal { if change.key == key { return } }
+    journal.push(TileChange { key, tile: t.by_key.get_cloned(key) })
+    if !t.by_key.contains(key) { t.by_key.insert(key, Vec.filled(SIDE * SIDE * t.channels, t.empty)) }
+}
+
+/// Replaces what is in the area of `p`. `journal` gets every changed tile as it was before, once.
+pub fn Tiles.write(mut t: Tiles, p: Picture, mut journal: Vec<TileChange>) {
+    for key in keys_in(p.area) {
+        t.prepare(key, mut journal)
+        let shared = key.area().common(p.area)
+        let _ = t.by_key.modify(key) { mut tile =>
+            let words = tile.view_of_mut()
+            for y in shared.y..shared.bottom() {
+                let (to, from) = (key.area().index(shared.x, y) * 4, p.area.index(shared.x, y) * 4)
+                for i in 0..shared.width {
+                    let a = p.pixels[from + i * 4 + 3]
+                    words[to + i * 4 + 3] = to_word(a)
+                    // The color stays when all of it is erased, so that a mask of its alpha can't show black.
+                    if a <= 0.0 { continue }
+                    for k in 0..3u64 { words[to + i * 4 + k] = to_word(p.pixels[from + i * 4 + k] / a) }
+                }
+            }
+        }
+    }
+}
+
+pub fn Tiles.write_mask(mut t: Tiles, m: Mask, mut journal: Vec<TileChange>) {
+    for key in keys_in(m.area) {
+        t.prepare(key, mut journal)
+        let shared = key.area().common(m.area)
+        let _ = t.by_key.modify(key) { mut tile =>
+            let words = tile.view_of_mut()
+            for y in shared.y..shared.bottom() {
+                let (to, from) = (key.area().index(shared.x, y), m.area.index(shared.x, y))
+                for i in 0..shared.width { words[to + i] = to_word(m.values[from + i]) }
+            }
+        }
+    }
+}
+
+/// Takes out tiles with nothing in them, which filters and erasers leave.
+pub fn Tiles.drop_empty(mut t: Tiles, mut journal: Vec<TileChange>) {
+    let last = t.channels - 1
+    for key in t.by_key.keys_view().to_vec() {
+        let is_empty = true
+        if t.by_key.get_view(key) is .Some(tile) {
+            for i in 0..SIDE * SIDE { if tile[i * t.channels + last] != t.empty { is_empty = false; break } }
+        }
+        if !is_empty { continue }
+        let old = t.by_key.remove(key)
+        let has_change = for change in journal { if change.key == key { break true } } else { false }
+        if !has_change { journal.push(TileChange { key, tile: move old }) }
+    }
+}
+
+/// New tiles with the colors of a picture.
+pub fn Tiles.of(p: Picture) -> Tiles {
+    let out = Tiles.colors()
+    let journal: Vec<TileChange> = []
+    out.write(p, mut journal)
+    out
+}
+
+pub fn Tiles.of_mask(m: Mask) -> Tiles {
+    let out = Tiles.mask(0.0)
+    let journal: Vec<TileChange> = []
+    out.write_mask(m, mut journal)
+    out
+}
