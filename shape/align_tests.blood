@@ -1,0 +1,61 @@
+namespace shape
+
+fn three_boxes() -> Vec<Bounds> { [Bounds.of(0.0, 0.0, 10.0, 10.0), Bounds.of(12.0, 5.0, 20.0, 10.0), Bounds.of(90.0, 50.0, 10.0, 30.0)] }
+
+test "boxes line up" {
+    let boxes = three_boxes()
+    let frame = bounds_of(boxes)
+    assert frame == Bounds.of(0.0, 0.0, 100.0, 80.0)
+    assert align(boxes, frame, .Left) == [at(0.0, 0.0), at(-12.0, 0.0), at(-90.0, 0.0)]
+    assert align(boxes, frame, .Middle)[1] == at(0.0, 30.0) && align(boxes, frame, .Right)[0] == at(90.0, 0.0)
+}
+
+test "boxes spread out evenly" {
+    let boxes = three_boxes()
+    // Middles at 5, 22 and 95.
+    assert distribute(boxes, .Center) == [at(0.0, 0.0), at(28.0, 0.0), at(0.0, 0.0)]
+    // 100 wide with 40 of boxes leaves two gaps of 30.
+    assert distribute_gaps(boxes, true, .None) == [at(0.0, 0.0), at(28.0, 0.0), at(0.0, 0.0)]
+    assert distribute_gaps(boxes, true, .Some(5.0)) == [at(0.0, 0.0), at(3.0, 0.0), at(-50.0, 0.0)]
+}
+
+test "a box jumps to others" {
+    let (by, guides) = snap_box(Bounds.of(31.0, 40.0, 10.0, 8.0), three_boxes(), 3.0)
+    assert by == at(1.0, 2.0) && guides.len() == 2 && guides[0].other == 1 && guides[0].to == .Right && guides[1].place == 50.0
+    assert snap_box(Bounds.of(50.0, 25.0, 5.0, 5.0), three_boxes(), 1.0).0 == at(0.0, 0.0)
+}
+
+test "a pointer jumps to anchors first" {
+    let square = box(0.0, 0.0, 100.0, 100.0)
+    let .Some(corner) = square.snap(at(98.0, 3.0), 5.0) else { assert false; return }
+    assert corner.kind == .Anchor && corner.point == at(100.0, 0.0)
+    let .Some(middle) = square.snap(at(52.0, 1.0), 5.0) else { assert false; return }
+    assert middle.kind == .Middle && middle.point == at(50.0, 0.0)
+    let .Some(side) = square.snap(at(30.0, 2.0), 5.0) else { assert false; return }
+    assert side.kind == .Line && side.point.distance(at(30.0, 0.0)) < 0.0001
+    assert square.snap(at(30.0, 30.0), 5.0) is .None
+    let .Some(found) = square.nearest_anchor(at(90.0, 90.0)) else { assert false; return }
+    assert found.1 == 2
+}
+
+test "tangents and right angles of a circle" {
+    let circle = disc(0.0, 0.0, 30.0)
+    let touching = circle.tangents_from(at(50.0, 0.0))
+    assert touching.len() == 2
+    for near in touching { assert is_close(near.distance, 40.0, 0.03) && is_close(near.point.x, 18.0, 0.02) }
+    let square_on = circle.perpendiculars_from(at(50.0, 0.0))
+    assert square_on.len() == 2 && is_close(square_on[0].distance, 20.0, 0.0001) && is_close(square_on[1].distance, 80.0, 0.0001)
+    let foot = line(at(0.0, 0.0), at(10.0, 0.0)).perpendiculars_from(at(3.0, 7.0))
+    assert foot.len() == 1 && foot[0].point.distance(at(3.0, 0.0)) < 0.000001
+}
+
+test "angles, boxes and lines" {
+    assert snap_angle(at(0.0, 0.0), at(10.0, 1.0), 8).distance(at(10.0, 0.0)) < 0.000001 && snap_angle(at(0.0, 0.0), at(5.0, 6.0), 8).distance(at(5.5, 5.5)) < 0.000001
+    let circle = disc(50.0, 50.0, 20.0)
+    assert circle.is_within(Bounds.of(29.0, 29.0, 42.0, 42.0)) && !circle.is_within(Bounds.of(31.0, 29.0, 42.0, 42.0))
+    // A box in the middle touches only what is filled, and one at the corner of the bounds nothing.
+    assert circle.touches(Bounds.of(45.0, 45.0, 5.0, 5.0), .Some(.NonZero)) && !circle.touches(Bounds.of(45.0, 45.0, 5.0, 5.0), .None)
+    assert !circle.touches(Bounds.of(30.0, 30.0, 4.0, 4.0), .Some(.NonZero)) && circle.touches(Bounds.of(10.0, 45.0, 30.0, 5.0), .None)
+    let hits = circle.hits(at(100.0, 50.0), at(0.0, 50.0))
+    assert hits.len() == 2 && is_near(hits[0].x, 70.0) && is_near(hits[1].x, 30.0)
+}

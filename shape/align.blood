@@ -1,0 +1,207 @@
+/// Lines things up, and finds the places that a pointer should jump to.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AlignTo { Left, Center, Right, Top, Middle, Bottom }
+
+/// The side or middle of a box that is lined up.
+pub fn Bounds.place_of(b: Bounds, to: AlignTo) -> f64 {
+    match to { .Left => b.left, .Center => (b.left + b.right) * 0.5, .Right => b.right, .Top => b.top, .Middle => (b.top + b.bottom) * 0.5, .Bottom => b.bottom }
+}
+
+pub fn AlignTo.is_across(to: AlignTo) -> bool { to is .Left | .Center | .Right }
+
+priv fn AlignTo.move_by(to: AlignTo, by: f64) -> Point { if to.is_across() { at(by, 0.0) } else { at(0.0, by) } }
+
+/// How far each box has to move to line up with `frame`, which can be the page, one of the boxes
+/// or all of them together.
+pub fn align(boxes: [Bounds], frame: Bounds, to: AlignTo) -> Vec<Point> { [to.move_by(frame.place_of(to) - each.place_of(to)) for each in boxes] }
+
+/// The smallest box around all of them.
+pub fn bounds_of(boxes: [Bounds]) -> Bounds {
+    let out = Bounds.nothing()
+    for each in boxes { out = out.with(each) }
+    out
+}
+
+/// The numbers of the boxes, from left to right or from top to bottom.
+priv fn in_order(boxes: [Bounds], to: AlignTo) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..boxes.len()]
+    out.sort_by { (a: u64, b: u64) -> std.Ordering => order(boxes[a].place_of(to), boxes[b].place_of(to)) }
+    out
+}
+
+/// Puts the same distance between a side or the middle of all boxes. The outer two stay.
+pub fn distribute(boxes: [Bounds], by: AlignTo) -> Vec<Point> {
+    let out: Vec<Point> = [Point {} for _ in boxes]
+    if boxes.len() < 3 { return out }
+    let sorted = in_order(boxes, by)
+    let last = sorted.len() - 1
+    let (from, to) = (boxes[sorted[0]].place_of(by), boxes[sorted[last]].place_of(by))
+    for i in 1..last { out[sorted[i]] = by.move_by(from + (to - from) * i.to_f64() / last.to_f64() - boxes[sorted[i]].place_of(by)) }
+    out
+}
+
+/// Puts gaps of the same size between boxes. With a `gap`, the first one stays, and without one,
+/// the outer two do.
+pub fn distribute_gaps(boxes: [Bounds], is_across: bool, gap: Option<f64>) -> Vec<Point> {
+    let out: Vec<Point> = [Point {} for _ in boxes]
+    if boxes.len() < 2 { return out }
+    let (start, end, middle): (AlignTo, AlignTo, AlignTo) = if is_across { (.Left, .Right, .Center) } else { (.Top, .Bottom, .Middle) }
+    let sorted = in_order(boxes, middle)
+    let last = sorted.len() - 1
+    let sizes: f64 = 0.0
+    for each in boxes { sizes += each.place_of(end) - each.place_of(start) }
+    let space = gap ?? (boxes[sorted[last]].place_of(end) - boxes[sorted[0]].place_of(start) - sizes) / last.to_f64()
+    let next = boxes[sorted[0]].place_of(start)
+    for i in sorted {
+        let each = boxes[i]
+        out[i] = start.move_by(next - each.place_of(start))
+        next += each.place_of(end) - each.place_of(start) + space
+    }
+    out
+}
+
+/// A line that shows why a box jumped: something at `place` lines up with box `other`.
+@derive(Copy, Eq, Show)
+pub struct Guide { pub other: u64, pub to: AlignTo, pub place: f64 }
+
+/// How far to move a box so that its sides or middle line up with those of others that are at most
+/// `reach` away, and the guides to show for it. Both directions are found on their own.
+pub fn snap_box(moving: Bounds, others: [Bounds], reach: f64) -> (Point, Vec<Guide>) {
+    let by = Point {}
+    let guides: Vec<Guide> = []
+    for is_across in [true, false] {
+        let sides: [AlignTo; 3] = if is_across { [.Left, .Center, .Right] } else { [.Top, .Middle, .Bottom] }
+        let best: Option<(f64, Guide)> = .None
+        for i in 0..others.len() {
+            for own in sides {
+                for to in sides {
+                    let off = others[i].place_of(to) - moving.place_of(own)
+                    if std.f64.abs(off) > reach { continue }
+                    if best is .Some(found) && std.f64.abs(found.0) <= std.f64.abs(off) { continue }
+                    best = .Some((off, Guide { other: i, to, place: others[i].place_of(to) }))
+                }
+            }
+        }
+        let .Some((off, guide)) = best else { continue }
+        by = by.plus(if is_across { at(off, 0.0) } else { at(0.0, off) })
+        guides.push(guide)
+    }
+    (by, guides)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapKind { Anchor, Middle, Center, Line }
+
+@derive(Copy, Show)
+pub struct Snap { pub kind: SnapKind, pub point: Point }
+
+/// The best place at most `reach` from `p`: an anchor before the middle of a curve or of the whole
+/// path, and any of them before the line itself.
+pub fn Path.snap(p: Path, to: Point, reach: f64) -> Option<Snap> {
+    let found: Option<Snap> = .None
+    let least = reach
+    for contour in p.contours {
+        for anchor in contour.anchors {
+            let away = anchor.point.distance(to)
+            if away <= least { least = away; found = .Some(Snap { kind: .Anchor, point: anchor.point }) }
+        }
+    }
+    if found is .Some(_) { return found }
+    for contour in p.contours {
+        for curve in contour.curves() {
+            let middle = curve.at(0.5)
+            if middle.distance(to) <= least { least = middle.distance(to); found = .Some(Snap { kind: .Middle, point: middle }) }
+        }
+    }
+    let bounds = p.bounds()
+    if !bounds.is_nothing() && bounds.center().distance(to) <= least { found = .Some(Snap { kind: .Center, point: bounds.center() }) }
+    if found is .Some(_) { return found }
+    let .Some(near) = p.nearest(to) else { return .None }
+    if near.distance <= reach { .Some(Snap { kind: .Line, point: near.point }) } else { .None }
+}
+
+/// The contour and index of the closest anchor, and how far it is.
+pub fn Path.nearest_anchor(p: Path, to: Point) -> Option<(u64, u64, f64)> {
+    let best: Option<(u64, u64, f64)> = .None
+    for c in 0..p.contours.len() {
+        for i in 0..p.contours[c].anchors.len() {
+            let away = p.contours[c].anchors[i].point.distance(to)
+            if best is .Some(found) && found.2 <= away { continue }
+            best = .Some((c, i, away))
+        }
+    }
+    best
+}
+
+/// Where a line from `from` touches the path without crossing it.
+pub fn Path.tangents_from(p: Path, from: Point) -> Vec<Near> { p.places_where(from) { (q: Cubic, t: f64) -> f64 => q.at(t).minus(from).cross(q.velocity(t)) } }
+
+/// Where a line from `from` meets the path at a right angle.
+pub fn Path.perpendiculars_from(p: Path, from: Point) -> Vec<Near> { p.places_where(from) { (q: Cubic, t: f64) -> f64 => q.at(t).minus(from).dot(q.velocity(t)) } }
+
+/// All places where a function of a curve and `t` is 0, the closest first.
+priv fn Path.places_where(p: Path, from: Point, off: (Cubic, f64) -> f64) -> Vec<Near> {
+    let out: Vec<Near> = []
+    let steps: u64 = 32
+    for c in 0..p.contours.len() {
+        for i in 0..p.contours[c].len() {
+            let raw = p.contours[c].curve(i)
+            // An even line, as a straight curve stands still at its ends.
+            let q = if raw.is_straight() { Cubic { b: raw.a.mix(raw.d, 1.0 / 3.0), c: raw.a.mix(raw.d, 2.0 / 3.0), ..raw } } else { raw }
+            // Everything on a line from the point would touch it.
+            let scale = q.length() * (q.length() + q.a.distance(from)) * 0.0000000001
+            for step in 0..steps {
+                let (low, high) = (step.to_f64() / steps.to_f64(), (step + 1).to_f64() / steps.to_f64())
+                let (first, last) = (off(q, low), off(q, high))
+                if std.f64.abs(first) <= scale && std.f64.abs(last) <= scale { continue }
+                if (first > 0.0) == (last > 0.0) && std.f64.abs(first) > scale && (std.f64.abs(last) > scale || step + 1 < steps) { continue }
+                for _ in 0..50 {
+                    let middle = (low + high) * 0.5
+                    if (off(q, middle) > 0.0) == (first > 0.0) { low = middle } else { high = middle }
+                }
+                let t = if std.f64.abs(first) <= scale { step.to_f64() / steps.to_f64() } else { high }
+                let point = q.at(t)
+                let is_known = for near in out { if near.point.distance(point) < 0.000001 { break true } } else { false }
+                if !is_known { out.push(Near { contour: c, curve: i, t: if raw.is_straight() { solve(0.0, 0.0, 1.0, 1.0, t, 0.0, 1.0) } else { t }, point, distance: point.distance(from) }) }
+            }
+        }
+    }
+    out.sort_by { (a: Near, b: Near) -> std.Ordering => order(a.distance, b.distance) }
+    out
+}
+
+/// Turns a line to the closest of `count` directions around its start, as when holding Shift.
+pub fn snap_angle(from: Point, to: Point, count: u64) -> Point {
+    let step = std.f64.TAU / std.num.max(count, 1).to_f64()
+    let off = to.minus(from)
+    let angle = std.f64.round(std.f64.atan2(off.y, off.x) / step) * step
+    let ahead = at(std.f64.cos(angle), std.f64.sin(angle))
+    from.plus(ahead.times(std.num.max(off.dot(ahead), 0.0)))
+}
+
+/// Whether all of the path is in a box.
+pub fn Path.is_within(p: Path, b: Bounds) -> bool {
+    let own = p.bounds()
+    !own.is_nothing() && own.left >= b.left && own.right <= b.right && own.top >= b.top && own.bottom <= b.bottom
+}
+
+/// Whether a line of the path goes through a box, or with a `rule`, whether what it fills does.
+pub fn Path.touches(p: Path, b: Bounds, rule: Option<FillRule>) -> bool {
+    let own = p.bounds()
+    if own.is_nothing() || own.right < b.left || own.left > b.right || own.bottom < b.top || own.top > b.bottom { return false }
+    for contour in p.contours {
+        for anchor in contour.anchors { if b.contains(anchor.point) { return true } }
+    }
+    if !p.crossings(rectangle(b)).is_empty() { return true }
+    // Without a crossing, the box is inside of the shape as a whole, or not at all.
+    if rule is .Some(filled) { p.contains(b.center(), filled) } else { false }
+}
+
+/// Where a straight line between two places meets the path, from its start on.
+pub fn Path.hits(p: Path, from: Point, to: Point) -> Vec<Point> {
+    let out = [meeting.point for meeting in p.crossings(line(from, to))]
+    out.sort_by { (a: Point, b: Point) -> std.Ordering => order(a.distance(from), b.distance(from)) }
+    out
+}
