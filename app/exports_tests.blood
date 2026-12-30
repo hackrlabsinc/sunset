@@ -87,3 +87,37 @@ test "an export that can't be written is told and forgotten" {
 }
 
 test "looking after exports leaves a preview open" { assert(Msg.FollowExports.keeps_operation()) }
+
+test "drawings are exported as they were, without the steps to undo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = std.r#test.TempDir.new()?
+        let todo = std.sync.Channel.new<Packed>(0)
+        let done = std.sync.Channel.new<Written>(0)
+        let results: Vec<bool> = []
+        scope {
+            let worker = fork { write_exports(todo, done) }
+            for (kind, ending) in [(files.FORMATS.len(), "svg"), (files.FORMATS.len() + 1, "pdf"), (files.FORMATS.len() + 2, "psd")] {
+                let app = exporting_app(paint.Color { r: 1.0 })
+                app.dialogs.export_kind = kind
+                let cmds = ui.Cmds.new<Msg>()
+                let path = std.path.join(folder.path(), "red.$ending")
+                let expected = app.dialogs.export_ending() == ending
+                app.export_to(path, mut cmds)
+                let is_waiting = app.exports.waiting.len() == 1
+                // The document changes before the worker gets to it.
+                let _ = app.tabs[0].document.undo()
+                app.trade_exports(todo, done)
+                let written: Option<Written> = try done.recv()
+                let read = try std.sys.Fs.read(path)
+                let is_whole = if read is .Ok(bytes) { let opened = try files.open("red.$ending", bytes); opened is .Ok(d) && !d.nodes.is_empty() || ending == "pdf" && bytes.len() > 500 } else { false }
+                results.push(expected && is_waiting && written is .Some(one) && one.problem is .None && is_whole)
+            }
+            std.sync.Channel.close(todo)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move todo)
+        std.sync.Channel.release(move done)
+        let _ = try folder.close()
+        assert(results == [true, true, true])
+    }
+}

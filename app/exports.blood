@@ -1,16 +1,47 @@
 /// Packs exported pictures and writes them while the window goes on.
 ///
-/// The document is drawn at once, so it can change or close right after. A worker does the rest,
-/// which takes seconds for some formats. It takes files in the order that they were asked for.
+/// Pictures are drawn at once, and other formats get a copy of the document, so it can change or close
+/// right after. A worker does the rest, which takes seconds for some formats. It takes files in the order that they were asked for.
 namespace sunset
 
-/// A picture on its way to a file.
-pub struct Packed { path: str, drawn: files.Drawn, batch: u64 }
+/// A picture or drawing on its way to a file.
+pub struct Packed { path: str, work: ExportWork, batch: u64 }
+
+enum ExportWork { Picture(files.Drawn), Drawing(Drawing) }
+
+/// An export that needs the document until the end.
+struct Drawing { document: document.Document, format: DrawingFormat }
+
+enum DrawingFormat {
+    Svg
+    Pdf
+    Psd(files.PsdOptions)
+    /// Of these nodes.
+    Animation { ids: Vec<u64>, animation: files.Animation, export: files.Export }
+}
+
+fn Drawing.pack(d: Drawing) -> Vec<u8> needs { lettering.Native, files.Native, std.tasks.Tasks } fails { files.Error } {
+    match d.format {
+        .Svg => files.export_svg(d.document, files.SvgOptions {})
+        .Pdf => files.export_pdf(d.document, files.PdfOptions {})?
+        .Psd(options) => files.export_psd(d.document, options)?
+        .Animation { ids, animation, export } => files.export_animation(d.document, ids, animation, export)?
+    }
+}
+
+/// How many pixels it has, for all layers of a drawing.
+fn ExportWork.pixels(w: ExportWork) -> u64 {
+    match w { .Picture(drawn) => drawn.pixels(), .Drawing(drawing) => drawing.document.width * drawing.document.height * std.num.max(drawing.document.nodes.len(), 1) }
+}
+
+fn ExportWork.pack(move w: ExportWork) -> Vec<u8> needs { lettering.Native, files.Native, std.tasks.Tasks } fails { files.Error } {
+    match move w { .Picture(drawn) => drawn.pack()?, .Drawing(drawing) => drawing.pack()? }
+}
 
 /// How that ended, with a message if it failed.
 pub struct Written { path: str, batch: u64, problem: Option<str> }
 
-/// A picture that the worker has.
+/// What the worker has.
 priv struct Sent { path: str, pixels: u64 }
 
 /// The files of one export, which people hear about together.
@@ -35,13 +66,13 @@ pub struct Exports {
     next: u64 = 1
 }
 
-/// How many pixels can wait. More of them are packed at once, as they would take gigabytes.
+/// How many pixels can wait together. More of them are packed at once, as they would take gigabytes.
 priv const MOST_WAITING: u64 = 134_217_728
 /// Nanoseconds after which people hear that it takes a while.
 priv const LONG: u64 = 400_000_000
 
 /// Writes the files that come in, until `todo` closes.
-pub fn write_exports(todo: std.sync.Channel<Packed>, done: std.sync.Channel<Written>) needs { files.Native, std.sys.Fs, std.tasks.Tasks } {
+pub fn write_exports(todo: std.sync.Channel<Packed>, done: std.sync.Channel<Written>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let next = try todo.recv()
         let .Ok(packed) = move next else { return }
@@ -52,7 +83,7 @@ pub fn write_exports(todo: std.sync.Channel<Packed>, done: std.sync.Channel<Writ
 /// Gives the worker what waits, and takes what it finished. Call it between frames.
 pub fn App.trade_exports(mut app: App, todo: std.sync.Channel<Packed>, done: std.sync.Channel<Written>) {
     for packed in move std.mem.take(mut app.exports.waiting) {
-        app.exports.sent.push(Sent { path: packed.path.clone(), pixels: packed.drawn.pixels() })
+        app.exports.sent.push(Sent { path: packed.path.clone(), pixels: packed.work.pixels() })
         let _ = todo.try_send(move packed)
     }
     while done.try_recv() is .Ok(written) {
@@ -66,9 +97,9 @@ pub fn App.report_exports(app: App) needs { std.sys.Stdio } {
     for file in app.exports.done { if file.problem is .Some(problem) { std.sys.Stdio.eprintln("Can't export ${file.path}: $problem") } }
 }
 
-priv fn write_packed(move p: Packed) -> Written needs { files.Native, std.sys.Fs, std.tasks.Tasks } {
-    let Packed { path, drawn, batch } = move p
-    let made = try drawn.pack()
+priv fn write_packed(move p: Packed) -> Written needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let Packed { path, work, batch } = move p
+    let made = try work.pack()
     let problem: Option<str> = match move made {
         .Ok(bytes) => { let wrote = try write_whole(path, move bytes); if wrote is .Err(e) { .Some(io_message(e)) } else { .None } }
         .Err(e) => .Some(e.message())
@@ -87,14 +118,15 @@ fn App.begin_export(mut app: App, title: str, name: str, count: u64, mut cmds: u
     id
 }
 
-fn App.add_export(mut app: App, batch: u64, path: str, move drawn: files.Drawn) needs { files.Native, std.sys.Fs, std.tasks.Tasks } {
-    let packed = Packed { path: path.clone(), drawn: move drawn, batch }
-    let pixels = packed.drawn.pixels()
+fn App.add_export(mut app: App, batch: u64, path: str, move work: ExportWork) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let packed = Packed { path: path.clone(), work: move work, batch }
+    let pixels = packed.work.pixels()
     let is_waiting = false
-    for other in app.exports.waiting { pixels += other.drawn.pixels(); if other.path == path { is_waiting = true } }
+    let is_only = app.exports.waiting.is_empty() && app.exports.sent.is_empty()
+    for other in app.exports.waiting { pixels += other.work.pixels(); if other.path == path { is_waiting = true } }
     for other in app.exports.sent { pixels += other.pixels; if other.path == path { is_waiting = true } }
     // The later one of two with the same name has to win.
-    if app.exports.has_worker && (is_waiting || pixels <= MOST_WAITING) { app.exports.waiting.push(move packed); return }
+    if app.exports.has_worker && (is_only || is_waiting || pixels <= MOST_WAITING) { app.exports.waiting.push(move packed); return }
     app.exports.done.push(write_packed(move packed))
 }
 
