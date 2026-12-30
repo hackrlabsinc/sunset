@@ -234,6 +234,7 @@ priv fn add_span(start: f64, end: f64, left: f64, right: f64, mut changes: [f32]
     true
 }
 
+@inline(always)
 fn is_inside(winding: i32, rule: FillRule) -> bool { if rule == .NonZero { winding != 0 } else { winding % 2 != 0 } }
 
 /// Splits a step between two pixels, so that the sum up to a pixel is its exact share.
