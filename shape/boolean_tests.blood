@@ -201,17 +201,16 @@ test "200 random pairs cover what their pixels say" {
         let parts = [combine([a.clone(), b.clone()], rules, op).area() for op in ops]
         // Together, the parts are as large as both shapes.
         let both = a.cleaned(rules[0]).area() + b.cleaned(rules[1]).area()
-        if !is_close(parts[0] + parts[3], both, 0.001) || !is_close(parts[1] + parts[2] + parts[3], parts[0], 0.001) || !is_close(parts[0] - parts[3], parts[4], 0.001) {
-            dbg("$round $both ${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]} ${parts[4]}")
-            assert false
-        }
+        assert is_close(parts[0] + parts[3], both, 0.001)
+        assert is_close(parts[1] + parts[2] + parts[3], parts[0], 0.001)
+        assert is_close(parts[0] - parts[3], parts[4], 0.001)
         for op in ops {
             let result = combine([a.clone(), b.clone()], rules, op)
             let lines = result.flatten(Matrix {}, 0.001)
             let covered: Vec<f32> = Vec.filled(10000, 0.0)
             Edges.of(lines).cover(.NonZero, 0, 0, 100, mut covered.view_of_mut())
             // Rows of samples are 1/8 of a pixel apart, which level lines can miss by half of that.
-            if !is_close(result.area(), sum(covered), 0.1 + result.length() / 16.0) { dbg((round, result.area(), sum(covered))); assert false }
+            assert is_close(result.area(), sum(covered), 0.1 + result.length() / 16.0)
             for i in 0..625u64 {
                 let p = at((i % 25).to_f64() * 4.0 + 1.7317, (i / 25).to_f64() * 4.0 + 2.1713)
                 let (in_a, in_b) = (is_inside(winding_at(lines_a, p), rules[0]), is_inside(winding_at(lines_b, p), rules[1]))
@@ -219,9 +218,9 @@ test "200 random pairs cover what their pixels say" {
                     .Unite => in_a || in_b, .MinusFront => in_a && !in_b, .MinusBack => in_b && !in_a, .Intersect => in_a && in_b, .Exclude => in_a != in_b
                 }
                 let winding = winding_at(lines, p)
-                if (winding == 1) == wanted && (winding == 0) != wanted { continue }
-                let away = std.f64.min(distance_to(a, p), distance_to(b, p))
-                if away > 0.002 { dbg("$round ${p.x} ${p.y} $winding $away"); assert false }
+                // Points on an edge can be on either side of it.
+                let is_right = winding == (if wanted { 1 } else { 0 }) || std.f64.min(distance_to(a, p), distance_to(b, p)) <= 0.002
+                assert is_right
             }
         }
     }

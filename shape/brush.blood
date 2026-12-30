@@ -193,6 +193,15 @@ priv fn PatternBrush.add_corner_tile(b: PatternBrush, before: Cubic, after: Cubi
     out.append(tile.transformed(Matrix.moving(bounds.center().times(-1.0)).then(Matrix.scaling(size, size)).then(Matrix { a: ahead.x, b: ahead.y, c: -ahead.y, d: ahead.x, e: before.d.x, f: before.d.y })))
 }
 
+/// Bends a tile along `long` of a line, starting at `from`.
+priv fn PatternBrush.add_tile(b: PatternBrush, tile: Path, ruler: Ruler, from: f64, long: f64, tolerance: f64, mut out: Path) {
+    let middle = b.bounds.center().y
+    out.append(tile.mapped(tolerance) { p =>
+        let share = (p.x - b.bounds.left) / b.bounds.width()
+        ruler.beside(from + share * long / (1.0 + b.gap), (p.y - middle) * b.scale, b.bounds.height() * b.scale * 0.5)
+    })
+}
+
 /// Fills connected curves with tiles, with some room left at both ends.
 priv fn PatternBrush.add_run(b: PatternBrush, curves: [Cubic], is_closed: bool, before: f64, after: f64, has_start: bool, has_end: bool, tolerance: f64, mut out: Path) {
     let ruler = Ruler.of(Contour.from_curves(curves, is_closed))
@@ -201,14 +210,11 @@ priv fn PatternBrush.add_run(b: PatternBrush, curves: [Cubic], is_closed: bool, 
     if room <= step * 0.25 || step <= 0.0 { return }
     let count = std.num.clamp(std.f64.round(room / step), 1.0, 100000.0).to_u64()
     let long = room / count.to_f64()
-    let middle = b.bounds.center().y
     for i in 0..count {
-        let tile = if i == 0 && has_start && !is_closed && b.start is .Some(first) { first.clone() } else if i + 1 == count && has_end && !is_closed && b.end is .Some(last) { last.clone() } else { b.side.clone() }
         let from = before + long * i.to_f64()
-        out.append(tile.mapped(tolerance) { p =>
-            let share = (p.x - b.bounds.left) / b.bounds.width()
-            ruler.beside(from + share * long / (1.0 + b.gap), (p.y - middle) * b.scale, b.bounds.height() * b.scale * 0.5)
-        })
+        if i == 0 && has_start && !is_closed && b.start is .Some(first) { b.add_tile(first, ruler, from, long, tolerance, mut out) }
+        else if i + 1 == count && has_end && !is_closed && b.end is .Some(last) { b.add_tile(last, ruler, from, long, tolerance, mut out) }
+        else { b.add_tile(b.side, ruler, from, long, tolerance, mut out) }
     }
 }
 

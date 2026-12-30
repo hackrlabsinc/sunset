@@ -74,12 +74,12 @@ test "expanded dashes, arrows and profiles cover what drawn ones do" {
         assert is_as_drawn(Stroke { width: 3.0, start: arrow, end: arrow }, wavy(), "arrow $arrow")
     }
     let profile: Vec<WidthPoint> = [WidthPoint { at: 0.0, left: 0.0, right: 0.2 }, WidthPoint { at: 0.4, left: 1.0, right: 1.5 }, WidthPoint { at: 1.0, left: 0.3, right: 0.0 }]
-    assert is_as_drawn(Stroke { width: 12.0, profile: profile.clone() }, wavy(), "profile")
+    assert is_as_drawn(Stroke { width: 12.0, profile: move profile }, wavy(), "profile")
 }
 
 test "a straight line with a profile" {
     let profile: Vec<WidthPoint> = [WidthPoint { at: 0.0, left: 0.0, right: 0.0 }, WidthPoint { at: 0.5, left: 1.0, right: 1.0 }, WidthPoint { at: 1.0, left: 0.0, right: 0.0 }]
-    let out = Stroke { width: 10.0, profile: profile.clone() }.expand(line(at(0.0, 0.0), at(100.0, 0.0)))
+    let out = Stroke { width: 10.0, profile: move profile }.expand(line(at(0.0, 0.0), at(100.0, 0.0)))
     assert is_close(out.area(), 500.0, 0.5) && out.contours.len() == 1
 }
 
