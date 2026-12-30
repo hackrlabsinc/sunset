@@ -250,7 +250,11 @@ priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
         .Patch => app.press_patch(touch)
         .RedEye => { app.press_red_eye(touch, mut cmds); .None }
         .Scissors => { press_scissors(mut app.tabs[i], touch); .None }
-        .Width => press_width(mut app.tabs[i], touch)
+        .Width => {
+            let drag = press_width(mut app.tabs[i], touch)
+            if drag is .None { app.tell(.Neutral, "Press on the stroke of a shape", mut cmds) }
+            drag
+        }
         .Artboard => app.press_board(touch)
         .Measure => { app.tools.measured = .None; .Measure }
         .PolygonLasso => { app.add_corner(touch); .None }

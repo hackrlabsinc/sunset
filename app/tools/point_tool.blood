@@ -208,6 +208,7 @@ fn press_pen(mut tab: Tab, mut tools: ToolState, colors: Colors, touch: Touch) -
             tab.document.begin("Close path")
             path.contours[pen.contour].is_closed = true
             tab.set_path(pen.node, move path)
+            tab.fill_closed(pen.node, colors)
             tools.pen = .None
             let first = PointRef { anchor: 0, ..pen }
             tab.points = [first]
@@ -256,14 +257,22 @@ fn press_pen(mut tab: Tab, mut tools: ToolState, colors: Colors, touch: Touch) -
     tab.document.begin("New path")
     let id = tab.document.take_id()
     let (parent, index) = tab.document.place_above(.Some(tab.active()))
-    let drawing = document.Drawing { path: shape.Path.of(shape.Contour { anchors: [shape.Anchor.corner(at)] }), marks: colors.marks(false) }
-    if drawing.marks.is_empty() { drawing.marks = colors.marks(true) }
+    let drawing = document.Drawing { path: shape.Path.of(shape.Contour { anchors: [shape.Anchor.corner(at)] }), marks: colors.marks(true) }
     tab.document.change(.Insert { parent, index, node: document.Node { id, props: document.Props { name: "Path" }, content: .Shape(move drawing) } })
     tab.pick([id])
     let first = PointRef { node: id, contour: 0, anchor: 0 }
     tools.pen = .Some(first)
     tab.points = [first]
     .PenHandle { point: first }
+}
+
+/// Gives a path that was just closed the look of other shapes, if it still looks like an open one.
+priv fn Tab.fill_closed(mut tab: Tab, id: u64, colors: Colors) {
+    let marks = colors.marks(false)
+    if marks.is_empty() { return }
+    let drawing: document.Drawing = if tab.document.find(id) is .Some(node) && node.content is .Shape(old) && old.marks == colors.marks(true) { old.clone() } else { return }
+    drawing.marks = move marks
+    tab.document.change(.Content { id, content: .Shape(move drawing) })
 }
 
 /// Pulls both handles out of a new point.
