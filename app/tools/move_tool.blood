@@ -168,7 +168,8 @@ fn drag_move(mut tab: Tab, mut kept_lines: Option<SnapLines>, ids: [u64], kept: 
         by = by.plus(extra)
         lines = move found
     }
-    for id in ids { by = tab.document.whole_if_pixels(id, by) }
+    // Once is enough, as rounding again changes nothing.
+    for id in ids { let whole = tab.document.whole_if_pixels(id, by); if whole != by { by = whole; break } }
     tab.document.transform(ids, shape.Matrix.moving(by), true, false)
     lines
 }
