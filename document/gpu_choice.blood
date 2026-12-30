@@ -21,18 +21,28 @@ priv const MASK: f64 = 0.05
 /// doesn't change it. `is_used` is what this said before, which needs a clear reason to change.
 pub fn Document.suits_gpu(d: Document, is_used: bool) -> bool {
     let work = WorkShares {}
-    d.add_work(d.nodes, PAGE_SIDE / std.num.max(std.num.max(d.width, d.height), 1).to_f64(), mut work)
-    work.pictures <= (START + work.saved) * (if is_used { 1.2 } else { 1.0 })
+    let scale = PAGE_SIDE / std.num.max(std.num.max(d.width, d.height), 1).to_f64()
+    d.add_work(d.nodes, scale, false, mut work)
+    let most = (START + work.saved) * (if is_used { 1.2 } else { 1.0 })
+    // Thousands of shapes are already too many without a look at their points.
+    if work.pictures > most { return false }
+    d.add_work(d.nodes, scale, true, mut work)
+    work.pictures <= most
 }
 
-priv fn Document.add_work(d: Document, nodes: [Node], scale: f64, mut work: WorkShares) {
+/// Counts nodes that only need a picture as one tile, and the others in full. With `is_rest`, it adds
+/// what the first ones have on top of that.
+priv fn Document.add_work(d: Document, nodes: [Node], scale: f64, is_rest: bool, mut work: WorkShares) {
     for node in nodes {
         if !node.props.is_visible { continue }
-        d.add_work(node.children, scale, mut work)
+        d.add_work(node.children, scale, is_rest, mut work)
         let plan = node.plan(scale)
         let is_layer = node.content is .Pixels(_) | .Placed(_) | .Adjustment(_)
         let has_picture = plan.has_content || plan.is_made()
         if !has_picture && !plan.has_mask && !is_layer { continue }
+        let is_plain = has_picture && !plan.has_mask && !is_layer && !plan.makes_effects && !plan.makes_filters
+        if is_plain != is_rest { if is_plain { work.pictures += 1.0 }; continue }
+        if is_plain { work.pictures -= 1.0 }
         let (across, down) = d.shown_size(node, scale)
         if across <= 0.0 || down <= 0.0 { continue }
         // How many tiles it touches on average, wherever it is.
