@@ -184,7 +184,7 @@ priv fn is_plain(node: document.Node) -> bool {
     }
 }
 
-fn has_svg_ink(ink: document.Ink) -> bool { if ink is .Gradient(g) { g.kind != .Angle && g.kind != .Diamond } else { true } }
+fn has_svg_ink(ink: document.Ink) -> bool { if ink is .Gradient(g) { g.kind != .Angle && g.kind != .Diamond } else { !(ink is .Mesh(_)) } }
 
 /// Writes a node and those that are clipped to it.
 priv fn SvgWriter.node(mut w: SvgWriter, d: document.Document, node: document.Node, clipped: [document.Node]) needs { Native, lettering.Native, std.tasks.Tasks } {
@@ -356,7 +356,7 @@ priv fn SvgWriter.content(mut w: SvgWriter, d: document.Document, node: document
 priv fn SvgWriter.ink(mut w: SvgWriter, d: document.Document, name: str, ink: document.Ink, bounds: shape.Bounds, opacity: f32) -> str needs { Native, std.tasks.Tasks } {
     let share = if opacity < 1.0 { " $name-opacity=\"${share_text(opacity)}\"" } else { "" }
     match ink {
-        .None => ""
+        .None | .Mesh(_) => ""
         .Solid(color) => paint_text(name, color, opacity)
         .Gradient(gradient) => {
             let whole = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), bounds)

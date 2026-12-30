@@ -176,7 +176,7 @@ fn pattern_name(id: u64) -> str { "sunset-pattern-$id" }
 /// An ink as the descriptor of a layer or stroke content, and the name of the block for it.
 fn ink_content(ink: document.Ink, bounds: shape.Bounds) -> Option<(str, Descriptor)> {
     match ink {
-        .None => .None
+        .None | .Mesh(_) => .None
         .Solid(color) => .Some(("SoCo", Descriptor { items: [("Clr", color_value(color))] }))
         .Gradient(g) => .Some(("GdFl", Descriptor { items: gradient_items(g, bounds) }))
         .Pattern { id, scale, angle } => {

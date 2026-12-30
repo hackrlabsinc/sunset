@@ -478,6 +478,7 @@ fn Canvas.draw_ink(c: Canvas, ink: Ink, area: paint.Area) -> paint.Picture {
             }
             paint.Picture.clear(area)
         }
+        .Mesh(mesh) => mesh.draw(area, c.scale.to_f64())
     }
 }
 

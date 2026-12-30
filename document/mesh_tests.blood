@@ -1,0 +1,42 @@
+/// Tests of gradients that follow a mesh.
+namespace document
+
+fn is_close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+test "a mesh blends the colors of its points and leaves no gaps" {
+    let m = ColorMesh.over(shape.Bounds.of(10.0, 10.0, 80.0, 80.0), 2, 2, RED)
+    m.set_color(4, BLUE)
+    // Bends it too.
+    m.mesh.move_point(4, shape.at(9.0, -7.0))
+    let p = m.draw(paint.Area { width: 100, height: 100 }, 1.0)
+    for y in 11..89i64 { for x in 11..89i64 { assert(is_close(p.at(x, y)[3], 1.0)) } }
+    assert(p.at(5, 50)[3] == 0.0)
+    assert(p.at(59, 43)[2] > 0.95 && is_close(p.at(11, 11)[0], 1.0))
+    // A part of it is the same as in the whole.
+    let part = m.draw(paint.Area { x: 40, y: 30, width: 20, height: 20 }, 1.0)
+    for y in 30..50i64 { for x in 40..60i64 { assert(part.at(x, y) == p.at(x, y)) } }
+}
+
+test "lines are added to a mesh and removed without changing its form" {
+    let m = ColorMesh.over(shape.Bounds.of(0.0, 0.0, 100.0, 100.0), 1, 1, RED)
+    m.set_color(1, BLUE)
+    let .Some(k) = m.add_lines(shape.at(50.0, 25.0)) else { assert(false); return }
+    assert(m.mesh.columns == 2 && m.mesh.rows == 2 && m.is_valid())
+    assert(m.mesh.points[k].point.distance(shape.at(50.0, 25.0)) < 0.001)
+    // Halfway along the top it was half blue, and the bottom has none.
+    assert(is_close(m.color_of(1).b, 0.5) && is_close(m.color_of(7).b, 0.0))
+    // At the edge, there is only a line to add in one direction.
+    let _ = m.add_lines(shape.at(75.0, 0.0))
+    assert(m.mesh.columns == 3 && m.mesh.rows == 2)
+    m.remove_lines(k)
+    assert(m.is_valid() && m.mesh.points[0].point == shape.at(0.0, 0.0))
+    let even = m.divided(4, 3)
+    assert(even.is_valid() && even.colors.len() == 20 && even.color_of(4) == BLUE)
+}
+
+test "a mesh moves with its shape" {
+    let bounds = shape.Bounds.of(0.0, 0.0, 10.0, 10.0)
+    let drawing = Drawing { path: shape.rectangle(bounds), marks: [Mark { ink: .Mesh(ColorMesh.over(bounds, 1, 1, RED)) }] }
+    let moved = drawing.transformed(shape.Matrix.moving(shape.at(5.0, 7.0)), true)
+    assert(moved.marks[0].ink is .Mesh(m) && m.mesh.points[0].point == shape.at(5.0, 7.0))
+}

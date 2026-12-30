@@ -410,6 +410,8 @@ priv fn PdfWriter.ink(mut w: PdfWriter, d: document.Document, ink: document.Ink,
             }
             ""
         }
+        // Nodes with a mesh become pixels before.
+        .Mesh(_) => ""
     }
 }
 

@@ -3,7 +3,7 @@ namespace sunset
 
 @derive(Copy, Eq, Show)
 pub enum OperationKind {
-    Offset, Simplify, Corners, Zigzag, Roughen, Bloat, Twist, Blend
+    Offset, Simplify, Corners, Zigzag, Roughen, Bloat, Twist, Blend, ColorMesh
     Calligraphy, ScatterAlong, StretchAlong, RepeatAlong
     Transform
     RepeatAround, RepeatGrid, Mirror, Steps
@@ -14,7 +14,7 @@ pub enum OperationKind {
 
 pub fn OperationKind.title(kind: OperationKind) -> str {
     match kind {
-        .Offset => "Offset path", .Simplify => "Simplify", .Corners => "Round corners", .Zigzag => "Zigzag", .Roughen => "Roughen", .Bloat => "Pucker and bloat", .Twist => "Twist", .Blend => "Blend shapes"
+        .Offset => "Offset path", .Simplify => "Simplify", .Corners => "Round corners", .Zigzag => "Zigzag", .Roughen => "Roughen", .Bloat => "Pucker and bloat", .Twist => "Twist", .Blend => "Blend shapes", .ColorMesh => "Gradient mesh"
         .Calligraphy => "Calligraphic stroke", .ScatterAlong => "Scatter front shape along path", .StretchAlong => "Stretch front shape along path", .RepeatAlong => "Repeat front shape along path", .Transform => "Transform"
         .RepeatAround => "Repeat around a point", .RepeatGrid => "Repeat in a grid", .Mirror => "Mirror", .Steps => "Repeat in steps"
         .Bend => "Warp", .Distort => "Distort", .Mesh => "Mesh warp", .Puppet => "Puppet warp", .Liquify => "Liquify"
@@ -27,6 +27,7 @@ pub fn OperationKind.title(kind: OperationKind) -> str {
 fn OperationKind.hint(kind: OperationKind) -> Option<str> {
     match kind {
         .Puppet => .Some("Click to add pins, drag them to bend. Alt-click removes a pin.")
+        .ColorMesh => .Some("Click a point to change its color. Click between lines to add some, Alt-click a point to remove them.")
         .SelectColor => .Some("Click the picture to pick a color. Shift adds one, Alt leaves one out.")
         _ => .None
     }
@@ -44,6 +45,9 @@ pub struct Operation {
     /// Places that can be dragged, such as corners.
     pub points: Vec<shape.Point> = []
     pub mesh: Option<paint.WarpMesh> = .None
+    pub colored: Option<document.ColorMesh> = .None
+    /// The point of `colored` whose color the panel shows.
+    pub shade: u64 = 0
     pub puppet: Option<paint.Puppet> = .None
     liquify: Option<paint.Liquify> = .None
     /// The pixels at first, for what changes pixels.
@@ -60,7 +64,7 @@ pub struct Operation {
 /// Whether it is too slow to follow every step of a drag.
 priv fn OperationKind.is_slow(kind: OperationKind) -> bool { kind is .CarveResize | .RefineEdge | .SelectColor | .SelectSharp }
 
-fn OperationKind.is_for_path(kind: OperationKind) -> bool { kind is .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist | .Blend | .Calligraphy | .ScatterAlong | .StretchAlong | .RepeatAlong }
+fn OperationKind.is_for_path(kind: OperationKind) -> bool { kind is .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist | .Blend | .ColorMesh | .Calligraphy | .ScatterAlong | .StretchAlong | .RepeatAlong }
 
 /// How many shapes it needs.
 priv fn OperationKind.least_shapes(kind: OperationKind) -> u64 { if kind is .Blend | .ScatterAlong | .StretchAlong | .RepeatAlong { 2 } else { 1 } }
@@ -121,6 +125,7 @@ priv fn OperationKind.controls(kind: OperationKind, b: shape.Bounds) -> Vec<pain
             paint.percent("Amount", 100.0, 0.0, 100.0), paint.toggle("Protect selection", true)
         ]
         .Mirror | .PerspectiveCrop => []
+        .ColorMesh => [paint.number("Columns", 2.0, 1.0, 20.0), paint.number("Rows", 2.0, 1.0, 20.0), paint.color_of("Point color", paint.BLACK), paint.percent("Point opacity", 100.0, 0.0, 100.0)]
         .SelectColor => [paint.choice("Colors", 0.0, COLOR_NAMES.to_vec()), paint.percent("Fuzziness", 20.0, 1.0, 100.0), paint.toggle("Invert", false)]
         .SelectSharp => [pixels("Range", 10.0, 1.0, 100.0), paint.toggle("Invert", false)]
         .RefineEdge => [
@@ -168,6 +173,7 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
         .RepeatAround => op.points = [shape.at(bounds.center().x, bounds.bottom + bounds.height() * 0.5)]
         .Mirror => { let x = bounds.right + bounds.width() * 0.1; op.points = [shape.at(x, bounds.top), shape.at(x, bounds.bottom)] }
         .Mesh => op.mesh = .Some(paint.WarpMesh.of(bounds, 1, 1))
+        .ColorMesh => op.start_colors(app.tabs[i])
         .Puppet => op.start_puppet()
         .Liquify => if op.source is .Some(picture) {
             let field = paint.Liquify.of(picture.area.grown(picture.area.width / 8))
@@ -196,6 +202,7 @@ fn App.set_operation(mut app: App, index: u64, value: f32, is_final: bool) needs
     let v = paint.values_with(op.controls, index, value)
     for k in 0..v.len() { op.controls[k].value = v[k] }
     if op.kind == .Mesh { op.divide_mesh() }
+    if op.kind == .ColorMesh { op.change_colors(index) }
     if op.kind == .Puppet && index == 0 { op.start_puppet() }
     // The settings of a brush don't change what it did already.
     let has_preview = op.kind != .Liquify && (is_final || !op.kind.is_slow())
@@ -228,6 +235,42 @@ priv fn Operation.divide_mesh(mut op: Operation) {
     if op.mesh is .Some(mesh) && (mesh.columns != columns || mesh.rows != rows) { op.mesh = .Some(mesh.divided(columns, rows)) }
 }
 
+/// Goes on with the mesh of the shape in front, or makes one in its color.
+priv fn Operation.start_colors(mut op: Operation, tab: Tab) {
+    let shapes = tab.picked_shapes()
+    let (id, drawing) = shapes[shapes.len() - 1].clone()
+    op.ids = [id]
+    let old: document.Ink = if drawing.fill_place() is .Some(at) { drawing.marks[at].ink.clone() } else { .Solid(paint.WHITE) }
+    let mesh = if old is .Mesh(known) && known.is_valid() { known.clone() } else { document.ColorMesh.over(drawing.path.bounds(), 2, 2, old.color()) }
+    // The point in the middle.
+    let shade = mesh.mesh.index(mesh.mesh.columns / 2, mesh.mesh.rows / 2)
+    op.colored = .Some(move mesh)
+    op.show_shade(shade)
+}
+
+/// Shows a point of the mesh in the panel.
+fn Operation.show_shade(mut op: Operation, shade: u64) {
+    let .Some(mesh) = op.colored else { return }
+    let color = mesh.color_of(shade)
+    op.shade = shade
+    op.controls[0].value = mesh.mesh.columns.to_f32()
+    op.controls[1].value = mesh.mesh.rows.to_f32()
+    op.controls[2].value = color.rgb().to_f32()
+    op.controls[3].value = std.f32.round(color.a * 100.0)
+}
+
+priv fn Operation.change_colors(mut op: Operation, index: u64) {
+    let .Some(mesh) = std.mem.take(mut op.colored) else { return }
+    if index < 2 {
+        let (columns, rows) = (std.num.max(op.value(0).to_u64(), 1), std.num.max(op.value(1).to_u64(), 1))
+        if mesh.mesh.columns != columns || mesh.mesh.rows != rows { mesh = mesh.divided(columns, rows) }
+        op.colored = .Some(move mesh)
+        return op.show_shade((rows / 2) * (columns + 1) + columns / 2)
+    }
+    mesh.set_color(op.shade, paint.Color { a: op.controls[3].value / 100.0, ..op.controls[2].color() })
+    op.colored = .Some(move mesh)
+}
+
 /// Makes the net again, with the same pins.
 priv fn Operation.start_puppet(mut op: Operation) {
     let pins: Vec<paint.Pin> = if op.puppet is .Some(old) { old.pins.clone() } else { [] }
@@ -251,6 +294,15 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             }
         }
         .Blend => op.apply_blend(mut tab)
+        .ColorMesh => if op.colored is .Some(mesh) {
+            for (id, drawing) in tab.picked_shapes() {
+                if id != op.ids[0] { continue }
+                let next = drawing.clone()
+                let at = next.fill_place() ?? next.marks.len()
+                if at == next.marks.len() { next.marks.push(document.Mark { ink: .Mesh(mesh.clone()) }) } else { next.marks[at].ink = .Mesh(mesh.clone()) }
+                tab.document.change(.Content { id, content: .Shape(move next) })
+            }
+        }
         .Calligraphy => for (id, drawing) in tab.picked_shapes() {
             let brush = shape.Calligraphy { size: op.value(0), angle: op.value(1) * std.f64.PI / 180.0, roundness: op.value(2) / 100.0 }
             // A line keeps its color, whether that was of its stroke or of its fill.

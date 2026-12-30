@@ -53,7 +53,9 @@ priv fn Msg.keeps_operation(msg: Msg) -> bool {
         .Viewer(_) | .Zoom(_) | .ZoomBy(_) | .Shell(_) | .Toasts(_) | .MenuBar(_) | .Command(_) | .EndOperation { .. } | .Do(.ToggleTheme) => true
         .Panel(change) => match change {
             .Slide { field, .. } | .Number { field, .. } | .Set { field, .. } => field is .Operation(_)
-            .OpenMenu { .. } | .Menu(_) | .ToggleSection(_) => true
+            .OpenColor { slot, .. } => slot is .Control(.Operation(_))
+            // The picker only stays open for a color of the operation.
+            .Color(_) | .OpenMenu { .. } | .Menu(_) | .ToggleSection(_) => true
             _ => false
         }
         _ => false

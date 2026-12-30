@@ -63,7 +63,7 @@ fn has_psd_shape(drawing: document.Drawing) -> bool {
 }
 
 /// Fills with one color have no alpha in PSD files.
-fn fits_content(ink: document.Ink) -> bool { if ink is .Solid(color) { color.a == 1.0 } else { ink != .None } }
+fn fits_content(ink: document.Ink) -> bool { if ink is .Solid(color) { color.a == 1.0 } else { ink != .None && !(ink is .Mesh(_)) } }
 
 /// The blocks for the fill and stroke of a shape.
 fn shape_blocks(drawing: document.Drawing) -> Vec<(str, Vec<u8>)> {

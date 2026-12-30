@@ -112,6 +112,7 @@ pub enum Ink {
     Solid(paint.Color)
     Gradient(paint.Gradient)
     Pattern { id: u64, scale: f64, angle: f64 }
+    Mesh(ColorMesh)
 }
 
 /// A path with everything that is drawn along or in it.
@@ -173,6 +174,12 @@ pub fn Mark.fill(color: paint.Color) -> Mark { Mark { ink: .Solid(color) } }
 
 pub fn Mark.stroke(color: paint.Color, width: f64) -> Mark { Mark { kind: .Stroke(shape.Stroke { width }), ink: .Solid(color) } }
 
+/// The fill in front, if there is one.
+pub fn Drawing.fill_place(d: Drawing) -> Option<u64> {
+    for i in 0..d.marks.len() { let at = d.marks.len() - 1 - i; if d.marks[at].kind is .Fill { return .Some(at) } }
+    .None
+}
+
 /// The part of the document that the marks touch.
 pub fn Drawing.bounds(d: Drawing) -> shape.Bounds {
     let reach: f64 = 0.0
@@ -193,6 +200,7 @@ pub fn Drawing.transformed(d: Drawing, m: shape.Matrix, scales_strokes: bool) ->
 
 /// Turns the line of a gradient with the shape, whose bounds were `before`.
 fn Ink.transformed(ink: Ink, before: shape.Bounds, m: shape.Matrix) -> Ink {
+    if ink is .Mesh(mesh) { return .Mesh(mesh.transformed(m)) }
     let .Gradient(gradient) = ink else { return ink.clone() }
     // Moving and scaling keep the shares of the bounds.
     if m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 { return ink.clone() }

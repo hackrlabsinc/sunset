@@ -65,7 +65,7 @@ priv fn color_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: ColorS
 priv fn ink_rows(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: InkSlot, label: str) {
     let ink = app.ink_in(slot) ?? document.Ink.None
     let row = PAIR.frame(mut v, t)
-    let kind: u64 = match ink { .None => 0, .Solid(_) => 1, .Gradient(_) => 2, .Pattern { .. } => 3 }
+    let kind: u64 = match ink { .None => 0, .Solid(_) => 1, .Gradient(_) => 2, .Pattern { .. } => 3, .Mesh(_) => 4 }
     v.row("$slot", row) { mut v =>
         bloodyui.text(mut v, t, "label", label, bloodyui.css("w-full text-xs text-foreground/90"))
         bloodyui.segmented(mut v, t, "kind", label, [bloodyui.Segment { icon: .Some(.Ban), label: "None", is_icon_only: true }, bloodyui.Segment { icon: .Some(.Square), label: "Color", is_icon_only: true }, bloodyui.Segment { icon: .Some(.Blend), label: "Gradient", is_icon_only: true }, bloodyui.Segment { icon: .Some(.Grid2x2), label: "Pattern", is_icon_only: true }], kind, bloodyui.SegmentedOptions {}) { kind => .Panel(.InkKind { slot, kind }) }

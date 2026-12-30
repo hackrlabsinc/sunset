@@ -29,6 +29,17 @@ priv fn Operation.press(mut op: Operation, touch: Touch) -> (Option<Held>, bool)
         .Liquify => (.Some(.Brush), false)
         .SelectColor => { op.pick_color(touch); (.None, true) }
         .Mesh => if held is .None && op.mesh is .Some(mesh) && mesh.place_of(touch.at) is .Some((u, v)) { (.Some(.Inside { u, v }), false) } else { (held, false) }
+        .ColorMesh => {
+            let .Some(mesh) = std.mem.take(mut op.colored) else { return (.None, false) }
+            let count = mesh.mesh.points.len()
+            let shade: Option<u64> = if near is .Some(k) { if k < count { .Some(k) } else { .None } } else { mesh.add_lines(touch.at) }
+            let removes = touch.mods.opt && near is .Some(k) && k < count
+            if removes { mesh.remove_lines(shade ?? 0) }
+            op.colored = .Some(move mesh)
+            if removes { op.show_shade(0); return (.None, true) }
+            if shade is .Some(k) { op.show_shade(k); return (.Some(.Point(k)), true) }
+            (held, false)
+        }
         .Puppet => {
             let .Some(net) = std.mem.take(mut op.puppet) else { return (.None, false) }
             let out: (Option<Held>, bool) = (held, false)
@@ -55,6 +66,11 @@ priv fn Operation.pick_color(mut op: Operation, touch: Touch) {
 pub fn Operation.places(op: Operation) -> Vec<shape.Point> {
     match op.kind {
         .Mesh => if op.mesh is .Some(mesh) { mesh.points.clone() } else { [] }
+        .ColorMesh => if op.colored is .Some(mesh) {
+            let out = [p.point for p in mesh.mesh.points]
+            for handle in mesh.handles(op.shade) { if handle is .Some(p) { out.push(p) } }
+            out
+        } else { [] }
         .Puppet => if op.puppet is .Some(net) { [pin.to for pin in net.pins] } else { [] }
         _ => op.points.clone()
     }
@@ -75,6 +91,22 @@ priv fn Operation.drag(mut op: Operation, held: Held, last: shape.Point, at: sha
             let .Some(mesh) = std.mem.take(mut op.mesh) else { return }
             match held { .Point(k) => mesh.move_point(k, by), .Inside { u, v } => mesh.drag(u, v, by), .Brush => () }
             op.mesh = .Some(move mesh)
+        }
+        .ColorMesh => {
+            let .Some(mesh) = std.mem.take(mut op.colored) else { return }
+            if held is .Point(k) {
+                let count = mesh.mesh.points.len()
+                if k < count { mesh.mesh.move_point(k, by) } else {
+                    let left = k - count
+                    let handles = mesh.handles(op.shade)
+                    for side in 0..4u64 {
+                        if handles[side] is .None { continue }
+                        if left == 0 { mesh.move_handle(op.shade, side, by); break }
+                        left -= 1
+                    }
+                }
+            }
+            op.colored = .Some(move mesh)
         }
         .Puppet => {
             let .Some(net) = std.mem.take(mut op.puppet) else { return }
@@ -102,6 +134,12 @@ fn Marks.operation(mut m: Marks, space: bloodyui.ViewerSpace, app: App, op: Oper
         .Distort | .PerspectiveCrop => m.box([place(space, p) for p in op.points], line)
         .Mirror => m.line(place(space, op.points[0]), place(space, op.points[1]), line)
         .Mesh => if op.mesh is .Some(mesh) { m.mesh(space, mesh) }
+        .ColorMesh => if op.colored is .Some(mesh) {
+            m.path(space, mesh.lines(), line)
+            let from = mesh.mesh.points[op.shade].point
+            for handle in mesh.handles(op.shade) { if handle is .Some(p) { m.line(place(space, from), place(space, p), thin(LIGHT)) } }
+            m.knob(place(space, from), 12.0, ACCENT)
+        }
         .Puppet => if op.puppet is .Some(net) && op.controls[1].value > 0.5 { m.net(space, net) }
         .Liquify => if app.tools.is_over {
             let ring = shape.ellipse(around(app.tools.at, op.controls[1].value.to_f64() * 0.5))

@@ -1,0 +1,183 @@
+/// Gradients with many colors, which follow a net of curves.
+namespace document
+
+/// In places of the document. Each point of the mesh has the index of its color.
+@derive(Eq, Show, std.Json)
+pub struct ColorMesh { pub mesh: shape.Mesh, pub colors: Vec<paint.Color> }
+
+/// An even mesh with one color.
+pub fn ColorMesh.over(bounds: shape.Bounds, columns: u64, rows: u64, color: paint.Color) -> ColorMesh { ColorMesh { mesh: shape.Mesh.grid(bounds, columns, rows), colors: [color] } }
+
+/// Whether every point is there and has a color.
+pub fn ColorMesh.is_valid(m: ColorMesh) -> bool {
+    let mesh = m.mesh
+    mesh.columns > 0 && mesh.rows > 0 && mesh.columns <= 1000 && mesh.rows <= 1000 && mesh.points.len() == (mesh.columns + 1) * (mesh.rows + 1) && mesh.points.all { p => p.color < m.colors.len() }
+}
+
+pub fn ColorMesh.color_of(m: ColorMesh, point: u64) -> paint.Color { m.colors[m.mesh.points[point].color] }
+
+pub fn ColorMesh.set_color(mut m: ColorMesh, point: u64, color: paint.Color) {
+    m.colors.push(color)
+    m.mesh.points[point].color = m.colors.len() - 1
+    m.tidy()
+}
+
+/// Forgets colors that no point has any more.
+priv fn ColorMesh.tidy(mut m: ColorMesh) {
+    let colors = [m.colors[p.color] for p in m.mesh.points]
+    for i in 0..m.mesh.points.len() { m.mesh.points[i].color = i }
+    m.colors = move colors
+}
+
+/// Colors change slowly near the points, so that no lines show where patches meet.
+@inline(always)
+priv fn eased(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// The color at shares of the width and height.
+pub fn ColorMesh.color_at(m: ColorMesh, x: f64, y: f64) -> paint.Color {
+    let (across, down) = (std.num.clamp(x, 0.0, 1.0) * m.mesh.columns.to_f64(), std.num.clamp(y, 0.0, 1.0) * m.mesh.rows.to_f64())
+    let (column, row) = (std.num.min(across.to_u64(), m.mesh.columns - 1), std.num.min(down.to_u64(), m.mesh.rows - 1))
+    let of = m.mesh.patch_colors(column, row)
+    let (u, v) = (eased((across - column.to_f64()).to_f32()), eased((down - row.to_f64()).to_f32()))
+    m.colors[of[0]].mix(m.colors[of[1]], u).mix(m.colors[of[3]].mix(m.colors[of[2]], u), v)
+}
+
+/// A mesh with the same form and colors, but with other lines.
+pub fn ColorMesh.divided(m: ColorMesh, columns: u64, rows: u64) -> ColorMesh {
+    let mesh = shape.Mesh.from_places(columns, rows) { (x: f64, y: f64) -> shape.Point => m.mesh.at(x, y) }
+    let colors: Vec<paint.Color> = []
+    for row in 0..=rows { for column in 0..=columns { colors.push(m.color_at(column.to_f64() / columns.to_f64(), row.to_f64() / rows.to_f64())) } }
+    for i in 0..mesh.points.len() { mesh.points[i].color = i }
+    ColorMesh { mesh: move mesh, colors: move colors }
+}
+
+/// Lines closer to others than this share of a patch aren't added.
+priv const TOO_CLOSE: f64 = 0.02
+
+/// Adds lines through a place, and returns the point where they cross.
+pub fn ColorMesh.add_lines(mut m: ColorMesh, at: shape.Point) -> Option<u64> {
+    let (column, row, x, y) = m.mesh.find(at)?
+    if x > TOO_CLOSE && x < 1.0 - TOO_CLOSE { let added = m.mesh.split_column(column, x); m.mix_added(added); column += 1 } else if x >= 0.5 { column += 1 }
+    if y > TOO_CLOSE && y < 1.0 - TOO_CLOSE { let added = m.mesh.split_row(row, y); m.mix_added(added); row += 1 } else if y >= 0.5 { row += 1 }
+    .Some(m.mesh.index(column, row))
+}
+
+priv fn ColorMesh.mix_added(mut m: ColorMesh, added: [shape.AddedPoint]) {
+    for a in added {
+        m.colors.push(m.color_of(a.before).mix(m.color_of(a.after), eased(a.share.to_f32())))
+        m.mesh.points[a.index].color = m.colors.len() - 1
+    }
+    m.tidy()
+}
+
+/// Removes the lines that cross at a point, except for those at the edge.
+pub fn ColorMesh.remove_lines(mut m: ColorMesh, point: u64) {
+    let (column, row) = (point % (m.mesh.columns + 1), point / (m.mesh.columns + 1))
+    m.mesh.remove_column(column)
+    m.mesh.remove_row(row)
+    m.tidy()
+}
+
+/// The handles of a point that lines go along: left, right, up and down.
+pub fn ColorMesh.handles(m: ColorMesh, point: u64) -> [Option<shape.Point>; 4] {
+    let (column, row, p) = (point % (m.mesh.columns + 1), point / (m.mesh.columns + 1), m.mesh.points[point])
+    [
+        if column > 0 { .Some(p.left) } else { .None }
+        if column < m.mesh.columns { .Some(p.right) } else { .None }
+        if row > 0 { .Some(p.up) } else { .None }
+        if row < m.mesh.rows { .Some(p.down) } else { .None }
+    ]
+}
+
+/// Moves one of the handles, by its place in `handles`.
+pub fn ColorMesh.move_handle(mut m: ColorMesh, point: u64, side: u64, by: shape.Point) {
+    let p = m.mesh.points[point]
+    match side { 0 => p.left = p.left.plus(by), 1 => p.right = p.right.plus(by), 2 => p.up = p.up.plus(by), _ => p.down = p.down.plus(by) }
+    m.mesh.points[point] = p
+}
+
+fn ColorMesh.transformed(m: ColorMesh, by: shape.Matrix) -> ColorMesh { ColorMesh { mesh: m.mesh.transformed(by), colors: m.colors.clone() } }
+
+/// All lines of the mesh, to show it.
+pub fn ColorMesh.lines(m: ColorMesh) -> shape.Path {
+    let out = shape.Path {}
+    for row in 0..=m.mesh.rows { out.contours.push(shape.Contour.from_curves([m.mesh.across(column, row) for column in 0..m.mesh.columns], false)) }
+    for column in 0..=m.mesh.columns { out.contours.push(shape.Contour.from_curves([m.mesh.down(column, row) for row in 0..m.mesh.rows], false)) }
+    out
+}
+
+/// A corner of a small piece, in pixels of the screen.
+@derive(Copy)
+priv struct Shade { x: f64 = 0.0, y: f64 = 0.0, color: [f32; 4] = [0.0, 0.0, 0.0, 0.0] }
+
+priv const MOST_PIECES: f64 = 96.0
+/// Pieces are about this long on the screen, in pixels.
+priv const PIECE: f64 = 3.0
+
+/// The mesh on a part of the screen. Around it, everything is clear.
+fn ColorMesh.draw(m: ColorMesh, area: paint.Area, scale: f64) -> paint.Picture {
+    let out = paint.Picture.clear(area)
+    if !m.is_valid() { return move out }
+    let shown = area.bounds()
+    for row in 0..m.mesh.rows {
+        for column in 0..m.mesh.columns {
+            let patch = m.mesh.patch(column, row)
+            let reach = scaled_bounds(patch.top.bounds().with(patch.bottom.bounds()).with(patch.left.bounds()).with(patch.right.bounds()), scale)
+            let size = std.num.max(reach.width(), reach.height())
+            // The middle can go a little over the sides.
+            let around = reach.grown(size * 0.5 + 1.0)
+            if around.right < shown.left || around.left > shown.right || around.bottom < shown.top || around.top > shown.bottom { continue }
+            let pieces = std.num.clamp(std.f64.ceil(size / PIECE), 1.0, MOST_PIECES).to_u64()
+            let indices = m.mesh.patch_colors(column, row)
+            let corners: Vec<[f32; 4]> = [premultiplied(m.colors[indices[k]]) for k in 0..4u64]
+            let above: Vec<Shade> = []
+            for j in 0..=pieces {
+                let y = j.to_f64() / pieces.to_f64()
+                let v = eased(y.to_f32())
+                let line: Vec<Shade> = Vec.with_capacity(pieces + 1)
+                for i in 0..=pieces {
+                    let x = i.to_f64() / pieces.to_f64()
+                    let u = eased(x.to_f32())
+                    let p = patch.at(x, y)
+                    let shade = Shade { x: p.x * scale, y: p.y * scale }
+                    for k in 0..4u64 { shade.color[k] = (corners[0][k] * (1.0 - u) + corners[1][k] * u) * (1.0 - v) + (corners[3][k] * (1.0 - u) + corners[2][k] * u) * v }
+                    line.push(shade)
+                }
+                if j > 0 {
+                    for i in 0..pieces {
+                        fill_triangle(mut out, above[i], above[i + 1], line[i + 1])
+                        fill_triangle(mut out, above[i], line[i + 1], line[i])
+                    }
+                }
+                above = move line
+            }
+        }
+    }
+    out
+}
+
+/// Both triangles at a shared side draw its pixels, so that there are no gaps.
+priv fn fill_triangle(mut p: paint.Picture, a: Shade, b: Shade, c: Shade) {
+    let turn = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if std.f64.abs(turn) < 0.0000001 { return }
+    let area = p.area
+    let left = std.num.max(std.f64.floor(std.num.min(a.x, std.num.min(b.x, c.x)) - 0.5).to_i64(), area.x)
+    let right = std.num.min(std.f64.ceil(std.num.max(a.x, std.num.max(b.x, c.x)) + 0.5).to_i64(), area.right())
+    let top = std.num.max(std.f64.floor(std.num.min(a.y, std.num.min(b.y, c.y)) - 0.5).to_i64(), area.y)
+    let bottom = std.num.min(std.f64.ceil(std.num.max(a.y, std.num.max(b.y, c.y)) + 0.5).to_i64(), area.bottom())
+    // A little more on each side than there is.
+    let long = std.num.max(std.num.max(std.f64.hypot(b.x - a.x, b.y - a.y), std.f64.hypot(c.x - b.x, c.y - b.y)), std.f64.hypot(a.x - c.x, a.y - c.y))
+    let slack = 0.02 * long / std.f64.abs(turn)
+    for y in top..bottom {
+        for x in left..right {
+            let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let s = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) / turn
+            let t = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / turn
+            if s < -slack || t < -slack || s + t > 1.0 + slack { continue }
+            let to = area.index(x, y) * 4
+            for k in 0..4u64 { p.pixels[to + k] = a.color[k] + (b.color[k] - a.color[k]) * s.to_f32() + (c.color[k] - a.color[k]) * t.to_f32() }
+        }
+    }
+}
+
+priv fn premultiplied(c: paint.Color) -> [f32; 4] { [c.r * c.a, c.g * c.a, c.b * c.a, c.a] }
