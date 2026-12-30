@@ -5,6 +5,9 @@ pub enum Msg {
     Viewer(bloodyui.ViewerEvent)
     Tool(Tool)
     Do(Command)
+    Panel(PanelMsg)
+    Tools(bloodyui.ToolStripEvent)
+    Tabs(bloodyui.DocumentTabsEvent)
     AddFilter(paint.Filter)
     AddAdjustment(paint.Adjustment)
     Zoom(bloodyui.ViewerZoom)
@@ -22,12 +25,15 @@ pub enum Msg {
 
 /// An open document, and how the window shows it.
 pub struct Tab {
+    /// Tells it apart from the others for as long as it is open.
+    pub key: u64
     pub document: document.Document
     pub cache: document.Cache = document.Cache {}
     pub viewer: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
     pub tiles: ViewTiles = ViewTiles {}
     /// The selected nodes. The last one is active.
     pub picked: Vec<u64> = []
+    pub layers: bloodyui.LayerListState = bloodyui.LayerListState {}
     /// Whether tools change the mask of the active node instead of its content.
     pub edits_mask: bool = false
     /// The selected points of paths.
@@ -49,12 +55,17 @@ pub struct App {
     /// Physical pixels per point of the window.
     pub scale: f32 = 1.0
     pub tools: ToolState = ToolState {}
+    pub panels: PanelState = PanelState {}
+    pub strip: bloodyui.ToolStripState = bloodyui.ToolStripState {}
+    pub tab_bar: bloodyui.DocumentTabsState = bloodyui.DocumentTabsState {}
     pub shell: ShellState = ShellState {}
     /// What new shapes look like, and what brushes paint with.
     pub colors: Colors = Colors {}
     pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
     pub command: bloodyui.CommandState = bloodyui.CommandState {}
     pub menu_bar: bloodyui.MenuBarState = bloodyui.MenuBarState {}
+    /// How many documents were opened so far.
+    pub opened: u64 = 0
     /// Closed documents whose images still have to be released.
     pub closing: Vec<Tab> = []
     /// The caret and the selected letters, which need fonts to be placed.
@@ -80,11 +91,19 @@ pub fn has<T: std.Eq>(list: [T], one: T) -> bool {
 /// The node that panels show, or 0.
 pub fn Tab.active(tab: Tab) -> u64 { if tab.picked.is_empty() { 0 } else { tab.picked[tab.picked.len() - 1] } }
 
+/// The name of the file, without its folder.
+pub fn Tab.title(tab: Tab) -> str {
+    if tab.path.is_empty() { return "Untitled" }
+    let parts = tab.path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
 pub fn Tab.has_changes(tab: Tab) -> bool { tab.document.history.position != tab.saved_at }
 
 /// Selects nodes that exist.
 pub fn Tab.pick(mut tab: Tab, ids: [u64]) {
     tab.picked = [id for id in ids if tab.document.find(id) is .Some(_)]
+    tab.layers.select(tab.picked)
     tab.points.clear()
     tab.edits_mask = false
 }
@@ -92,6 +111,7 @@ pub fn Tab.pick(mut tab: Tab, ids: [u64]) {
 /// Drops what no longer exists from the selection, such as after an undo.
 pub fn Tab.tidy(mut tab: Tab) {
     tab.picked = [id for id in tab.picked if tab.document.find(id) is .Some(_)]
+    if tab.layers.selected != tab.picked { tab.layers.select(tab.picked) }
     tab.points = [point for point in tab.points if tab.has_point(point)]
     if tab.document.find(tab.active()) is .Some(node) && node.mask is .None { tab.edits_mask = false }
 }
@@ -114,8 +134,11 @@ pub fn App.open_document(mut app: App, move d: document.Document, path: str) {
     d.reserve_ids()
     let first: Vec<u64> = if d.nodes.is_empty() { [] } else { [d.nodes[d.nodes.len() - 1].id] }
     let position = d.history.position
-    app.tabs.push(Tab { document: move d, picked: move first, path: path.clone(), saved_at: position })
+    app.opened += 1
+    app.tabs.push(Tab { key: app.opened, document: move d, picked: move first, path: path.clone(), saved_at: position })
     app.current = app.tabs.len() - 1
+    let start = app.tabs[app.current].picked.clone()
+    app.tabs[app.current].pick(start)
     app.tools.drag = .None
 }
 

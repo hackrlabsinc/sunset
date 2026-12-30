@@ -297,7 +297,7 @@ fn Node.filter_reach(n: Node) -> f64 {
     out
 }
 
-/// A picture of it for people who can't see it, and for tooltips.
+/// What it is, for the layers panel.
 pub fn Node.kind_title(n: Node) -> str {
     match n.content {
         .Group => "Group", .Pixels(_) => "Pixel layer", .Shape(_) => "Shape", .Text(_) => "Text", .Fill(_) => "Fill layer"

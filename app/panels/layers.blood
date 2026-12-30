@@ -1,0 +1,134 @@
+/// The panel with the layers of the document.
+namespace sunset
+
+priv const LAYERS: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
+priv const LAYERS_BAR: bloodyui.Class = bloodyui.css("w-full h-9 px-2 gap-0.5 items-center justify-end")
+
+/// The rows of the list, from the front to the back.
+fn Tab.layer_items(tab: Tab) -> Vec<bloodyui.LayerItem> {
+    let out: Vec<bloodyui.LayerItem> = []
+    add_items(tab.document.nodes, 0, tab.edits_mask, tab.active(), mut out)
+    out
+}
+
+priv fn add_items(nodes: [document.Node], depth: u64, edits_mask: bool, active: u64, mut out: Vec<bloodyui.LayerItem>) {
+    for i in 0..nodes.len() {
+        let node = nodes[nodes.len() - 1 - i]
+        let details: Vec<str> = []
+        if node.props.blend != .Normal && node.props.blend != .PassThrough { details.push(node.props.blend.title()) }
+        if node.props.opacity < 0.995 { details.push("${std.f32.round(node.props.opacity * 100.0).to_i64()}%") }
+        if node.mask is .Some(_) { details.push(if edits_mask && node.id == active { "Editing mask" } else { "Mask" }) }
+        for live in node.props.filters { details.push(live.filter.title()) }
+        out.push(bloodyui.LayerItem {
+            id: node.id, label: if node.props.name.is_empty() { node.kind_title() } else { node.props.name.clone() }, depth, detail: std.text.join(details, ", ")
+            icon: .Some(node_icon(node)), is_visible: node.props.is_visible, is_locked: node.props.is_locked, is_clipped: node.props.is_clipped, has_children: node.is_group()
+        })
+        add_items(node.children, depth + 1, edits_mask, active, mut out)
+    }
+}
+
+priv fn node_icon(node: document.Node) -> bloodyui.Icon {
+    match node.content { .Pixels(_) => .Image, .Group => .Folder, .Shape(_) => .Shapes, .Text(_) => .Type, .Fill(_) => .PaintBucket, .Adjustment(_) => .SlidersHorizontal, .Placed(_) => .Box }
+}
+
+fn layer_options() -> bloodyui.LayerListOptions { bloodyui.LayerListOptions { row_height: .Some(38.0), thumbnail: ui.Size { w: 26.0, h: 26.0 } } }
+
+fn draw_layers(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let frame = LAYERS.frame(mut v, t)
+    v.col("layers", frame) { mut v =>
+        if !app.has_tab() { return }
+        let bar = LAYERS_BAR.frame(mut v, t)
+        let has_active = app.active_node() is .Some(_)
+        let has_mask = if app.active_node() is .Some(node) { node.mask is .Some(_) } else { false }
+        v.row("bar", bar) { mut v =>
+            bloodyui.toolbar_button(mut v, t, "mask", if has_mask { "Remove mask" } else { "Add mask" }, .SquareDashed, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, is_pressed: has_mask, tip: .Above }, .Panel(if has_mask { .RemoveMask } else { .AddMask }))
+            bloodyui.toolbar_button(mut v, t, "group", "Group", .FolderPlus, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, tip: .Above }, .Do(.Group))
+            bloodyui.toolbar_button(mut v, t, "add", "Add layer", .Plus, bloodyui.ToolbarButtonOptions { tip: .Above }, .Panel(.AddLayer))
+            bloodyui.toolbar_button(mut v, t, "delete", "Delete layer", .Trash, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, tip: .Above }, .Do(.DeleteNodes))
+        }
+        bloodyui.separator(mut v, t, "line")
+        let id = v.scope_id().child("list")
+        bloodyui.layer_list(mut v, t, "list", "Layers", app.tabs[app.current].layer_items(), layer_options(), app.tabs[app.current].layers) { move event => .Panel(.Layers { event: move event, list: id }) }
+    }
+}
+
+fn App.update_layers(mut app: App, move event: bloodyui.LayerEvent, list: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    if !app.has_tab() { return }
+    let i = app.current
+    let menu: Option<(f32, f32)> = if event is .Menu { x, y, .. } { .Some((x, y)) } else { .None }
+    let mask_pick: Option<bool> = match event { .PickMask(_) => .Some(true), .PickContent(_) => .Some(false), _ => .None }
+    match event {
+        .SetVisible { ids, is_visible } => {
+            let changes: Vec<document.Change> = []
+            for id in ids { if app.tabs[i].document.find(id) is .Some(node) { changes.push(.Props { id, props: document.Props { is_visible, ..node.props.clone() } }) } }
+            app.tabs[i].document.make(if is_visible { "Show layer" } else { "Hide layer" }, move changes)
+        }
+        .Solo(id) => app.tabs[i].solo(id)
+        .Renamed { id, name } => {
+            let change: Option<document.Change> = if app.tabs[i].document.find(id) is .Some(node) { .Some(.Props { id, props: document.Props { name: name.clone(), ..node.props.clone() } }) } else { .None }
+            if move change is .Some(some) { app.tabs[i].document.make("Rename layer", [move some]) }
+        }
+        .Moved { ids, place } => app.tabs[i].move_layers(ids, place)
+        _ => ()
+    }
+    let items = app.tabs[i].layer_items()
+    if app.tabs[i].layers.update(move event, items, list, mut cmds) {
+        app.finish_typing()
+        let ids = app.tabs[i].layers.selected.clone()
+        app.tabs[i].pick(ids)
+    }
+    if mask_pick is .Some(is_mask) { app.tabs[i].edits_mask = is_mask }
+    if menu is .Some((x, y)) { app.panels.popup = .Layer; app.panels.menu.open_at(x, y) }
+}
+
+/// Shows only one of the nodes next to each other, or all of them again.
+priv fn Tab.solo(mut tab: Tab, id: u64) {
+    let .Some((parent, _)) = tab.document.place_of(id) else { return }
+    let ids: Vec<u64> = if parent == 0 { [node.id for node in tab.document.nodes] } else if tab.document.find(parent) is .Some(group) { [node.id for node in group.children] } else { [] }
+    let others_show = for other in ids { if other != id && tab.document.find(other) is .Some(node) && node.props.is_visible { break true } } else { false }
+    let changes: Vec<document.Change> = []
+    for other in ids {
+        let is_visible = other == id || !others_show
+        if tab.document.find(other) is .Some(node) && node.props.is_visible != is_visible { changes.push(.Props { id: other, props: document.Props { is_visible, ..node.props.clone() } }) }
+    }
+    tab.document.make("Show one layer", move changes)
+}
+
+/// Moves nodes to a place in the list. In the list the front is at the top, but the first child of a
+/// group is at the back.
+priv fn Tab.move_layers(mut tab: Tab, ids: [u64], place: bloodyui.LayerPlace) {
+    let below = place.before
+    tab.document.begin("Move layers")
+    for k in 0..ids.len() {
+        let id = ids[ids.len() - 1 - k]
+        let .Some((old_parent, old_index)) = tab.document.place_of(id) else { continue }
+        let (parent, index): (u64, u64) = if below is .Some(other) && tab.document.place_of(other) is .Some((parent, at)) {
+            // Taking the node out moves those after it down.
+            (parent, if parent == old_parent && old_index < at { at } else { at + 1 })
+        } else { (place.parent ?? 0, 0) }
+        tab.document.change(.Move { id, parent, index })
+        below = .Some(id)
+    }
+    tab.document.commit()
+}
+
+fn App.add_layer(mut app: App) {
+    if !app.has_tab() { return }
+    app.finish_typing()
+    let i = app.current
+    let id = app.tabs[i].document.take_id()
+    let above = app.tabs[i].active()
+    let _ = app.tabs[i].document.add("Add layer", document.Node { id, props: document.Props { name: "Layer" }, content: .Pixels(document.Pixels { tiles: paint.Tiles.colors() }) }, .Some(above))
+    app.tabs[i].pick([id])
+}
+
+/// Adds a mask that shows what is selected, or everything.
+fn App.add_mask(mut app: App) {
+    if !app.has_tab() { return }
+    let i = app.current
+    let id = app.tabs[i].active()
+    if id == 0 { return }
+    let tiles = if app.tabs[i].document.selection is .Some(some) { some.clone() } else { paint.Tiles.mask(1.0) }
+    app.tabs[i].document.make("Add mask", [.Mask { id, mask: .Some(document.LayerMask { tiles: move tiles }) }])
+    app.tabs[i].edits_mask = true
+}

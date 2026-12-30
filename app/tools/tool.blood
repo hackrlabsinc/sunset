@@ -23,6 +23,28 @@ pub const TOOLS: [Tool; 36] = [
     .Gradient, .Bucket, .Blur, .Sharpen, .Smudge, .Lighten, .Darken, .Sponge, .Pen, .FreePen, .Text, .Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral, .Hand, .Zoom
 ]
 
+/// Names a tool in the strip, from 1 on.
+pub fn Tool.number(tool: Tool) -> u64 {
+    for i in 0..TOOLS.len() { if TOOLS[i] == tool { return i + 1 } }
+    0
+}
+
+/// The buttons of the strip. Tools with the same key share one.
+fn tool_groups() -> Vec<bloodyui.ToolGroup> {
+    let out: Vec<bloodyui.ToolGroup> = []
+    let keys: Vec<Option<u32>> = []
+    for tool in TOOLS {
+        let key = tool.shortcut()
+        let item = bloodyui.ToolItem { id: tool.number(), label: tool.title(), icon: tool.icon(), shortcut: if key is .Some(ch) { std.text.upper(std.text.from_scalar(ch)) } else { "" } }
+        // Those without a key come one after the other.
+        let place = for i in 0..keys.len() { if keys[i] == key { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        if place is .Some(i) { out[i].tools.push(move item); continue }
+        keys.push(key)
+        out.push(bloodyui.ToolGroup { tools: [move item], has_line: tool is .RectSelect | .SpotHeal | .Pen | .Hand })
+    }
+    out
+}
+
 pub fn Tool.title(tool: Tool) -> str {
     match tool {
         .Move => "Move", .Points => "Edit points", .RectSelect => "Select a rectangle", .EllipseSelect => "Select an ellipse", .Lasso => "Lasso"
@@ -294,6 +316,7 @@ pub fn App.set_tool(mut app: App, tool: Tool) {
     app.tools.corners.clear()
     app.tools.crop = .None
     app.tools.tool = tool
+    app.strip.pick(tool.number())
     if tool == .Crop && app.has_tab() { app.tools.crop = .Some(app.tabs[app.current].document.bounds()) }
 }
 

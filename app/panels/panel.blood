@@ -1,0 +1,330 @@
+/// The numbers, colors and choices of the panels, and what changing each one does.
+namespace sunset
+
+/// A number in a panel.
+@derive(Copy, Eq, Show)
+pub enum Field {
+    X, Y, Width, Height
+    /// In percent.
+    Opacity, Fill
+    /// A control of an adjustment, or of a filter of the node.
+    Adjustment(u64)
+    Filter { filter: u64, control: u64 }
+    StrokeWidth
+    TextSize
+    BrushSize, BrushHardness, BrushOpacity, BrushFlow
+    Feather
+    Sides, Tips, Corner
+}
+
+/// A color in a panel.
+@derive(Copy, Eq, Show)
+pub enum ColorSlot { Front, Back, ShapeFill, ShapeStroke, Text, Control(Field) }
+
+/// A menu that opens from a panel.
+@derive(Copy, Eq, Show)
+pub enum Popup { None, Blend, Choice(Field), Layer }
+
+pub enum PanelMsg {
+    Slide { field: Field, event: bloodyui.SliderRowEvent }
+    Number { field: Field, event: bloodyui.NumberFieldEvent }
+    Set { field: Field, value: f32 }
+    OpenColor { slot: ColorSlot, anchor: ui.Rect }
+    Color(bloodyui.ColorPickerEvent)
+    OpenMenu { popup: Popup, anchor: ui.Rect }
+    Menu(bloodyui.MenuEvent)
+    Blend(paint.Blend)
+    /// Takes the fill or the stroke of a shape away.
+    ClearColor(ColorSlot)
+    Layers { event: bloodyui.LayerEvent, list: ui.Id }
+    ShowFilter { filter: u64, is_on: bool }
+    RemoveFilter(u64)
+    ToggleSection(str)
+    AddLayer, AddMask, RemoveMask, ToggleClip, ToggleLock
+}
+
+/// What someone is doing in the panels.
+pub struct PanelState {
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub numbers: bloodyui.NumberFieldsState = bloodyui.NumberFieldsState {}
+    pub picker: bloodyui.ColorPickerState = bloodyui.ColorPickerState {}
+    pub slot: ColorSlot = .Front
+    pub menu: bloodyui.MenuState = bloodyui.MenuState {}
+    pub popup: Popup = .None
+    /// The titles of sections that are closed.
+    pub closed: Vec<str> = []
+}
+
+fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
+    match move msg {
+        .Slide { field, event } => if app.panels.sliders.update(move event, mut cmds) is .Some(change) { app.set_field(field, change.value.to_f64(), change.is_final) }
+        .Number { field, event } => match app.panels.numbers.update(move event, mut cmds) {
+            .Some(.Change(value)) => app.set_field(field, value, false)
+            .Some(.Commit(value)) => app.set_field(field, value, true)
+            .None => ()
+        }
+        .Set { field, value } => app.set_field(field, value.to_f64(), true)
+        .OpenColor { slot, anchor } => {
+            app.panels.slot = slot
+            let color = app.color_in(slot) ?? paint.BLACK
+            app.panels.picker.open_under(anchor, color.rgb())
+        }
+        .Color(event) => if app.panels.picker.update(move event) is .Some(pick) { app.set_color(app.panels.slot, paint.Color.from_rgb(pick.rgb), pick.is_final) }
+        .OpenMenu { popup, anchor } => { app.panels.popup = popup; app.panels.menu.open_under(anchor) }
+        .Menu(event) => { let items = app.popup_items(); app.panels.menu.update(event, move items, mut cmds) }
+        .Blend(blend) => app.change_props("Blend mode", { mut props => props.blend = blend })
+        .ClearColor(slot) => app.set_ink(slot, .None, true)
+        .Layers { event, list } => app.update_layers(move event, list, mut cmds)
+        .ShowFilter { filter, is_on } => app.change_props(if is_on { "Show filter" } else { "Hide filter" }, { mut props => if filter < props.filters.len() { props.filters[filter].is_on = is_on } })
+        .RemoveFilter(filter) => app.change_props("Remove filter", { mut props => props.filters = [props.filters[i].clone() for i in 0..props.filters.len() if i != filter] })
+        .ToggleSection(title) => if has(app.panels.closed, title) { app.panels.closed = [other.clone() for other in app.panels.closed if other != title] } else { app.panels.closed.push(title.clone()) }
+        .AddLayer => app.add_layer()
+        .AddMask => app.add_mask()
+        .RemoveMask => if app.has_tab() { let i = app.current; let id = app.tabs[i].active(); app.tabs[i].document.make("Remove mask", [.Mask { id, mask: .None }]); app.tabs[i].tidy() }
+        .ToggleClip => { let is_on = if app.active_node() is .Some(node) { !node.props.is_clipped } else { false }; app.change_props("Clip to layer below", { mut props => props.is_clipped = is_on }) }
+        .ToggleLock => { let is_on = if app.active_node() is .Some(node) { !node.props.is_locked } else { false }; app.change_props(if is_on { "Lock" } else { "Unlock" }, { mut props => props.is_locked = is_on }) }
+    }
+}
+
+/// The node that the panels show.
+pub fn App.active_node(app: App) -> Option<view document.Node> { if app.has_tab() { app.tabs[app.current].document.find(app.tabs[app.current].active()) } else { .None } }
+
+/// Changes something about each selected node, as one step.
+fn App.change_props(mut app: App, name: str, change: (mut document.Props) -> ()) {
+    if !app.has_tab() { return }
+    let i = app.current
+    let changes: Vec<document.Change> = []
+    for id in app.tabs[i].picked {
+        let .Some(node) = app.tabs[i].document.find(id) else { continue }
+        let props = node.props.clone()
+        change(mut props)
+        if props != node.props { changes.push(.Props { id, props: move props }) }
+    }
+    if !changes.is_empty() { app.tabs[i].document.make(name, move changes) }
+}
+
+/// What a field shows, or `None` without anything to show.
+fn App.field_value(app: App, field: Field) -> Option<f64> {
+    match field {
+        .BrushSize => return .Some(app.tools.brush.size.to_f64())
+        .BrushHardness => return .Some(app.tools.brush.hardness.to_f64() * 100.0)
+        .BrushOpacity => return .Some(app.tools.brush.opacity.to_f64() * 100.0)
+        .BrushFlow => return .Some(app.tools.brush.flow.to_f64() * 100.0)
+        .Feather => return .Some(app.tools.options.feather.to_f64())
+        .Sides => return .Some(app.tools.options.sides.to_f64())
+        .Tips => return .Some(app.tools.options.tips.to_f64())
+        .Corner => return .Some(app.tools.options.radius)
+        _ => ()
+    }
+    let node = app.active_node()?
+    match field {
+        .X | .Y | .Width | .Height => {
+            let frame = app.tabs[app.current].frame()?
+            .Some(match field { .X => frame.left, .Y => frame.top, .Width => frame.width(), _ => frame.height() })
+        }
+        .Opacity => .Some(node.props.opacity.to_f64() * 100.0)
+        .Fill => .Some(node.props.fill.to_f64() * 100.0)
+        .StrokeWidth => if node.content is .Shape(drawing) { for mark in drawing.marks { if mark.kind is .Stroke(line) { return .Some(line.width) } }; .None } else { .None }
+        .TextSize => if node.content is .Text(text) && !text.runs.is_empty() { .Some(text.runs[0].style.font.size) } else { .None }
+        _ => .None
+    }
+}
+
+/// Changes what a field stands for. The steps of a drag join into one.
+fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs { lettering.Native } {
+    let small = value.to_f32()
+    match field {
+        .BrushSize => { app.tools.brush.size = std.num.clamp(small, 1.0, 5000.0); return }
+        .BrushHardness => { app.tools.brush.hardness = small / 100.0; return }
+        .BrushOpacity => { app.tools.brush.opacity = small / 100.0; return }
+        .BrushFlow => { app.tools.brush.flow = small / 100.0; return }
+        .Feather => { app.tools.options.feather = small; return }
+        .Sides => { app.tools.options.sides = value.to_u64(); return }
+        .Tips => { app.tools.options.tips = value.to_u64(); return }
+        .Corner => { app.tools.options.radius = value; return }
+        _ => ()
+    }
+    if !app.has_tab() { return }
+    let i = app.current
+    let id = app.tabs[i].active()
+    if field is .X | .Y | .Width | .Height { return app.tabs[i].set_frame(field, value) }
+    let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(id) is .Some(node) { changed_node(node, field, small) } else { .None }
+    let .Some((name, change)) = move changed else { return }
+    // Fonts are needed to know how large the text is now.
+    let text: Option<document.Text> = if change is .Content { content, .. } && content is .Text(text) { .Some(text.clone()) } else { .None }
+    let measured: document.Change = if move text is .Some(some) { .Content { id, content: .Text(some.measured()) } } else { move change }
+    app.tabs[i].document.adjust(name, tag_of(id, field), move measured)
+    if is_final { app.tabs[i].document.settle() }
+}
+
+/// Tells the fields of a node apart, for `Document.adjust`.
+fn tag_of(id: u64, field: Field) -> u64 {
+    let part: u64 = match field { .Opacity => 1, .Fill => 2, .StrokeWidth => 3, .TextSize => 4, .Adjustment(index) => 100 + index, .Filter { filter, control } => 1000 + filter * 100 + control, _ => 5 }
+    id * 1_000_000 + part
+}
+
+priv fn changed_node(node: document.Node, field: Field, value: f32) -> Option<(str, document.Change)> {
+    let id = node.id
+    let props = node.props.clone()
+    match field {
+        .Opacity => { props.opacity = value / 100.0; .Some(("Opacity", .Props { id, props: move props })) }
+        .Fill => { props.fill = value / 100.0; .Some(("Fill opacity", .Props { id, props: move props })) }
+        .Filter { filter, control } => {
+            if filter >= props.filters.len() { return .None }
+            let next = props.filters[filter].filter.with_control(control, value)
+            let name = next.title()
+            props.filters[filter].filter = move next
+            .Some((move name, .Props { id, props: move props }))
+        }
+        .Adjustment(index) => if node.content is .Adjustment(old) {
+            let next = old.with_control(index, value)
+            .Some((next.title(), .Content { id, content: .Adjustment(move next) }))
+        } else { .None }
+        .StrokeWidth => if node.content is .Shape(drawing) {
+            let next = drawing.clone()
+            for mark in mut next.marks { if mark.kind is .Stroke(line) { mark.kind = .Stroke(shape.Stroke { width: value.to_f64(), ..line.clone() }) } }
+            .Some(("Stroke width", .Content { id, content: .Shape(move next) }))
+        } else { .None }
+        .TextSize => if node.content is .Text(text) {
+            let next = text.clone()
+            for run in mut next.runs { run.style.font.size = std.num.max(value.to_f64(), 1.0) }
+            .Some(("Text size", .Content { id, content: .Text(move next) }))
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// Moves or scales what is selected so that its frame has this number.
+priv fn Tab.set_frame(mut tab: Tab, field: Field, value: f64) {
+    let .Some(frame) = tab.frame() else { return }
+    let m = match field {
+        .X => shape.Matrix.moving(shape.at(value - frame.left, 0.0))
+        .Y => shape.Matrix.moving(shape.at(0.0, value - frame.top))
+        .Width => if frame.width() < 0.01 || value < 0.01 { return } else { shape.Matrix.scaling(value / frame.width(), 1.0).around(shape.at(frame.left, frame.top)) }
+        _ => if frame.height() < 0.01 || value < 0.01 { return } else { shape.Matrix.scaling(1.0, value / frame.height()).around(shape.at(frame.left, frame.top)) }
+    }
+    let ids = tab.picked.clone()
+    tab.document.begin(if field is .X | .Y { "Move" } else { "Scale" })
+    tab.document.transform(ids, m, true, true)
+    tab.document.commit()
+}
+
+fn App.color_in(app: App, slot: ColorSlot) -> Option<paint.Color> {
+    match slot {
+        .Front => return .Some(app.colors.front)
+        .Back => return .Some(app.colors.back)
+        _ => ()
+    }
+    let node = app.active_node()?
+    match slot {
+        .Text => if node.content is .Text(text) && !text.runs.is_empty() { .Some(text.runs[0].style.color) } else { .None }
+        .ShapeFill | .ShapeStroke => {
+            if node.content is .Shape(drawing) {
+                for mark in drawing.marks { if (mark.kind is .Fill) == (slot == .ShapeFill) && mark.ink is .Solid(color) { return .Some(color) } }
+            }
+            .None
+        }
+        .Control(field) => {
+            let controls = node_controls(node, field)
+            let index = match field { .Adjustment(index) => index, .Filter { control, .. } => control, _ => 0 }
+            if index < controls.len() { .Some(controls[index].color()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The controls of the adjustment or the filter that a field belongs to.
+fn node_controls(node: document.Node, field: Field) -> Vec<paint.Control> {
+    match field {
+        .Adjustment(_) => if node.content is .Adjustment(adjustment) { adjustment.controls() } else { [] }
+        .Filter { filter, .. } => if filter < node.props.filters.len() { node.props.filters[filter].filter.controls() } else { [] }
+        _ => []
+    }
+}
+
+fn App.set_color(mut app: App, slot: ColorSlot, color: paint.Color, is_final: bool) needs { lettering.Native } {
+    match slot {
+        .Front => app.colors.front = color
+        .Back => app.colors.back = color
+        .Control(field) => app.set_field(field, color.rgb().to_f64(), is_final)
+        .ShapeFill | .ShapeStroke => app.set_ink(slot, .Solid(color), is_final)
+        .Text => {
+            if !app.has_tab() { return }
+            let i = app.current
+            let id = app.tabs[i].active()
+            let .Some(text) = app.tabs[i].text_of(id) else { return }
+            for run in mut text.runs { run.style.color = color }
+            app.tabs[i].document.adjust("Text color", id * 1_000_000 + 6, .Content { id, content: .Text(move text) })
+            if is_final { app.tabs[i].document.settle() }
+        }
+    }
+}
+
+/// Gives the selected shapes another fill or stroke, and shapes that are drawn from now on.
+fn App.set_ink(mut app: App, slot: ColorSlot, ink: document.Ink, is_final: bool) {
+    let is_fill = slot == .ShapeFill
+    if is_fill { app.colors.fill = ink.clone() } else { app.colors.stroke = ink.clone() }
+    if !app.has_tab() { return }
+    let i = app.current
+    let id = app.tabs[i].active()
+    let next: Option<document.Drawing> = if app.tabs[i].document.find(id) is .Some(node) && node.content is .Shape(drawing) { .Some(drawing.clone()) } else { .None }
+    let .Some(drawing) = move next else { return }
+    let marks = [mark.clone() for mark in drawing.marks if (mark.kind is .Fill) != is_fill]
+    let before: Option<document.Mark> = .None
+    for mark in drawing.marks { if (mark.kind is .Fill) == is_fill { before = .Some(mark.clone()) } }
+    if ink != .None {
+        let mark = move before ?? document.Mark { kind: if is_fill { .Fill } else { .Stroke(app.colors.line.clone()) } }
+        mark.ink = ink.clone()
+        // The fill is below the strokes.
+        if is_fill {
+            let above = std.mem.take(mut marks)
+            marks.push(move mark)
+            for other in move above { marks.push(move other) }
+        } else { marks.push(move mark) }
+    }
+    drawing.marks = move marks
+    app.tabs[i].document.adjust(if is_fill { "Fill color" } else { "Stroke color" }, id * 1_000_000 + (if is_fill { 7 } else { 8 }), .Content { id, content: .Shape(move drawing) })
+    if is_final { app.tabs[i].document.settle() }
+}
+
+/// The items of the menu that is open.
+fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    match app.panels.popup {
+        .None => ()
+        .Blend => {
+            let now = if app.active_node() is .Some(node) { node.props.blend } else { paint.Blend.Normal }
+            let is_group = if app.active_node() is .Some(node) { node.is_group() } else { false }
+            if is_group { items.push(bloodyui.MenuItem { label: paint.Blend.PassThrough.title(), msg: .Some(.Panel(.Blend(.PassThrough))), is_checked: now == .PassThrough }) }
+            for row in paint.BLENDS {
+                if !items.is_empty() { items.push(bloodyui.MenuItem { is_separator: true }) }
+                for k in 0..row.len() {
+                    // Rows are filled up with their usual one.
+                    if k > 0 && row[k] == .Normal { continue }
+                    items.push(bloodyui.MenuItem { label: row[k].title(), msg: .Some(.Panel(.Blend(row[k]))), is_checked: now == row[k] })
+                }
+            }
+        }
+        .Choice(field) => {
+            let .Some(node) = app.active_node() else { return move items }
+            let controls = node_controls(node, field)
+            let index = match field { .Adjustment(index) => index, .Filter { control, .. } => control, _ => 0 }
+            if index < controls.len() && controls[index].kind is .Choice(titles) {
+                for k in 0..titles.len() { items.push(bloodyui.MenuItem { label: titles[k].clone(), msg: .Some(.Panel(.Set { field, value: k.to_f32() })), is_checked: controls[index].value == k.to_f32() }) }
+            }
+        }
+        .Layer => {
+            let has_mask = if app.active_node() is .Some(node) { node.mask is .Some(_) } else { false }
+            for name in ["Duplicate", "Delete", "Group", "Ungroup", "Merge layers", "Convert to smart object"] {
+                for action in app.enabled_actions() { if action.label == name { items.push(bloodyui.MenuItem { label: action.label.clone(), msg: action.msg.clone() }) } }
+            }
+            items.push(bloodyui.MenuItem { is_separator: true })
+            items.push(bloodyui.MenuItem { label: if has_mask { "Remove mask" } else { "Add mask" }, msg: .Some(.Panel(if has_mask { .RemoveMask } else { .AddMask })) })
+            let is_clipped = if app.active_node() is .Some(node) { node.props.is_clipped } else { false }
+            let is_locked = if app.active_node() is .Some(node) { node.props.is_locked } else { false }
+            items.push(bloodyui.MenuItem { label: "Clip to layer below", msg: .Some(.Panel(.ToggleClip)), is_checked: is_clipped })
+            items.push(bloodyui.MenuItem { label: "Lock", msg: .Some(.Panel(.ToggleLock)), is_checked: is_locked })
+        }
+    }
+    items
+}

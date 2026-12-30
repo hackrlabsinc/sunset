@@ -27,10 +27,18 @@ pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
             v.row("body", body) { mut v =>
                 draw_tools(app, mut v, t)
                 v.rect("tools-line", vertical_line(mut v, t))
-                bloodyui.split(mut v, t, "right", .Right, app.shell.right, { event => .Shell(.Right(event)) }, { mut v => draw_side(mut v, t) }) { mut v => draw_desk(app, mut v, t) }
+                bloodyui.split(mut v, t, "right", .Right, app.shell.right, { event => .Shell(.Right(event)) }, { mut v => draw_side(app, mut v, t) }) { mut v =>
+                    v.col("middle", ui.Box { h: .Fill }) { mut v =>
+                        if app.has_tab() { draw_tabs(app, mut v, t) }
+                        draw_desk(app, mut v, t)
+                    }
+                }
                 if app.tools.typing is .Some(_) { draw_typing(mut v) }
             }
         }
+        bloodyui.tool_flyout(mut v, t, "more-tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
+        if app.panels.menu.is_open() { bloodyui.menu(mut v, t, "popup", app.popup_items(), app.panels.menu) { event => .Panel(.Menu(event)) } }
+        bloodyui.color_picker(mut v, t, "picker", app.panels.picker) { move event => .Panel(.Color(move event)) }
         bloodyui.menu_bar_menu(mut v, t, "open-menu", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) }
         if app.command.is_open { bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) }) }
         bloodyui.toasts(mut v, t, "toasts", app.toasts, { move event => .Toasts(move event) })
@@ -49,33 +57,36 @@ priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 priv fn draw_tools(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let strip = STRIP.frame(mut v, t)
     v.col("tools", strip) { mut v =>
-        for tool in TOOLS {
-            if !app.shows_in_strip(tool) { continue }
-            let options = bloodyui.ToolbarButtonOptions { is_pressed: app.tools.tool == tool, shortcut: if tool.shortcut() is .Some(ch) { std.text.upper(std.text.from_scalar(ch)) } else { "" } }
-            bloodyui.toolbar_button(mut v, t, "$tool", tool.title(), tool.icon(), options, .Tool(if app.tools.tool == tool && tool.shortcut() is .Some(key) { app.next_tool(tool, key) } else { tool }))
-        }
+        bloodyui.tool_strip(mut v, t, "strip", "Tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
+        bloodyui.color_swatch(mut v, t, "front", "Foreground color", app.colors.front.rgb(), bloodyui.ColorSwatchOptions {}) { anchor => .Panel(.OpenColor { slot: .Front, anchor }) }
+        bloodyui.color_swatch(mut v, t, "back", "Background color", app.colors.back.rgb(), bloodyui.ColorSwatchOptions { size: 18.0 }) { anchor => .Panel(.OpenColor { slot: .Back, anchor }) }
     }
 }
 
-/// Tools with the same key share a place, which shows the one in use or else the first.
-priv fn App.shows_in_strip(app: App, tool: Tool) -> bool {
-    let .Some(key) = tool.shortcut() else { return true }
-    if app.tools.tool.shortcut() == .Some(key) { return tool == app.tools.tool }
-    for other in TOOLS { if other.shortcut() == .Some(key) { return other == tool } }
-    true
+priv fn draw_side(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let side = SIDE.frame(mut v, t)
+    v.col("side", side) { mut v =>
+        bloodyui.split(mut v, t, "layers-pane", .Bottom, app.shell.layers, { event => .Shell(.Layers(event)) }, { mut v => draw_layers(app, mut v, t) }) { mut v => draw_properties(app, mut v, t) }
+    }
 }
 
-priv fn draw_side(mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    let side = SIDE.frame(mut v, t)
-    v.col("side", side) { mut _v => () }
+priv fn draw_tabs(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let tabs = [bloodyui.DocumentTab { id: app.tabs[i].key, label: app.tabs[i].title(), is_unsaved: app.tabs[i].has_changes() } for i in 0..app.tabs.len()]
+    bloodyui.document_tabs(mut v, t, "tabs", "Documents", tabs, app.current, bloodyui.DocumentTabsOptions {}, app.tab_bar) { event => .Tabs(event) }
 }
 
 pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
     let (width, height): (u64, u64) = if app.has_tab() { (app.tabs[app.current].document.width, app.tabs[app.current].document.height) } else { (1, 1) }
     bloodyui.ViewerOptions {
         label: "Document", picture: ui.Size { w: width.to_f32(), h: height.to_f32() }, device_scale: app.scale, pad: 32.0, max_ratio: 64.0
-        has_tool: app.tools.tool != .Hand, wheel_pans: true
+        has_tool: app.tools.tool != .Hand, wheel_pans: true, is_free: true, cursor: .Some(app.cursor())
     }
+}
+
+/// How the pointer looks over the document.
+priv fn App.cursor(app: App) -> bloodyui.Cursor {
+    if app.tools.tool.has_brush() { return .Hidden }
+    match app.tools.tool { .Text => .Text, .Move | .Points => .Default, _ => .Crosshair }
 }
 
 priv fn draw_desk(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

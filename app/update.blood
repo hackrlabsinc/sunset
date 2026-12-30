@@ -6,7 +6,7 @@ namespace sunset
 pub enum Command {
     New, Close
     Undo, Redo
-    Duplicate, Delete, PickAll
+    Duplicate, Delete, DeleteNodes, PickAll
     Group, Ungroup, Merge, Flatten, MakeSmart
     Reorder(document.Order)
     Nudge { x: f64, y: f64 }
@@ -30,6 +30,9 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Tool(tool) => app.set_tool(tool)
         .Do(command) => app.run(command, mut cmds)
+        .Panel(change) => app.update_panels(move change, mut cmds)
+        .Tools(event) => { app.strip.update(event); if event is .Pick(id) { app.set_tool(TOOLS[id - 1]) } }
+        .Tabs(event) => app.update_tabs(event)
         .AddFilter(filter) => app.add_filter(move filter, mut cmds)
         .AddAdjustment(adjustment) => app.add_adjustment(move adjustment)
         .Zoom(zoom) => if app.has_tab() { app.tabs[app.current].viewer.set_zoom(zoom) }
@@ -51,6 +54,35 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Quit => cmds.quit()
     }
     move cmds
+}
+
+priv fn App.update_tabs(mut app: App, event: bloodyui.DocumentTabsEvent) {
+    match event {
+        .Pick(index) => if index < app.tabs.len() { app.finish_typing(); app.cancel_drag(); app.current = index }
+        .Close(index) => app.close_tab(index)
+        .New => app.open_document(document.Document.new(1200, 800), "")
+        .Move { from, to } => if from < app.tabs.len() && to < app.tabs.len() {
+            app.finish_typing()
+            app.cancel_drag()
+            if app.tabs.try_remove(from) is .Some(tab) {
+                app.tabs = insert_tab(std.mem.take(mut app.tabs), to, move tab)
+                app.current = if app.current == from { to } else if from < app.current && to >= app.current { app.current - 1 } else if from > app.current && to <= app.current { app.current + 1 } else { app.current }
+            }
+        }
+        _ => ()
+    }
+    app.tab_bar.update(event)
+}
+
+priv fn insert_tab(move tabs: Vec<Tab>, at: u64, move tab: Tab) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    let waiting: Option<Tab> = .Some(move tab)
+    for other in move tabs {
+        if out.len() == at && std.mem.take(mut waiting) is .Some(some) { out.push(move some) }
+        out.push(move other)
+    }
+    if move waiting is .Some(some) { out.push(move some) }
+    out
 }
 
 pub fn App.close_tab(mut app: App, index: u64) {
@@ -93,6 +125,7 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .Delete => if !app.tabs[i].delete_points() && !app.tabs[i].clear_selected() {
             app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
         }
+        .DeleteNodes => app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
         .PickAll => { let ids = [node.id for node in app.tabs[i].document.nodes]; app.tabs[i].pick(ids) }
         .Group => if app.tabs[i].document.group(picked, "Group") is .Some(id) { app.tabs[i].pick([id]) }
         .Ungroup => { let ids = app.tabs[i].document.ungroup(picked); if !ids.is_empty() { app.tabs[i].pick(ids) } }

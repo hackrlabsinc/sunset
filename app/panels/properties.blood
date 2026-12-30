@@ -1,0 +1,145 @@
+/// The panel with the numbers of what is selected and of the tool.
+namespace sunset
+
+priv const PROPERTIES: bloodyui.Class = bloodyui.css("w-full")
+priv const PAIR: bloodyui.Class = bloodyui.css("w-full gap-2 items-center")
+priv const CELL: bloodyui.Class = bloodyui.css("w-full")
+priv const LABEL: bloodyui.Class = bloodyui.css("w-full text-xs text-foreground/90")
+priv const HINT: bloodyui.Class = bloodyui.css("w-full p-3 text-xs text-muted-foreground")
+priv const CHOICE: bloodyui.Class = bloodyui.css("w-full h-6 px-2 items-center rounded-sm bg-accent/60 hover:bg-accent")
+
+fn draw_properties(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.scroll_area(mut v, t, "properties", PROPERTIES) { mut v =>
+        draw_tool_section(app, mut v, t)
+        if app.active_node() is .Some(node) { draw_node_sections(app, node, mut v, t) }
+        else if app.has_tab() { bloodyui.text(mut v, t, "hint", "Nothing selected", HINT) }
+    }
+}
+
+priv fn section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, body: (mut ui.View<Msg>) -> ()) {
+    bloodyui.panel_section(mut v, t, title, title, !has(app.panels.closed, title), .Panel(.ToggleSection(title.clone())), { mut _v => () }, { mut v => body(mut v) })
+}
+
+priv fn number(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str, options: bloodyui.NumberFieldOptions) {
+    let cell = CELL.frame(mut v, t)
+    v.stack("$field", cell) { mut v => bloodyui.number_field(mut v, t, "number", label, app.field_value(field), options, app.panels.numbers) { move event => .Panel(.Number { field, event: move event }) } }
+}
+
+priv fn slider(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str, value: f32, options: bloodyui.SliderRowOptions) {
+    bloodyui.slider_row(mut v, t, "$field", label, value, options, app.panels.sliders) { move event => .Panel(.Slide { field, event: move event }) }
+}
+
+priv fn percent(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str) {
+    slider(app, mut v, t, field, label, (app.field_value(field) ?? 0.0).to_f32(), bloodyui.SliderRowOptions { default_value: 100.0 })
+}
+
+/// A color with its name, and a button to take it away if it can be missing.
+priv fn color_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: ColorSlot, label: str, can_clear: bool) {
+    let row = PAIR.frame(mut v, t)
+    v.row("$slot", row) { mut v =>
+        bloodyui.text(mut v, t, "label", label, LABEL)
+        let color = app.color_in(slot)
+        if can_clear && color is .Some(_) { bloodyui.toolbar_button(mut v, t, "clear", "Remove ${std.text.lower(label)}", .X, bloodyui.ToolbarButtonOptions {}, .Panel(.ClearColor(slot))) }
+        if color is .None { bloodyui.text(mut v, t, "none", "None", bloodyui.css("text-xs text-muted-foreground")) }
+        bloodyui.color_swatch(mut v, t, "swatch", label, (color ?? paint.WHITE).rgb(), bloodyui.ColorSwatchOptions { size: 22.0 }) { anchor => .Panel(.OpenColor { slot, anchor }) }
+    }
+}
+
+priv fn draw_tool_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let tool = app.tools.tool
+    let pixels = bloodyui.NumberFieldOptions { unit: "px", min: .Some(0.0), max: .Some(5000.0) }
+    let count = bloodyui.NumberFieldOptions { min: .Some(3.0), max: .Some(100.0) }
+    if tool.has_brush() {
+        section(app, mut v, t, tool.title()) { mut v =>
+            slider(app, mut v, t, .BrushSize, "Size", app.tools.brush.size, bloodyui.SliderRowOptions { min: 1.0, max: 1000.0, middle: .Some(100.0), default_value: 30.0 })
+            percent(app, mut v, t, .BrushHardness, "Hardness")
+            percent(app, mut v, t, .BrushOpacity, "Opacity")
+            percent(app, mut v, t, .BrushFlow, "Flow")
+        }
+    } else if tool is .RectSelect | .EllipseSelect | .Lasso | .PolygonLasso {
+        section(app, mut v, t, tool.title()) { mut v => number(app, mut v, t, .Feather, "Feather", pixels) }
+    } else if tool == .Rectangle { section(app, mut v, t, tool.title()) { mut v => number(app, mut v, t, .Corner, "Corners", pixels) } }
+    else if tool == .Polygon { section(app, mut v, t, tool.title()) { mut v => number(app, mut v, t, .Sides, "Sides", count) } }
+    else if tool == .Star { section(app, mut v, t, tool.title()) { mut v => number(app, mut v, t, .Tips, "Points", count) } }
+}
+
+priv fn draw_node_sections(app: App, node: document.Node, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.tabs[app.current].frame() is .Some(_) {
+        section(app, mut v, t, "Transform") { mut v =>
+            let options = bloodyui.NumberFieldOptions { unit: "px", decimals: 1 }
+            let row = PAIR.frame(mut v, t)
+            v.row("place", row) { mut v => number(app, mut v, t, .X, "X", options); number(app, mut v, t, .Y, "Y", options) }
+            v.row("size", row) { mut v => number(app, mut v, t, .Width, "W", options); number(app, mut v, t, .Height, "H", options) }
+        }
+    }
+    if node.content is .Adjustment(adjustment) {
+        let controls = adjustment.controls()
+        section(app, mut v, t, adjustment.title()) { mut v =>
+            if controls.is_empty() { bloodyui.text(mut v, t, "none", "No settings", LABEL) }
+            draw_controls(app, mut v, t, controls, { index => Field.Adjustment(index) })
+        }
+    }
+    if node.content is .Shape(_) {
+        section(app, mut v, t, "Shape") { mut v =>
+            color_row(app, mut v, t, .ShapeFill, "Fill", true)
+            color_row(app, mut v, t, .ShapeStroke, "Stroke", true)
+            if app.field_value(.StrokeWidth) is .Some(_) { number(app, mut v, t, .StrokeWidth, "Width", bloodyui.NumberFieldOptions { unit: "px", min: .Some(0.0), decimals: 2, step: 0.5 }) }
+        }
+    }
+    if node.content is .Text(_) {
+        section(app, mut v, t, "Text") { mut v =>
+            number(app, mut v, t, .TextSize, "Size", bloodyui.NumberFieldOptions { unit: "px", min: .Some(1.0), decimals: 1 })
+            color_row(app, mut v, t, .Text, "Color", false)
+        }
+    }
+    section(app, mut v, t, "Appearance") { mut v =>
+        choice(mut v, t, "blend", "Blend mode", node.props.blend.title(), .Blend)
+        percent(app, mut v, t, .Opacity, "Opacity")
+        percent(app, mut v, t, .Fill, "Fill")
+    }
+    for i in 0..node.props.filters.len() {
+        let live = node.props.filters[i]
+        let title = live.filter.title()
+        let key = "filter $i"
+        let controls = live.filter.controls()
+        bloodyui.panel_section(mut v, t, key, title, !has(app.panels.closed, key), .Panel(.ToggleSection(key.clone())), { mut v =>
+            bloodyui.toolbar_button(mut v, t, "show", if live.is_on { "Hide filter" } else { "Show filter" }, if live.is_on { .Eye } else { .EyeOff }, bloodyui.ToolbarButtonOptions {}, .Panel(.ShowFilter { filter: i, is_on: !live.is_on }))
+            bloodyui.toolbar_button(mut v, t, "remove", "Remove filter", .X, bloodyui.ToolbarButtonOptions {}, .Panel(.RemoveFilter(i)))
+        }) { mut v =>
+            if controls.is_empty() { bloodyui.text(mut v, t, "none", "No settings", LABEL) }
+            draw_controls(app, mut v, t, controls, { control => Field.Filter { filter: i, control } })
+        }
+    }
+}
+
+/// A button that opens a menu to choose from.
+priv fn choice(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, now: str, popup: Popup) {
+    let row = PAIR.frame(mut v, t)
+    v.row(key, row) { mut v =>
+        bloodyui.text(mut v, t, "label", label, bloodyui.css("w-[88px] text-xs text-foreground/90"))
+        let frame = CHOICE.frame(mut v, t)
+        v.stack("place", ui.Box { h: .Fixed { pt: 24.0 } }) { mut v =>
+            let rect = bloodyui.measured_rect(mut v)
+            v.row("button", frame) { mut v =>
+                v.on_click(.Panel(.OpenMenu { popup, anchor: rect }))
+                v.describe_label("$label: $now")
+                bloodyui.text(mut v, t, "now", now, bloodyui.css("w-full text-xs"))
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn draw_controls(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, controls: [paint.Control], field: (u64) -> Field) {
+    for i in 0..controls.len() {
+        let control = controls[i]
+        if !control.group.is_empty() && (i == 0 || controls[i - 1].group != control.group) { bloodyui.text(mut v, t, "group $i", control.group, bloodyui.css("w-full pt-1 text-[11px] text-muted-foreground")) }
+        let here = field(i)
+        match control.kind {
+            .Slider { min, max, step, .. } => slider(app, mut v, t, here, control.title, control.value, bloodyui.SliderRowOptions { min, max, step, decimals: if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 }, origin: if min < 0.0 { 0.0 } else { min } })
+            .Toggle => bloodyui.switch(mut v, t, "$here", control.title, control.value > 0.5, .Panel(.Set { field: here, value: if control.value > 0.5 { 0.0 } else { 1.0 } }))
+            .Choice(titles) => choice(mut v, t, "$here", control.title, if control.value.to_u64() < titles.len() { titles[control.value.to_u64()] } else { "" }, .Choice(here))
+            .Color => color_row(app, mut v, t, .Control(here), control.title, false)
+        }
+    }
+}

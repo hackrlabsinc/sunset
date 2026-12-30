@@ -4,17 +4,21 @@ namespace sunset
 @derive(Copy)
 pub struct ShellState {
     pub right: bloodyui.PaneState = bloodyui.PaneState { size: 288.0, min_size: 240.0, max_size: 480.0, snap_size: 288.0 }
+    /// The layers, below the properties.
+    pub layers: bloodyui.PaneState = bloodyui.PaneState { size: 360.0, min_size: 120.0, max_size: 700.0, snap_size: 360.0 }
 }
 
 @derive(Copy)
 pub enum ShellMsg {
     Right(bloodyui.PaneEvent)
+    Layers(bloodyui.PaneEvent)
     TogglePanels
 }
 
 pub fn ShellState.update(mut s: ShellState, msg: ShellMsg) {
     match msg {
         .Right(event) => s.right.update(event)
+        .Layers(event) => s.layers.update(event)
         .TogglePanels => s.right.is_collapsed = !s.right.is_collapsed
     }
 }
