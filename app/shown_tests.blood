@@ -43,3 +43,23 @@ test "the caret is placed again when it or the text changes" {
         assert(app.update_typed() && app.typed.caret is .None && !app.update_typed())
     }
 }
+
+test "selected points of a path are deleted and the others stay" {
+    let tab = Tab { key: 1, document: one_square() }
+    let id = tab.document.nodes[0].id
+    tab.pick([id])
+    band_points(mut tab, shape.Bounds.of(0.0, 0.0, 200.0, 15.0), false)
+    assert(tab.points.len() == 2)
+    // Adding the same ones again changes nothing.
+    band_points(mut tab, shape.Bounds.of(0.0, 0.0, 200.0, 15.0), true)
+    assert(tab.points.len() == 2)
+    let path = tab.path_of(id) ?? shape.Path {}
+    let picked = tab.picked_points(id, path)
+    for a in 0..4 { assert(picked[0][a] == (path.contours[0].anchors[a].point.y == 10.0)) }
+    // A point that no longer exists doesn't count.
+    tab.points.push(PointRef { node: id, contour: 3, anchor: 9 })
+    tab.tidy()
+    assert(tab.points.len() == 2 && tab.delete_points() && tab.points.is_empty())
+    let rest = tab.path_of(id) ?? shape.Path {}
+    assert(rest.contours[0].anchors.len() == 2 && rest.contours[0].anchors[0].point.y == 30.0)
+}

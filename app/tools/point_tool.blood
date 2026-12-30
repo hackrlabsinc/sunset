@@ -154,8 +154,9 @@ fn band_points(mut tab: Tab, band: shape.Bounds, adds: bool) {
     }
     for id in tab.picked.clone() {
         let .Some(path) = tab.path_of(id) else { continue }
+        let picked = tab.picked_points(id, path)
         for point in tab.all_points(id) {
-            let is_new = !has(tab.points, point)
+            let is_new = !picked[point.contour][point.anchor]
             if is_new && band.contains(path.contours[point.contour].anchors[point.anchor].point) { tab.points.push(point) }
         }
     }
@@ -180,20 +181,21 @@ pub fn Tab.toggle_smooth(mut tab: Tab, point: PointRef) {
 /// Deletes the selected points, and paths without any left. Returns whether there were some.
 pub fn Tab.delete_points(mut tab: Tab) -> bool {
     if tab.points.is_empty() { return false }
-    let points = std.mem.take(mut tab.points)
     tab.document.begin("Delete points")
     for id in tab.picked.clone() {
         let .Some(path) = tab.path_of(id) else { continue }
+        let picked = tab.picked_points(id, path)
         for c in 0..path.contours.len() {
             let anchors: Vec<shape.Anchor> = []
             for a in 0..path.contours[c].anchors.len() {
-                if !has(points, (PointRef { node: id, contour: c, anchor: a })) { anchors.push(path.contours[c].anchors[a]) }
+                if !picked[c][a] { anchors.push(path.contours[c].anchors[a]) }
             }
             path.contours[c].anchors = move anchors
         }
         path.contours = [contour.clone() for contour in path.contours if contour.anchors.len() > 1]
         if path.contours.is_empty() { tab.document.change(.Remove { id }) } else { tab.set_path(id, move path) }
     }
+    tab.points.clear()
     tab.document.commit()
     tab.tidy()
     true

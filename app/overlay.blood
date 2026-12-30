@@ -115,10 +115,11 @@ fn Marks.path(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, style
 
 /// The points of a path, with the handles of those that are selected.
 priv fn Marks.points(mut m: Marks, space: bloodyui.ViewerSpace, tab: Tab, id: u64, path: shape.Path) {
+    let picked = tab.picked_points(id, path)
     for c in 0..path.contours.len() {
         for a in 0..path.contours[c].anchors.len() {
             let anchor = path.contours[c].anchors[a]
-            let is_picked = has(tab.points, (PointRef { node: id, contour: c, anchor: a }))
+            let is_picked = picked[c][a]
             let at = place(space, anchor.point)
             if is_picked {
                 for (has, end) in [(anchor.has_before(), anchor.before), (anchor.has_after(), anchor.after)] {
