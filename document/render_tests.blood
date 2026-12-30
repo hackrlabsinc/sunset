@@ -103,7 +103,7 @@ fn check_change(d: Document, scale: f64, move change: Change) needs { lettering.
 
 test "changes show with a cache in use, and only where the damage is" {
     provide { lettering.Native, std.tasks.PoolTasks } {
-        for props in [Props {}, shadowed(), blurred(30.0), moved_around()] {
+        for props in [Props {}, shadowed(), blurred(30.0), moved_around(), Props { effects: Effects { overlays: [Overlay { ink: .Gradient(paint.Gradient {}) }] } }] {
             let d = mixed(props)
             for scale in [0.2f64, 0.7] {
                 check_change(d, scale, .Shift { id: 2, x: 31, y: -17 })
@@ -111,10 +111,10 @@ test "changes show with a cache in use, and only where the damage is" {
                 check_change(d, scale, .Props { id: 3, props: Props { opacity: 0.4 } })
                 check_change(d, scale, .Props { id: 4, props: Props { opacity: 0.4, blend: .Multiply } })
                 check_change(d, scale, .Content { id: 6, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 20.0, 60.0, 70.0)), marks: [Mark.fill(RED)] }) })
-                // This changes how large the node is, and `damage_pixels` doesn't know that such filters then move all of it.
-                if props.filters.is_empty() || props.filters[0].filter.moves_along() {
-                    check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
-                }
+                check_change(d, scale, .Shift { id: 5, x: 40, y: -60 })
+                check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
+                // It gets larger.
+                check_change(d, scale, .Tiles { id: 2, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] })
                 check_change(d, scale, .Mask { id: 2, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(spots(paint.Area { width: 60, height: 60 }).alpha()), x: 80, y: 60, feather: 3.0 }) })
                 check_change(d, scale, .Props { id: 3, props: Props { vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(170.0, 70.0, 60.0, 60.0)) }) } })
                 check_change(d, scale, .Shift { id: 2, x: 30, y: 10 })
@@ -135,4 +135,51 @@ test "a filter that stays in the frame doesn't make a node larger" {
         let (d, plain) = (mixed(moved_around()), mixed(Props {}))
         assert d.nodes[1].reach() == .Some((plain.nodes[1].reach() ?? shape.Bounds.nothing()).grown(3.0))
     }
+}
+
+test "a layer that changed while it was hidden shows the change" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = mixed(blurred(60.0))
+        let cache = Cache {}
+        cache.prepare(mut d, 1.0)
+        let shown = blurred(60.0)
+        let _ = d.apply(.Props { id: 2, props: Props { is_visible: false, ..shown.clone() } })
+        cache.prepare(mut d, 1.0)
+        let _ = d.apply(.Tiles { id: 2, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] })
+        cache.prepare(mut d, 1.0)
+        let _ = d.apply(.Props { id: 2, props: move shown })
+        cache.prepare(mut d, 1.0)
+        assert largest_change(cache.render(d, d.area(), 1.0), render_part(d, d.area(), 1.0)) < 0.0001
+    }
+}
+
+test "a node that comes back with other content between two frames shows that" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        for scale in [0.2f64, 1.0] {
+            let d = mixed(Props {})
+            let cache = Cache {}
+            cache.prepare(mut d, scale)
+            let _ = d.apply(.Remove { id: 8 })
+            let _ = d.apply(.Insert { parent: 0, index: 5, node: spotted(8, 150, 90, 120) })
+            cache.prepare(mut d, scale)
+            let area = paint.Area { width: (400.0 * scale).to_u64(), height: (300.0 * scale).to_u64() }
+            assert largest_change(cache.render(d, area, scale), render_part(d, area, scale)) < 0.0001
+        }
+    }
+}
+
+test "changes of a copy never look like those before it" {
+    let d = Document.new(400, 300)
+    for id in 1..9u64 { let _ = d.apply(.Insert { parent: 0, index: 0, node: block(id, 0, 0, 20, BLUE) }) }
+    let copy = d.copied()
+    let _ = copy.apply(.Shift { id: 3, x: 1, y: 0 })
+    let changed = copy.find(3) is .Some(node) && d.find(3) is .Some(old) && node.revision > old.revision
+    assert changed
+    // A group brings nodes from another document.
+    let other = Document.new(400, 300)
+    let child = block(20, 0, 0, 20, BLUE)
+    child.revision = 50
+    let _ = other.apply(.Insert { parent: 0, index: 0, node: Node { id: 21, content: .Group, children: [move child] } })
+    let _ = other.apply(.Shift { id: 20, x: 1, y: 0 })
+    assert other.find(20) is .Some(moved) && moved.revision > 50
 }

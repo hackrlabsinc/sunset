@@ -85,6 +85,8 @@ pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { letterin
     d.touched.clear()
     c.reads_around = false
     c.prepare_nodes(d, d.nodes, scale)
+    // Hidden nodes weren't prepared, so nothing would remember later that they changed.
+    c.filtered.retain { id, done => !c.edited.contains(id) || (d.find(id) is .Some(node) && node.stamp() == done.stamp) }
 }
 
 /// Forgets nodes that aren't in the document any more, and old versions of documents in it.

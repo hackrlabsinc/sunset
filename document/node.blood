@@ -326,6 +326,18 @@ fn Node.filter_reach(n: Node) -> f64 {
     out
 }
 
+/// Whether the filters and effects look different everywhere when the node covers another area, such
+/// as a gradient that goes over all of it.
+fn Node.follows_frame(n: Node) -> bool {
+    for live in n.props.filters { if live.is_on && !live.filter.moves_along() { return true } }
+    let effects = n.props.effects
+    if !effects.is_on { return false }
+    for overlay in effects.overlays { if overlay.is_on && !(overlay.ink is .Solid(_)) { return true } }
+    for outline in effects.outlines { if outline.is_on && !(outline.ink is .Solid(_)) { return true } }
+    if effects.outer_glow is .Some(glow) && glow.is_on && !(glow.ink is .Solid(_)) { return true }
+    effects.inner_glow is .Some(glow) && glow.is_on && !(glow.ink is .Solid(_))
+}
+
 /// How far outside of the node its filters draw.
 fn Node.filter_spread(n: Node) -> f64 {
     if n.props.filters.is_empty() { return 0.0 }

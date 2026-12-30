@@ -109,11 +109,20 @@ pub fn Document.take_id(mut d: Document) -> u64 {
     d.next_id - 1
 }
 
-/// Keeps new ids above those of nodes from a file.
+/// Keeps new ids and revisions above those of nodes from a file or another document.
 pub fn Document.reserve_ids(mut d: Document) {
+    for node in d.nodes { d.turn = std.num.max(d.turn, node.latest()) }
     d.next_id = std.num.max(d.next_id, highest_id(d.nodes) + 1)
     for pattern in d.patterns { d.next_id = std.num.max(d.next_id, pattern.id + 1) }
     for one in d.kept { d.next_id = std.num.max(d.next_id, one.id + 1) }
+}
+
+/// The highest revision of a node and all in it. The next change needs a higher one, or it would look
+/// as if nothing changed.
+priv fn Node.latest(n: Node) -> u64 {
+    let out = n.revision
+    for child in n.children { out = std.num.max(out, child.latest()) }
+    out
 }
 
 priv fn highest_id(nodes: [Node]) -> u64 {
@@ -209,10 +218,37 @@ pub fn Document.reach(d: Document, id: u64) -> Option<shape.Bounds> {
         // A node that others are clipped to, or that is clipped itself, can change what they show.
         if parent == 0 { let _ = index; break }
         let .Some(group) = d.find(parent) else { break }
-        out = out.grown(group.props.effects.reach() + group.filter_reach())
+        out = if group.follows_frame() { group.reach()? } else { out.grown(group.props.effects.reach() + group.filter_reach()) }
         at = parent
     }
     .Some(out)
+}
+
+/// What a node and the groups around it cover, for those where all of it depends on that.
+priv fn Document.frames(d: Document, id: u64) -> Vec<shape.Bounds> {
+    let out: Vec<shape.Bounds> = []
+    let at = id
+    loop {
+        if d.find(at) is .Some(node) && node.follows_frame() { out.push(node.bounds() ?? shape.Bounds.nothing()) }
+        let .Some((parent, _)) = d.place_of(at) else { break }
+        if parent == 0 { break }
+        at = parent
+    }
+    out
+}
+
+/// Marks everything that a node draws on if its frames aren't the same any more. `reach` is where it
+/// drew before.
+priv fn Document.damage_frames(mut d: Document, id: u64, frames: [shape.Bounds], reach: Option<shape.Bounds>) {
+    if frames.is_empty() || d.frames(id).view_of() == frames { return }
+    d.damage.add(reach)
+    d.damage.add(d.reach(id))
+}
+
+/// Forgets what was made from a node and all in it, as others can come back with their numbers.
+priv fn note_gone(node: Node, mut touched: Vec<Touch>) {
+    for layer in [Layer.Content, Layer.Mask] { touched.push(Touch { id: node.id, layer, key: .None }) }
+    for child in node.children { note_gone(child, mut touched) }
 }
 
 /// Makes a change without a step in the history, and returns the one that takes it back. Nothing
@@ -293,7 +329,9 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
         }
         .Insert { parent, index, node } => {
             let id = node.id
-            node.revision = turn
+            // It can come from another document.
+            d.turn = std.num.max(d.turn, node.latest() + 1)
+            node.revision = d.turn
             let next: Option<Node> = .Some(move node)
             let is_done = change_children(mut d, parent) { mut nodes =>
                 if std.mem.take(mut next) is .Some(added) {
@@ -308,7 +346,9 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
         .Remove { id } => {
             d.damage.add(d.reach(id))
             let (parent, index) = d.place_of(id)?
-            .Some(.Insert { parent, index, node: d.take(id)? })
+            let node = d.take(id)?
+            note_gone(node, mut d.touched)
+            .Some(.Insert { parent, index, node: move node })
         }
         .Move { id, parent, index } => {
             let (old_parent, old_index) = d.place_of(id)?
@@ -360,6 +400,7 @@ priv fn Document.swap_tiles(mut d: Document, id: u64, layer: Layer, move tiles: 
     let next = move tiles
     let old: Vec<paint.TileChange> = []
     let area = paint.Area {}
+    let (frames, reach) = (d.frames(id), d.reach(id))
     for change in next { d.touched.push(Touch { id, layer, key: .Some(change.key) }) }
     let is_found = change_node(mut d.nodes, id) { mut node =>
         node.revision = turn
@@ -372,6 +413,7 @@ priv fn Document.swap_tiles(mut d: Document, id: u64, layer: Layer, move tiles: 
     }
     if !is_found { return .None }
     d.damage_pixels(id, area)
+    d.damage_frames(id, frames, reach)
     .Some(.Tiles { id, layer, tiles: move old })
 }
 
@@ -403,6 +445,7 @@ pub fn Document.edit_tiles(mut d: Document, id: u64, layer: Layer, area: paint.A
     d.turn += 1
     let turn = d.turn
     let journal = d.history.take_tiles(id, layer)
+    let (frames, reach) = (d.frames(id), d.reach(id))
     let keys: Vec<paint.TileKey> = []
     let _ = change_node(mut d.nodes, id) { mut node =>
         node.revision = turn
@@ -414,6 +457,7 @@ pub fn Document.edit_tiles(mut d: Document, id: u64, layer: Layer, area: paint.A
     for key in keys { d.touched.push(Touch { id, layer, key: .Some(key) }) }
     if !journal.is_empty() { d.history.note(.Tiles { id, layer, tiles: move journal }) }
     d.damage_pixels(id, area)
+    d.damage_frames(id, frames, reach)
 }
 
 /// The tiles that the open step already kept, if the last thing it did was to change the same ones.
