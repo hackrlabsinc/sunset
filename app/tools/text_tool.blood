@@ -24,7 +24,7 @@ fn App.press_text(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
     if hit(app.tabs[i].document.nodes, touch.at, touch.reach, true) is .Some(id) && app.tabs[i].text_of(id) is .Some(text) {
         app.finish_typing()
         app.tabs[i].pick([id])
-        let byte = byte_at(text, touch.at)
+        let byte = app.byte_at(text, touch.at)
         app.tools.typing = .Some(Typing { node: id, caret: byte, anchor: byte })
         if touch.clicks == 2 { app.select_word(text, byte) }
         cmds.focus(typing_field())
@@ -34,9 +34,9 @@ fn App.press_text(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
     .TextBox
 }
 
-priv fn byte_at(text: document.Text, p: shape.Point) -> u64 needs { lettering.Native } {
+priv fn App.byte_at(app: App, text: document.Text, p: shape.Point) -> u64 needs { lettering.Native } {
     let .Some(back) = text.matrix.inverse() else { return 0 }
-    text.layout().byte_at(back.apply(p))
+    app.typed.read(text) { laid => laid.byte_at(back.apply(p)) }
 }
 
 priv fn App.select_word(mut app: App, text: document.Text, byte: u64) {
@@ -50,7 +50,7 @@ priv fn is_gap(byte: u8) -> bool { byte == ' ' || byte == '\n' }
 
 fn App.select_letters(mut app: App, node: u64, touch: Touch) needs { lettering.Native } {
     let .Some(text) = app.tabs[app.current].text_of(node) else { return }
-    if app.tools.typing is .Some(typing) { app.tools.typing = .Some(Typing { caret: byte_at(text, touch.at), ..typing }) }
+    if app.tools.typing is .Some(typing) { app.tools.typing = .Some(Typing { caret: app.byte_at(text, touch.at), ..typing }) }
 }
 
 /// A click makes text on a line, and a drag a box that wraps it.
@@ -116,17 +116,21 @@ pub fn App.update_typing(mut app: App, move msg: TypingMsg) needs { lettering.Na
             .Left => app.move_caret(typing, if start < end && !mods.shift { start } else { before(text.text, typing.caret) }, mods.shift)
             .Right => app.move_caret(typing, if start < end && !mods.shift { end } else { after(text.text, typing.caret) }, mods.shift)
             .Up | .Down => {
-                let laid = text.layout()
-                let (line, x) = laid.caret(typing.caret)
-                if key == .Up && line == 0 { return app.move_caret(typing, 0, mods.shift) }
-                if key == .Down && line + 1 >= laid.lines.len() { return app.move_caret(typing, text.text.len(), mods.shift) }
-                let next = laid.lines[if key == .Up { line - 1 } else { line + 1 }]
-                app.move_caret(typing, laid.byte_at(shape.at(x, next.baseline - next.ascent * 0.3)), mods.shift)
+                let to = app.typed.read(text) { laid =>
+                    let (line, x) = laid.caret(typing.caret)
+                    if key == .Up && line == 0 { 0 } else if key == .Down && line + 1 >= laid.lines.len() { text.text.len() } else {
+                        let next = laid.lines[if key == .Up { line - 1 } else { line + 1 }]
+                        laid.byte_at(shape.at(x, next.baseline - next.ascent * 0.3))
+                    }
+                }
+                app.move_caret(typing, to, mods.shift)
             }
             .Home | .End => {
-                let laid = text.layout()
-                let (line, _) = laid.caret(typing.caret)
-                app.move_caret(typing, if key == .Home { laid.lines[line].start } else { laid.lines[line].end }, mods.shift)
+                let to = app.typed.read(text) { laid =>
+                    let (line, _) = laid.caret(typing.caret)
+                    if key == .Home { laid.lines[line].start } else { laid.lines[line].end }
+                }
+                app.move_caret(typing, to, mods.shift)
             }
             .Char { ch } => if mods.cmd && ch == 'a' { app.tools.typing = .Some(Typing { caret: text.text.len(), anchor: 0, ..typing }) }
             _ => ()

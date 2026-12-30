@@ -216,6 +216,13 @@ pub struct TypedMarks {
     frame: Vec<shape.Point> = []
     /// What they were placed for.
     of: Option<(Typing, document.Text)> = .None
+    /// The letters of that text, without their paths.
+    places: document.LaidText = document.LaidText {}
+}
+
+/// Reads where the letters of a text are, which is quick for the text that the marks are for.
+fn TypedMarks.read<T>(marks: TypedMarks, text: document.Text, read: (document.LaidText) -> T) -> T needs { lettering.Native } {
+    if marks.of is .Some((_, shown)) && shown == text { read(marks.places) } else { read(text.places()) }
 }
 
 /// Places the caret and the selected letters again if they or the text changed. Returns whether it did.
@@ -225,18 +232,20 @@ pub fn App.update_typed(mut app: App) -> bool needs { lettering.Native } {
         now.node == before.node && now.caret == before.caret && now.anchor == before.anchor && app.tabs[app.current].document.find(now.node) is .Some(node) && node.content is .Text(shown) && shown == text
     } else { typing is .None && app.typed.of is .None }
     if is_same { return false }
-    let marks = typed_marks(app)
+    let old = std.mem.replace(mut app.typed, TypedMarks {})
+    let had_marks = old.of is .Some(_)
+    let marks = typed_marks(app, move old)
     // Text that is gone has no marks, before and after.
-    let is_new = marks.of is .Some(_) || app.typed.of is .Some(_)
+    let is_new = marks.of is .Some(_) || had_marks
     app.typed = move marks
     is_new
 }
 
-priv fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
+priv fn typed_marks(app: App, move old: TypedMarks) -> TypedMarks needs { lettering.Native } {
     let out = TypedMarks {}
     let .Some(typing) = app.tools.typing else { return move out }
     let .Some(text) = app.tabs[app.current].text_of(typing.node) else { return move out }
-    let laid = text.layout()
+    let laid = if old.of is .Some((_, shown)) && shown == text { std.mem.replace(mut old.places, document.LaidText {}) } else { text.places() }
     let turn = text.matrix
     let (start, end) = typing.span()
     let (first, from) = laid.caret(start)
@@ -256,6 +265,7 @@ priv fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
         out.caret = .Some((turn.apply(shape.at(x, row.baseline - row.ascent)), turn.apply(shape.at(x, row.baseline + row.descent))))
     }
     out.of = .Some((typing, move text))
+    out.places = move laid
     out
 }
 

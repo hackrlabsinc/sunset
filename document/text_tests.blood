@@ -40,3 +40,19 @@ test "measuring gives the lines of the layout" {
         }
     }
 }
+
+test "the places of letters are the same without their paths" {
+    provide { lettering.Native } {
+        let text = "The sun sets over the sea\nand rises again"
+        for path in [Option<shape.Path>.None, .Some(shape.rectangle(shape.Bounds.of(0.0, 0.0, 300.0, 200.0)))] {
+            let t = Text { text: text.clone(), runs: [TextRun { length: text.len(), style: styled(24.0, true) }], width: .Some(150.0), align: .Justify, path: path.clone() }
+            let (laid, places) = (t.layout(), t.places())
+            assert laid.lines.len() == places.lines.len() && laid.glyphs.len() == places.glyphs.len()
+            for i in 0..text.len() { assert laid.caret(i) == places.caret(i) }
+            for i in 0..40u64 {
+                let p = shape.at(i.to_f64() * 5.0, i.to_f64() * 4.0)
+                assert laid.byte_at(p) == places.byte_at(p)
+            }
+        }
+    }
+}
