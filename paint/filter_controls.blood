@@ -87,8 +87,17 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .PlasticWrap { strength: 70.0, detail: 50.0, smoothness: 5.0 }
             .Texturizer { texture: .Canvas, size: 100.0, relief: 40.0, angle: 135.0 }
         ] }
+        FilterGroup { title: "Other", filters: [
+            .Minimum { radius: 1.0, is_round: false }
+            .Maximum { radius: 1.0, is_round: false }
+            .Offset { x: 50.0, y: 50.0, outside: .Wrap }
+            .Custom { weights: plain_weights(), scale: 1.0, offset: 0.0 }
+        ] }
     ]
 }
+
+/// Weights that change nothing.
+priv fn plain_weights() -> Vec<f32> { [if i == 12 { 1.0 } else { 0.0 } for i in 0..25u64] }
 
 
 /// What a dialog shows, in the order of the fields.
@@ -442,6 +451,22 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
                 degrees("Light angle", angle, -180.0, 180.0)
             ]
         }
+        .Minimum { radius, is_round } => [pixels("Radius", radius, 1.0, 500.0), toggle("Round", is_round)]
+        .Maximum { radius, is_round } => [pixels("Radius", radius, 1.0, 500.0), toggle("Round", is_round)]
+        .Offset { x, y, outside } => {
+            [
+                pixels("Horizontal", x, -9999.0, 9999.0)
+                pixels("Vertical", y, -9999.0, 9999.0)
+                choice("Undefined areas", place_in(OUTSIDES, outside), [x.title() for x in OUTSIDES])
+            ]
+        }
+        .Custom { weights, scale, offset } => {
+            let out: Vec<Control> = []
+            for i in 0..weights.len() { out.push(number("Row ${i / 5 + 1}, column ${i % 5 + 1}", weights[i], -999.0, 999.0)) }
+            out.push(number("Scale", scale, 1.0, 9999.0))
+            out.push(number("Offset", offset, -255.0, 255.0))
+            out
+        }
         .Despeckle | .FindEdges | .Solarize => []
     }
 }
@@ -517,6 +542,10 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .NeonGlow { color, .. } => .NeonGlow { size: v[0], brightness: v[1], color: color_from(color, v[2]) }
         .PlasticWrap { .. } => .PlasticWrap { strength: v[0], detail: v[1], smoothness: v[2] }
         .Texturizer { .. } => .Texturizer { texture: pick(TEXTURES, v[0]), size: v[1], relief: v[2], angle: v[3] }
+        .Minimum { .. } => .Minimum { radius: v[0], is_round: v[1] == 1.0 }
+        .Maximum { .. } => .Maximum { radius: v[0], is_round: v[1] == 1.0 }
+        .Offset { .. } => .Offset { x: v[0], y: v[1], outside: pick(OUTSIDES, v[2]) }
+        .Custom { weights, .. } => .Custom { weights: v[..weights.len()].to_vec(), scale: v[weights.len()], offset: v[weights.len() + 1] }
         .Despeckle | .FindEdges | .Solarize => f.clone()
     }
 }

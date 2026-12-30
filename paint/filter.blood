@@ -72,6 +72,11 @@ pub enum Filter {
     PlasticWrap { strength: f32, detail: f32, smoothness: f32 }
     /// A `size` of 100 is that of real canvas at arm's length.
     Texturizer { texture: Texture, size: f32, relief: f32, angle: f32 }
+    Minimum { radius: f32, is_round: bool }
+    Maximum { radius: f32, is_round: bool }
+    Offset { x: f32, y: f32, outside: Outside }
+    /// 25 weights, row by row from the top left. The sum is divided by `scale`.
+    Custom { weights: Vec<f32>, scale: f32, offset: f32 }
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -94,7 +99,8 @@ pub fn Filter.title(f: Filter) -> str {
         .PosterEdges { .. } => "Poster edges", .DryBrush { .. } => "Dry brush", .HalftonePattern { .. } => "Halftone pattern"
         .Photocopy { .. } => "Photocopy", .Stamp { .. } => "Stamp", .Charcoal { .. } => "Charcoal", .StainedGlass { .. } => "Stained glass"
         .MosaicTiles { .. } => "Mosaic tiles", .NeonGlow { .. } => "Neon glow", .PlasticWrap { .. } => "Plastic wrap"
-        .Texturizer { .. } => "Texturizer"
+        .Texturizer { .. } => "Texturizer", .Minimum { .. } => "Minimum", .Maximum { .. } => "Maximum", .Offset { .. } => "Offset"
+        .Custom { .. } => "Custom"
     }
 }
 
@@ -155,7 +161,12 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
         .StainedGlass { size, .. } => enough(size.to_f64() * 3.0) + 2
         .NeonGlow { size, .. } => blur_reach(std.num.max(size, 0.3) * 0.5) + 1
         .PlasticWrap { smoothness, .. } => blur_reach(std.num.max(smoothness, 0.5)) + 1
-        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } | .Clouds { .. } | .DifferenceClouds { .. } | .Fibers { .. } | .LensFlare { .. } | .Solarize | .HalftonePattern { .. } | .MosaicTiles { .. } | .Texturizer { .. } => 0
+        .Minimum { radius, .. } => whole(radius)
+        .Maximum { radius, .. } => whole(radius)
+        .Offset { x, y, outside } => outside.reach(std.num.max(std.f64.abs(x.to_f64()), std.f64.abs(y.to_f64())), frame) + 3
+        .Custom { .. } => 2
+        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } | .Clouds { .. } |
+            .DifferenceClouds { .. } | .Fibers { .. } | .LensFlare { .. } | .Solarize | .HalftonePattern { .. } | .MosaicTiles { .. } | .Texturizer { .. } => 0
     }
 }
 
@@ -242,12 +253,19 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .NeonGlow { size, brightness, color } => p.neon_glow(inner, size, brightness, color)
         .PlasticWrap { strength, detail, smoothness } => p.plastic_wrap(inner, strength, detail, smoothness)
         .Texturizer { texture, size, relief, angle } => p.texturize(inner, texture, size, relief, angle)
+        .Minimum { radius, is_round } => p.spread_extremes(inner, radius, true, is_round)
+        .Maximum { radius, is_round } => p.spread_extremes(inner, radius, false, is_round)
+        .Offset { x, y, outside } => p.offset_by(frame, inside, x, y, outside)
+        .Custom { weights, scale, offset } => p.convolve(inner, weights, scale, offset)
     }
 }
 
 /// Whether the filter reads and changes only what is in the frame, so that a picture for `apply` can
 /// end where the frame does, even if `reach` is more.
-pub fn Filter.stays_in_frame(f: Filter) -> bool { f is .SpinBlur { .. } | .ZoomBlur { .. } | .Twirl { .. } | .Pinch { .. } | .Spherize { .. } | .Ripple { .. } | .Wave { .. } | .Zigzag { .. } | .PolarCoordinates { .. } | .Shear { .. } | .Displace { .. } | .LensCorrection { .. } }
+pub fn Filter.stays_in_frame(f: Filter) -> bool {
+    f is .SpinBlur { .. } | .ZoomBlur { .. } | .Twirl { .. } | .Pinch { .. } | .Spherize { .. } | .Ripple { .. } | .Wave { .. } |
+        .Zigzag { .. } | .PolarCoordinates { .. } | .Shear { .. } | .Displace { .. } | .LensCorrection { .. } | .Offset { .. }
+}
 
 /// The same as `Area.within`, but sides that are at the edge of the frame or outside of it stay.
 priv fn Area.within_frame(a: Area, by: u64, frame: shape.Bounds) -> Area {
