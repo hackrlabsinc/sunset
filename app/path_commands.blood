@@ -59,22 +59,23 @@ fn App.run_path(mut app: App, command: PathCommand, mut cmds: ui.Cmds<Msg>) need
         return app.tabs[i].combine_shapes(command, shapes)
     }
     app.tabs[i].document.begin(command.title())
-    for (id, drawing) in shapes {
-        if changed_drawing(command, drawing) is .Some(next) { app.tabs[i].document.change(.Content { id, content: .Shape(move next) }) }
-    }
+    let made = std.tasks.par_map_dynamic(shapes, 4) { shape_of => (shape_of.0, changed_drawing(command, shape_of.1)) }
+    for (id, changed) in move made { if move changed is .Some(next) { app.tabs[i].document.change(.Content { id, content: .Shape(move next) }) } }
     app.tabs[i].document.commit()
 }
 
 /// The shapes that are selected, also in groups, from the back to the front.
 fn Tab.picked_shapes(tab: Tab) -> Vec<(u64, document.Drawing)> {
     let out: Vec<(u64, document.Drawing)> = []
-    add_shapes(tab.document.nodes, tab.picked, false, mut out)
+    let picked: Set<u64> = Set.new()
+    for id in tab.picked { let _ = picked.insert(id) }
+    add_shapes(tab.document.nodes, picked, false, mut out)
     out
 }
 
-priv fn add_shapes(nodes: [document.Node], picked: [u64], is_inside: bool, mut out: Vec<(u64, document.Drawing)>) {
+priv fn add_shapes(nodes: [document.Node], picked: Set<u64>, is_inside: bool, mut out: Vec<(u64, document.Drawing)>) {
     for node in nodes {
-        let is_on = is_inside || has(picked, node.id)
+        let is_on = is_inside || picked.contains(node.id)
         if is_on && !node.props.is_locked && node.content is .Shape(drawing) { out.push((node.id, drawing.clone())) }
         add_shapes(node.children, picked, is_on, mut out)
     }

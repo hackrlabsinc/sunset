@@ -349,12 +349,19 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
     op.made.clear()
     match op.kind {
         .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist => {
-            for (id, drawing) in tab.picked_shapes() {
+            let shapes = tab.picked_shapes()
+            let (kind, values, points) = (op.kind, [control.value for control in op.controls], tab.points.clone())
+            let made = std.tasks.par_map_dynamic(shapes, 4) { shape_of =>
+                let (id, drawing) = shape_of
                 let next = document.Drawing { live: .None, ..drawing.clone() }
-                next.path = if op.kind == .Corners { tab.with_corners(id, drawing.path, op.value(0), paint.pick([shape.CornerStyle.Round, shape.CornerStyle.InvertedRound, shape.CornerStyle.Chamfer], op.controls[1].value)) } else { op.changed_path(drawing, id) }
-                if op.kind == .Offset { next.rule = .NonZero }
-                tab.document.change(.Content { id, content: .Shape(move next) })
+                next.path = if kind == .Corners {
+                    let style = paint.pick([shape.CornerStyle.Round, shape.CornerStyle.InvertedRound, shape.CornerStyle.Chamfer], values[1])
+                    with_corners(points, id, drawing.path, values[0].to_f64(), style)
+                } else { changed_path(kind, values, drawing, id) }
+                if kind == .Offset { next.rule = .NonZero }
+                (id, move next)
             }
+            for (id, next) in move made { tab.document.change(.Content { id, content: .Shape(move next) }) }
         }
         .Blend => op.apply_blend(mut tab)
         .ColorMesh => if op.colored is .Some(mesh) {
@@ -476,23 +483,24 @@ priv fn Operation.select(op: Operation, mut tab: Tab, move mask: paint.Mask, is_
 }
 
 /// Changes the selected corners of a path, or all of them if none is selected.
-priv fn Tab.with_corners(tab: Tab, id: u64, path: shape.Path, radius: f64, style: shape.CornerStyle) -> shape.Path {
-    let selected = [point for point in tab.points if point.node == id]
+priv fn with_corners(points: [PointRef], id: u64, path: shape.Path, radius: f64, style: shape.CornerStyle) -> shape.Path {
+    let selected = [point for point in points if point.node == id]
     if selected.is_empty() { return path.rounded(radius, style) }
     let radii: Vec<f64> = []
     for c in 0..path.contours.len() { for a in 0..path.contours[c].anchors.len() { radii.push(if has(selected, PointRef { node: id, contour: c, anchor: a }) { radius } else { 0.0 }) } }
     shape.round_corners(path, radii, style)
 }
 
-priv fn Operation.changed_path(op: Operation, drawing: document.Drawing, seed: u64) -> shape.Path {
+priv fn changed_path(kind: OperationKind, values: [f32], drawing: document.Drawing, seed: u64) -> shape.Path {
     let path = drawing.path
-    match op.kind {
-        .Offset => path.offset(op.value(0), paint.pick([shape.Join.Miter, shape.Join.Round, shape.Join.Bevel], op.controls[1].value), 4.0, drawing.rule)
-        .Simplify => path.simplified(op.value(0))
-        .Zigzag => path.zigzag(op.value(0), op.value(1).to_u64(), op.is_on(2))
-        .Roughen => path.roughened(op.value(0), op.value(1), op.is_on(2), seed * 1000 + op.value(3).to_u64())
-        .Bloat => path.bloated(op.value(0) / 100.0)
-        _ => path.twisted(op.value(0) * std.f64.PI / 180.0, 0.1)
+    let v = [value.to_f64() for value in values]
+    match kind {
+        .Offset => path.offset(v[0], paint.pick([shape.Join.Miter, shape.Join.Round, shape.Join.Bevel], values[1]), 4.0, drawing.rule)
+        .Simplify => path.simplified(v[0])
+        .Zigzag => path.zigzag(v[0], v[1].to_u64(), values[2] > 0.5)
+        .Roughen => path.roughened(v[0], v[1], values[2] > 0.5, seed * 1000 + v[3].to_u64())
+        .Bloat => path.bloated(v[0] / 100.0)
+        _ => path.twisted(v[0] * std.f64.PI / 180.0, 0.1)
     }
 }
 
