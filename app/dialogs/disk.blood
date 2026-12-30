@@ -212,34 +212,35 @@ fn App.save_to(mut app: App, tab: u64, path: str, mut cmds: ui.Cmds<Msg>) -> boo
 fn App.export_to(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     let i = app.current
     let is_picture = app.dialogs.export_kind < files.FORMATS.len()
+    let is_animation = app.dialogs.export_part == .Animation && app.dialogs.export.format == .Gif
     if is_picture && app.dialogs.export_part is .Artboards | .Layers { return app.export_pieces_to(path, mut cmds) }
-    let picked = app.tabs[i].picked.clone()
-    let bytes: Vec<u8> = if is_picture && app.dialogs.export_part == .Animation && app.dialogs.export.format == .Gif {
-        let made = try files.export_animation(app.tabs[i].document, app.tabs[i].document.outermost(picked), app.dialogs.animation, app.dialogs.export)
-        match move made {
-            .Ok(some) => move some
-            .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
+    if is_picture && !is_animation {
+        let drawn = try files.draw_part(app.tabs[i].document, app.tabs[i].document.bounds(), app.dialogs.export)
+        match move drawn {
+            .Ok(picture) => { let batch = app.begin_export("Exported ${file_name(path)}", file_name(path), 1, mut cmds); app.add_export(batch, path, move picture) }
+            .Err(e) => app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds)
         }
-    } else {
-        let made = try app.export_whole(i)
-        match move made {
-            .Ok(some) => move some
-            .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
-        }
+        return
+    }
+    let made = try app.export_drawing(i, is_picture)
+    let bytes: Vec<u8> = match move made {
+        .Ok(some) => move some
+        .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
     }
     let wrote = try write_whole(path, move bytes)
     if wrote is .Err(e) { app.tell_more(.Destructive, "Can't export ${file_name(path)}", io_message(e), mut cmds) }
     else { app.tell(.Success, "Exported ${file_name(path)}", mut cmds) }
 }
 
-priv fn App.export_whole(app: App, tab: u64) -> Vec<u8> needs { lettering.Native, files.Native, std.tasks.Tasks } fails { files.Error } {
-    let export = app.dialogs.export
-    if app.dialogs.export_kind < files.FORMATS.len() { return files.export(app.tabs[tab].document, export)? }
+/// What needs the document until the end.
+priv fn App.export_drawing(app: App, tab: u64, is_animation: bool) -> Vec<u8> needs { lettering.Native, files.Native, std.tasks.Tasks } fails { files.Error } {
+    let d = app.tabs[tab].document
+    if is_animation { return files.export_animation(d, d.outermost(app.tabs[tab].picked), app.dialogs.animation, app.dialogs.export)? }
     let ending = app.dialogs.export_ending()
     match ending {
-        "svg" => files.export_svg(app.tabs[tab].document, files.SvgOptions {})
-        "pdf" => files.export_pdf(app.tabs[tab].document, files.PdfOptions {})?
-        _ => files.export_psd(app.tabs[tab].document, files.PsdOptions { bits: export.bits, is_large: ending == "psb" })?
+        "svg" => files.export_svg(d, files.SvgOptions {})
+        "pdf" => files.export_pdf(d, files.PdfOptions {})?
+        _ => files.export_psd(d, files.PsdOptions { bits: app.dialogs.export.bits, is_large: ending == "psb" })?
     }
 }
 
@@ -248,20 +249,17 @@ priv fn App.export_pieces_to(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) ne
     let i = app.current
     let picked = app.tabs[i].picked.clone()
     let pieces: files.Pieces = if app.dialogs.export_part == .Artboards { .Artboards } else { .Nodes(app.tabs[i].document.outermost(picked)) }
-    let made = try files.export_pieces(app.tabs[i].document, pieces, app.dialogs.export)
-    let list: Vec<files.Exported> = match move made {
-        .Ok(some) => move some
-        .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
-    }
+    let list = files.list_pieces(app.tabs[i].document, pieces, app.dialogs.export)
     if list.is_empty() { return app.tell(.Neutral, "Select the layers to export first", mut cmds) }
     let start = path[0..path.rfind(".") ?? path.len()].clone()
-    let count = list.len()
-    for piece in move list {
-        let name = "$start ${piece.name}"
-        let wrote = try write_whole(name, piece.bytes.clone())
-        if wrote is .Err(e) { app.tell_more(.Destructive, "Can't export ${file_name(name)}", io_message(e), mut cmds); return }
+    let batch = app.begin_export("Exported ${list.len()} files", "${list.len()} files", list.len(), mut cmds)
+    for piece in list {
+        let drawn = try piece.draw(app.tabs[i].document, app.dialogs.export)
+        match move drawn {
+            .Ok(picture) => app.add_export(batch, "$start ${piece.name}", move picture)
+            .Err(e) => { app.drop_export(batch); app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
+        }
     }
-    app.tell(.Success, "Exported $count files", mut cmds)
 }
 
 fn App.tell_more(mut app: App, tone: bloodyui.Tone, title: str, body: str, mut cmds: ui.Cmds<Msg>) {

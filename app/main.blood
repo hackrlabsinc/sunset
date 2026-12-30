@@ -45,20 +45,37 @@ pub fn main() -> u8 {
         let base = recovery_base()
         let recovery: Option<Recovery> = if base is .Some(folder) { app.recover(folder, "${std.sys.Process.pid()}-${std.perf.now_ns()}") } else { .None }
         app.open_paths(options.paths, mut cmds)
-        let .Some(kept) = move recovery else {
-            // Without a place to keep copies, it still works.
-            bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window => before_frame(mut app, mut window) }
-            return 0
+        app.exports.has_worker = true
+        let todo = std.sync.Channel.new<Packed>(0)
+        let done = std.sync.Channel.new<Written>(0)
+        scope {
+            let worker = fork { write_exports(todo, done) }
+            if move recovery is .Some(kept) {
+                bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window =>
+                    app.keep_sometimes(mut kept)
+                    app.trade_exports(todo, done)
+                    before_frame(mut app, mut window)
+                }
+                // A window can close without asking about changes, so they are kept for the next start.
+                app.cancel_drag()
+                app.finish_typing()
+                let _ = app.keep_work(mut kept)
+                kept.finish()
+            } else {
+                // Without a place to keep copies, it still works.
+                bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window =>
+                    app.trade_exports(todo, done)
+                    before_frame(mut app, mut window)
+                }
+            }
+            app.trade_exports(todo, done)
+            std.sync.Channel.close(todo)
+            std.tasks.Task.join_ok(move worker)
         }
-        bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window =>
-            app.keep_sometimes(mut kept)
-            before_frame(mut app, mut window)
-        }
-        // A window can close without asking about changes, so they are kept for the next start.
-        app.cancel_drag()
-        app.finish_typing()
-        let _ = app.keep_work(mut kept)
-        kept.finish()
+        app.trade_exports(todo, done)
+        app.report_exports()
+        std.sync.Channel.release(move todo)
+        std.sync.Channel.release(move done)
         0
     }
 }

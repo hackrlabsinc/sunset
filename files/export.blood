@@ -101,13 +101,28 @@ priv fn encode(f: Flat, e: Export, resolution: f64) -> Vec<u8> needs { Native, s
     }
 }
 
+/// A picture that is drawn, but not packed as a file yet. That can take long, and needs nothing of the
+/// document any more.
+pub struct Drawn { priv flat: Flat, priv export: Export, priv resolution: f64 }
+
+pub fn Drawn.pixels(d: Drawn) -> u64 { d.flat.width * d.flat.height }
+
+/// The bytes of the file.
+pub fn Drawn.pack(move d: Drawn) -> Vec<u8> needs { Native, std.tasks.Tasks } fails { Error } {
+    let Drawn { flat, export: e, resolution } = move d
+    encode(flat, e, resolution)?
+}
+
+/// Draws a part of the document for a picture file.
+pub fn draw_part(d: document.Document, bounds: shape.Bounds, e: Export) -> Drawn needs { lettering.Native, std.tasks.Tasks } fails { Error } {
+    Drawn { flat: draw_flat(d, bounds, e)?, export: e.clone(), resolution: e.density(d) }
+}
+
 /// The document as a picture file.
 pub fn export(d: document.Document, e: Export) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } { export_part(d, d.bounds(), e)? }
 
 /// A part of the document as a picture file.
-pub fn export_part(d: document.Document, bounds: shape.Bounds, e: Export) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
-    encode(draw_flat(d, bounds, e)?, e, e.density(d))?
-}
+pub fn export_part(d: document.Document, bounds: shape.Bounds, e: Export) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } { draw_part(d, bounds, e)?.pack()? }
 
 /// A picture that isn't in a document, such as a selection for the clipboard.
 pub fn export_picture(p: paint.Picture, e: Export) -> Vec<u8> needs { Native, std.tasks.Tasks } fails { Error } {
@@ -116,27 +131,47 @@ pub fn export_picture(p: paint.Picture, e: Export) -> Vec<u8> needs { Native, st
     encode(flatten(p, e.bits > 8 && e.colors == 0 && (e.format == .Png || e.format == .Tiff), background), e, if e.resolution > 0.0 { e.resolution } else { 72.0 })?
 }
 
-/// Several parts of the document, each as a file with a name of its own.
-pub fn export_pieces(d: document.Document, pieces: Pieces, e: Export) -> Vec<Exported> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
-    let out: Vec<Exported> = []
+/// A part of the document that gets a file of its own.
+pub struct Piece {
+    /// The name of the file.
+    pub name: str
+    bounds: shape.Bounds
+    /// Shows only this node.
+    node: Option<u64> = .None
+}
+
+/// The files that `pieces` stands for.
+pub fn list_pieces(d: document.Document, pieces: Pieces, e: Export) -> Vec<Piece> needs { lettering.Native, std.tasks.Tasks } {
+    let out: Vec<Piece> = []
     match pieces {
-        .Whole => add_piece(mut out, d.name, e, export(d, e)?)
+        .Whole => add_piece(mut out, d.name, e, d.bounds(), .None)
         .Artboards => {
-            for board in d.setup.artboards { add_piece(mut out, board.name, e, export_part(d, board.bounds, e)?) }
-            if d.setup.artboards.is_empty() { add_piece(mut out, d.name, e, export(d, e)?) }
+            for board in d.setup.artboards { add_piece(mut out, board.name, e, board.bounds, .None) }
+            if d.setup.artboards.is_empty() { add_piece(mut out, d.name, e, d.bounds(), .None) }
         }
-        .Slices(slices) => { for slice in slices { add_piece(mut out, slice.name, e, export_part(d, slice.bounds, e)?) } }
+        .Slices(slices) => { for slice in slices { add_piece(mut out, slice.name, e, slice.bounds, .None) } }
         .Nodes(ids) => {
             for id in ids {
                 let .Some(alone) = only_node(d, id) else { continue }
                 let bounds = (alone.nodes[0].reach() ?? d.bounds()).common(d.bounds())
                 // Tiles and strokes reach farther than what can be seen.
                 let area = draw_preview_of(alone, bounds)
-                if area.is_empty() { continue }
-                add_piece(mut out, alone.nodes[0].props.name, e, export_part(alone, area.bounds(), e)?)
+                if !area.is_empty() { add_piece(mut out, alone.nodes[0].props.name, e, area.bounds(), .Some(id)) }
             }
         }
     }
+    out
+}
+
+pub fn Piece.draw(p: Piece, d: document.Document, e: Export) -> Drawn needs { lettering.Native, std.tasks.Tasks } fails { Error } {
+    if p.node is .Some(id) && only_node(d, id) is .Some(alone) { return draw_part(alone, p.bounds, e)? }
+    draw_part(d, p.bounds, e)?
+}
+
+/// Several parts of the document, each as a file with a name of its own.
+pub fn export_pieces(d: document.Document, pieces: Pieces, e: Export) -> Vec<Exported> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let out: Vec<Exported> = []
+    for piece in list_pieces(d, pieces, e) { out.push(Exported { name: piece.name.clone(), bytes: piece.draw(d, e)?.pack()? }) }
     out
 }
 
@@ -158,7 +193,7 @@ fn draw_preview_of(d: document.Document, bounds: shape.Bounds) -> paint.Area nee
 }
 
 /// Names become safe for files, and get a number if there already is one like it.
-priv fn add_piece(mut out: Vec<Exported>, title: str, e: Export, move bytes: Vec<u8>) {
+priv fn add_piece(mut out: Vec<Piece>, title: str, e: Export, bounds: shape.Bounds, node: Option<u64>) {
     let clean = ""
     for c in title.chars() { clean.push_scalar(if c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { '-' } else { c }) }
     clean = clean.trim().trim_matches(".")
@@ -167,7 +202,7 @@ priv fn add_piece(mut out: Vec<Exported>, title: str, e: Export, move bytes: Vec
     let name = "$clean$ending"
     let count: u64 = 2
     while (out.any { other => std.text.eq_fold(other.name, name) }) { name = "$clean $count$ending"; count += 1 }
-    out.push(Exported { name: move name, bytes: move bytes })
+    out.push(Piece { name: move name, bounds, node })
 }
 
 /// How to play frames.

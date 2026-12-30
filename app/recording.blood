@@ -77,6 +77,8 @@ fn App.play(mut app: App, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, file
 fn App.play_on(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     let before = app.current
     app.dialogs.export_part = .Document
+    // Many large pictures would wait together otherwise.
+    let has_worker = std.mem.replace(mut app.exports.has_worker, false)
     for path in paths {
         let count = app.tabs.len()
         app.open_files([path.clone()], false, mut cmds)
@@ -91,5 +93,6 @@ fn App.play_on(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lette
         app.export_to(to, mut cmds)
         app.close_now(app.current)
     }
+    app.exports.has_worker = has_worker
     app.current = std.num.min(before, if app.tabs.is_empty() { 0 } else { app.tabs.len() - 1 })
 }

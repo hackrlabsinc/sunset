@@ -1,0 +1,89 @@
+/// Tests of exports that a worker finishes.
+namespace sunset
+
+/// An app with one painted document, whose exports wait for a worker.
+priv fn exporting_app(color: paint.Color) -> App needs { lettering.Native, std.tasks.Tasks } {
+    let app = App {}
+    let d = document.Document.new(300, 200)
+    let _ = d.add("Paper", document.Node { id: d.take_id(), content: .Pixels(document.Pixels.of(paint.Picture.filled(d.area(), color))) }, .None)
+    app.open_document(move d, "")
+    app.exports.has_worker = true
+    app
+}
+
+/// Whether all of a picture file has this color.
+priv fn shows(bytes: [u8], color: paint.Color) -> bool needs { files.Native, lettering.Native, std.tasks.Tasks } {
+    let read = try files.open("red.png", bytes)
+    read is .Ok(d) && d.nodes[0].content is .Pixels(pixels) && pixels.tiles.color_at(0, 0) == color && pixels.tiles.color_at(299, 199) == color
+}
+
+test "an export is written by the worker, also after its document changed and closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = std.r#test.TempDir.new()?
+        let app = exporting_app(paint.Color { r: 1.0 })
+        let cmds = ui.Cmds.new<Msg>()
+        let path = std.path.join(folder.path(), "red.png")
+        app.export_to(path, mut cmds)
+        app.close_now(0)
+        let was_waiting = app.exports.waiting.len() == 1
+        let todo = std.sync.Channel.new<Packed>(0)
+        let done = std.sync.Channel.new<Written>(0)
+        scope {
+            let worker = fork { write_exports(todo, done) }
+            app.trade_exports(todo, done)
+            std.sync.Channel.close(todo)
+            std.tasks.Task.join_ok(move worker)
+        }
+        app.trade_exports(todo, done)
+        app.follow_exports(mut cmds)
+        std.sync.Channel.release(move todo)
+        std.sync.Channel.release(move done)
+        let read = try std.sys.Fs.read(path)
+        let _ = try folder.close()
+        assert(was_waiting && app.exports.batches.is_empty() && app.exports.sent.is_empty())
+        assert(read is .Ok(bytes) && shows(bytes, paint.Color { r: 1.0 }))
+    }
+}
+
+test "the last export with a name wins, and closing waits for all of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = std.r#test.TempDir.new()?
+        let app = exporting_app(paint.Color { r: 1.0 })
+        let cmds = ui.Cmds.new<Msg>()
+        let path = std.path.join(folder.path(), "same.png")
+        let todo = std.sync.Channel.new<Packed>(0)
+        let done = std.sync.Channel.new<Written>(0)
+        scope {
+            let worker = fork { write_exports(todo, done) }
+            app.export_to(path, mut cmds)
+            app.trade_exports(todo, done)
+            let id = app.tabs[0].document.nodes[0].id
+            let _ = app.tabs[0].document.apply(.Content { id, content: .Pixels(document.Pixels.of(paint.Picture.filled(app.tabs[0].document.area(), paint.Color { b: 1.0 }))) })
+            app.export_to(path, mut cmds)
+            app.trade_exports(todo, done)
+            std.sync.Channel.close(todo)
+            std.tasks.Task.join_ok(move worker)
+        }
+        app.trade_exports(todo, done)
+        std.sync.Channel.release(move todo)
+        std.sync.Channel.release(move done)
+        let read = try std.sys.Fs.read(path)
+        let _ = try folder.close()
+        assert(app.exports.done.len() == 2)
+        assert(read is .Ok(bytes) && shows(bytes, paint.Color { b: 1.0 }))
+    }
+}
+
+test "an export that can't be written is told and forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let app = exporting_app(paint.WHITE)
+        let cmds = ui.Cmds.new<Msg>()
+        app.exports.has_worker = false
+        app.export_to("/nowhere/at/all.png", mut cmds)
+        assert(app.exports.done.len() == 1 && app.exports.done[0].problem is .Some(_))
+        app.follow_exports(mut cmds)
+        assert(app.exports.batches.is_empty() && app.exports.done.is_empty())
+    }
+}
+
+test "looking after exports leaves a preview open" { assert(Msg.FollowExports.keeps_operation()) }

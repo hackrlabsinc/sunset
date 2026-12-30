@@ -51,9 +51,9 @@ fn CanvasTurn.matrix(turn: CanvasTurn) -> shape.Matrix {
 }
 
 /// Whether something can happen while an operation is set up. Anything else applies it first.
-priv fn Msg.keeps_operation(msg: Msg) -> bool {
+fn Msg.keeps_operation(msg: Msg) -> bool {
     match msg {
-        .Viewer(_) | .Zoom(_) | .ZoomBy(_) | .Shell(_) | .Toasts(_) | .MenuBar(_) | .Command(_) | .EndOperation { .. } | .Do(.ToggleTheme) => true
+        .Viewer(_) | .Zoom(_) | .ZoomBy(_) | .Shell(_) | .Toasts(_) | .FollowExports | .MenuBar(_) | .Command(_) | .EndOperation { .. } | .Do(.ToggleTheme) => true
         .Panel(change) => match change {
             .Slide { field, .. } | .Number { field, .. } | .Set { field, .. } => field is .Operation(_)
             .OpenColor { slot, .. } => slot is .Control(.Operation(_))
@@ -107,6 +107,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Ruler { is_vertical, event } => app.pull_guide(is_vertical, event)
+        .FollowExports => app.follow_exports(mut cmds)
         .KeepBrush => app.keep_brush(mut cmds)
         .KeepGradient(slot) => app.keep_gradient(slot, mut cmds)
         .Operate(kind) => app.start_operation(kind, mut cmds)

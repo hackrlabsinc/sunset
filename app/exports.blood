@@ -1,0 +1,132 @@
+/// Packs exported pictures and writes them while the window goes on.
+///
+/// The document is drawn at once, so it can change or close right after. A worker does the rest,
+/// which takes seconds for some formats. It takes files in the order that they were asked for.
+namespace sunset
+
+/// A picture on its way to a file.
+pub struct Packed { path: str, drawn: files.Drawn, batch: u64 }
+
+/// How that ended, with a message if it failed.
+pub struct Written { path: str, batch: u64, problem: Option<str> }
+
+/// A picture that the worker has.
+priv struct Sent { path: str, pixels: u64 }
+
+/// The files of one export, which people hear about together.
+priv struct Batch {
+    id: u64
+    /// What to say in the end.
+    title: str
+    name: str
+    left: u64
+    started: u64
+    is_told: bool = false
+}
+
+pub struct Exports {
+    /// Whether a worker with `write_exports` takes the files. Without one, they are written at once.
+    pub has_worker: bool = false
+    waiting: Vec<Packed> = []
+    /// What the worker didn't finish, from first to last.
+    sent: Vec<Sent> = []
+    done: Vec<Written> = []
+    batches: Vec<Batch> = []
+    next: u64 = 1
+}
+
+/// How many pixels can wait. More of them are packed at once, as they would take gigabytes.
+priv const MOST_WAITING: u64 = 134_217_728
+/// Nanoseconds after which people hear that it takes a while.
+priv const LONG: u64 = 400_000_000
+
+/// Writes the files that come in, until `todo` closes.
+pub fn write_exports(todo: std.sync.Channel<Packed>, done: std.sync.Channel<Written>) needs { files.Native, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let next = try todo.recv()
+        let .Ok(packed) = move next else { return }
+        let _ = done.send(write_packed(move packed))
+    }
+}
+
+/// Gives the worker what waits, and takes what it finished. Call it between frames.
+pub fn App.trade_exports(mut app: App, todo: std.sync.Channel<Packed>, done: std.sync.Channel<Written>) {
+    for packed in move std.mem.take(mut app.exports.waiting) {
+        app.exports.sent.push(Sent { path: packed.path.clone(), pixels: packed.drawn.pixels() })
+        let _ = todo.try_send(move packed)
+    }
+    while done.try_recv() is .Ok(written) {
+        let _ = try app.exports.sent.remove(0)
+        app.exports.done.push(move written)
+    }
+}
+
+/// Tells about files that couldn't be written after the window is gone.
+pub fn App.report_exports(app: App) needs { std.sys.Stdio } {
+    for file in app.exports.done { if file.problem is .Some(problem) { std.sys.Stdio.eprintln("Can't export ${file.path}: $problem") } }
+}
+
+priv fn write_packed(move p: Packed) -> Written needs { files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let Packed { path, drawn, batch } = move p
+    let made = try drawn.pack()
+    let problem: Option<str> = match move made {
+        .Ok(bytes) => { let wrote = try write_whole(path, move bytes); if wrote is .Err(e) { .Some(io_message(e)) } else { .None } }
+        .Err(e) => .Some(e.message())
+    }
+    Written { path: move path, batch, problem: move problem }
+}
+
+/// Starts an export of `count` files, and returns the number to add them with. `title` is for when
+/// all of them are written.
+fn App.begin_export(mut app: App, title: str, name: str, count: u64, mut cmds: ui.Cmds<Msg>) -> u64 {
+    let id = app.exports.next
+    app.exports.next += 1
+    app.exports.batches.push(Batch { id, title: title.clone(), name: name.clone(), left: count, started: std.perf.now_ns() })
+    // While others are on their way, that message is too.
+    if app.exports.batches.len() == 1 { cmds.send(.FollowExports) }
+    id
+}
+
+fn App.add_export(mut app: App, batch: u64, path: str, move drawn: files.Drawn) needs { files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let packed = Packed { path: path.clone(), drawn: move drawn, batch }
+    let pixels = packed.drawn.pixels()
+    let is_waiting = false
+    for other in app.exports.waiting { pixels += other.drawn.pixels(); if other.path == path { is_waiting = true } }
+    for other in app.exports.sent { pixels += other.pixels; if other.path == path { is_waiting = true } }
+    // The later one of two with the same name has to win.
+    if app.exports.has_worker && (is_waiting || pixels <= MOST_WAITING) { app.exports.waiting.push(move packed); return }
+    app.exports.done.push(write_packed(move packed))
+}
+
+/// Gives up on the rest of an export, after a problem that was told already.
+fn App.drop_export(mut app: App, batch: u64) {
+    app.exports.waiting.retain { file => file.batch != batch }
+    app.exports.batches.retain { one => one.id != batch }
+}
+
+/// Tells about the files that are written, and looks again soon if there are more.
+fn App.follow_exports(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    for file in move std.mem.take(mut app.exports.done) {
+        let Written { path, batch, problem } = move file
+        let found: Option<u64> = for i in 0..app.exports.batches.len() { if app.exports.batches[i].id == batch { break .Some(i) } } else { .None }
+        let .Some(at) = found else { continue }
+        if problem is .Some(why) {
+            app.drop_export(batch)
+            app.tell_more(.Destructive, "Can't export ${file_name(path)}", why, mut cmds)
+            continue
+        }
+        app.exports.batches[at].left -= 1
+        if app.exports.batches[at].left > 0 { continue }
+        let title = app.exports.batches[at].title.clone()
+        app.drop_export(batch)
+        app.tell(.Success, title, mut cmds)
+    }
+    let now = std.perf.now_ns()
+    for i in 0..app.exports.batches.len() {
+        if app.exports.batches[i].is_told || now - app.exports.batches[i].started < LONG { continue }
+        app.exports.batches[i].is_told = true
+        let name = app.exports.batches[i].name.clone()
+        app.tell(.Neutral, "Exporting $name…", mut cmds)
+    }
+    if !app.exports.batches.is_empty() { cmds.after(std.time.millis(50), .FollowExports) }
+}

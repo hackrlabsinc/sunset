@@ -30,6 +30,8 @@ pub enum Msg {
     Toasts(bloodyui.ToastEvent)
     Command(bloodyui.CommandEvent)
     MenuBar(bloodyui.MenuBarEvent)
+    /// Looks whether exported files are written.
+    FollowExports
     KeepBrush
     KeepGradient(InkSlot)
     Quit
@@ -73,6 +75,7 @@ pub struct App {
     pub operation: Option<Operation> = .None
     pub dialogs: DialogState = DialogState {}
     pub presets: Presets = Presets {}
+    pub exports: Exports = Exports {}
     pub recording: Recording = Recording {}
     /// What was copied, from the back to the front.
     pub clipboard: Vec<document.Node> = []
