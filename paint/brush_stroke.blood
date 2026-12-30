@@ -306,6 +306,7 @@ priv fn BrushStroke.compose(s: BrushStroke, mut tiles: Tiles, key: TileKey, dirt
             }
         }
     }
+    tiles.measure(key)
 }
 
 /// How much of the ink each pixel of an area gets.

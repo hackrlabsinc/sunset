@@ -49,3 +49,26 @@ test "multiplying makes the product" {
     below.blend(Picture.filled(Area { width: 1, height: 1 }, Color { r: 0.5, g: 1.0, b: 0.0 }), .Multiply, 1.0, false)
     assert std.f32.abs(below.pixels[0] - 0.25) < 0.0001 && std.f32.abs(below.pixels[1] - 0.5) < 0.0001 && below.pixels[2] < 0.0001
 }
+
+test "the used area is right after every kind of change" {
+    let t = Tiles.colors()
+    let journal: Vec<TileChange> = []
+    t.write(Picture.filled(Area { x: -10, y: 250, width: 300, height: 20 }, WHITE), mut journal)
+    assert(t.used_area() == (Area { x: -10, y: 250, width: 300, height: 20 }))
+    t.write(Picture.clear(Area { x: -10, y: 240, width: 300, height: 15 }), mut journal)
+    assert(t.used_area() == (Area { x: -10, y: 255, width: 300, height: 15 }))
+    // What went to the journal comes back.
+    t.write(Picture.clear(Area { x: -300, y: 0, width: 900, height: 600 }), mut journal)
+    assert(t.used_area().is_empty())
+    t.drop_empty(mut journal)
+    assert(t.is_empty() && t.used_area().is_empty())
+    let second: Vec<TileChange> = []
+    t.write(Picture.filled(Area { x: 3, y: 4, width: 5, height: 6 }, WHITE), mut second)
+    let copy = t.clone()
+    for change in move second { let _ = t.swap(move change) }
+    assert(t.used_area().is_empty() && copy.used_area() == (Area { x: 3, y: 4, width: 5, height: 6 }))
+    let m = Tiles.mask(1.0)
+    let third: Vec<TileChange> = []
+    m.write_mask(Mask.filled(Area { x: 100, y: 100, width: 1, height: 300 }, 0.0), mut third)
+    assert(m.used_area() == (Area { x: 100, y: 100, width: 1, height: 300 }))
+}

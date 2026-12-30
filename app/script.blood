@@ -4,6 +4,8 @@
 /// - `click KEYS` and `double KEYS` click the middle of a node, from its keys: `root/top/develop`
 /// - `press LABEL` clicks the front node with that label
 /// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
+/// - `glide X Y X2 Y2 FRAMES EVENTS` moves there with that many pointer events in each frame, and
+///   prints how long the frames took
 /// - `right X Y` clicks there with the right button
 /// - `scroll X Y DY` turns the wheel there
 /// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
@@ -32,6 +34,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
                 if found is .Some(msg) { tell(mut scene, mut app, msg.clone()) } else { std.sys.Stdio.eprintln("Can't run $rest") }
             }
             "nodes" => print_nodes(scene, rest)
+            "glide" => if !glide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             "right" => if !right_click(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             _ => if !act(mut scene, mut app, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
         }
@@ -65,6 +68,41 @@ priv fn send(mut scene: ui.Scene<Msg>, mut app: App, move input: ui.Input) needs
 
 priv fn pass_on(mut scene: ui.Scene<Msg>, mut app: App, input: ui.Input, on: (mut App, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg>) {
     scene.input_with(mut app, input, draw, on)
+}
+
+/// Moves the pointer without waiting between frames, to find out how much work they are.
+priv fn glide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+} {
+    if words.len() != 7 { return false }
+    let n: Vec<f64> = []
+    for word in words[1..7] { n.push(std.num.parse_f64(word) ?? return false) }
+    let (frames, events) = (std.num.max(n[4], 1.0).to_u64(), std.num.max(n[5], 1.0).to_u64())
+    let (input, before, drawing): (u64, u64, u64) = (0, 0, 0)
+    let times: Vec<u64> = []
+    for frame in 0..frames {
+        let start = std.perf.now_ns()
+        for k in 0..events {
+            let share = (frame * events + k + 1).to_f64() / (frames * events).to_f64()
+            let (x, y) = (n[0] + (n[2] - n[0]) * share, n[1] + (n[3] - n[1]) * share)
+            // Events count in sixteenths of a point.
+            let event = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: std.f64.round(x * 16.0).to_i32(), b: std.f64.round(y * 16.0).to_i32(), t_ns: std.perf.now_ns() }
+            let _ = turns.handle_event(mut window, mut scene, mut app, event, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) })
+        }
+        let moved = std.perf.now_ns()
+        if before_frame(mut app, mut window) { scene.invalidate() }
+        let prepared = std.perf.now_ns()
+        turns.draw_frame(mut window, mut scene, app, draw)
+        let end = std.perf.now_ns()
+        input += moved - start
+        before += prepared - moved
+        drawing += end - prepared
+        times.push(end - start)
+    }
+    times.sort()
+    let ms: fn(u64) -> str = { ns => "${(ns / 10_000).to_f64() / 100.0}" }
+    std.sys.Stdio.eprintln("glide: ${ms(times[frames / 2])} ms per frame, slowest ${ms(times[frames - 1])} (events ${ms(input / frames)}, before ${ms(before / frames)}, draw ${ms(drawing / frames)})")
+    true
 }
 
 /// The other steps can't say which button they press.
