@@ -191,7 +191,7 @@ priv fn GpuStore.grow(mut s: GpuStore) -> bool needs { graphics.Native } {
     }
     s.gpu.move_bytes(s.memory, larger, s.memory.size)
     // What was written to the old memory has to be there before the copy, and what comes next after it.
-    if !s.gpu.submit() { return false }
+    if !s.gpu.submit() { larger.release(); return false }
     s.memory.release()
     s.memory = larger
     true
