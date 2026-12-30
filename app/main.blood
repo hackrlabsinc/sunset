@@ -72,7 +72,6 @@ pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.Wind
     app.update_tones()
     let i = app.current
     let has_more = app.tabs[i].prepare_tiles(mut window)
-    let marks = typed_marks(app)
-    app.typed = move marks
-    has_more
+    let has_moved = app.update_typed()
+    has_more || has_moved
 }

@@ -208,9 +208,25 @@ pub struct TypedMarks {
     picked: Vec<(shape.Point, shape.Point, f64)> = []
     /// The corners of the box that wraps the text.
     frame: Vec<shape.Point> = []
+    /// What they were placed for.
+    of: Option<(Typing, document.Text)> = .None
 }
 
-fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
+/// Places the caret and the selected letters again if they or the text changed. Returns whether it did.
+pub fn App.update_typed(mut app: App) -> bool needs { lettering.Native } {
+    let typing = app.tools.typing
+    let is_same = if typing is .Some(now) && app.typed.of is .Some((before, text)) {
+        now.node == before.node && now.caret == before.caret && now.anchor == before.anchor && app.tabs[app.current].document.find(now.node) is .Some(node) && node.content is .Text(shown) && shown == text
+    } else { typing is .None && app.typed.of is .None }
+    if is_same { return false }
+    let marks = typed_marks(app)
+    // Text that is gone has no marks, before and after.
+    let is_new = marks.of is .Some(_) || app.typed.of is .Some(_)
+    app.typed = move marks
+    is_new
+}
+
+priv fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
     let out = TypedMarks {}
     let .Some(typing) = app.tools.typing else { return move out }
     let .Some(text) = app.tabs[app.current].text_of(typing.node) else { return move out }
@@ -233,6 +249,7 @@ fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
         let row = laid.lines[line]
         out.caret = .Some((turn.apply(shape.at(x, row.baseline - row.ascent)), turn.apply(shape.at(x, row.baseline + row.descent))))
     }
+    out.of = .Some((typing, move text))
     out
 }
 
