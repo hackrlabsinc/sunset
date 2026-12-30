@@ -1,0 +1,58 @@
+/// Tests of dialogs and of artboards in the panel.
+namespace sunset
+
+/// Two artboards next to each other with a square on the second.
+priv fn two_boards() -> document.Document {
+    let d = document.Document.new(200, 100)
+    d.setup.artboards = [document.Artboard { name: "One", bounds: shape.Bounds.of(0.0, 0.0, 90.0, 100.0) }, document.Artboard { name: "Two", bounds: shape.Bounds.of(100.0, 0.0, 100.0, 100.0) }]
+    let id = d.take_id()
+    let _ = d.add("Shape", document.Node { id, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(110.0, 10.0, 20.0, 20.0)), marks: [document.Mark { ink: .Solid(paint.BLACK) }] }) }, .None)
+    d
+}
+
+test "a file with several pages asks which to open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = "/tmp/sunset-pages-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/two.pdf", files.export_pdf(two_boards(), files.PdfOptions {})?)?
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_paths(["$folder/two.pdf"], mut cmds)
+        assert(app.tabs.is_empty() && app.dialogs.kind == .Pages && app.dialogs.last_page == 2.0)
+        app.dialogs.set(.FirstPage, 2.0)
+        cmds = on(mut app, .Dialog(.Confirm), move cmds)
+        assert(app.tabs.len() == 1 && app.tabs[0].document.width == 100 && app.dialogs.kind == .None && app.dialogs.paged.is_empty())
+    }
+}
+
+test "an artboard gets a name and moves with what is on it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_document(two_boards(), "")
+        app.set_tool(.Artboard)
+        app.tools.board = .Some(1)
+        cmds = on(mut app, .Panel(.BoardName("Cover")), move cmds)
+        cmds = on(mut app, .Panel(.Set { field: .Board(0), value: 120.0 }), move cmds)
+        let board = app.tabs[0].document.setup.artboards[1].clone()
+        assert(board.name == "Cover" && board.bounds.left == 120.0 && board.bounds.width() == 100.0)
+        assert(app.tabs[0].document.nodes[0].bounds() is .Some(b) && b.left == 130.0)
+        cmds = on(mut app, .Do(.Undo), move cmds)
+        assert(app.tabs[0].document.setup.artboards[1].bounds.left == 100.0)
+    }
+}
+
+test "the export dialog tells about how large the file gets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_document(two_boards(), "")
+        cmds = on(mut app, .Dialog(.Open(.Export)), move cmds)
+        let small = app.dialogs.export_size ?? 0
+        cmds = on(mut app, .Panel(.Set { field: .Dialog(.Scale), value: 400.0 }), move cmds)
+        assert(small > 0 && (app.dialogs.export_size ?? 0) > small)
+        cmds = on(mut app, .Dialog(.ExportPart(.Layers)), move cmds)
+        assert(app.dialogs.export_size is .None)
+    }
+}

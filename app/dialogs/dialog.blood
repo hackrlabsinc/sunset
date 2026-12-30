@@ -11,13 +11,15 @@ pub enum DialogKind {
     ExportSwatches
     /// Asks for pictures to play the recorded steps on.
     PlayOn
+    /// Asks for the pages of a PDF file.
+    Pages
     /// Asks what to do with the changes of a document before it closes.
     Unsaved { tab: u64 }
 }
 
 /// A number in a dialog.
 @derive(Copy, Eq, Show)
-pub enum DialogField { Width, Height, Resolution, Scale, Quality, Colors, FrameTime }
+pub enum DialogField { Width, Height, Resolution, Scale, Quality, Colors, FrameTime, FirstPage, LastPage }
 
 /// What an export makes files of.
 @derive(Copy, Eq, Show)
@@ -35,6 +37,9 @@ const DRAWINGS: [(str, str); 4] = [("SVG", "svg"), ("PDF", "pdf"), ("PSD", "psd"
 /// Something about an export that is on or off.
 @derive(Copy, Eq, Show)
 pub enum ExportOption { Deep, Lossless, Progressive, FullColor }
+
+/// A file that waits for an answer on which pages to open.
+pub struct PagedFile { pub path: str, bytes: Vec<u8>, pub count: u64 }
 
 pub struct DialogState {
     pub kind: DialogKind = .None
@@ -56,6 +61,13 @@ pub struct DialogState {
     pub export: files.Export = files.Export {}
     pub export_part: ExportPart = .Document
     pub animation: files.Animation = files.Animation {}
+    /// About how many bytes an export of the whole document takes.
+    pub export_size: Option<u64> = .None
+    /// Whether a number changed since that was found out.
+    pub is_size_old: bool = false
+    pub paged: Vec<PagedFile> = []
+    pub first_page: f64 = 1.0
+    pub last_page: f64 = 1.0
     /// Whether a tab closes once it is saved, and the app once no changes are left.
     pub then_closes: bool = false
     pub then_quits: bool = false
@@ -106,7 +118,7 @@ pub fn DialogState.browser_options(s: DialogState) -> bloodyui.FileBrowserOption
 fn DialogState.export_ending(s: DialogState) -> str { if s.export_kind < files.FORMATS.len() { files.FORMATS[s.export_kind].ending() } else { DRAWINGS[s.export_kind - files.FORMATS.len()].1.clone() } }
 
 fn DialogState.value(s: DialogState, field: DialogField) -> f64 {
-    match field { .Width => s.width, .Height => s.height, .Resolution => s.resolution, .Scale => s.export.scale * 100.0, .Quality => s.export.quality.to_f64(), .Colors => s.export.colors.to_f64(), .FrameTime => s.animation.milliseconds.to_f64() }
+    match field { .Width => s.width, .Height => s.height, .Resolution => s.resolution, .Scale => s.export.scale * 100.0, .Quality => s.export.quality.to_f64(), .Colors => s.export.colors.to_f64(), .FrameTime => s.animation.milliseconds.to_f64(), .FirstPage => s.first_page, .LastPage => s.last_page }
 }
 
 fn DialogState.set(mut s: DialogState, field: DialogField, value: f64) {
@@ -118,6 +130,8 @@ fn DialogState.set(mut s: DialogState, field: DialogField, value: f64) {
         .Quality => s.export.quality = value.to_u64()
         .Colors => s.export.colors = value.to_u64()
         .FrameTime => s.animation.milliseconds = value.to_u64()
+        .FirstPage => { s.first_page = value; s.last_page = std.num.max(s.last_page, value) }
+        .LastPage => { s.last_page = value; s.first_page = std.num.min(s.first_page, value) }
     }
 }
 
@@ -156,6 +170,7 @@ priv fn App.show_folder(mut app: App, path: str) needs { std.sys.Fs } {
 }
 
 fn App.update_dialog(mut app: App, move msg: DialogMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let is_export = msg is .Open(.Export) | .ExportKind(_) | .ExportPart(_) | .ExportOption(_)
     match move msg {
         .Open(kind) => app.open_dialog(kind, mut cmds)
         .Close => app.close_dialog()
@@ -200,9 +215,11 @@ fn App.update_dialog(mut app: App, move msg: DialogMsg, mut cmds: ui.Cmds<Msg>) 
             }
         }
     }
+    if is_export { app.estimate_export() }
 }
 
 priv fn App.close_dialog(mut app: App) {
+    app.dialogs.paged = []
     app.dialogs.kind = .None
     app.dialogs.then_closes = false
     app.dialogs.then_quits = false
@@ -278,6 +295,7 @@ priv fn App.confirm_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs { letteri
         }
         return app.open_document(move d, "")
     }
+    if kind == .Pages { return app.open_pages(mut cmds) }
     if !app.has_tab() { return }
     let i = app.current
     match kind {

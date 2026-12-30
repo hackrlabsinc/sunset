@@ -25,7 +25,7 @@ fn App.record(mut app: App, msg: Msg) { if app.recording.is_on && !app.recording
 /// Records the last number of a control, and forgets those before.
 fn App.record_field(mut app: App, field: Field, value: f32) {
     // The numbers of an operation come when it ends, and tools aren't part of the steps.
-    if !app.recording.is_on || app.recording.is_playing || field is .Operation(_) | .Brush(_) | .Tool(_) | .Dialog(_) { return }
+    if !app.recording.is_on || app.recording.is_playing || field is .Operation(_) | .Brush(_) | .Tool(_) | .Dialog(_) | .Board(_) { return }
     let is_same = if app.recording.steps.is_empty() { false } else { app.recording.steps[app.recording.steps.len() - 1] is .Panel(.Set { field: other, .. }) && other == field }
     if is_same { let _ = app.recording.steps.try_pop() }
     app.recording.steps.push(.Panel(.Set { field, value }))
@@ -79,7 +79,7 @@ fn App.play_on(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lette
     app.dialogs.export_part = .Document
     for path in paths {
         let count = app.tabs.len()
-        app.open_paths([path.clone()], mut cmds)
+        app.open_files([path.clone()], false, mut cmds)
         // One that was open already stays as it is.
         if app.tabs.len() == count { continue }
         app.play(mut cmds)

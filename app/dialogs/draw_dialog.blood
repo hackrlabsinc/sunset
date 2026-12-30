@@ -12,6 +12,18 @@ fn draw_dialog(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme)
             bloodyui.switch(mut v, t, "shape", "Keep proportions", s.keeps_shape, .Dialog(.KeepShape(!s.keeps_shape)))
         }
         .CanvasSize => size_dialog(mut v, t, "Canvas size", "Resize", 420.0) { mut v => draw_sizes(app, mut v, t); draw_anchor(s, mut v, t) }
+        .Pages => size_dialog(mut v, t, "Which pages?", "Open", 420.0) { mut v =>
+            if !s.paged.is_empty() {
+                let count = s.paged[0].count
+                bloodyui.text(mut v, t, "body", "${file_name(s.paged[0].path)} has $count pages.", QUIET)
+                let options = bloodyui.NumberFieldOptions { min: .Some(1.0), max: .Some(count.to_f64()) }
+                v.row("pages", ui.Box { gap: 8.0 }) { mut v =>
+                    number(app, mut v, t, .Dialog(.FirstPage), "From", options)
+                    number(app, mut v, t, .Dialog(.LastPage), "To", options)
+                }
+                number(app, mut v, t, .Dialog(.Resolution), "Resolution", bloodyui.NumberFieldOptions { unit: "ppi", min: .Some(1.0), max: .Some(1200.0) })
+            }
+        }
         .Export => size_dialog(mut v, t, "Export", "Choose place…", 600.0) { mut v => draw_export(app, s, mut v, t) }
         .Unsaved { tab } => {
             let name = for i in 0..app.tabs.len() { if app.tabs[i].key == tab { break app.tabs[i].title() } } else { "" }
@@ -83,6 +95,12 @@ priv fn draw_anchor(s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }
 }
 
+/// A number of bytes for people.
+priv fn size_of(bytes: u64) -> str {
+    let one = bloodyui.NumberFieldOptions { decimals: 1 }
+    if bytes < 1000 { "$bytes B" } else if bytes < 1_000_000 { "${(bytes + 500) / 1000} kB" } else { "${one.format(bytes.to_f64() / 1_000_000.0)} MB" }
+}
+
 priv fn draw_export(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let segments: Vec<bloodyui.Segment> = [bloodyui.Segment { label: format.title() } for format in files.FORMATS]
     for (title, _) in DRAWINGS { segments.push(bloodyui.Segment { label: title.clone() }) }
@@ -107,4 +125,5 @@ priv fn draw_export(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.T
         _ => []
     }
     for (option, title, is_on) in options { bloodyui.switch(mut v, t, "$option", title, is_on, .Dialog(.ExportOption(option))) }
+    if s.export_size is .Some(bytes) { bloodyui.text(mut v, t, "bytes", "About ${size_of(bytes)}", QUIET) }
 }

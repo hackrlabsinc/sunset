@@ -104,22 +104,69 @@ fn write_whole(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.
 
 /// Opens files, each in a tab of its own.
 pub fn App.open_paths(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    app.open_files(paths, true, mut cmds)
+    app.ask_for_pages()
+}
+
+/// Opens files. Those with several pages wait in `paged` for an answer if `asks`, and else open
+/// with their first pages.
+fn App.open_files(mut app: App, paths: [str], asks: bool, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     for path in paths {
         if is_preset_file(path) { app.import_presets(path, mut cmds); continue }
         let there: Option<u64> = for i in 0..app.tabs.len() { if app.tabs[i].path == path { break .Some(i) } } else { .None }
         if there is .Some(i) { app.finish_typing(); app.cancel_drag(); app.current = i; continue }
         let .Some(bytes) = app.read_file(path, mut cmds) else { continue }
+        let count: u64 = if asks && has_ending(path, "pdf") { let counted = try files.pdf_page_count(bytes); if counted is .Ok(n) { n } else { 1 } } else { 1 }
+        if count > 1 { app.dialogs.paged.push(PagedFile { path: path.clone(), bytes: move bytes, count }); continue }
         let opened = try files.open_with_notes(file_name(path), bytes)
-        match move opened {
-            .Ok(found) => {
-                let files.Opened { document: d, notes } = move found
-                app.finish_typing()
-                app.open_document(move d, path)
-                if !notes.is_empty() { app.tell_more(.Warning, "${file_name(path)} looks different", std.text.join(notes, " "), mut cmds) }
-            }
-            .Err(e) => app.tell_more(.Destructive, "Can't open ${file_name(path)}", e.message(), mut cmds)
-        }
+        app.show_opened(path, move opened, mut cmds)
     }
+}
+
+/// Puts what was in a file in a tab, or tells why that isn't possible.
+priv fn App.show_opened(mut app: App, path: str, move opened: Result<files.Opened, files.Error>, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    match move opened {
+        .Ok(found) => {
+            let files.Opened { document: d, notes } = move found
+            app.finish_typing()
+            app.open_document(move d, path)
+            if !notes.is_empty() { app.tell_more(.Warning, "${file_name(path)} looks different", std.text.join(notes, " "), mut cmds) }
+        }
+        .Err(e) => app.tell_more(.Destructive, "Can't open ${file_name(path)}", e.message(), mut cmds)
+    }
+}
+
+/// Asks about the first file that waits for its pages, if there is one.
+priv fn App.ask_for_pages(mut app: App) {
+    if app.dialogs.paged.is_empty() { return }
+    app.dialogs.kind = .Pages
+    app.dialogs.first_page = 1.0
+    app.dialogs.last_page = std.num.min(app.dialogs.paged[0].count, PAGES_AT_FIRST).to_f64()
+    app.dialogs.resolution = 72.0
+}
+
+/// How many pages are chosen before anyone changes that.
+priv const PAGES_AT_FIRST: u64 = 20
+
+/// Opens the pages that were chosen, each with an artboard.
+fn App.open_pages(mut app: App, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(file) = app.dialogs.paged.try_remove(0) else { return }
+    let PagedFile { path, bytes, count } = move file
+    let first = std.num.clamp(app.dialogs.first_page.to_u64(), 1, count)
+    let last = std.num.clamp(app.dialogs.last_page.to_u64(), first, count)
+    let opened = try files.open_pdf(bare_name(file_name(path)), bytes, files.PdfImport { first: first - 1, count: last - first + 1, resolution: app.dialogs.resolution })
+    app.show_opened(path, move opened, mut cmds)
+    app.ask_for_pages()
+}
+
+/// Finds out about how large the file of an export gets.
+fn App.estimate_export(mut app: App) needs { lettering.Native, files.Native, std.tasks.Tasks } {
+    app.dialogs.export_size = .None
+    app.dialogs.is_size_old = false
+    if !app.has_tab() || app.dialogs.export_kind >= files.FORMATS.len() || app.dialogs.export_part != .Document { return }
+    let d = app.tabs[app.current].document
+    let size = try files.estimate(d, d.bounds(), app.dialogs.export)
+    if size is .Ok(bytes) { app.dialogs.export_size = .Some(bytes) }
 }
 
 fn App.read_file(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) -> Option<Vec<u8>> needs { std.sys.Fs } {

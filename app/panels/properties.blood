@@ -112,6 +112,14 @@ priv fn draw_tool_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             draw_controls(app, mut v, t, settings, 0, settings.len(), { index => Field.Tool(index) })
         }
         section(app, mut v, t, "Brush details") { mut v => draw_controls(app, mut v, t, controls, 4, controls.len(), { index => Field.Brush(index) }) }
+    } else if tool == .Artboard && app.board_now() is .Some(board) {
+        section(app, mut v, t, tool.title()) { mut v =>
+            bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: board.name.clone() }) { move name => .Panel(.BoardName(move name)) }
+            let options = bloodyui.NumberFieldOptions { unit: "px", decimals: 1 }
+            let row = PAIR.frame(mut v, t)
+            v.row("place", row) { mut v => number(app, mut v, t, .Board(0), "X", options); number(app, mut v, t, .Board(1), "Y", options) }
+            v.row("size", row) { mut v => number(app, mut v, t, .Board(2), "W", options); number(app, mut v, t, .Board(3), "H", options) }
+        }
     } else if tool == .Measure && app.tools.measured is .Some((a, b)) {
         let way = b.minus(a)
         let shown = bloodyui.NumberFieldOptions { decimals: 1 }

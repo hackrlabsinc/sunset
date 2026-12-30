@@ -83,7 +83,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Tool(tool) => app.set_tool(tool)
         .Do(command) => app.run(command, mut cmds)
-        .Panel(change) => app.update_panels(move change, mut cmds)
+        .Panel(change) => { app.update_panels(move change, mut cmds); if app.dialogs.is_size_old { app.estimate_export() } }
         .Tools(event) => { app.strip.update(event); if event is .Pick(id) { app.set_tool(TOOLS[id - 1]) } }
         .Tabs(event) => app.update_tabs(event)
         .AddFilter(filter) => app.add_filter(move filter, mut cmds)

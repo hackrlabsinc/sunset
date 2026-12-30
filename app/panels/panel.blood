@@ -21,6 +21,8 @@ pub enum Field {
     /// The settings of the current tool.
     Tool(u64)
     Dialog(DialogField)
+    /// The place and size of the artboard that is selected.
+    Board(u64)
     Operation(u64)
 }
 
@@ -43,6 +45,7 @@ pub enum ColorSlot { Front, Back, Ink(InkSlot), Stop { slot: InkSlot, index: u64
 pub enum Popup { None, Blend, Choice(Field), Layer, Family, Effect, Brushes, Pattern(InkSlot), Gradients(InkSlot) }
 
 pub enum PanelMsg {
+    BoardName(str)
     Slide { field: Field, event: bloodyui.SliderRowEvent }
     Number { field: Field, event: bloodyui.NumberFieldEvent }
     Set { field: Field, value: f32 }
@@ -168,6 +171,7 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
         .RemoveFilter(filter) => app.remove_filter(filter)
         .MaskFilter(filter) => app.toggle_filter_mask(filter, mut cmds)
         .ToggleSection(title) => if has(app.panels.closed, title) { app.panels.closed = [other.clone() for other in app.panels.closed if other != title] } else { app.panels.closed.push(title.clone()) }
+        .BoardName(name) => app.rename_board(name)
         .Ignore => ()
         .AddLayer => app.add_layer()
         .AddMask => app.add_mask()
@@ -205,6 +209,10 @@ fn App.field_value(app: App, field: Field) -> Option<f64> {
         .Opacity => .Some(app.active_node()?.props.opacity.to_f64() * 100.0)
         .Fill => .Some(app.active_node()?.props.fill.to_f64() * 100.0)
         .Dialog(number) => .Some(app.dialogs.value(number))
+        .Board(side) => if app.board_now() is .Some(board) {
+            let b = board.bounds
+            .Some(match side { 0 => b.left, 1 => b.top, 2 => b.width(), _ => b.height() })
+        } else { .None }
         _ => { let control = app.control_at(field)?; .Some(control.value.to_f64()) }
     }
 }
@@ -262,7 +270,8 @@ fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs {
     match field {
         .Brush(index) => { app.tools.brush = app.tools.brush.with_control(index, small); return }
         .Tool(index) => { app.tools.options.set(app.tools.tool, index, small); return }
-        .Dialog(number) => { app.dialogs.set(number, value); return }
+        .Dialog(number) => { app.dialogs.set(number, value); if is_final && app.dialogs.kind == .Export { app.dialogs.is_size_old = true }; return }
+        .Board(side) => return app.set_board(side, value)
         .Operation(index) => return app.set_operation(index, small, is_final)
         .Gradient { slot, control } => {
             if app.ink_in(slot) is .Some(.Gradient(gradient)) { let next = with_gradient_control(gradient, control, small); app.set_ink(slot, .Gradient(move next), is_final) }

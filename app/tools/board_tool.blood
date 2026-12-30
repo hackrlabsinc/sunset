@@ -20,18 +20,14 @@ fn App.press_board(mut app: App, touch: Touch) -> Drag {
 fn App.drag_board(mut app: App, index: u64, handle: Handle, frame: shape.Bounds, touch: Touch) {
     let i = app.current
     app.tabs[i].document.rewind()
-    let setup = app.tabs[i].document.setup.clone()
     // The first artboard takes the place of the canvas, which stays as one.
-    let is_first = setup.artboards.is_empty()
-    if is_first { setup.artboards.push(document.Artboard { name: "Artboard 1", bounds: app.tabs[i].document.bounds() }) }
-    let at = if is_first { index + 1 } else { index }
-    let next = dragged_frame(handle, frame, touch)
-    if at < setup.artboards.len() { setup.artboards[at].bounds = next } else { setup.artboards.push(document.Artboard { name: "Artboard ${setup.artboards.len() + 1}", bounds: next }) }
-    app.tabs[i].document.change(.Setup(move setup))
-    if handle != .Inside { return }
-    let ids: Vec<u64> = []
-    for node in app.tabs[i].document.nodes { if node.bounds() is .Some(b) && !b.is_nothing() && frame.contains(b.center()) { ids.push(node.id) } }
-    app.tabs[i].document.transform(ids, shape.Matrix.moving(shape.at(next.left - frame.left, next.top - frame.top)), true, false)
+    let is_first = app.tabs[i].document.setup.artboards.is_empty()
+    if is_first {
+        let setup = app.tabs[i].document.setup.clone()
+        setup.artboards.push(document.Artboard { name: "Artboard 1", bounds: app.tabs[i].document.bounds() })
+        app.tabs[i].document.change(.Setup(move setup))
+    }
+    app.tabs[i].place_board(if is_first { index + 1 } else { index }, frame, dragged_frame(handle, frame, touch), handle == .Inside)
 }
 
 fn App.release_board(mut app: App) {
@@ -50,6 +46,49 @@ fn App.remove_board(mut app: App) -> bool {
     let _ = setup.artboards.try_remove(k)
     app.tabs[i].document.make("Remove artboard", [.Setup(move setup)])
     true
+}
+
+/// The artboard that is selected.
+fn App.board_now(app: App) -> Option<document.Artboard> {
+    if !app.has_tab() { return .None }
+    let boards = app.tabs[app.current].document.setup.artboards
+    if app.tools.board is .Some(k) && k < boards.len() { .Some(boards[k].clone()) } else { .None }
+}
+
+fn App.rename_board(mut app: App, name: str) {
+    let .Some(k) = app.tools.board else { return }
+    let i = app.current
+    let setup = app.tabs[i].document.setup.clone()
+    if k >= setup.artboards.len() { return }
+    setup.artboards[k].name = name.clone()
+    app.tabs[i].document.adjust("Rename artboard", 1 + k, .Setup(move setup))
+}
+
+/// Changes the left, top, width or height of the artboard, in this order.
+fn App.set_board(mut app: App, side: u64, value: f64) {
+    let (.Some(k), .Some(board)) = (app.tools.board, app.board_now()) else { return }
+    let b = board.bounds
+    let size = std.num.max(value, 1.0)
+    let i = app.current
+    app.tabs[i].document.begin("Artboard")
+    app.tabs[i].place_board(k, b, match side {
+        0 => shape.Bounds.of(value, b.top, b.width(), b.height())
+        1 => shape.Bounds.of(b.left, value, b.width(), b.height())
+        2 => shape.Bounds.of(b.left, b.top, size, b.height())
+        _ => shape.Bounds.of(b.left, b.top, b.width(), size)
+    }, side < 2)
+    app.tabs[i].document.commit()
+}
+
+/// Puts an artboard from one place to another, and what is on it too if `moves`.
+priv fn Tab.place_board(mut tab: Tab, index: u64, from: shape.Bounds, to: shape.Bounds, moves: bool) {
+    let setup = tab.document.setup.clone()
+    if index < setup.artboards.len() { setup.artboards[index].bounds = to } else { setup.artboards.push(document.Artboard { name: "Artboard ${setup.artboards.len() + 1}", bounds: to }) }
+    tab.document.change(.Setup(move setup))
+    if !moves { return }
+    let ids: Vec<u64> = []
+    for node in tab.document.nodes { if node.bounds() is .Some(b) && !b.is_nothing() && from.contains(b.center()) { ids.push(node.id) } }
+    tab.document.transform(ids, shape.Matrix.moving(shape.at(to.left - from.left, to.top - from.top)), true, false)
 }
 
 /// The guide at a place.
