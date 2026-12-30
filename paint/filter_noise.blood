@@ -81,7 +81,7 @@ fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32
             for i in 0..count {
                 let at = first + i
                 let a = p.pixels[at * 4 + 3]
-                if a <= 0.0 { continue }
+                if a < TRACE { continue }
                 let light = planes.lights[at]
                 let to = if strength > 0.0 { sums[i] / sums[NOISE_PART + i] } else { light }
                 for k in 0..3u64 {

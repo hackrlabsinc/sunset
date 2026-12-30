@@ -111,7 +111,7 @@ priv fn Spots.of(p: Picture, is_exact: bool) -> Spots {
     for i in 0..p.area.pixels() {
         let a = values[i * 4 + 3]
         let (place, offset): ([u16; 4], [i16; 4]) = ([0; 4], [0; 4])
-        if a > 0.0 {
+        if a >= TRACE {
             for k in 0..3u64 {
                 let value = unit(values[i * 4 + k] / a)
                 let bin = (value * 255.0 + 0.5).to_i32()
@@ -159,7 +159,7 @@ priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (mut Window, [f
                 if n > 0 { w.step() }
                 let at = corner + (row + half) * width + half + n
                 let a = p.pixels[at * 4 + 3]
-                if a <= 0.0 { continue }
+                if a < TRACE { continue }
                 let own = rgb_at(p.pixels, at)
                 let c = f(mut w, [own[0] / a, own[1] / a, own[2] / a])
                 for k in 0..3u64 { p.pixels[at * 4 + k] = unit(c[k]) * a }
@@ -319,7 +319,7 @@ fn Picture.oil_paint(mut p: Picture, inner: Area, radius: f32, levels: f32) {
     let one = std.num.min(65535.0, 2.0e9 / (side * side).to_f32())
     let dabs = Vec.from_fn(p.area.pixels()) { i =>
         let a = p.pixels[i * 4 + 3]
-        if a <= 0.0 { return OilDab { level: 0, color: [0; 4] } }
+        if a < TRACE { return OilDab { level: 0, color: [0; 4] } }
         let c = [p.pixels[i * 4] / a, p.pixels[i * 4 + 1] / a, p.pixels[i * 4 + 2] / a]
         OilDab { level: std.num.min((unit(luminance(c)) * count.to_f32()).to_u32(), count.to_u32() - 1), color: [(unit(c[0]) * one + 0.5).to_i32(), (unit(c[1]) * one + 0.5).to_i32(), (unit(c[2]) * one + 0.5).to_i32(), 1] }
     }
@@ -341,7 +341,7 @@ fn Picture.oil_paint(mut p: Picture, inner: Area, radius: f32, levels: f32) {
                 }
                 let at = corner + (row + half) * width + half + n
                 let a = p.pixels[at * 4 + 3]
-                if a <= 0.0 { continue }
+                if a < TRACE { continue }
                 let c = common_color(square)
                 for k in 0..3u64 { p.pixels[at * 4 + k] = unit(c[k] / one) * a }
             }
@@ -432,7 +432,7 @@ fn Picture.spread_extremes(mut p: Picture, inner: Area, radius: f32, is_lowest: 
     let from: Vec<f32> = Vec.filled(p.pixels.len(), ABSENT)
     for i in 0..p.area.pixels() {
         let a = p.pixels[i * 4 + 3]
-        if a <= 0.0 { continue }
+        if a < TRACE { continue }
         for k in 0..3u64 { let value = p.pixels[i * 4 + k] / a; from[i * 4 + k] = if is_lowest { 1.0 - value } else { value } }
     }
     let highest = Picture { area: p.area, pixels: move from }

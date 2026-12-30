@@ -148,7 +148,8 @@ test "filters give numbers where a layer is almost transparent" {
     for y in 20..40i64 {
         for x in 20..40i64 {
             let i = layer.area.index(x, y) * 4
-            for k in 0..4u64 { layer.pixels[i + k] = 0.000001 * (x - 19).to_f32() }
+            // From traces that no blur would leave to the least that a tile keeps.
+            for k in 0..4u64 { layer.pixels[i + k] = if y < 30 { 0.000001 } else { 0.0000000001 } * (x - 19).to_f32() }
         }
     }
     for group in filter_groups() {
@@ -158,4 +159,22 @@ test "filters give numbers where a layer is almost transparent" {
             for value in p.pixels { assert(value >= -0.001 && value <= 1.001) }
         }
     }
+}
+
+test "what a blur leaves where nothing shows doesn't change filters" {
+    let layer = Picture.clear(Area { width: 80, height: 80 })
+    for y in 20..60i64 { for x in 20..60i64 { let i = layer.area.index(x, y) * 4; for k in 0..3u64 { layer.pixels[i + k] = chance(x / 3, y / 3 + k.to_i64() * 50) }; layer.pixels[i + 3] = 1.0 } }
+    // Rounding leaves tiny values with any color.
+    let traces = layer.clone()
+    for i in 0..traces.area.pixels() { if traces.pixels[i * 4 + 3] == 0.0 { for k in 0..4u64 { traces.pixels[i * 4 + k] = 0.000000001 } } }
+    let wrong: Vec<str> = []
+    for group in filter_groups() {
+        for filter in group.filters {
+            let (a, b) = (layer.clone(), traces.clone())
+            filter.apply(mut a, shape.Bounds.of(20.0, 20.0, 40.0, 40.0))
+            filter.apply(mut b, shape.Bounds.of(20.0, 20.0, 40.0, 40.0))
+            if largest_change(a, b, a.area) > 0.01 { wrong.push(filter.title()) }
+        }
+    }
+    assert std.text.join(wrong, ", ") == ""
 }

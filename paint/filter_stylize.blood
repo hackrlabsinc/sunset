@@ -55,7 +55,7 @@ fn Picture.emboss(mut p: Picture, inner: Area, angle: f32, height: f32, amount: 
         for k in 0..3u64 {
             // A transparent side is as high as the pixel.
             let middle = own[k] / from.pixels[i * 4 + 3]
-            let (one, two) = (if lit[3] > 0.0 { lit[k] / lit[3] } else { middle }, if dark[3] > 0.0 { dark[k] / dark[3] } else { middle })
+            let (one, two) = (if lit[3] >= TRACE { lit[k] / lit[3] } else { middle }, if dark[3] >= TRACE { dark[k] / dark[3] } else { middle })
             out[k] += (two - one) * by
         }
         out
@@ -131,7 +131,7 @@ fn Picture.cut_tiles(mut p: Picture, inner: Area, size: f32, offset: f32, gaps: 
                 let (px, py) = (x - dx, y - dy)
                 if std.f64.floor((px.to_f64() + 0.5) / side).to_i64() != tx || std.f64.floor((py.to_f64() + 0.5) / side).to_i64() != ty { continue }
                 let one = from.at(px, py)
-                if one[3] > 0.0 { c = one }
+                if one[3] >= TRACE { c = one }
             }
         }
         c
