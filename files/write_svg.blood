@@ -101,7 +101,7 @@ priv fn SvgWriter.id_of(mut w: SvgWriter, name: str) -> str {
 }
 
 /// Whether the look of a node depends on what is below it in a way that SVG doesn't have.
-priv fn needs_pixels_below(node: document.Node) -> bool {
+fn needs_pixels_below(node: document.Node) -> bool {
     if !node.props.is_visible { return false }
     if node.content is .Adjustment(_) { return true }
     if node.props.blend != .Normal && node.props.blend != .PassThrough && blend_name(node.props.blend) is .None { return true }
@@ -110,7 +110,17 @@ priv fn needs_pixels_below(node: document.Node) -> bool {
     node.children.any { child => needs_pixels_below(child) || (is_faded && has_blends(child)) }
 }
 
-priv fn has_blends(node: document.Node) -> bool { (node.props.blend != .Normal && node.props.blend != .PassThrough) || node.children.any { child => has_blends(child) } }
+fn has_blends(node: document.Node) -> bool { (node.props.blend != .Normal && node.props.blend != .PassThrough) || node.children.any { child => has_blends(child) } }
+
+/// Whether something in the node mixes with the rest of it, but not with what is below the node.
+fn has_own_blends(node: document.Node) -> bool {
+    match node.content {
+        .Group => node.props.blend != .PassThrough && node.children.any { child => has_blends(child) }
+        .Shape(drawing) => drawing.marks.any { mark => mark.is_visible && mark.blend != .Normal }
+        .Text(text) => text.marks.any { mark => mark.is_visible && mark.blend != .Normal }
+        _ => false
+    }
+}
 
 /// Writes nodes from the bottom to the top. If one needs the pixels below it, all up to it become
 /// one picture.
@@ -174,7 +184,7 @@ priv fn is_plain(node: document.Node) -> bool {
     }
 }
 
-priv fn has_svg_ink(ink: document.Ink) -> bool { if ink is .Gradient(g) { g.kind != .Angle && g.kind != .Diamond } else { true } }
+fn has_svg_ink(ink: document.Ink) -> bool { if ink is .Gradient(g) { g.kind != .Angle && g.kind != .Diamond } else { true } }
 
 /// Writes a node and those that are clipped to it.
 priv fn SvgWriter.node(mut w: SvgWriter, d: document.Document, node: document.Node, clipped: [document.Node]) needs { Native, lettering.Native, std.tasks.Tasks } {
@@ -189,12 +199,12 @@ priv fn SvgWriter.node(mut w: SvgWriter, d: document.Document, node: document.No
     let is_whole = clipped.is_empty() || (edge is .Some(_) && clipped.all { other => !needs_pixels_below(other) })
     if !is_plain(node) || !is_whole {
         // The picture has everything but the blend mode.
-        let alone = node.clone_visible()
+        let alone = visible_copy(node)
         let all: Vec<document.Node> = [move alone]
         for other in clipped { all.push(other.clone()) }
         return w.picture(with_nodes(d, move all), names)
     }
-    if node.props.blend == .Normal && node.is_group() && (node.children.any { child => has_blends(child) }) && node.props.opacity * node.props.fill == 1.0 { names.push(" isolation=\"isolate\"") }
+    if node.props.blend == .Normal && has_own_blends(node) && node.props.opacity * node.props.fill == 1.0 { names.push(" isolation=\"isolate\"") }
     let outer = if node.props.opacity * node.props.fill < 1.0 { " opacity=\"${share_text(node.props.opacity * node.props.fill)}\"" } else { "" }
     let inner = ""
     let blur: f32 = 0.0
@@ -240,7 +250,7 @@ priv fn SvgWriter.node(mut w: SvgWriter, d: document.Document, node: document.No
     if is_double { w.depth -= 1; w.line("</g>") }
 }
 
-priv fn document.Node.clone_visible(n: document.Node) -> document.Node {
+fn visible_copy(n: document.Node) -> document.Node {
     let out = n.clone()
     out.props.is_visible = true
     out.props.is_clipped = false
@@ -249,7 +259,7 @@ priv fn document.Node.clone_visible(n: document.Node) -> document.Node {
 }
 
 /// What a node covers, if it is all there and nothing around the path shows.
-priv fn clip_edge(node: document.Node) -> Option<shape.Path> needs { lettering.Native } {
+fn clip_edge(node: document.Node) -> Option<shape.Path> needs { lettering.Native } {
     if !node.props.effects.is_empty() || !node.props.filters.is_empty() { return .None }
     match node.content {
         .Shape(drawing) => { if drawing.marks.len() != 1 || drawing.marks[0].opacity < 1.0 || !(drawing.marks[0].kind is .Fill) || !is_solid(drawing.marks[0].ink) { return .None } }

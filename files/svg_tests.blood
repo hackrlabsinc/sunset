@@ -152,3 +152,13 @@ test "adjustments and rare blend modes become pixels" {
         assert p.at(10, 10)[1] > 0.99 && p.at(10, 10)[0] < 0.01 && p.at(25, 10)[0] > 0.99
     }
 }
+
+test "marks mix with their own shape and not with the page" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(20, 20)
+        d.nodes.push(document.Node { id: 1, content: .Fill(.Solid(paint.Color { g: 1.0 })) })
+        let mark = document.Mark { ink: .Solid(paint.Color { b: 1.0 }), blend: .Multiply }
+        d.nodes.push(document.Node { id: 2, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(0.0, 0.0, 20.0, 20.0)), marks: [move mark] }) })
+        assert std.text.from_utf8_lossy(export_svg(d, SvgOptions {})).contains("isolation=\"isolate\"")
+    }
+}
