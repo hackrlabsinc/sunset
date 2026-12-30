@@ -1,0 +1,380 @@
+/// The `.sunset` format: a ZIP file with the document as JSON, its tiles, and a small picture of it
+/// for file managers.
+namespace files
+
+/// Goes up when an older Sunset can't open the files any more.
+priv const VERSION: u64 = 1
+
+@derive(std.Json)
+priv struct SavedFile { version: u64, document: SavedDocument }
+
+@derive(std.Json)
+priv struct SavedDocument {
+    name: str
+    width: u64
+    height: u64
+    resolution: f64 = 72.0
+    nodes: Vec<SavedNode> = []
+    setup: document.Setup = document.Setup {}
+    patterns: Vec<SavedPattern> = []
+    selection: Option<SavedTiles> = .None
+    /// What is in smart objects, once for each version.
+    sources: Vec<SavedSource> = []
+    next_id: u64 = 1
+}
+
+@derive(std.Json)
+priv struct SavedSource { version: u64, document: SavedDocument }
+
+@derive(std.Json)
+priv struct SavedNode {
+    id: u64
+    props: document.Props = document.Props {}
+    mask: Option<SavedMask> = .None
+    content: SavedContent = .Group
+    children: Vec<SavedNode> = []
+}
+
+@derive(std.Json)
+priv struct SavedMask {
+    tiles: SavedTiles
+    x: i64 = 0
+    y: i64 = 0
+    is_on: bool = true
+    is_linked: bool = true
+    density: f32 = 1.0
+    feather: f32 = 0.0
+    lift: Option<shape.Matrix> = .None
+}
+
+@derive(std.Json)
+priv enum SavedContent {
+    Group
+    Pixels { tiles: SavedTiles, x: i64, y: i64, lift: Option<shape.Matrix> }
+    Shape(document.Drawing)
+    Text(document.Text)
+    Fill(document.Ink)
+    Adjustment(paint.Adjustment)
+    Placed { version: u64, matrix: shape.Matrix }
+}
+
+@derive(std.Json)
+priv struct SavedPattern { id: u64, name: str, width: u64, height: u64, tiles: SavedTiles }
+
+/// Where the pixels are: `sheet` counts all layers and masks in the file, and `keys` has the column
+/// and row of each tile in turn.
+@derive(std.Json)
+priv struct SavedTiles { sheet: u64, channels: u64, empty: u16, keys: Vec<i64> }
+
+/// The tiles in one entry of the ZIP file, so that threads can share the work.
+priv const TILES_IN_ENTRY: u64 = 32
+
+priv fn entry_name(sheet: u64, part: u64) -> str { "tiles/$sheet-$part" }
+
+priv fn save_tiles(t: paint.Tiles, mut sheets: u64) -> SavedTiles {
+    let keys: Vec<i64> = []
+    for key in t.keys() { keys.push(key.column); keys.push(key.row) }
+    sheets += 1
+    SavedTiles { sheet: sheets - 1, channels: t.channels, empty: t.empty, keys: move keys }
+}
+
+priv fn save_node(node: document.Node, mut sheets: u64) -> SavedNode {
+    let mask: Option<SavedMask> = .None
+    if node.mask is .Some(m) {
+        mask = .Some(SavedMask { tiles: save_tiles(m.tiles, mut sheets), x: m.x, y: m.y, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather, lift: m.lift })
+    }
+    let content: SavedContent = match node.content {
+        .Group => .Group
+        .Pixels(pixels) => .Pixels { tiles: save_tiles(pixels.tiles, mut sheets), x: pixels.x, y: pixels.y, lift: pixels.lift }
+        .Shape(drawing) => .Shape(drawing.clone())
+        .Text(text) => .Text(text.clone())
+        .Fill(ink) => .Fill(ink.clone())
+        .Adjustment(adjustment) => .Adjustment(adjustment.clone())
+        .Placed(placed) => .Placed { version: placed.version, matrix: placed.matrix }
+    }
+    let children: Vec<SavedNode> = []
+    for child in node.children { children.push(save_node(child, mut sheets)) }
+    SavedNode { id: node.id, props: node.props.clone(), mask: move mask, content: move content, children: move children }
+}
+
+/// `nth_tiles` has to go through the document in the same order.
+priv fn save_document(d: document.Document, mut sheets: u64) -> SavedDocument {
+    let nodes: Vec<SavedNode> = []
+    for node in d.nodes { nodes.push(save_node(node, mut sheets)) }
+    let patterns: Vec<SavedPattern> = []
+    for p in d.patterns { patterns.push(SavedPattern { id: p.id, name: p.name.clone(), width: p.width, height: p.height, tiles: save_tiles(p.tiles, mut sheets) }) }
+    let selection: Option<SavedTiles> = .None
+    if d.selection is .Some(tiles) { selection = .Some(save_tiles(tiles, mut sheets)) }
+    let sources: Vec<SavedSource> = []
+    let versions: Vec<u64> = []
+    list_versions(d.nodes, mut versions)
+    for version in versions {
+        if find_placed(d.nodes, version) is .Some(placed) { sources.push(SavedSource { version, document: save_document(placed.source.view(), mut sheets) }) }
+    }
+    SavedDocument {
+        name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: move nodes, setup: d.setup.clone(), patterns: move patterns
+        selection: move selection, sources: move sources, next_id: d.next_id
+    }
+}
+
+/// The versions of the smart objects in these nodes, each once.
+priv fn list_versions(nodes: [document.Node], mut out: Vec<u64>) {
+    for node in nodes {
+        if node.content is .Placed(placed) && !out.contains(placed.version) { out.push(placed.version) }
+        list_versions(node.children, mut out)
+    }
+}
+
+priv fn find_placed(nodes: [document.Node], version: u64) -> Option<view document.Placed> {
+    for i in 0..nodes.len() {
+        if nodes[i].content is .Placed(placed) && placed.version == version { return .Some(placed) }
+        if find_placed(nodes[i].children, version) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The tiles after `left` others, which goes down by those that these nodes have.
+priv fn nth_in_nodes(nodes: [document.Node], mut left: u64) -> Option<view paint.Tiles> {
+    for i in 0..nodes.len() {
+        if nodes[i].mask is .Some(mask) { if left == 0 { return .Some(mask.tiles) }; left -= 1 }
+        if nodes[i].content is .Pixels(pixels) { if left == 0 { return .Some(pixels.tiles) }; left -= 1 }
+        if nth_in_nodes(nodes[i].children, mut left) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The tiles that `save_document` gave the number `left`.
+priv fn nth_tiles(d: document.Document, mut left: u64) -> Option<view paint.Tiles> {
+    if nth_in_nodes(d.nodes, mut left) is .Some(found) { return .Some(found) }
+    if left < d.patterns.len() { return .Some(d.patterns[left].tiles) }
+    left -= d.patterns.len()
+    if d.selection is .Some(tiles) { if left == 0 { return .Some(tiles) }; left -= 1 }
+    let versions: Vec<u64> = []
+    list_versions(d.nodes, mut versions)
+    for version in versions {
+        let .Some(placed) = find_placed(d.nodes, version) else { continue }
+        if nth_tiles(placed.source.view(), mut left) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// One entry to make: some of the tiles of a sheet.
+@derive(Copy)
+priv struct Part { sheet: u64, index: u64 }
+
+priv fn pack_part(d: document.Document, part: Part) -> zip.Entry {
+    let first = part.index * TILES_IN_ENTRY
+    let bytes: Vec<u8> = []
+    let left = part.sheet
+    if nth_tiles(d, mut left) is .Some(t) { pack_tiles(t, first, mut bytes) }
+    zip.Entry { path: entry_name(part.sheet, part.index), method: .Stored, crc32: std.hash.crc32(bytes), uncompressed_size: bytes.len(), raw_compressed: move bytes }
+}
+
+priv fn pack_tiles(t: paint.Tiles, first: u64, mut bytes: Vec<u8>) {
+    let keys = t.keys()
+    for i in first..std.num.min(first + TILES_IN_ENTRY, keys.len()) {
+        let packed: Vec<u8> = if t.get(keys[i]) is .Some(tile) { pack_tile(tile.view_of(), t.channels) } else { [] }
+        bytes.push_u32_le(packed.len().to_u32())
+        bytes.push_bytes(packed)
+    }
+}
+
+priv const PREVIEW_SIDE: f64 = 512.0
+
+/// The whole document as a small PNG.
+fn draw_preview(d: document.Document) -> Vec<u8> needs { lettering.Native, std.tasks.Tasks } {
+    let scale = std.num.min(PREVIEW_SIDE / std.num.max(std.num.max(d.width, d.height), 1).to_f64(), 1.0)
+    let p = document.render_part(d, paint.Area { width: scaled_side(d.width, scale), height: scaled_side(d.height, scale) }, scale)
+    let picture = image.Image { w: p.area.width.to_u32(), h: p.area.height.to_u32(), pixels: picture_bytes(p) }
+    image.png_encode(picture) ?? []
+}
+
+fn scaled_side(side: u64, scale: f64) -> u64 { std.num.max((side.to_f64() * scale + 0.5).to_u64(), 1) }
+
+/// Red, green, blue and alpha with 8 bits each, not multiplied.
+fn picture_bytes(p: paint.Picture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(p.pixels.len(), 0)
+    let (to, from) = (out.view_of_mut(), p.pixels.view_of())
+    for i in 0..p.area.pixels() {
+        let a = from[i * 4 + 3]
+        if a <= 0.0 { continue }
+        for k in 0..3u64 { to[i * 4 + k] = (std.num.clamp(from[i * 4 + k] / a, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+        to[i * 4 + 3] = (std.num.clamp(a, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    }
+    out
+}
+
+/// The bytes of a `.sunset` file with everything in the document except its history.
+pub fn save(d: document.Document) -> Vec<u8> needs { lettering.Native, std.tasks.Tasks } fails { Error } {
+    let sheets: u64 = 0
+    let text = std.json.encode(SavedFile { version: VERSION, document: save_document(d, mut sheets) })
+    // A number that isn't finite has no JSON, and nobody could open the file again.
+    if !(try std.json.decode<SavedFile>(text)).is_ok() { fail unsupported("saving a document with a number that isn't finite") }
+
+    let archive = zip.Archive.new()
+    let parts: Vec<Part> = []
+    for sheet in 0..sheets {
+        let left = sheet
+        let count = if nth_tiles(d, mut left) is .Some(tiles) { tiles.keys().len() } else { 0 }
+        for index in 0..(count + TILES_IN_ENTRY - 1) / TILES_IN_ENTRY { parts.push(Part { sheet, index }) }
+    }
+    let entries = std.tasks.par_map_dynamic(parts, 1) { part => pack_part(d, part) }
+    try {
+        archive.put("document.json", text, .Deflated)?
+        archive.put("preview.png", draw_preview(d), .Stored)?
+        for entry in move entries { archive.put_entry(move entry)? }
+    } catch { _ => fail .TooLarge }
+    archive.to_bytes()
+}
+
+priv const LIMITS: zip.Options = zip.Options {
+    max_entries: 1_000_000, max_archive_bytes: 1_099_511_627_776, max_entry_bytes: 1_073_741_824, max_inflated_bytes: 1_099_511_627_776, max_inflate_bytes: 1_073_741_824
+}
+
+priv fn open_archive(bytes: [u8]) -> zip.Archive fails { Error } {
+    match try zip.Archive.from_bytes_with(bytes, LIMITS) {
+        .Ok(archive) => move archive
+        .Err(_) => fail damaged("it ends early or was changed")
+    }
+}
+
+/// Whether the bytes are a ZIP file with a document of ours.
+fn is_sunset(bytes: [u8]) -> bool { starts_with(bytes, b"PK\x03\x04") && std.bytes.find(bytes, 0, std.num.min(bytes.len(), 64), b"document.json") < std.num.min(bytes.len(), 64) }
+
+fn starts_with(bytes: [u8], prefix: [u8]) -> bool { bytes.len() >= prefix.len() && std.bytes.eq(bytes[0..prefix.len()], prefix) }
+
+/// The PNG in a `.sunset` file, without opening the rest.
+pub fn preview(bytes: [u8]) -> Option<Vec<u8>> {
+    let .Ok(archive) = try open_archive(bytes) else { return .None }
+    let .Ok(png) = try archive.bytes("preview.png", LIMITS) else { return .None }
+    .Some(move png)
+}
+
+/// The document in a `.sunset` file.
+pub fn load(bytes: [u8]) -> document.Document needs { std.tasks.Tasks } fails { Error } {
+    let archive = open_archive(bytes)?
+    let .Ok(text) = try archive.bytes("document.json", LIMITS) else { fail damaged("the document is missing") }
+    let .Ok(head) = try std.json.decode_bytes<SavedVersion>(text) else { fail damaged("the document can't be read") }
+    if head.version > VERSION { fail .TooNew { version: head.version } }
+    let .Ok(saved) = try std.json.decode_bytes<SavedFile>(text) else { fail damaged("the document can't be read") }
+
+    let lists: Vec<SavedTiles> = []
+    list_saved(saved.document, mut lists)
+    let parts: Vec<Part> = []
+    for sheet in 0..lists.len() {
+        if !lists[sheet].is_valid() { fail damaged("some pixels have no place") }
+        for index in 0..(lists[sheet].keys.len() / 2 + TILES_IN_ENTRY - 1) / TILES_IN_ENTRY { parts.push(Part { sheet, index }) }
+    }
+    let unpacked = std.tasks.par_map_dynamic(parts, 1) { part => unpack_part(archive, lists[part.sheet], part.index) }
+    let sheets: Map<u64, paint.Tiles> = Map.new()
+    for list in lists { sheets.insert(list.sheet, paint.Tiles { channels: list.channels, empty: list.empty }) }
+    let i: u64 = 0
+    for tiles in move unpacked {
+        let .Some(changes) = move tiles else { fail damaged("some pixels are missing") }
+        let all: Option<Vec<paint.TileChange>> = .Some(move changes)
+        let _ = sheets.modify(lists[parts[i].sheet].sheet) { mut sheet =>
+            let .Some(changes) = std.mem.take(mut all) else { return }
+            for change in move changes { let _ = sheet.swap(move change) }
+        }
+        i += 1
+    }
+    load_document(move saved.document, mut sheets)?
+}
+
+@derive(Copy, std.Json)
+priv struct SavedVersion { version: u64 }
+
+/// Tiles farther out than this can't come from a document.
+priv const FARTHEST: i64 = 1_000_000_000
+
+fn is_near_enough(x: i64) -> bool { x > -FARTHEST && x < FARTHEST }
+
+priv fn SavedTiles.is_valid(t: SavedTiles) -> bool {
+    for key in t.keys { if !is_near_enough(key) { return false } }
+    (t.channels == 1 || t.channels == 4) && t.keys.len() % 2 == 0
+}
+
+priv fn list_saved_nodes(nodes: [SavedNode], mut out: Vec<SavedTiles>) {
+    for node in nodes {
+        if node.mask is .Some(mask) { out.push(mask.tiles.clone()) }
+        if node.content is .Pixels { tiles, .. } { out.push(tiles.clone()) }
+        list_saved_nodes(node.children, mut out)
+    }
+}
+
+/// Where the pixels of the whole file are.
+priv fn list_saved(d: SavedDocument, mut out: Vec<SavedTiles>) {
+    list_saved_nodes(d.nodes, mut out)
+    for pattern in d.patterns { out.push(pattern.tiles.clone()) }
+    if d.selection is .Some(tiles) { out.push(tiles.clone()) }
+    for source in d.sources { list_saved(source.document, mut out) }
+}
+
+priv fn unpack_part(archive: zip.Archive, list: SavedTiles, index: u64) -> Option<Vec<paint.TileChange>> {
+    let .Ok(bytes) = try archive.bytes(entry_name(list.sheet, index), LIMITS) else { return .None }
+    let out: Vec<paint.TileChange> = []
+    let reader = std.bytes.Reader.new(bytes)
+    let first = index * TILES_IN_ENTRY
+    for i in first..std.num.min(first + TILES_IN_ENTRY, list.keys.len() / 2) {
+        let length = reader.u32_le()?
+        let tile = unpack_tile(reader.take(length.to_u64())?, list.channels)?
+        out.push(paint.TileChange { key: paint.TileKey { column: list.keys[i * 2], row: list.keys[i * 2 + 1] }, tile: .Some(move tile) })
+    }
+    .Some(move out)
+}
+
+priv fn take_tiles(saved: SavedTiles, mut sheets: Map<u64, paint.Tiles>) -> paint.Tiles fails { Error } {
+    let .Some(tiles) = sheets.remove(saved.sheet) else { fail damaged("some pixels are missing") }
+    move tiles
+}
+
+priv fn load_node(move saved: SavedNode, sources: Map<u64, document.Document>, mut sheets: Map<u64, paint.Tiles>) -> document.Node fails { Error } {
+    let SavedNode { id, props, mask, content, children } = move saved
+    let layer_mask: Option<document.LayerMask> = .None
+    if move mask is .Some(m) {
+        if !is_near_enough(m.x) || !is_near_enough(m.y) { fail damaged("a mask has no place") }
+        layer_mask = .Some(document.LayerMask { tiles: take_tiles(m.tiles, mut sheets)?, x: m.x, y: m.y, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather, lift: m.lift })
+    }
+    let loaded: document.Content = match move content {
+        .Group => .Group
+        .Pixels { tiles, x, y, lift } => {
+            if !is_near_enough(x) || !is_near_enough(y) { fail damaged("a layer has no place") }
+            .Pixels(document.Pixels { tiles: take_tiles(tiles, mut sheets)?, x, y, lift })
+        }
+        .Shape(drawing) => {
+            if drawing.live is .Rectangle { radii, .. } && radii.len() != 4 { fail damaged("a rectangle has no corners") }
+            .Shape(move drawing)
+        }
+        .Text(text) => {
+            let length: u64 = 0
+            for run in text.runs { length += run.length }
+            if text.runs.is_empty() || length != text.text.len() { fail damaged("the styles of a text don't fit it") }
+            .Text(move text)
+        }
+        .Fill(ink) => .Fill(move ink)
+        .Adjustment(adjustment) => .Adjustment(move adjustment)
+        .Placed { version, matrix } => {
+            let .Some(source) = sources.get_view(version) else { fail damaged("a smart object is missing") }
+            .Placed(document.Placed { source: Box.new(source.to_owned()), version, matrix })
+        }
+    }
+    let inner: Vec<document.Node> = []
+    for child in move children { inner.push(load_node(move child, sources, mut sheets)?) }
+    document.Node { id, props: move props, mask: move layer_mask, content: move loaded, children: move inner }
+}
+
+priv fn load_document(move saved: SavedDocument, mut sheets: Map<u64, paint.Tiles>) -> document.Document fails { Error } {
+    let SavedDocument { name, width, height, resolution, nodes, setup, patterns, selection, sources, next_id } = move saved
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { fail damaged("the document has no size") }
+    let inner: Map<u64, document.Document> = Map.new()
+    for source in move sources { inner.insert(source.version, load_document(move source.document, mut sheets)?) }
+    let out = document.Document { name: move name, width, height, resolution, setup: move setup, next_id }
+    for node in move nodes { out.nodes.push(load_node(move node, inner, mut sheets)?) }
+    for p in move patterns { out.patterns.push(document.Pattern { id: p.id, name: p.name.clone(), width: p.width, height: p.height, tiles: take_tiles(p.tiles, mut sheets)? }) }
+    if move selection is .Some(tiles) { out.selection = .Some(take_tiles(tiles, mut sheets)?) }
+    out.reserve_ids()
+    out
+}
+
+/// Longer sides than this don't fit in most formats, nor in memory.
+const MAX_SIDE: u64 = 1_000_000

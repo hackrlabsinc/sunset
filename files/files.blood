@@ -1,2 +1,30 @@
-/// Placeholder until its first module.
+/// Opens and saves documents, pictures and drawings.
 namespace files
+
+/// Why a file couldn't be opened or written.
+@derive(Eq, Show)
+pub enum Error {
+    /// The bytes aren't of any kind that Sunset opens.
+    Unknown
+    /// A newer Sunset made the file.
+    TooNew { version: u64 }
+    /// A part of the file is missing or broken.
+    Damaged { what: str }
+    /// The file is fine, but has something that can't be opened or written.
+    Unsupported { what: str }
+    TooLarge
+}
+
+/// What to tell people.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Unknown => "This isn't a kind of file that Sunset can open."
+        .TooNew { version } => "This file was made by a newer version of Sunset (format $version). Update Sunset to open it."
+        .Damaged { what } => "This file is damaged: $what."
+        .Unsupported { what } => "Sunset can't do this yet: $what."
+        .TooLarge => "This picture is too large."
+    }
+}
+
+fn damaged(what: str) -> Error { .Damaged { what: what.clone() } }
+fn unsupported(what: str) -> Error { .Unsupported { what: what.clone() } }

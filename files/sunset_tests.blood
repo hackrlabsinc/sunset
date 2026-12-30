@@ -1,0 +1,163 @@
+namespace files
+
+/// Pixels that all differ, so that mistakes in their order show.
+fn noisy_tiles(area: paint.Area, seed: i64) -> paint.Tiles {
+    let p = paint.Picture.clear(area)
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let i = area.index(x, y) * 4
+            let a = paint.chance(x + seed, y)
+            for k in 0..3u64 { p.pixels[i + k] = paint.chance(x + seed, y + 1000 * (k.to_i64() + 1)) * a }
+            p.pixels[i + 3] = a
+        }
+    }
+    paint.Tiles.of(p)
+}
+
+fn is_same_tiles(a: paint.Tiles, b: paint.Tiles) -> bool {
+    if a.channels != b.channels || a.empty != b.empty || a.keys().len() != b.keys().len() { return false }
+    for key in a.keys() {
+        let (.Some(one), .Some(other)) = (a.get(key), b.get(key)) else { return false }
+        if one.view_of() != other.view_of() { return false }
+    }
+    true
+}
+
+fn is_same_node(a: document.Node, b: document.Node) -> bool {
+    if a.id != b.id || a.props != b.props || a.children.len() != b.children.len() { return false }
+    let has_same_mask = match (a.mask, b.mask) {
+        (.Some(m), .Some(n)) => is_same_tiles(m.tiles, n.tiles) && m.x == n.x && m.y == n.y && m.is_on == n.is_on && m.is_linked == n.is_linked && m.density == n.density && m.feather == n.feather && m.lift == n.lift
+        (.None, .None) => true
+        _ => false
+    }
+    let has_same_content = match (a.content, b.content) {
+        (.Group, .Group) => true
+        (.Pixels(p), .Pixels(q)) => is_same_tiles(p.tiles, q.tiles) && p.x == q.x && p.y == q.y && p.lift == q.lift
+        (.Shape(p), .Shape(q)) => p == q
+        (.Text(p), .Text(q)) => p == q
+        (.Fill(p), .Fill(q)) => p == q
+        (.Adjustment(p), .Adjustment(q)) => p == q
+        (.Placed(p), .Placed(q)) => p.version == q.version && p.matrix == q.matrix && is_same_document(p.source.view(), q.source.view())
+        _ => false
+    }
+    if !has_same_mask || !has_same_content { return false }
+    for i in 0..a.children.len() { if !is_same_node(a.children[i], b.children[i]) { return false } }
+    true
+}
+
+fn is_same_document(a: document.Document, b: document.Document) -> bool {
+    if a.name != b.name || a.width != b.width || a.height != b.height || a.resolution != b.resolution || a.setup != b.setup { return false }
+    if a.nodes.len() != b.nodes.len() || a.patterns.len() != b.patterns.len() || a.next_id != b.next_id { return false }
+    for i in 0..a.nodes.len() { if !is_same_node(a.nodes[i], b.nodes[i]) { return false } }
+    for i in 0..a.patterns.len() {
+        let p = a.patterns[i]
+        let q = b.patterns[i]
+        if p.id != q.id || p.name != q.name || p.width != q.width || p.height != q.height || !is_same_tiles(p.tiles, q.tiles) { return false }
+    }
+    match (a.selection, b.selection) { (.Some(p), .Some(q)) => is_same_tiles(p, q), (.None, .None) => true, _ => false }
+}
+
+fn add(mut d: document.Document, move node: document.Node) { d.nodes.push(move node) }
+
+/// One of everything that a document can have.
+fn full_document() -> document.Document needs { lettering.Native } {
+    let turn = shape.Matrix.turning(0.3).then(shape.Matrix.moving(shape.at(20.5, -3.25)))
+    let inner = document.Document.new(40, 30)
+    add(mut inner, document.Node { id: 1, content: .Pixels(document.Pixels { tiles: noisy_tiles(paint.Area { width: 40, height: 30 }, 5) }) })
+    inner.reserve_ids()
+
+    let d = document.Document { name: "Büro & \"Co\"", width: 600, height: 400, resolution: 300.0 }
+    let effects = document.Effects {
+        drop_shadows: [document.Shadow { angle: 33.3 }, document.Shadow { is_on: false }], inner_shadows: [document.Shadow { size: 1.5 }], outer_glow: .Some(document.Glow {})
+        inner_glow: .Some(document.Glow { is_from_center: true }), bevel: .Some(document.Bevel { style: .Pillow }), satin: .Some(document.Satin {})
+        overlays: [document.Overlay { ink: .Gradient(paint.Gradient { kind: .Diamond }) }, document.Overlay { ink: .Pattern { id: 77, scale: 1.5, angle: 10.0 } }]
+        outlines: [document.Outline { side: .Center }]
+    }
+    let mask = document.LayerMask { tiles: paint.Tiles.of_mask(paint.Mask.filled(paint.Area { x: -5, y: 3, width: 300, height: 9 }, 0.3)), x: 4, y: -7, density: 0.7, feather: 2.5, is_linked: false }
+    let props = document.Props {
+        name: "Layer ☀", is_locked: true, locks_alpha: true, locks_position: true, opacity: 0.1, fill: 0.7, blend: .VividLight, is_clipped: true, label: 3, effects: move effects
+        vector_mask: .Some(document.VectorMask { path: shape.ellipse(shape.Bounds.of(1.0, 2.0, 30.0, 40.0)), is_inverted: true, feather: 1.25 })
+        filters: [document.LiveFilter { filter: .GaussianBlur { radius: 3.3 }, opacity: 0.4, blend: .Screen }]
+    }
+    let pixels = document.Pixels { tiles: noisy_tiles(paint.Area { x: -20, y: -30, width: 560, height: 300 }, 1), x: 10, y: -11, lift: .Some(turn) }
+    add(mut d, document.Node { id: 1, props: move props, mask: .Some(move mask), content: .Pixels(move pixels) })
+    let square = shape.Bounds.of(10.0, 10.0, 50.0, 60.0)
+    let drawing = document.Drawing {
+        path: shape.rounded_rectangle(square, [1.0, 2.0, 3.0, 4.0]).transformed(turn), rule: .EvenOdd
+        marks: [document.Mark.fill(paint.Color.from_rgb(0x3366FF)), document.Mark { opacity: 0.5, blend: .Multiply, ..document.Mark.stroke(paint.WHITE, 2.5) }]
+        live: .Rectangle { bounds: square, radii: [1.0, 2.0, 3.0, 4.0], matrix: turn }
+    }
+    let text = document.Text { text: "Hé\nyo", runs: [document.TextRun { length: 3, style: document.TextStyle { is_underlined: true } }, document.TextRun { length: 3, style: document.TextStyle { shift: 2.0 } }], align: .Right, matrix: turn }
+    let children: Vec<document.Node> = [
+        document.Node { id: 4, content: .Shape(move drawing) }, document.Node { id: 5, content: .Text(text.measured()) }, document.Node { id: 6, content: .Fill(.Gradient(paint.Gradient {})) }
+        document.Node { id: 7, content: .Adjustment(.BrightnessContrast { brightness: 0.1, contrast: -0.2 }) }
+    ]
+    add(mut d, document.Node { id: 3, props: document.Props { blend: .PassThrough }, content: .Group, children: move children })
+    for id in 8..10u64 { add(mut d, document.Node { id, content: .Placed(document.Placed { source: Box.new(inner.clone()), version: 50, matrix: turn }) }) }
+    d.patterns.push(document.Pattern { id: 77, name: "Dots", width: 8, height: 8, tiles: noisy_tiles(paint.Area { width: 8, height: 8 }, 9) })
+    d.selection = .Some(paint.Tiles.mask(1.0))
+    d.setup = document.Setup {
+        artboards: [document.Artboard { name: "Home", bounds: square }], guides: [document.Guide { is_vertical: true, at: 12.5 }], swatches: [paint.WHITE, paint.Color { r: 0.123, a: 0.5 }], grid: 10.0
+    }
+    d.next_id = 60
+    d.reserve_ids()
+    d
+}
+
+test "a saved document opens as the same one" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = full_document()
+        let bytes = save(d)?
+        assert is_sunset(bytes)
+        let back = load(bytes)?
+        assert is_same_document(d, back)
+        assert document.render_all(back).pixels == document.render_all(d).pixels
+        assert back.take_id() == 78
+    }
+}
+
+test "a saved document has a small picture of itself" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(2048, 1024)
+        add(mut d, document.Node { id: 1, content: .Fill(.Solid(paint.Color { r: 1.0 })) })
+        let .Some(png) = preview(save(d)?) else { assert false; return }
+        let picture = image.decode(png, image.Caps {})?
+        assert picture.w == 512 && picture.h == 256
+        assert picture.pixels.view_of()[0..4] == [255, 0, 0, 255]
+    }
+}
+
+test "tiles survive packing, also with the largest steps" {
+    let words: Vec<u16> = [if i % 3 == 0 { 65535 } else { (i * 7919 % 65536).to_u16() } for i in 0..paint.SIDE * paint.SIDE * 4]
+    let .Some(back) = unpack_tile(pack_tile(words, 4), 4) else { assert false; return }
+    assert back == words
+    assert unpack_tile(pack_tile(words, 4), 1) is .None
+}
+
+fn failure_of(bytes: [u8]) -> Option<Error> needs { std.tasks.Tasks } { match try load(bytes) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "broken and newer files say what is wrong" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let bytes = save(full_document())?
+        assert failure_of(bytes.view_of()[0..bytes.len() / 2]) is .Some(.Damaged { .. })
+        assert failure_of(b"hello") is .Some(.Damaged { .. })
+        for at in 0..40u64 {
+            let broken = bytes.clone()
+            let place = at * bytes.len() / 40 + 30
+            broken[place] = broken[place] ^ 255
+            // Changes in names or the preview may go unnoticed, but nothing may trap.
+            let _ = try load(broken)
+        }
+        let archive = zip.Archive.new()
+        archive.put("document.json", "{\"version\":99,\"document\":{\"layout\":\"new\"}}", .Stored)?
+        assert failure_of(archive.to_bytes()) == .Some(.TooNew { version: 99 })
+        assert Error.TooNew { version: 99 }.message().contains("newer version")
+    }
+}
+
+test "numbers that no file can hold are refused" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document { resolution: std.f64.NAN, ..document.Document.new(8, 8) }
+        assert (try save(d)).is_err()
+    }
+}

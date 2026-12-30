@@ -11,5 +11,8 @@ Package {
         Dep { name: "document", allow_ffi: true }
         Dep { name: "image", source: .Blood }
         Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
     ]
+    // The tests set text.
+    ffi: .Some { value: Ffi { symbols: ["sunset_files_*"] } }
 }
