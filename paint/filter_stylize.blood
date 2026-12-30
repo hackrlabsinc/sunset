@@ -1,0 +1,156 @@
+/// Filters that redraw a picture from its edges or by moving its pixels.
+namespace paint
+
+/// Colored lines on white where colors change.
+fn Picture.find_edges(mut p: Picture, inner: Area) {
+    let from = p.divided()
+    p.repaint(inner) { i, x, y =>
+        let edges = from.edges_at(i, x, y)
+        [1.0 - edges[0] * 2.0, 1.0 - edges[1] * 2.0, 1.0 - edges[2] * 2.0]
+    }
+}
+
+/// Bright lines on black. `width` is in pixels.
+fn Picture.glowing_edges(mut p: Picture, inner: Area, width: f32, brightness: f32, smoothness: f32) {
+    let from = p.soft(smoothness)
+    let glow = p.clone()
+    glow.repaint(p.area) { i, x, y => from.edges_at(i, x, y) }
+    glow.blur(width * 0.5)
+    let lines = glow.divided()
+    // A blur makes lines weaker as it makes them wider.
+    let by = share_of(brightness) * (2.0 + width + smoothness)
+    p.repaint(inner) { i, _, _ => times_rgb(rgb_at(lines.pixels, i), by) }
+}
+
+/// Thin lines where a channel passes a level, from 0 to 255.
+fn Picture.trace_contour(mut p: Picture, inner: Area, level: f32, is_upper: bool) {
+    let from = p.divided()
+    let limit = level / 255.0
+    p.repaint(inner) { i, x, y =>
+        let near = from.area.nine(x, y)
+        let out: [f32; 3] = [1.0; 3]
+        for k in 0..3u64 {
+            if (from.pixels[i * 4 + k] >= limit) != is_upper { continue }
+            for n in [1u64, 3, 5, 7] {
+                if from.pixels[near[n] * 4 + 3] > 0.0 && (from.pixels[near[n] * 4 + k] >= limit) != is_upper { out[k] = 0.0 }
+            }
+        }
+        out
+    }
+}
+
+/// Gray with light from `angle`, as if brightness were height.
+fn Picture.emboss(mut p: Picture, inner: Area, angle: f32, height: f32, amount: f32) {
+    let from = p.clone()
+    let turn = angle.to_f64() * std.f64.PI / 180.0
+    let (dx, dy) = (std.f64.cos(turn) * height.to_f64() * 0.5, -std.f64.sin(turn) * height.to_f64() * 0.5)
+    let by = share_of(amount)
+    p.repaint(inner) { i, x, y =>
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let own = rgb_at(from.pixels, i)
+        let (lit, dark) = (from.between(px + dx, py + dy), from.between(px - dx, py - dy))
+        let out: [f32; 3] = [0.5; 3]
+        for k in 0..3u64 {
+            // A transparent side is as high as the pixel.
+            let middle = own[k] / from.pixels[i * 4 + 3]
+            let (one, two) = (if lit[3] > 0.0 { lit[k] / lit[3] } else { middle }, if dark[3] > 0.0 { dark[k] / dark[3] } else { middle })
+            out[k] += (two - one) * by
+        }
+        out
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiffuseMode { Normal, DarkenOnly, LightenOnly }
+
+pub const DIFFUSE_MODES: [DiffuseMode; 3] = [.Normal, .DarkenOnly, .LightenOnly]
+
+pub fn DiffuseMode.title(m: DiffuseMode) -> str { match m { .Normal => "Normal", .DarkenOnly => "Darken only", .LightenOnly => "Lighten only" } }
+
+/// Takes each pixel from a random place around it.
+fn Picture.diffuse(mut p: Picture, inner: Area, distance: f32, mode: DiffuseMode) {
+    let half = whole(distance)
+    if half == 0 { return }
+    let from = p.clone()
+    let side = (half * 2 + 1).to_f32()
+    p.redraw(inner) { i, x, y =>
+        let (dx, dy) = ((chance_of(x, y, 71) * side).to_u64(), (chance_of(x, y, 72) * side).to_u64())
+        let at = i + std.num.min(dy, half * 2) * from.area.width + std.num.min(dx, half * 2) - half * from.area.width - half
+        let (own, other) = ([from.pixels[i * 4], from.pixels[i * 4 + 1], from.pixels[i * 4 + 2], from.pixels[i * 4 + 3]], [from.pixels[at * 4], from.pixels[at * 4 + 1], from.pixels[at * 4 + 2], from.pixels[at * 4 + 3]])
+        if mode == .Normal { return other }
+        let (a, b) = (luminance([own[0], own[1], own[2]]), luminance([other[0], other[1], other[2]]))
+        if other[3] >= own[3] && (b < a) == (mode == .DarkenOnly) { other } else { own }
+    }
+}
+
+/// Bright pixels leave streaks of up to `length` pixels, by chance for each row.
+fn Picture.wind(mut p: Picture, inner: Area, length: f32, strength: f32, is_to_left: bool) {
+    let reach = whole(length)
+    if reach == 0 || inner.is_empty() { return }
+    let from = p.divided()
+    let by = share_of(strength)
+    let count = inner.width + reach
+    for y in inner.y..inner.bottom() {
+        // How bright the streak still is that reaches each pixel, and its color.
+        let left: f32 = 0.0
+        let carried: [f32; 3] = [0.0; 3]
+        let first = p.area.index(inner.x, y)
+        for n in 0..count {
+            let i = if is_to_left { first + inner.width - 1 + reach - n } else { first + n - reach }
+            let x = p.area.x + (i % p.area.width).to_i64()
+            let c = rgb_at(from.pixels, i)
+            // Gusts are a few rows high, and each row has its own length.
+            let gust = chance_of(x / 7, y, 81) * 0.6 + chance_of(0, y / 3, 82) * 0.4
+            left -= 1.0 / (reach.to_f32() * (0.15 + 0.85 * gust))
+            let light = if from.pixels[i * 4 + 3] > 0.0 { luminance(c) } else { 0.0 }
+            if light >= left { left = light; carried = c }
+            if n < reach || from.pixels[i * 4 + 3] <= 0.0 { continue }
+            let share = unit((left - light) * 8.0) * by
+            for k in 0..3u64 { p.pixels[i * 4 + k] = unit(c[k] + (carried[k] - c[k]) * share) * from.pixels[i * 4 + 3] }
+        }
+    }
+}
+
+/// Cuts the picture in squares and moves each by up to `offset` percent of its size.
+fn Picture.cut_tiles(mut p: Picture, inner: Area, size: f32, offset: f32, gaps: Color) {
+    if size < 2.0 { return }
+    let from = p.clone()
+    let side = size.to_f64()
+    let by = share_of(offset) * size
+    p.redraw(inner) { i, x, y =>
+        let (column, row) = (std.f64.floor((x.to_f64() + 0.5) / side).to_i64(), std.f64.floor((y.to_f64() + 0.5) / side).to_i64())
+        let out = from.pixels[i * 4 + 3]
+        let c = [gaps.r * out, gaps.g * out, gaps.b * out, out]
+        for j in 0..3i64 {
+            for n in 0..3i64 {
+                let (tx, ty) = (column + n - 1, row + j - 1)
+                let dx = std.f32.round((chance_of(tx, ty, 91) * 2.0 - 1.0) * by).to_i64()
+                let dy = std.f32.round((chance_of(tx, ty, 92) * 2.0 - 1.0) * by).to_i64()
+                let (px, py) = (x - dx, y - dy)
+                if std.f64.floor((px.to_f64() + 0.5) / side).to_i64() != tx || std.f64.floor((py.to_f64() + 0.5) / side).to_i64() != ty { continue }
+                let one = from.at(px, py)
+                if one[3] > 0.0 { c = one }
+            }
+        }
+        c
+    }
+}
+
+/// Adds the weighted colors around each pixel, row by row from the top left. The sum is divided by
+/// `scale`, and `offset`, from -255 to 255, is added.
+fn Picture.convolve(mut p: Picture, inner: Area, weights: [f32], scale: f32, offset: f32) {
+    if weights.len() != 25 || scale == 0.0 { return }
+    let from = p.divided()
+    let width = p.area.width
+    p.repaint(inner) { i, _, _ =>
+        let own = rgb_at(from.pixels, i)
+        let out: [f32; 3] = [0.0; 3]
+        for n in 0..25u64 {
+            if weights[n] == 0.0 { continue }
+            let at = i + n / 5 * width + n % 5 - 2 * width - 2
+            let c = if from.pixels[at * 4 + 3] > 0.0 { rgb_at(from.pixels, at) } else { own }
+            for k in 0..3u64 { out[k] += c[k] * weights[n] }
+        }
+        [out[0] / scale + offset / 255.0, out[1] / scale + offset / 255.0, out[2] / scale + offset / 255.0]
+    }
+}

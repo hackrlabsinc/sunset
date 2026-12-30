@@ -49,6 +49,17 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .Fibers { variance: 16.0, strength: 8.0, size: 256.0, seed: 1.0, dark: BLACK, light: WHITE }
             .LensFlare { x: 30.0, y: 30.0, brightness: 100.0 }
         ] }
+        FilterGroup { title: "Stylize", filters: [
+            .FindEdges
+            .GlowingEdges { width: 2.0, brightness: 100.0, smoothness: 1.0 }
+            .TraceContour { level: 128.0, is_upper: false }
+            .Emboss { angle: 135.0, height: 3.0, amount: 100.0 }
+            .Diffuse { distance: 1.0, mode: .Normal }
+            .Wind { length: 30.0, strength: 80.0, is_to_left: false }
+            .Solarize
+            .Tiles { size: 50.0, offset: 10.0, gaps: BLACK }
+            .OilPaint { radius: 4.0, levels: 20.0 }
+        ] }
     ]
 }
 
@@ -224,7 +235,37 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
                 percent("Brightness", brightness, 10.0, 300.0)
             ]
         }
-        .Despeckle => []
+        .GlowingEdges { width, brightness, smoothness } => {
+            [
+                pixels("Edge width", width, 1.0, 30.0)
+                percent("Edge brightness", brightness, 0.0, 300.0)
+                pixels("Smoothness", smoothness, 0.0, 30.0)
+            ]
+        }
+        .TraceContour { level, is_upper } => [tone("Level", level), toggle("Upper side", is_upper)]
+        .Emboss { angle, height, amount } => {
+            [
+                degrees("Angle", angle, -180.0, 180.0)
+                pixels("Height", height, 1.0, 100.0)
+                percent("Amount", amount, 1.0, 500.0)
+            ]
+        }
+        .Diffuse { distance, mode } => {
+            [
+                pixels("Distance", distance, 1.0, 50.0)
+                choice("Mode", place_in(DIFFUSE_MODES, mode), [x.title() for x in DIFFUSE_MODES])
+            ]
+        }
+        .Wind { length, strength, is_to_left } => {
+            [
+                pixels("Length", length, 1.0, 500.0)
+                percent("Strength", strength, 0.0, 100.0)
+                toggle("From the right", is_to_left)
+            ]
+        }
+        .Tiles { size, offset, gaps } => [pixels("Tile size", size, 4.0, 1000.0), percent("Maximum offset", offset, 1.0, 90.0), color_of("Gaps", gaps)]
+        .OilPaint { radius, levels } => [pixels("Brush size", radius, 1.0, 50.0), number("Detail", levels, 2.0, 64.0)]
+        .Despeckle | .FindEdges | .Solarize => []
     }
 }
 
@@ -263,7 +304,14 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .DifferenceClouds { dark, light, .. } => .DifferenceClouds { size: v[0], seed: v[1], dark: color_from(dark, v[2]), light: color_from(light, v[3]) }
         .Fibers { dark, light, .. } => .Fibers { variance: v[0], strength: v[1], size: v[2], seed: v[3], dark: color_from(dark, v[4]), light: color_from(light, v[5]) }
         .LensFlare { .. } => .LensFlare { x: v[0], y: v[1], brightness: v[2] }
-        .Despeckle => f.clone()
+        .GlowingEdges { .. } => .GlowingEdges { width: v[0], brightness: v[1], smoothness: v[2] }
+        .TraceContour { .. } => .TraceContour { level: v[0], is_upper: v[1] == 1.0 }
+        .Emboss { .. } => .Emboss { angle: v[0], height: v[1], amount: v[2] }
+        .Diffuse { .. } => .Diffuse { distance: v[0], mode: pick(DIFFUSE_MODES, v[1]) }
+        .Wind { .. } => .Wind { length: v[0], strength: v[1], is_to_left: v[2] == 1.0 }
+        .Tiles { gaps, .. } => .Tiles { size: v[0], offset: v[1], gaps: color_from(gaps, v[2]) }
+        .OilPaint { .. } => .OilPaint { radius: v[0], levels: v[1] }
+        .Despeckle | .FindEdges | .Solarize => f.clone()
     }
 }
 

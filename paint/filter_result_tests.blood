@@ -143,6 +143,17 @@ test "a mosaic has the average of each cell" {
     assert is_close(out.at(20, 20)[0], 0.01, 0.00001) && is_close(out.at(29, 29)[0], 0.01, 0.00001) && out.at(19, 20)[0] == 0.0 && out.at(30, 20)[0] == 0.0
 }
 
+test "flat colors stay flat in pieces, dabs and pieces of paper" {
+    let p = gray(0.5)
+    for f in [Filter.Crystallize { size: 9.0 }, Filter.Facet { size: 2.0 }, Filter.OilPaint { radius: 4.0, levels: 20.0 }, Filter.Fragment { distance: 3.0 }] {
+        assert is_close(on(f, p).at(20, 20)[0], 0.5, 0.0001)
+    }
+    let edge = on(.Facet { size: 2.0 }, two_halves())
+    assert edge.at(19, 20)[0] < 0.01 && edge.at(20, 20)[0] > 0.99
+    let oil = on(.OilPaint { radius: 3.0, levels: 10.0 }, white_dot())
+    assert oil.at(20, 20)[0] < 0.01
+}
+
 test "clouds use both colors and difference clouds invert under white" {
     let clouds = on(.Clouds { size: 20.0, seed: 4.0, dark: BLACK, light: WHITE }, Picture.clear(SQUARE))
     let (low, high): (f32, f32) = (1.0, 0.0)
@@ -157,6 +168,24 @@ test "a lens flare only adds light, most at its place" {
     let out = on(.LensFlare { x: 25.0, y: 25.0, brightness: 100.0 }, gray(0.3))
     for i in 0..SQUARE.pixels() { assert out.pixels[i * 4] >= 0.2999 }
     assert out.at(10, 10)[0] > 0.95 && out.at(10, 38)[0] < 0.6
+}
+
+test "edges are found where colors change" {
+    let found = on(.FindEdges, two_halves())
+    assert found.at(5, 20)[0] == 1.0 && found.at(20, 20)[0] < 0.01
+    let glowing = on(.GlowingEdges { width: 1.0, brightness: 100.0, smoothness: 0.0 }, two_halves())
+    assert glowing.at(5, 20)[0] < 0.001 && glowing.at(20, 20)[0] > 0.5
+    let contour = on(.TraceContour { level: 128.0, is_upper: false }, two_halves())
+    assert contour.at(19, 20)[0] == 0.0 && contour.at(20, 20)[0] == 1.0 && contour.at(18, 20)[0] == 1.0
+    let raised = on(.Emboss { angle: 0.0, height: 2.0, amount: 50.0 }, two_halves())
+    assert is_close(raised.at(5, 20)[0], 0.5, 0.0001) && raised.at(20, 20)[0] < 0.1
+}
+
+test "solarizing folds the tones, and wind blows light to one side" {
+    assert is_close(on(.Solarize, gray(0.8)).at(3, 3)[0], 0.2, 0.0001) && is_close(on(.Solarize, gray(0.3)).at(3, 3)[0], 0.3, 0.0001)
+    let right = on(.Wind { length: 20.0, strength: 100.0, is_to_left: false }, white_dot())
+    let left = on(.Wind { length: 20.0, strength: 100.0, is_to_left: true }, white_dot())
+    assert right.at(21, 20)[0] > 0.5 && right.at(19, 20)[0] == 0.0 && left.at(19, 20)[0] > 0.5 && left.at(21, 20)[0] == 0.0
 }
 
 /// A picture whose red and green tell where a pixel came from.
