@@ -17,7 +17,7 @@ priv fn PngHeader.stride(h: PngHeader, width: u64) -> u64 { (width * h.channels(
 /// Where the pixels of each pass start, and how far they are from each other.
 priv const PASSES: [(u64, u64, u64, u64); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
 
-fn read_png(d: [u8]) -> Raster fails { Error } {
+fn read_png(d: [u8]) -> Raster needs { std.tasks.Tasks } fails { Error } {
     let header: Option<PngHeader> = .None
     let palette: Vec<u8> = []
     let transparent: Vec<u8> = []
@@ -73,14 +73,23 @@ fn read_png(d: [u8]) -> Raster fails { Error } {
         let stride = h.stride(width)
         let (left, top, across, down): (u64, u64, u64, u64) = if h.is_interlaced { PASSES[pass] } else { (0, 0, 1, 1) }
         for y in 0..height {
-            if !undo_png_filter(mut rows, from, stride, y > 0, std.num.max(h.channels() * h.depth / 8, 1)) { fail damaged("the pixels are packed in an unknown way") }
-            let row = rows.view_of()[from + 1..from + 1 + stride]
-            let to = ((top + y * down) * h.width + left) * channels
-            if is_deep {
-                put_deep_row(row, h, transparent, width, mut words.view_of_mut(), to, across * channels, channels)
-            } else { put_png_row(row, h, palette, transparent, width, mut bytes.view_of_mut(), to, across * channels, channels) }
-            from += stride + 1
+            if !undo_png_filter(mut rows, from + y * (stride + 1), stride, y > 0, std.num.max(h.channels() * h.depth / 8, 1)) { fail damaged("the pixels are packed in an unknown way") }
         }
+        let all = rows.view_of()
+        if h.is_interlaced {
+            for y in 0..height {
+                let row = png_row(all, from, stride, y)
+                let to = ((top + y * down) * h.width + left) * channels
+                if is_deep {
+                    put_deep_row(row, h, transparent, width, mut words.view_of_mut(), to, across * channels, channels)
+                } else { put_png_row(row, h, palette, transparent, width, mut bytes.view_of_mut(), to, across * channels, channels) }
+            }
+        } else if is_deep {
+            std.tasks.par_for_chunks_mut<u16>(mut words.view_of_mut(), width * channels) { y, mut out => put_deep_row(png_row(all, 0, stride, y), h, transparent, width, mut out, 0, channels, channels) }
+        } else {
+            std.tasks.par_for_chunks_mut<u8>(mut bytes.view_of_mut(), width * channels) { y, mut out => put_png_row(png_row(all, 0, stride, y), h, palette, transparent, width, mut out, 0, channels, channels) }
+        }
+        from += height * (stride + 1)
     }
     r.samples = if is_deep { .Words(move words) } else { .Bytes(move bytes) }
     r
@@ -121,6 +130,9 @@ priv fn passes_of(h: PngHeader) -> Vec<(u64, u64)> {
     out
 }
 
+/// A row of a pass that starts at `from`, without its filter.
+priv fn png_row(rows: [u8], from: u64, stride: u64, y: u64) -> [u8] { rows[from + y * (stride + 1) + 1..from + (y + 1) * (stride + 1)] }
+
 /// Makes a row out of the differences that the file has, and returns whether that worked.
 priv fn undo_png_filter(mut rows: Vec<u8>, at: u64, stride: u64, has_above: bool, step: u64) -> bool {
     let filter = rows[at]
@@ -139,6 +151,9 @@ priv fn undo_png_filter(mut rows: Vec<u8>, at: u64, stride: u64, has_above: bool
                 d[i] = d[i].wrapping_add(((left + above) / 2).to_u8())
             }
         }
+        // Most pictures are like this, and it is quicker when the size of pixels is known.
+        4 if has_above && step == 3 => undo_paeth(mut d, start, stride, 3)
+        4 if has_above && step == 4 => undo_paeth(mut d, start, stride, 4)
         4 => {
             for i in start..start + stride {
                 let has_left = i >= start + step
@@ -151,6 +166,23 @@ priv fn undo_png_filter(mut rows: Vec<u8>, at: u64, stride: u64, has_above: bool
         _ => return false
     }
     true
+}
+
+/// The fourth filter for a row with one above it.
+@inline(always)
+priv fn undo_paeth(mut d: [u8], start: u64, stride: u64, step: u64) {
+    let left: [i32; 4] = [0; 4]
+    let corner: [i32; 4] = [0; 4]
+    for x in 0..stride / step {
+        let at = start + x * step
+        for k in 0..step {
+            let above = d[at + k - stride - 1].to_i32()
+            let value = d[at + k].wrapping_add(paeth(left[k], above, corner[k]).to_u8())
+            d[at + k] = value
+            left[k] = value.to_i32()
+            corner[k] = above
+        }
+    }
 }
 
 /// Whichever of three neighbors is closest to `left + above - corner`.
