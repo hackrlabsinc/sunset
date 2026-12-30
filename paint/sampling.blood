@@ -76,7 +76,7 @@ pub fn Picture.sample(p: Picture, x: f64, y: f64, how: Sampling) -> [f32; 4] {
             for k in 0..4u64 { out[k] += c[k] * wx[i] * wy[j] }
         }
     }
-    out[3] = std.num.clamp(out[3], 0.0, 1.0)
+    out[3] = unit(out[3])
     for k in 0..3u64 { out[k] = std.num.clamp(out[k], 0.0, out[3]) }
     out
 }
@@ -139,25 +139,32 @@ pub fn Area.bounds(a: Area) -> shape.Bounds { shape.Bounds.of(a.x.to_f64(), a.y.
 
 pub fn Area.of_bounds(b: shape.Bounds) -> Area { if b.is_nothing() { Area {} } else { Area.around(b.left, b.top, b.right, b.bottom) } }
 
-/// The source pixels that each pixel of a line covers, and how much of each.
-priv struct Span { first: i64, weights: Vec<f32> }
+/// The source pixels that each pixel of a line covers, and how much of each. Every pixel has `most`
+/// weights, of which the last or first ones can be 0.
+priv struct Spans { firsts: Vec<u64>, weights: Vec<f32>, most: u64 }
 
-/// Pixel `i` of the source goes from `offset + i * scale` to one `scale` further.
-priv fn spans(start: i64, count: u64, scale: f64, offset: f64) -> Vec<Span> {
-    let out: Vec<Span> = []
+/// For `count` pixels from `start` on. Pixel `i` of the source, which has pixels from `source` on,
+/// goes from `offset + i * scale` to one `scale` further.
+priv fn spans(start: i64, count: u64, source: i64, available: u64, scale: f64, offset: f64) -> Spans {
+    let most = std.num.min(std.f64.ceil(1.0 / scale).to_u64() + 1, available)
+    let out = Spans { firsts: Vec.with_capacity(count), weights: Vec.filled(count * most, 0.0), most }
     for i in 0..count {
         let left = ((start + i.to_i64()).to_f64() - offset) / scale
         let right = left + 1.0 / scale
         // Tiny slices come from rounding.
         let first = std.f64.floor(left + 0.00001)
         let last = std.f64.ceil(right - 0.00001)
-        let weights: Vec<f32> = []
+        let place = (first.to_i64() - source).to_u64()
+        // The last pixels have fewer than `most` after them.
+        let kept = std.num.min(place, available - most)
         let at = first
+        let w = i * most + place - kept
         while at < last {
-            weights.push(((std.num.min(at + 1.0, right) - std.num.max(at, left)) * scale).to_f32())
+            out.weights[w] = ((std.num.min(at + 1.0, right) - std.num.max(at, left)) * scale).to_f32()
             at += 1.0
+            w += 1
         }
-        out.push(Span { first: first.to_i64(), weights: move weights })
+        out.firsts.push(kept)
     }
     out
 }
@@ -189,28 +196,56 @@ priv fn source_area(area: Area, scale: f64, x: f64, y: f64) -> Area {
 }
 
 priv fn scaled_values(values: [f32], from: Area, channels: u64, to: Area, scale: f64, x: f64, y: f64) -> Vec<f32> {
-    let (columns, rows) = (spans(to.x, to.width, scale, x), spans(to.y, to.height, scale, y))
-    let stride = to.width * channels
+    let (columns, rows) = (spans(to.x, to.width, from.x, from.width, scale, x), spans(to.y, to.height, from.y, from.height, scale, y))
+    let (stride, source) = (to.width * channels, from.width * channels)
     let wide: Vec<f32> = Vec.filled(from.height * stride, 0.0)
+    let lines = wide.view_of_mut()
     for row in 0..from.height {
-        let line = values[row * from.width * channels..(row + 1) * from.width * channels]
-        for i in 0..to.width {
-            let first = (columns[i].first - from.x).to_u64() * channels
-            for w in 0..columns[i].weights.len() {
-                let weight = columns[i].weights[w]
-                for c in 0..channels { wide[row * stride + i * channels + c] += line[first + w * channels + c] * weight }
-            }
-        }
+        let line = values[row * source..(row + 1) * source]
+        let (start, end) = (row * stride, (row + 1) * stride)
+        if channels == 1 { scale_values(line, columns, mut lines[start..end]) } else if columns.most == 2 { scale_two(line, columns, mut lines[start..end]) } else { scale_pixels(line, columns, mut lines[start..end]) }
     }
     let out: Vec<f32> = Vec.filled(to.height * stride, 0.0)
+    let made = out.view_of_mut()
     for row in 0..to.height {
-        let first = (rows[row].first - from.y).to_u64()
-        for w in 0..rows[row].weights.len() {
-            let weight = rows[row].weights[w]
-            for i in 0..stride { out[row * stride + i] += wide[(first + w) * stride + i] * weight }
+        for w in 0..rows.most {
+            let weight = rows.weights[row * rows.most + w]
+            if weight == 0.0 { continue }
+            let first = (rows.firsts[row] + w) * stride
+            add_faded(wide.view_of()[first..first + stride], weight, mut made[row * stride..(row + 1) * stride])
         }
     }
     out
+}
+
+priv fn add_faded(from: [f32], by: f32, mut to: [f32]) { for i in 0..to.len() { to[i] += from[i] * by } }
+
+priv fn scale_values(line: [f32], columns: Spans, mut to: [f32]) {
+    for i in 0..to.len() {
+        let sum: f32 = 0.0
+        for w in 0..columns.most { sum += line[columns.firsts[i] + w] * columns.weights[i * columns.most + w] }
+        to[i] = sum
+    }
+}
+
+/// The same for pixels with 4 numbers.
+priv fn scale_pixels(line: [f32], columns: Spans, mut to: [f32]) {
+    for i in 0..to.len() / 4 {
+        let sum = std.simd.f32x4.splat(0.0)
+        for w in 0..columns.most { sum = sum + std.simd.f32x4.load_slice(line, (columns.firsts[i] + w) * 4) * std.simd.f32x4.splat(columns.weights[i * columns.most + w]) }
+        std.simd.f32x4.store_slice(sum, mut to, i * 4)
+    }
+}
+
+/// When pixels get larger, each one covers two of the source at most.
+priv fn scale_two(line: [f32], columns: Spans, mut to: [f32]) {
+    let weights = columns.weights.view_of()
+    for i in 0..to.len() / 4 {
+        let first = columns.firsts[i] * 4
+        let one = std.simd.f32x4.load_slice(line, first) * std.simd.f32x4.splat(weights[i * 2])
+        let two = std.simd.f32x4.load_slice(line, first + 4) * std.simd.f32x4.splat(weights[i * 2 + 1])
+        std.simd.f32x4.store_slice(one + two, mut to, i * 4)
+    }
 }
 
 /// Draws the tiles after any transform, which goes from their pixels to those of `area`.

@@ -8,11 +8,11 @@ priv const STEPS: u64 = 1020
 pub struct Tones { pub entries: Vec<f32> }
 
 @inline(always)
-pub fn Tones.of(f: (f32) -> f32) -> Tones { Tones { entries: [std.num.clamp(f(i.to_f32() / STEPS.to_f32()), 0.0, 1.0) for i in 0..STEPS + 1] } }
+pub fn Tones.of(f: (f32) -> f32) -> Tones { Tones { entries: [unit(f(i.to_f32() / STEPS.to_f32())) for i in 0..STEPS + 1] } }
 
 @inline(always)
 pub fn Tones.at(t: Tones, x: f32) -> f32 {
-    let spot = std.num.clamp(x, 0.0, 1.0) * STEPS.to_f32()
+    let spot = unit(x) * STEPS.to_f32()
     let low = std.num.min(spot.to_u64(), STEPS - 1)
     t.entries[low] + (t.entries[low + 1] - t.entries[low]) * (spot - low.to_f32())
 }
@@ -29,7 +29,7 @@ fn Picture.recolor(mut p: Picture, f: ([f32; 3]) -> [f32; 3]) {
         let a = values[at + 3]
         if a <= 0.0 { continue }
         let c = f([values[at] / a, values[at + 1] / a, values[at + 2] / a])
-        for k in 0..3u64 { values[at + k] = std.num.clamp(c[k], 0.0, 1.0) * a }
+        for k in 0..3u64 { values[at + k] = unit(c[k]) * a }
     }
 }
 
@@ -67,7 +67,7 @@ pub struct Levels {
 }
 
 pub fn Levels.at(l: Levels, x: f32) -> f32 {
-    let share = std.num.clamp((x * 255.0 - l.black) / std.num.max(l.white - l.black, 0.01), 0.0, 1.0)
+    let share = unit((x * 255.0 - l.black) / std.num.max(l.white - l.black, 0.01))
     (l.out_black + std.f32.pow(share, 1.0 / std.num.clamp(l.gamma, 0.01, 10.0)) * (l.out_white - l.out_black)) / 255.0
 }
 
@@ -98,10 +98,10 @@ pub fn curve_tones(points: [CurvePoint]) -> Tones {
         while i + 1 < last && x > kept[i + 1].x { i += 1 }
         let (a, b) = (kept[i], kept[i + 1])
         let width = b.x - a.x
-        let t = std.num.clamp((x - a.x) / width, 0.0, 1.0)
+        let t = unit((x - a.x) / width)
         let u = 1.0 - t
         let y = a.y * (1.0 + 2.0 * t) * u * u + slopes[i] * width * t * u * u + b.y * t * t * (3.0 - 2.0 * t) - slopes[i + 1] * width * t * t * u
-        entries.push(std.num.clamp(y / 255.0, 0.0, 1.0))
+        entries.push(unit(y / 255.0))
     }
     Tones { entries: move entries }
 }
@@ -134,7 +134,7 @@ priv fn end_slope(step: f32, next: f32) -> f32 {
 fn exposure_tones(exposure: f32, offset: f32, gamma: f32) -> Tones {
     let gain = std.f32.exp2(exposure)
     let power = 1.0 / std.num.clamp(gamma, 0.01, 10.0)
-    Tones.of() { x => from_linear(std.f32.pow(std.num.clamp(to_linear(x) * gain + offset, 0.0, 1.0), power)) }
+    Tones.of() { x => from_linear(std.f32.pow(unit(to_linear(x) * gain + offset), power)) }
 }
 
 /// Only this many different values for each channel.
@@ -155,11 +155,11 @@ fn Picture.map_to_gradient(mut p: Picture, g: Gradient) {
             i += 4
             let a = p.pixels[at + 3]
             if a <= 0.0 { continue }
-            let light = std.num.clamp(luminance([p.pixels[at], p.pixels[at + 1], p.pixels[at + 2]]) / a, 0.0, 1.0)
+            let light = unit(luminance([p.pixels[at], p.pixels[at + 1], p.pixels[at + 2]]) / a)
             let spot = light * STEPS.to_f32()
             let low = std.num.min(spot.to_u64(), STEPS - 1)
             let noise = if g.has_dither { (chance(x, y) - 0.5) / 255.0 } else { 0.0 }
-            for k in 0..3u64 { p.pixels[at + k] = std.num.clamp(ramp[low][k] + (ramp[low + 1][k] - ramp[low][k]) * (spot - low.to_f32()) + noise, 0.0, 1.0) * a }
+            for k in 0..3u64 { p.pixels[at + k] = unit(ramp[low][k] + (ramp[low + 1][k] - ramp[low][k]) * (spot - low.to_f32()) + noise) * a }
         }
     }
 }

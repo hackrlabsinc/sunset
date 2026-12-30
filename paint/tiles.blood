@@ -33,7 +33,7 @@ pub fn Tiles.colors() -> Tiles { Tiles {} }
 pub fn Tiles.mask(value: f32) -> Tiles { Tiles { channels: 1, empty: to_word(value) } }
 
 @inline(always)
-pub fn to_word(value: f32) -> u16 { (std.num.clamp(value, 0.0, 1.0) * HIGHEST + 0.5).to_u16() }
+pub fn to_word(value: f32) -> u16 { (unit(value) * HIGHEST + 0.5).to_u16() }
 
 @inline(always)
 pub fn from_word(value: u16) -> f32 { value.to_f32() * (1.0 / HIGHEST) }
@@ -153,15 +153,21 @@ pub fn Tiles.read(t: Tiles, area: Area) -> Picture {
         let shared = key.area().common(area)
         for y in shared.y..shared.bottom() {
             let (from, to) = (key.area().index(shared.x, y) * 4, area.index(shared.x, y) * 4)
-            for i in 0..shared.width {
-                let a = from_word(words[from + i * 4 + 3])
-                if a == 0.0 { continue }
-                for k in 0..3u64 { out.pixels[to + i * 4 + k] = from_word(words[from + i * 4 + k]) * a }
-                out.pixels[to + i * 4 + 3] = a
-            }
+            let count = shared.width * 4
+            let made = out.pixels.view_of_mut()
+            multiply_words(words[from..from + count], mut made[to..to + count])
         }
     }
     out
+}
+
+/// Pixels of a tile as those of a picture, whose colors are multiplied by their alpha.
+priv fn multiply_words(words: [u16], mut to: [f32]) {
+    for i in 0..words.len() / 4 {
+        let a = from_word(words[i * 4 + 3])
+        let by = [a, a, a, 1.0]
+        for k in 0..4u64 { to[i * 4 + k] = from_word(words[i * 4 + k]) * by[k] }
+    }
 }
 
 /// Copies a mask in `area`.

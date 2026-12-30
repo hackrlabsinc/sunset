@@ -14,6 +14,10 @@ pub struct Mask {
     pub values: Vec<f32> = []
 }
 
+/// From 0 to 1. `std.num.clamp` does the same, but as a call that keeps loops from using vectors.
+@inline(always)
+pub fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
 pub fn Picture.clear(area: Area) -> Picture { Picture { area, pixels: Vec.filled(area.pixels() * 4, 0.0) } }
 
 /// Every pixel has the same color, which isn't multiplied yet.
@@ -41,7 +45,8 @@ pub fn Picture.part(p: Picture, area: Area) -> Picture {
     let shared = area.common(p.area)
     for y in shared.y..shared.bottom() {
         let (from, to) = (p.area.index(shared.x, y) * 4, area.index(shared.x, y) * 4)
-        for i in 0..shared.width * 4 { out.pixels[to + i] = p.pixels[from + i] }
+        let kept = out.pixels.view_of_mut()
+        copy_values(p.pixels.view_of()[from..from + shared.width * 4], mut kept[to..to + shared.width * 4])
     }
     out
 }
@@ -51,14 +56,22 @@ pub fn Mask.part(m: Mask, area: Area) -> Mask {
     let shared = area.common(m.area)
     for y in shared.y..shared.bottom() {
         let (from, to) = (m.area.index(shared.x, y), area.index(shared.x, y))
-        for i in 0..shared.width { out.values[to + i] = m.values[from + i] }
+        let kept = out.values.view_of_mut()
+        copy_values(m.values.view_of()[from..from + shared.width], mut kept[to..to + shared.width])
     }
     out
 }
 
+@inline(always)
+priv fn copy_values(from: [f32], mut to: [f32]) { for i in 0..to.len() { to[i] = from[i] } }
+
 /// Fades every pixel by its place in `mask`, which has the same area.
 pub fn Picture.fade_by(mut p: Picture, mask: Mask) {
-    for i in 0..mask.values.len() { for k in 0..4u64 { p.pixels[i * 4 + k] *= mask.values[i] } }
+    let (values, shares) = (p.pixels.view_of_mut(), mask.values.view_of())
+    for i in 0..shares.len() {
+        let faded = std.simd.f32x4.load_slice(values, i * 4) * std.simd.f32x4.splat(shares[i])
+        std.simd.f32x4.store_slice(faded, mut values, i * 4)
+    }
 }
 
 pub fn Picture.fade(mut p: Picture, by: f32) { if by != 1.0 { for value in mut p.pixels { value *= by } } }
@@ -99,7 +112,7 @@ pub fn Color.from_rgb(rgb: u32) -> Color {
     Color { r: (rgb / 65536 % 256).to_f32() / 255.0, g: (rgb / 256 % 256).to_f32() / 255.0, b: (rgb % 256).to_f32() / 255.0 }
 }
 
-priv fn byte_of(x: f32) -> u32 { (std.num.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+priv fn byte_of(x: f32) -> u32 { (unit(x) * 255.0 + 0.5).to_u32() }
 
 pub fn Color.rgb(c: Color) -> u32 { byte_of(c.r) * 65536 + byte_of(c.g) * 256 + byte_of(c.b) }
 

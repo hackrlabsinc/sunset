@@ -48,9 +48,6 @@ fn times_rgb(a: [f32; 3], by: f32) -> [f32; 3] { [a[0] * by, a[1] * by, a[2] * b
 @inline(always)
 fn Color.parts(c: Color) -> [f32; 3] { [c.r, c.g, c.b] }
 
-@inline(always)
-fn unit(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
-
 /// Gives the pixels of `inner` that aren't transparent another color. `f` gets the number of the
 /// pixel and its place.
 @inline(always)

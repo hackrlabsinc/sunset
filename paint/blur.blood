@@ -125,7 +125,7 @@ pub fn Mask.distance(m: Mask) -> Mask {
     if width == 0 || height == 0 { return Mask { area: m.area } }
     let squares: Vec<f32> = []
     for value in m.values {
-        let gap = std.num.clamp(1.0 - value, 0.0, 1.0)
+        let gap = unit(1.0 - value)
         squares.push(if value <= 0.0 { FAR } else { gap * gap })
     }
     let longest = std.num.max(width, height)
@@ -153,7 +153,7 @@ pub fn Mask.grow(mut m: Mask, by: f32) {
     let reach = std.f32.abs(by)
     let distances = m.distance()
     for i in 0..m.values.len() {
-        let covered = std.num.clamp(reach + 1.0 - distances.values[i], 0.0, 1.0)
+        let covered = unit(reach + 1.0 - distances.values[i])
         m.values[i] = std.num.max(m.values[i], covered)
         if by < 0.0 { m.values[i] = 1.0 - m.values[i] }
     }

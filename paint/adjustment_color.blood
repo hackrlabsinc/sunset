@@ -28,9 +28,9 @@ pub fn from_hsl(c: [f32; 3]) -> [f32; 3] {
     let place = c[0] / 60.0
     let low = c[2] - range * 0.5
     [
-        low + range * std.num.clamp(std.f32.abs(place - 3.0) - 1.0, 0.0, 1.0)
-        low + range * std.num.clamp(2.0 - std.f32.abs(place - 2.0), 0.0, 1.0)
-        low + range * std.num.clamp(2.0 - std.f32.abs(place - 4.0), 0.0, 1.0)
+        low + range * unit(std.f32.abs(place - 3.0) - 1.0)
+        low + range * unit(2.0 - std.f32.abs(place - 2.0))
+        low + range * unit(2.0 - std.f32.abs(place - 4.0))
     ]
 }
 
@@ -163,7 +163,7 @@ fn GrayMix.gray(m: GrayMix, c: [f32; 3]) -> f32 {
     let middle = c[0] + c[1] + c[2] - high - low
     let pure = if high == c[0] { m.reds } else if high == c[1] { m.greens } else { m.blues }
     let mixed = if low == c[2] { m.yellows } else if low == c[0] { m.cyans } else { m.magentas }
-    std.num.clamp(low + (middle - low) * share_of(mixed) + (high - middle) * share_of(pure), 0.0, 1.0)
+    unit(low + (middle - low) * share_of(mixed) + (high - middle) * share_of(pure))
 }
 
 fn Picture.make_gray(mut p: Picture, mix: GrayMix, tint: Option<Color>) {
@@ -238,7 +238,7 @@ pub fn likeness(c: [f32; 3], to: Color, fuzziness: f32) -> f32 {
     let (r, g, b) = (c[0] - to.r, c[1] - to.g, c[2] - to.b)
     let away = std.f32.sqrt(r * r + g * g + b * b)
     let reach = std.num.max(fuzziness, 0.0) / 200.0
-    std.num.clamp(1.0 - (away - reach * 0.25) / (reach * 0.75 + 0.002), 0.0, 1.0)
+    unit(1.0 - (away - reach * 0.25) / (reach * 0.75 + 0.002))
 }
 
 fn Picture.replace_color(mut p: Picture, color: Color, fuzziness: f32, change: HueChange) {
@@ -326,7 +326,7 @@ fn Picture.match_color(mut p: Picture, from: ColorSpread, to: ColorSpread, brigh
             to.red * strength + (lab[1] - from.red) * red
             to.yellow * strength + (lab[2] - from.yellow) * yellow
         ])
-        for k in 0..3u64 { out[k] = c[k] + (std.num.clamp(out[k], 0.0, 1.0) - c[k]) * share }
+        for k in 0..3u64 { out[k] = c[k] + (unit(out[k]) - c[k]) * share }
         out
     }
 }

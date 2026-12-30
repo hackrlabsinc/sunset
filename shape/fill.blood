@@ -112,7 +112,7 @@ pub fn Edges.cover(e: Edges, rule: FillRule, x: i64, y: i64, width: u64, mut out
         let sum: f32 = 0.0
         for i in 0..width {
             sum += changes[i]
-            out[row * width + i] = std.num.clamp(sum / SAMPLES.to_f32(), 0.0, 1.0)
+            out[row * width + i] = std.num.min(std.num.max(sum / SAMPLES.to_f32(), 0.0), 1.0)
         }
     }
 }

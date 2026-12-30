@@ -457,7 +457,7 @@ priv fn Scene.fill(s: Scene, ready: Ready, mut on: paint.Picture) {
     let canvas = Canvas { scale: s.scale.to_f32(), bounds: scaled_bounds(ready.bounds, s.scale), patterns: s.patterns }
     let layer = canvas.draw_ink(ready.ink, area)
     layer.fade_by(mask)
-    on.blend_part(layer, ready.blend, ready.opacity)
+    on.blend(layer, ready.blend, ready.opacity, false)
 }
 
 /// Fills an area with an ink.

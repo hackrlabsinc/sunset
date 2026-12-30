@@ -76,7 +76,7 @@ fn blend_channel(mode: Blend, below: f32, above: f32) -> f32 {
             below + (2.0 * above - 1.0) * (bent - below)
         }
         .VividLight => if above <= 0.5 { blend_channel_burn(below, 2.0 * above) } else { blend_channel_dodge(below, 2.0 * above - 1.0) }
-        .LinearLight => std.num.clamp(below + 2.0 * above - 1.0, 0.0, 1.0)
+        .LinearLight => unit(below + 2.0 * above - 1.0)
         .PinLight => if above <= 0.5 { std.num.min(below, 2.0 * above) } else { std.num.max(below, 2.0 * above - 1.0) }
         .HardMix => if below + above >= 1.0 { 1.0 } else { 0.0 }
         .Difference => std.f32.abs(below - above)
@@ -109,31 +109,31 @@ pub fn blend_colors(mode: Blend, below: [f32; 3], above: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Puts `above` over `below`, which have the same area. `keeps_alpha` leaves transparent parts of
+/// Puts `above` over the part of `below` where it is. `keeps_alpha` leaves transparent parts of
 /// `below` as they are, for clipped layers.
 pub fn Picture.blend(mut below: Picture, above: Picture, mode: Blend, opacity: f32, keeps_alpha: bool) {
     if opacity <= 0.0 { return }
-    let count = below.area.pixels()
-    let (to, from) = (below.pixels.view_of_mut(), above.pixels.view_of())
-    if mode == .Dissolve { return dissolve(mut to, from, below.area, opacity, keeps_alpha) }
-    if (mode == .Normal || mode == .PassThrough) && !keeps_alpha {
-        for i in 0..count {
-            let left = 1.0 - from[i * 4 + 3] * opacity
-            for k in 0..4u64 { to[i * 4 + k] = to[i * 4 + k] * left + from[i * 4 + k] * opacity }
-        }
-        return
+    let shared = below.area.common(above.area)
+    let count = shared.width * 4
+    let (rows, others) = (below.pixels.view_of_mut(), above.pixels.view_of())
+    for y in shared.y..shared.bottom() {
+        let (from, to) = (above.area.index(shared.x, y) * 4, below.area.index(shared.x, y) * 4)
+        blend_row(mut rows[to..to + count], others[from..from + count], shared.x, y, mode, opacity, keeps_alpha)
     }
-    for i in 0..count { blend_pixel(mut to, from, i * 4, mode, opacity, keeps_alpha) }
 }
 
-/// Puts a smaller picture over a part of `below`.
-pub fn Picture.blend_part(mut below: Picture, above: Picture, mode: Blend, opacity: f32) {
-    if below.area == above.area { return below.blend(above, mode, opacity, false) }
-    let part = below.part(above.area)
-    part.blend(above, mode, opacity, false)
-    for y in part.area.y..part.area.bottom() {
-        let (from, to) = (part.area.index(part.area.x, y) * 4, below.area.index(part.area.x, y) * 4)
-        for i in 0..part.area.width * 4 { below.pixels[to + i] = part.pixels[from + i] }
+priv fn blend_row(mut to: [f32], from: [f32], x: i64, y: i64, mode: Blend, opacity: f32, keeps_alpha: bool) {
+    if mode == .Dissolve { return dissolve(mut to, from, x, y, opacity, keeps_alpha) }
+    if (mode == .Normal || mode == .PassThrough) && !keeps_alpha { return cover_row(mut to, from, opacity) }
+    for i in 0..to.len() / 4 { blend_pixel(mut to, from, i * 4, mode, opacity, keeps_alpha) }
+}
+
+priv fn cover_row(mut to: [f32], from: [f32], opacity: f32) {
+    let by = std.simd.f32x4.splat(opacity)
+    for i in 0..to.len() / 4 {
+        let left = std.simd.f32x4.splat(1.0 - from[i * 4 + 3] * opacity)
+        let mixed = std.simd.f32x4.load_slice(to, i * 4) * left + std.simd.f32x4.load_slice(from, i * 4) * by
+        std.simd.f32x4.store_slice(mixed, mut to, i * 4)
     }
 }
 
@@ -153,12 +153,11 @@ priv fn blend_pixel(mut to: [f32], from: [f32], i: u64, mode: Blend, opacity: f3
     to[i + 3] = over + under - over * under
 }
 
-/// Every pixel is there or not, by chance.
-priv fn dissolve(mut to: [f32], from: [f32], area: Area, opacity: f32, keeps_alpha: bool) {
-    for i in 0..area.pixels() {
+/// Every pixel is there or not, by chance. The first one is at `(x, y)`.
+priv fn dissolve(mut to: [f32], from: [f32], x: i64, y: i64, opacity: f32, keeps_alpha: bool) {
+    for i in 0..to.len() / 4 {
         let a = from[i * 4 + 3]
-        let (x, y) = (area.x + (i % area.width).to_i64(), area.y + (i / area.width).to_i64())
-        if a <= 0.0 || chance(x, y) >= a * opacity { continue }
+        if a <= 0.0 || chance(x + i.to_i64(), y) >= a * opacity { continue }
         let under = if keeps_alpha { to[i * 4 + 3] } else { 1.0 }
         for k in 0..3u64 { to[i * 4 + k] = from[i * 4 + k] / a * under }
         to[i * 4 + 3] = under
