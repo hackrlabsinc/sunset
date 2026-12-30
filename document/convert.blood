@@ -36,9 +36,30 @@ pub fn Document.outline_text(mut d: Document, ids: [u64]) needs { lettering.Nati
 }
 
 /// Makes a node a pixel layer that looks the same, with its effects and masks, in the open step.
-pub fn Document.rasterize(mut d: Document, id: u64) needs { lettering.Native, std.tasks.Tasks } {
-    let area = d.reach_area(id)
-    let picture = render_node(d, id, area)
+pub fn Document.rasterize(mut d: Document, id: u64) needs { lettering.Native, std.tasks.Tasks } { d.rasterize_all([id]) }
+
+/// The same for nodes that aren't in each other, which are drawn at the same time.
+pub fn Document.rasterize_all(mut d: Document, ids: [u64]) needs { lettering.Native, std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < ids.len() {
+        let (end, pixels) = (at, 0u64)
+        while end < ids.len() && (end == at || pixels < MOST_PIXELS) {
+            pixels += d.reach_area(ids[end]).pixels()
+            end += 1
+        }
+        let doc = d
+        let made = std.tasks.par_map_dynamic(ids[at..end], 4) { id => Pixels.of(render_node(doc, id, doc.reach_area(id))) }
+        for pixels in move made {
+            d.become_pixels(ids[at], move pixels)
+            at += 1
+        }
+    }
+}
+
+/// So many pixels are drawn at once. Each takes 16 bytes.
+priv const MOST_PIXELS: u64 = 16_000_000
+
+priv fn Document.become_pixels(mut d: Document, id: u64, move pixels: Pixels) {
     let .Some(node) = d.find(id) else { return }
     let old = node.props.clone()
     let (children, masks) = ([child.id for child in node.children], [part.id for part in node.filter_masks])
@@ -46,7 +67,7 @@ pub fn Document.rasterize(mut d: Document, id: u64) needs { lettering.Native, st
     d.change(.Mask { id, mask: .None })
     for mask_id in masks { d.change(.FilterMask { id, mask_id, mask: .None }) }
     d.change(.Props { id, props: Props { name: old.name.clone(), is_visible: old.is_visible, opacity: old.opacity, blend: if old.blend == .PassThrough { .Normal } else { old.blend }, is_clipped: old.is_clipped, label: old.label } })
-    d.change(.Content { id, content: .Pixels(Pixels.of(picture)) })
+    d.change(.Content { id, content: .Pixels(move pixels) })
 }
 
 /// The pixels of a layer where they are in the document. None for other nodes.

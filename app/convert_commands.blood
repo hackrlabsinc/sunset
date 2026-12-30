@@ -40,7 +40,7 @@ fn App.run_convert(mut app: App, what: ConvertCommand, mut cmds: ui.Cmds<Msg>) n
         .OutlineText => { app.tabs[i].document.begin(title); app.tabs[i].document.outline_text(ids); app.tabs[i].document.commit(); .None }
         .Rasterize => {
             app.tabs[i].document.begin(title)
-            for id in ids { app.tabs[i].document.rasterize(id) }
+            app.tabs[i].document.rasterize_all(ids)
             app.tabs[i].document.commit()
             .None
         }

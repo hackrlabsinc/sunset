@@ -132,3 +132,22 @@ test "a drag that goes on shows and keeps the same as one that starts again" (se
         assert difference(render_all(fast), start, paint.Area {}, 0.0) is .None
     }
 }
+
+test "many nodes become the same pixels together as one by one" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (together, single) = (some_shapes(true), some_shapes(true))
+        let ids = [node.id for node in together.nodes]
+        let before = render_all(together)
+        together.begin("Pixels")
+        together.rasterize_all(ids)
+        together.commit()
+        for id in ids { single.rasterize(id) }
+        for i in 0..ids.len() {
+            assert together.nodes[i].content is .Pixels(_) && together.nodes[i].children.is_empty()
+            assert together.nodes[i].bounds() == single.nodes[i].bounds()
+        }
+        assert difference(render_all(together), render_all(single), paint.Area {}, 0.0) is .None
+        assert difference(render_all(together), before, paint.Area {}, 0.02) is .None
+        assert together.undo() && difference(render_all(together), before, paint.Area {}, 0.0) is .None
+    }
+}
