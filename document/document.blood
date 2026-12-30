@@ -468,7 +468,7 @@ priv fn Document.swap_tiles(mut d: Document, id: u64, layer: Layer, move tiles: 
         }
     }
     if !is_found { return .None }
-    d.damage_pixels(id, area)
+    d.damage_pixels(id, layer, area)
     d.damage_frames(id, frames, reach)
     .Some(.Tiles { id, layer, tiles: move old })
 }
@@ -480,8 +480,9 @@ pub fn Document.take_damage(mut d: Document) -> Damage {
     out
 }
 
-/// Marks pixels of a node for drawing, with the effects around them.
-pub fn Document.damage_pixels(mut d: Document, id: u64, area: paint.Area) {
+/// Marks pixels of a node or its mask for drawing, with the effects around them.
+pub fn Document.damage_pixels(mut d: Document, id: u64, layer: Layer, area: paint.Area) {
+    let shown = if d.find(id) is .Some(node) { node.shown_part(layer, area) } else { area.bounds() }
     let extra: f64 = 0.0
     let at = id
     loop {
@@ -492,7 +493,7 @@ pub fn Document.damage_pixels(mut d: Document, id: u64, area: paint.Area) {
         if parent == 0 { break }
         at = parent
     }
-    d.damage.add(.Some(area.bounds().grown(extra)))
+    d.damage.add(.Some(shown.grown(extra)))
 }
 
 /// Lets `edit` write to the tiles of a node, and marks what it changed. The changes to take it back
@@ -512,7 +513,7 @@ pub fn Document.edit_tiles(mut d: Document, id: u64, layer: Layer, area: paint.A
     }
     for key in keys { d.touched.push(Touch { id, layer, key: .Some(key) }) }
     if !journal.is_empty() { d.history.note(.Tiles { id, layer, tiles: move journal }) }
-    d.damage_pixels(id, area)
+    d.damage_pixels(id, layer, area)
     d.damage_frames(id, frames, reach)
 }
 

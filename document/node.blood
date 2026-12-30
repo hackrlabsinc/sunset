@@ -224,6 +224,18 @@ fn Pixels.shown(p: Pixels, area: paint.Area) -> shape.Bounds {
     if p.lift is .Some(lift) { lift.apply_bounds(bounds) } else { bounds }
 }
 
+/// Where an area of the pixels or the mask shows, after a transform that isn't finished and with
+/// what a soft mask spreads.
+fn Node.shown_part(n: Node, layer: Layer, area: paint.Area) -> shape.Bounds {
+    let (lift, feather): (Option<shape.Matrix>, f32) = match layer {
+        .Content => (if n.content is .Pixels(pixels) { pixels.lift } else { .None }, 0.0)
+        .Mask => if n.mask is .Some(mask) { (mask.lift, mask.feather) } else { (.None, 0.0) }
+    }
+    // Pixels between those of the source are made from two on each side.
+    let bounds = if lift is .Some(m) { m.apply_bounds(area.grown(2).bounds()) } else { area.bounds() }
+    bounds.grown(paint.blur_reach(feather).to_f64())
+}
+
 fn Node.shift(mut n: Node, x: i64, y: i64) {
     match move std.mem.replace(mut n.content, .Group) {
         .Pixels(pixels) => {

@@ -204,3 +204,16 @@ test "groups with other children look different" {
     let _ = d.apply(.Insert { parent: 1, index: 0, node: block(38, 0, 0, 20, BLUE) })
     assert d.nodes[0].stamp() != before
 }
+
+test "all that a soft or transformed mask changes is damage" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let hidden = paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE, 0)) }
+        let d = mixed(Props {})
+        let _ = d.apply(.Insert { parent: 0, index: 9, node: block(20, 0, 0, 400, RED) })
+        let _ = d.apply(.Mask { id: 20, mask: .Some(LayerMask { tiles: paint.Tiles.mask(1.0), x: -156, y: -156, feather: 30.0 }) })
+        check_change(d, 1.0, .Tiles { id: 20, layer: .Mask, tiles: [hidden.clone()] })
+        let _ = d.apply(.Lift { id: 20, lift: .Some(shape.Matrix.moving(shape.at(120.0, 80.0))) })
+        check_change(d, 0.7, .Tiles { id: 20, layer: .Mask, tiles: [move hidden] })
+        check_change(d, 0.7, .Tiles { id: 20, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
+    }
+}
