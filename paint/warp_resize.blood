@@ -1,0 +1,132 @@
+/// Pictures and layers at another size, in good quality.
+namespace paint
+
+/// How to resize.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Resizing {
+    /// Keeps hard pixels.
+    Nearest
+    Bilinear
+    /// Smooth, for most photos.
+    Bicubic
+    /// The sharpest, with faint rings at hard edges.
+    Lanczos
+}
+
+pub const RESIZINGS: [Resizing; 4] = [.Nearest, .Bilinear, .Bicubic, .Lanczos]
+
+pub fn Resizing.title(r: Resizing) -> str {
+    match r { .Nearest => "Nearest neighbor", .Bilinear => "Bilinear", .Bicubic => "Bicubic", .Lanczos => "Lanczos" }
+}
+
+/// How many pixels away still count.
+priv fn Resizing.reach(r: Resizing) -> f64 { match r { .Nearest => 0.5, .Bilinear => 1.0, .Bicubic => 2.0, .Lanczos => 3.0 } }
+
+priv fn Resizing.weight(r: Resizing, x: f64) -> f64 {
+    let t = std.f64.abs(x)
+    match r {
+        .Nearest => if x >= -0.5 && x < 0.5 { 1.0 } else { 0.0 }
+        .Bilinear => std.num.max(1.0 - t, 0.0)
+        .Bicubic => if t < 1.0 { (1.5 * t - 2.5) * t * t + 1.0 } else if t < 2.0 { ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0 } else { 0.0 }
+        .Lanczos => if t < 0.000001 { 1.0 } else if t < 3.0 { 3.0 * std.f64.sin(std.f64.PI * t) * std.f64.sin(std.f64.PI * t / 3.0) / (std.f64.PI * std.f64.PI * t * t) } else { 0.0 }
+    }
+}
+
+/// Which pixels of a line make each new one. All new ones take the same number of them.
+priv struct Kernel {
+    count: u64
+    from: Vec<u64>
+    weights: Vec<f32>
+    /// How much of each new pixel the line covers.
+    covered: Vec<f32>
+}
+
+/// `first` and `count` are the pixels of the line, and `start` and `size` the new ones. The line is
+/// stretched by `scale` around 0.
+priv fn Resizing.kernel(r: Resizing, first: i64, count: u64, start: i64, size: u64, scale: f64) -> Kernel {
+    // Smaller pictures take the mean of more pixels.
+    let wide = if r == .Nearest { 1.0 } else { std.num.max(1.0 / scale, 1.0) }
+    let taps = std.f64.ceil(r.reach() * wide * 2.0).to_u64() + 1
+    let out = Kernel { count: taps, from: Vec.with_capacity(size * taps), weights: Vec.with_capacity(size * taps), covered: Vec.with_capacity(size) }
+    let (left, right) = (first.to_f64() * scale, (first + count.to_i64()).to_f64() * scale)
+    for i in 0..size {
+        let at = (start + i.to_i64()).to_f64()
+        let middle = (at + 0.5) / scale - 0.5
+        let lowest = std.f64.ceil(middle - r.reach() * wide).to_i64()
+        let sum: f64 = 0.0
+        for t in 0..taps { sum += r.weight(((lowest + t.to_i64()).to_f64() - middle) / wide) }
+        for t in 0..taps {
+            let place = lowest + t.to_i64()
+            // The line goes on with its last pixel.
+            out.from.push((std.num.clamp(place, first, first + count.to_i64() - 1) - first).to_u64())
+            out.weights.push((r.weight((place.to_f64() - middle) / wide) / sum).to_f32())
+        }
+        out.covered.push(std.num.clamp(std.num.min(at + 1.0, right) - std.num.max(at, left), 0.0, 1.0).to_f32())
+    }
+    out
+}
+
+/// Stretches rows of values around 0 to those in `area`. What the old ones don't cover is `empty`.
+priv fn resized_values(values: [f32], from: Area, channels: u64, area: Area, scale: shape.Point, how: Resizing, empty: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    if area.is_empty() || from.is_empty() { return Vec.filled(area.pixels() * channels, empty) }
+    let (columns, rows) = (how.kernel(from.x, from.width, area.x, area.width, scale.x), how.kernel(from.y, from.height, area.y, area.height, scale.y))
+    let stride = area.width * channels
+    let wide: Vec<f32> = Vec.filled(from.height * stride, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut wide.view_of_mut(), stride) { row, mut out =>
+        let line = values[row * from.width * channels..(row + 1) * from.width * channels]
+        for i in 0..area.width {
+            for t in i * columns.count..(i + 1) * columns.count {
+                let (at, weight) = (columns.from[t] * channels, columns.weights[t])
+                for c in 0..channels { out[i * channels + c] += line[at + c] * weight }
+            }
+        }
+    }
+    let all: Vec<f32> = Vec.filled(area.height * stride, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut all.view_of_mut(), stride) { row, mut out =>
+        for t in row * rows.count..(row + 1) * rows.count {
+            let (line, weight) = (wide.view_of()[rows.from[t] * stride..(rows.from[t] + 1) * stride], rows.weights[t])
+            if weight == 0.0 { continue }
+            for i in 0..stride { out[i] += line[i] * weight }
+        }
+        for i in 0..area.width {
+            let covered = columns.covered[i] * rows.covered[row]
+            // Sharp kernels can leave the range.
+            let most = if channels == 4 { std.num.clamp(out[i * 4 + 3], 0.0, 1.0) } else { 1.0 }
+            for c in 0..channels { out[i * channels + c] = empty + (std.num.clamp(out[i * channels + c], 0.0, most) - empty) * covered }
+        }
+    }
+    all
+}
+
+/// The picture at another size, with the same corner.
+pub fn Picture.resized(p: Picture, width: u64, height: u64, how: Resizing) -> Picture needs { std.tasks.Tasks } {
+    let area = Area { width, height }
+    let from = Area { x: 0, y: 0, ..p.area }
+    if from.is_empty() { return Picture.clear(area.moved(p.area.x, p.area.y)) }
+    let scale = shape.at(width.to_f64() / from.width.to_f64(), height.to_f64() / from.height.to_f64())
+    Picture { area: area.moved(p.area.x, p.area.y), pixels: resized_values(p.pixels, from, 4, area, scale, how, 0.0) }
+}
+
+pub fn Mask.resized(m: Mask, width: u64, height: u64, how: Resizing) -> Mask needs { std.tasks.Tasks } {
+    let area = Area { width, height }
+    let from = Area { x: 0, y: 0, ..m.area }
+    if from.is_empty() { return Mask.filled(area.moved(m.area.x, m.area.y), 0.0) }
+    let scale = shape.at(width.to_f64() / from.width.to_f64(), height.to_f64() / from.height.to_f64())
+    Mask { area: area.moved(m.area.x, m.area.y), values: resized_values(m.values, from, 1, area, scale, how, 0.0) }
+}
+
+/// A layer or a mask that is stretched around its origin. Both scales must be above 0.
+pub fn Tiles.resized(t: Tiles, scale: shape.Point, how: Resizing) -> Tiles needs { std.tasks.Tasks } {
+    let from = t.used_area()
+    let out = Tiles { channels: t.channels, empty: t.empty }
+    if from.is_empty() || scale.x <= 0.0 || scale.y <= 0.0 { return out }
+    let b = from.bounds()
+    let area = Area.around(b.left * scale.x + 0.0001, b.top * scale.y + 0.0001, b.right * scale.x - 0.0001, b.bottom * scale.y - 0.0001)
+    let journal: Vec<TileChange> = []
+    if t.channels == 1 {
+        out.write_mask(Mask { area, values: resized_values(t.read_mask(from).values, from, 1, area, scale, how, from_word(t.empty)) }, mut journal)
+    } else {
+        out.write(Picture { area, pixels: resized_values(t.read(from).pixels, from, 4, area, scale, how, 0.0) }, mut journal)
+    }
+    out
+}
