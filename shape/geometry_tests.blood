@@ -41,3 +41,25 @@ test "closing a path merges an end on the start" {
     assert path.contours[0].anchors.len() == 3
     assert path.contours[0].len() == 3
 }
+
+test "the bounds of a contour are those of all its curves" (seed: u64) {
+    let state = seed
+    for count in 0..12u64 {
+        for is_closed in [false, true] {
+            let points: Vec<Point> = []
+            for _ in 0..count * 3 {
+                state = std.hash.mix64(state.wrapping_add(0x9E3779B97F4A7C15))
+                points.push(at((state % 1000).to_f64() / 10.0, ((state >> 20) % 1000).to_f64() / 10.0))
+            }
+            // Every third one is a corner without handles.
+            let anchors = [if i % 3 == 0 { Anchor.corner(points[i * 3]) } else { Anchor { point: points[i * 3], before: points[i * 3 + 1], after: points[i * 3 + 2] } } for i in 0..count]
+            let contour = Contour { anchors: move anchors, is_closed }
+            let expected = Bounds.nothing()
+            if count == 1 { expected = expected.with_point(points[0]) }
+            for curve in contour.curves() { expected = expected.with(curve.bounds()) }
+            let got = contour.bounds()
+            assert std.f64.abs(got.left - expected.left) < 0.000000001 && std.f64.abs(got.right - expected.right) < 0.000000001
+            assert std.f64.abs(got.top - expected.top) < 0.000000001 && std.f64.abs(got.bottom - expected.bottom) < 0.000000001
+        }
+    }
+}
