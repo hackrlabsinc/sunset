@@ -51,3 +51,23 @@ priv fn check_error() needs { Native } {
 test "after an error, everything else does nothing" {
     provide { Native } { check_error() }
 }
+
+/// The device goes away before or after the work was added.
+priv fn check_loss(is_early: bool) needs { Native } {
+    let .Some(gpu) = Gpu.open_own() else { return }
+    defer gpu.close()
+    let .Some(from) = gpu.buffer(1024) else { assert false; return }
+    let .Some(to) = gpu.buffer(1024) else { assert false; return }
+    if is_early { gpu.lose() }
+    gpu.move_bytes(from, to, 1024)
+    if !is_early { gpu.lose() }
+    assert !gpu.submit()
+    assert gpu.is_lost()
+    assert gpu.buffer(16) is .None
+    from.release()
+    to.release()
+}
+
+test "a lost device doesn't end the program" {
+    provide { Native } { check_loss(true); check_loss(false) }
+}

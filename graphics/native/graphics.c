@@ -100,6 +100,9 @@ static bool take_full(Gpu *gpu) {
     return is_full;
 }
 
+// Only for a device of its own.
+void sunset_graphics_lose(uint64_t handle) { wgpuDeviceDestroy(((Gpu *)(uintptr_t)handle)->device); }
+
 void sunset_graphics_fill(uint64_t handle) { ((Gpu *)(uintptr_t)handle)->is_full = true; }
 
 uint64_t sunset_graphics_open(uint64_t device) {
@@ -367,6 +370,8 @@ uint32_t sunset_graphics_submit(uint64_t handle) {
     pop_scopes(gpu);
     wgpuCommandEncoderRelease(gpu->encoder);
     gpu->encoder = NULL;
+    // An error here would end the program, whatever the scopes are. `Finish` finds a lost device, and
+    // nothing destroys a buffer or texture before its last user is gone.
     if (commands && !gpu->is_lost) wgpuQueueSubmit(gpu->queue, 1, &commands);
     if (commands) wgpuCommandBufferRelease(commands);
     return !gpu->is_lost;
@@ -432,6 +437,7 @@ uint64_t sunset_graphics_open_own(void) { return 0; }
 void sunset_graphics_close(uint64_t gpu) { (void)gpu; }
 uint32_t sunset_graphics_is_lost(uint64_t gpu) { (void)gpu; return 1; }
 void sunset_graphics_fill(uint64_t gpu) { (void)gpu; }
+void sunset_graphics_lose(uint64_t gpu) { (void)gpu; }
 uint64_t sunset_graphics_largest_buffer(uint64_t gpu) { (void)gpu; return 0; }
 uint64_t sunset_graphics_buffer(uint64_t gpu, uint64_t size, uint32_t is_uniform) { (void)gpu; (void)size; (void)is_uniform; return 0; }
 void sunset_graphics_free_buffer(uint64_t buffer) { (void)buffer; }

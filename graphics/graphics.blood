@@ -12,6 +12,7 @@ pub extern service Native {
     priv fn close(gpu: u64) = "sunset_graphics_close"
     priv fn is_lost(gpu: u64) -> u32 = "sunset_graphics_is_lost"
     priv fn fill(gpu: u64) = "sunset_graphics_fill"
+    priv fn lose(gpu: u64) = "sunset_graphics_lose"
     priv fn largest_buffer(gpu: u64) -> u64 = "sunset_graphics_largest_buffer"
     priv fn buffer(gpu: u64, size: u64, is_uniform: u32) -> u64 = "sunset_graphics_buffer"
     priv fn free_buffer(buffer: u64) = "sunset_graphics_free_buffer"
@@ -77,6 +78,9 @@ pub fn Gpu.is_lost(gpu: Gpu) -> bool needs { Native } { Native.is_lost(gpu.raw) 
 
 /// Lets the next buffer or texture find no memory, for tests.
 pub fn Gpu.fill(gpu: Gpu) needs { Native } { Native.fill(gpu.raw) }
+
+/// Loses the device, for tests with `open_own`.
+fn Gpu.lose(gpu: Gpu) needs { Native } { Native.lose(gpu.raw) }
 
 /// The most bytes that a buffer can have.
 pub fn Gpu.largest_buffer(gpu: Gpu) -> u64 needs { Native } { Native.largest_buffer(gpu.raw) }
