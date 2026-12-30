@@ -13,17 +13,16 @@ pub const NOWHERE: [f32; 2] = [-1.0e9, -1.0e9]
 
 pub fn PlaceMap.nowhere(area: Area) -> PlaceMap { PlaceMap { area, places: Vec.filled((area.width + 1) * (area.height + 1), NOWHERE) } }
 
-/// Asks for the place of each corner.
-pub fn PlaceMap.of(area: Area, place: (shape.Point) -> shape.Point) -> PlaceMap {
-    let places: Vec<[f32; 2]> = Vec.with_capacity((area.width + 1) * (area.height + 1))
-    for y in area.y..area.bottom() + 1 {
-        for x in area.x..area.right() + 1 {
-            let from = place(shape.at(x.to_f64(), y.to_f64()))
-            places.push([from.x.to_f32(), from.y.to_f32()])
-        }
-    }
-    PlaceMap { area, places: move places }
-}
+/// How many rows of a map a thread fills at once.
+priv const MAP_ROWS: u64 = 32
+
+/// A map to fill with many threads, `map_part` places at a time.
+fn PlaceMap.unfilled(area: Area) -> PlaceMap { PlaceMap { area, places: Vec.filled((area.width + 1) * (area.height + 1), [0.0; 2]) } }
+
+fn map_part(area: Area) -> u64 { (area.width + 1) * MAP_ROWS }
+
+/// The corners in a part of the map, as an area with one pixel for each of them.
+fn corners_in(area: Area, part: u64, count: u64) -> Area { Area { x: area.x, y: area.y + (part * MAP_ROWS).to_i64(), width: area.width + 1, height: count / (area.width + 1) } }
 
 /// The source pixels that the map shows.
 pub fn PlaceMap.source_area(m: PlaceMap) -> Area {
@@ -37,15 +36,7 @@ pub fn PlaceMap.source_area(m: PlaceMap) -> Area {
 pub fn Picture.warped(p: Picture, m: PlaceMap, how: Sampling) -> Picture needs { std.tasks.Tasks } {
     let out = Picture.clear(m.area)
     if m.area.is_empty() || p.area.is_empty() { return out }
-    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), m.area.width * 4) { row, mut line => warp_row(p, m, row, how, mut line) }
-    out
-}
-
-/// The same without services, for the parts of a picture that are drawn by many threads.
-pub fn Picture.warped_part(p: Picture, m: PlaceMap, how: Sampling) -> Picture {
-    let out = Picture.clear(m.area)
-    if p.area.is_empty() { return out }
-    for row in 0..m.area.height { warp_row(p, m, row, how, mut out.pixels.slice_mut(row * m.area.width * 4, (row + 1) * m.area.width * 4)) }
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), m.area.width * 4) { row, mut line => warp_row(p, m, row, 0, how, mut line) }
     out
 }
 
@@ -57,11 +48,12 @@ pub fn Mask.warped(m: Mask, map: PlaceMap) -> Mask needs { std.tasks.Tasks } {
 
 priv const MOST_SAMPLES: f32 = 12.0
 
-priv fn warp_row(p: Picture, m: PlaceMap, row: u64, how: Sampling, mut line: [f32]) {
+/// Draws the pixels of a row of the map from `first` on, over an empty line.
+priv fn warp_row(p: Picture, m: PlaceMap, row: u64, first: u64, how: Sampling, mut line: [f32]) {
     let stride = m.area.width + 1
     let (left, top, right, bottom) = (p.area.x.to_f32() - 2.0, p.area.y.to_f32() - 2.0, p.area.right().to_f32() + 2.0, p.area.bottom().to_f32() + 2.0)
-    for x in 0..m.area.width {
-        let i = row * stride + x
+    for x in 0..line.len() / 4 {
+        let i = row * stride + first + x
         let (a, b, c, d) = (m.places[i], m.places[i + 1], m.places[i + stride], m.places[i + stride + 1])
         if std.num.max(std.num.max(a[0], b[0]), std.num.max(c[0], d[0])) < left || std.num.min(std.num.min(a[0], b[0]), std.num.min(c[0], d[0])) > right { continue }
         if std.num.max(std.num.max(a[1], b[1]), std.num.max(c[1], d[1])) < top || std.num.min(std.num.min(a[1], b[1]), std.num.min(c[1], d[1])) > bottom { continue }
@@ -121,14 +113,42 @@ priv fn bicubic_shares(t: f32) -> [f32; 4] {
     [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3]
 }
 
-/// Puts a bent triangle into the map: `to` is where its corners show, and `from` their places.
-pub fn PlaceMap.add_triangle(mut m: PlaceMap, to: [shape.Point; 3], from: [shape.Point; 3]) {
+/// The drawn map as a layer, without tiles that are empty.
+pub fn Picture.warped_tiles(p: Picture, m: PlaceMap, how: Sampling) -> Tiles needs { std.tasks.Tasks } {
+    let out = Tiles.colors()
+    if p.area.is_empty() { return out }
+    let parts = std.tasks.par_map_dynamic(keys_in(m.area), 1) { key =>
+        let shown = key.area().common(m.area)
+        let words: Vec<u16> = Vec.filled(SIDE * SIDE * 4, 0)
+        let line: Vec<f32> = Vec.filled(shown.width * 4, 0.0)
+        let has_any = false
+        for y in shown.y..shown.bottom() {
+            for value in mut line { value = 0.0 }
+            warp_row(p, m, (y - m.area.y).to_u64(), (shown.x - m.area.x).to_u64(), how, mut line)
+            let to = key.area().index(shown.x, y) * 4
+            for i in 0..shown.width {
+                let a = line[i * 4 + 3]
+                words[to + i * 4 + 3] = to_word(a)
+                if words[to + i * 4 + 3] > 0 { has_any = true }
+                if a <= 0.0 { continue }
+                for k in 0..3u64 { words[to + i * 4 + k] = to_word(line[i * 4 + k] / a) }
+            }
+        }
+        TileChange { key, tile: if has_any { .Some(move words) } else { .None } }
+    }
+    for part in move parts { if part.tile is .Some(_) { let _ = out.swap(move part) } }
+    out
+}
+
+/// Puts a bent triangle into the places of `corners`: `to` is where its corners show, and `from`
+/// their places.
+fn add_triangle(mut places: [[f32; 2]], corners: Area, to: [shape.Point; 3], from: [shape.Point; 3]) {
     let turn = to[1].minus(to[0]).cross(to[2].minus(to[0]))
     if std.f64.abs(turn) < 0.0000001 { return }
-    let left = std.num.max(std.f64.ceil(std.num.min(to[0].x, std.num.min(to[1].x, to[2].x)) - 0.000001).to_i64(), m.area.x)
-    let right = std.num.min(std.f64.floor(std.num.max(to[0].x, std.num.max(to[1].x, to[2].x)) + 0.000001).to_i64(), m.area.right())
-    let top = std.num.max(std.f64.ceil(std.num.min(to[0].y, std.num.min(to[1].y, to[2].y)) - 0.000001).to_i64(), m.area.y)
-    let bottom = std.num.min(std.f64.floor(std.num.max(to[0].y, std.num.max(to[1].y, to[2].y)) + 0.000001).to_i64(), m.area.bottom())
+    let left = std.num.max(std.f64.ceil(std.num.min(to[0].x, std.num.min(to[1].x, to[2].x)) - 0.000001).to_i64(), corners.x)
+    let right = std.num.min(std.f64.floor(std.num.max(to[0].x, std.num.max(to[1].x, to[2].x)) + 0.000001).to_i64(), corners.right() - 1)
+    let top = std.num.max(std.f64.ceil(std.num.min(to[0].y, std.num.min(to[1].y, to[2].y)) - 0.000001).to_i64(), corners.y)
+    let bottom = std.num.min(std.f64.floor(std.num.max(to[0].y, std.num.max(to[1].y, to[2].y)) + 0.000001).to_i64(), corners.bottom() - 1)
     for y in top..bottom + 1 {
         for x in left..right + 1 {
             let p = shape.at(x.to_f64(), y.to_f64())
@@ -136,7 +156,7 @@ pub fn PlaceMap.add_triangle(mut m: PlaceMap, to: [shape.Point; 3], from: [shape
             let c = to[1].minus(to[0]).cross(p.minus(to[0])) / turn
             if b < -0.000001 || c < -0.000001 || b + c > 1.000001 { continue }
             let place = from[0].times(1.0 - b - c).plus(from[1].times(b)).plus(from[2].times(c))
-            m.places[(y - m.area.y).to_u64() * (m.area.width + 1) + (x - m.area.x).to_u64()] = [place.x.to_f32(), place.y.to_f32()]
+            places[corners.index(x, y)] = [place.x.to_f32(), place.y.to_f32()]
         }
     }
 }
@@ -178,21 +198,30 @@ pub fn BentGrid.area(g: BentGrid) -> Area {
     Area.of_bounds(b).grown(1)
 }
 
-pub fn BentGrid.place_map(g: BentGrid, area: Area) -> PlaceMap {
-    let out = PlaceMap.nowhere(area)
+pub fn BentGrid.place_map(g: BentGrid, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
+    let out = PlaceMap.unfilled(area)
+    std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places => g.add_places(corners_in(area, k, places.len()), mut places) }
+    out
+}
+
+priv fn BentGrid.add_places(g: BentGrid, corners: Area, mut places: [[f32; 2]]) {
+    for place in mut places { place = NOWHERE }
     let stride = g.columns + 3
     let (wide, high) = (g.source.width() / g.columns.to_f64(), g.source.height() / g.rows.to_f64())
-    let whole = area.bounds()
+    let whole = corners.bounds()
     for y in 0..g.rows + 2 {
+        // Most rows of the grid are somewhere else.
+        let (top, bottom): (f64, f64) = (1.0e300, -1.0e300)
+        for p in g.points.view_of()[y * stride..(y + 2) * stride] { top = std.num.min(top, p.y); bottom = std.num.max(bottom, p.y) }
+        if bottom + 1.0 < whole.top || top - 1.0 > whole.bottom { continue }
         for x in 0..g.columns + 2 {
             let i = y * stride + x
             let (a, b, c, d) = (g.points[i], g.points[i + 1], g.points[i + stride + 1], g.points[i + stride])
             if !shape.Bounds.between(a, b).with_point(c).with_point(d).grown(1.0).overlaps(whole) { continue }
             let s = shape.at(g.source.left + (x.to_f64() - 1.0) * wide, g.source.top + (y.to_f64() - 1.0) * high)
             let (t, u, v) = (s.plus(shape.at(wide, 0.0)), s.plus(shape.at(wide, high)), s.plus(shape.at(0.0, high)))
-            out.add_triangle([a, b, c], [s, t, u])
-            out.add_triangle([a, c, d], [s, u, v])
+            add_triangle(mut places, corners, [a, b, c], [s, t, u])
+            add_triangle(mut places, corners, [a, c, d], [s, u, v])
         }
     }
-    out
 }

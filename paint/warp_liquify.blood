@@ -165,12 +165,24 @@ priv fn read_shift(shifts: [[f32; 2]], columns: u64, rows: u64, x: f64, y: f64) 
 
 /// The map to draw a part of the result. The sides of the area stay full: they show the pixels next
 /// to them instead of nothing.
-pub fn Liquify.place_map(l: Liquify, area: Area) -> PlaceMap {
+pub fn Liquify.place_map(l: Liquify, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
+    let out = PlaceMap.unfilled(area)
+    std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places =>
+        let corners = corners_in(area, k, places.len())
+        for i in 0..places.len() {
+            let place = l.place_at(shape.at((corners.x + (i % corners.width).to_i64()).to_f64(), (corners.y + (i / corners.width).to_i64()).to_f64()))
+            places[i] = [place.x.to_f32(), place.y.to_f32()]
+        }
+    }
+    out
+}
+
+/// Where the pixel that shows at a place comes from.
+@inline(always)
+priv fn Liquify.place_at(l: Liquify, p: shape.Point) -> shape.Point {
     let size = l.step.to_f64()
     let b = l.area.bounds()
-    PlaceMap.of(area) { p =>
-        if !b.contains(p) { return p }
-        let shift = read_shift(l.shifts, l.columns, l.rows, (p.x - b.left) / size, (p.y - b.top) / size)
-        shape.at(std.num.clamp(p.x + shift[0].to_f64(), b.left, b.right), std.num.clamp(p.y + shift[1].to_f64(), b.top, b.bottom))
-    }
+    if !b.contains(p) { return p }
+    let shift = read_shift(l.shifts, l.columns, l.rows, (p.x - b.left) / size, (p.y - b.top) / size)
+    shape.at(std.num.clamp(p.x + shift[0].to_f64(), b.left, b.right), std.num.clamp(p.y + shift[1].to_f64(), b.top, b.bottom))
 }

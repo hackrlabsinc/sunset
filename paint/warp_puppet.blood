@@ -268,12 +268,16 @@ pub fn Puppet.area(p: Puppet) -> Area {
     Area.of_bounds(b)
 }
 
-pub fn Puppet.place_map(p: Puppet, area: Area) -> PlaceMap {
-    let out = PlaceMap.nowhere(area)
-    for square in p.squares {
-        let (a, b, c, d) = (square[0].to_u64(), square[1].to_u64(), square[2].to_u64(), square[3].to_u64())
-        out.add_triangle([p.points[a], p.points[b], p.points[c]], [p.rest[a], p.rest[b], p.rest[c]])
-        out.add_triangle([p.points[a], p.points[c], p.points[d]], [p.rest[a], p.rest[c], p.rest[d]])
+pub fn Puppet.place_map(p: Puppet, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
+    let out = PlaceMap.unfilled(area)
+    std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places =>
+        let corners = corners_in(area, k, places.len())
+        for place in mut places { place = NOWHERE }
+        for square in p.squares {
+            let (a, b, c, d) = (square[0].to_u64(), square[1].to_u64(), square[2].to_u64(), square[3].to_u64())
+            add_triangle(mut places, corners, [p.points[a], p.points[b], p.points[c]], [p.rest[a], p.rest[b], p.rest[c]])
+            add_triangle(mut places, corners, [p.points[a], p.points[c], p.points[d]], [p.rest[a], p.rest[c], p.rest[d]])
+        }
     }
     out
 }

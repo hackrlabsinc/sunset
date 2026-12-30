@@ -383,12 +383,12 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             tab.document.bend(op.ids) { p => mesh.at((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001)) }
         }
         .Puppet => if op.puppet is .Some(net) && op.source is .Some(picture) && !net.pins.is_empty() {
-            let moved = picture.warped(net.place_map(net.area()), .Bicubic)
-            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels.of(moved)) })
+            let moved = picture.warped_tiles(net.place_map(net.area()), .Bicubic)
+            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels { tiles: move moved }) })
         }
         .Liquify => if op.liquify is .Some(field) && op.source is .Some(picture) && field.is_changed() {
-            let moved = picture.warped(field.place_map(field.area), .Bicubic)
-            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels.of(moved)) })
+            let moved = picture.warped_tiles(field.place_map(field.area), .Bicubic)
+            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels { tiles: move moved }) })
         }
         .CarveResize => if op.source is .Some(picture) {
             let (width, height) = (op.value(0).to_u64(), op.value(1).to_u64())
