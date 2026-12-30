@@ -81,10 +81,31 @@ priv const TOLERANCE: f64 = 0.08
 pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
     c.note_edits(d)
     c.follow_touches(d)
-    for id in c.filtered.keys_view().to_vec() { if d.find(id) is .None { let _ = c.filtered.remove(id) } }
+    c.drop_gone(d)
     d.touched.clear()
     c.reads_around = false
     c.prepare_nodes(d, d.nodes, scale)
+}
+
+/// Forgets nodes that aren't in the document any more, and old versions of documents in it.
+priv fn Cache.drop_gone(mut c: Cache, d: Document) {
+    let kept: Set<u64> = Set.new()
+    note_ids(d.nodes, mut kept)
+    c.filtered.retain { id, _ => kept.contains(id) }
+    c.shapes.retain { id, _ => kept.contains(id) }
+    c.laid.retain { id, _ => kept.contains(id) }
+    c.solid.retain { id, _ => kept.contains(id) }
+    c.frames.retain { id, _ => kept.contains(id) }
+    c.placed.retain { version, _ => kept.contains(version) }
+    c.pyramids.retain { source, _ => kept.contains(source.id) }
+}
+
+priv fn note_ids(nodes: [Node], mut out: Set<u64>) {
+    for node in nodes {
+        let _ = out.insert(node.id)
+        if node.content is .Placed(placed) { let _ = out.insert(placed.version) }
+        note_ids(node.children, mut out)
+    }
 }
 
 /// Forgets what was made from content that changed.
@@ -115,33 +136,15 @@ priv fn Cache.note_edits(mut c: Cache, d: Document) {
     }
 }
 
+/// Marks what changed in the smaller versions of pixels and masks.
 priv fn Cache.follow_touches(mut c: Cache, d: Document) {
-    let done: Vec<Source> = []
     for touch in d.touched {
-        if touch.layer == .Mask && touch.key is .None { for old in c.pyramids.keys_view().to_vec() { if old.id == touch.id && old.part != 0 { let _ = c.pyramids.remove(old) } } }
         let source = Source { id: touch.id, is_mask: touch.layer == .Mask }
-        if done.contains(source) || !c.pyramids.contains(source) { continue }
-        done.push(source)
-        let keys: Vec<paint.TileKey> = []
-        let is_all = false
-        for other in d.touched {
-            if other.id != touch.id || other.layer != touch.layer { continue }
-            match other.key {
-                .None => is_all = true
-                .Some(key) => { if !keys.contains(key) { keys.push(key) } }
-            }
-        }
-        let .Some(pyramid) = c.pyramids.remove(source) else { continue }
-        let .Some(node) = d.find(touch.id) else { continue }
-        if is_all { continue }
-        if source.is_mask {
-            let .Some(mask) = node.mask else { continue }
-            pyramid.update(mask.tiles, move keys)
-        } else {
-            let .Pixels(pixels) = node.content else { continue }
-            pyramid.update(pixels.tiles, move keys)
-        }
-        c.pyramids.insert(source, move pyramid)
+        if touch.key is .Some(key) { let _ = c.pyramids.modify(source) { mut pyramid => pyramid.mark(key) }; continue }
+        let _ = c.pyramids.remove(source)
+        if !source.is_mask { continue }
+        // It can also be the mask of a filter.
+        for old in c.pyramids.keys_view().to_vec() { if old.id == touch.id && old.part != 0 { let _ = c.pyramids.remove(old) } }
     }
 }
 
@@ -274,16 +277,21 @@ priv fn Node.stamp(n: Node) -> u64 {
 }
 
 priv fn Cache.prepare_content(mut c: Cache, d: Document, node: Node, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
-    let is_small = paint.level_for(scale) > 0
+    let level = paint.level_for(scale)
+    let is_small = level > 0
     c.prepare_nodes(d, node.children, scale)
-    if is_small && node.mask is .Some(mask) { c.halve(Source { id: node.id, is_mask: true }, mask.tiles) }
-    if is_small { for part in node.filter_masks { c.halve(Source { id: node.id, is_mask: true, part: part.id }, part.mask.tiles) } }
+    if is_small && node.mask is .Some(mask) { c.halve(Source { id: node.id, is_mask: true }, mask.tiles, level) }
+    if is_small { for part in node.filter_masks { c.halve(Source { id: node.id, is_mask: true, part: part.id }, part.mask.tiles, level) } }
     match node.content {
-        .Pixels(pixels) => { if is_small || pixels.lift is .Some(_) { c.halve(Source { id: node.id, is_mask: false }, pixels.tiles) } }
+        .Pixels(pixels) => {
+            // A transform can make it smaller too.
+            if pixels.lift is .Some(lift) { c.halve(Source { id: node.id, is_mask: false }, pixels.tiles, level_of(lift, scale)) } else if is_small { c.halve(Source { id: node.id, is_mask: false }, pixels.tiles, level) }
+        }
         .Placed(placed) => {
-            if !c.placed.contains(placed.version) {
-                let tiles = paint.Tiles.of(render_all(placed.source.view()))
-                c.halve(Source { id: placed.version, is_mask: false }, tiles)
+            if !c.placed.contains(placed.version) { c.placed.insert(placed.version, paint.Tiles.of(render_all(placed.source.view()))) }
+            // Outside of the cache for as long as the cache changes.
+            if c.placed.remove(placed.version) is .Some(tiles) {
+                c.halve(Source { id: placed.version, is_mask: false }, tiles, level_of(placed.matrix, scale))
                 c.placed.insert(placed.version, move tiles)
             }
         }
@@ -295,8 +303,15 @@ priv fn Cache.prepare_content(mut c: Cache, d: Document, node: Node, scale: f64)
     let _ = c.shapes.put(node.id, prepare_shapes(node, c.laid.get_view(node.id), scale))
 }
 
-priv fn Cache.halve(mut c: Cache, source: Source, tiles: paint.Tiles) needs { std.tasks.Tasks } {
-    if !c.pyramids.contains(source) { c.pyramids.insert(source, paint.Pyramid.of(tiles)) }
+/// The smaller version that something is drawn from after a transform in the document.
+priv fn level_of(m: shape.Matrix, scale: f64) -> u64 { paint.level_for(m.then(shape.Matrix.scaling(scale, scale)).scale()) }
+
+/// Gets the smaller versions up to `level` ready.
+priv fn Cache.halve(mut c: Cache, source: Source, tiles: paint.Tiles, level: u64) needs { std.tasks.Tasks } {
+    if level == 0 { return }
+    let pyramid = c.pyramids.remove(source) ?? paint.Pyramid.of(tiles)
+    pyramid.refresh(tiles, level)
+    c.pyramids.insert(source, move pyramid)
 }
 
 priv fn Node.text_matrix(n: Node) -> Option<shape.Matrix> { if n.content is .Text(text) { .Some(text.matrix) } else { .None } }
@@ -625,7 +640,7 @@ priv fn Scene.content(s: Scene, node: Node, area: paint.Area) -> paint.Picture {
 /// Draws tiles after a transform in the document, from a smaller version if that has enough pixels.
 priv fn Scene.transformed(s: Scene, id: u64, tiles: paint.Tiles, m: shape.Matrix, area: paint.Area) -> paint.Picture {
     let whole = m.then(shape.Matrix.scaling(s.scale, s.scale))
-    let level = paint.level_for(whole.scale())
+    let level = level_of(m, s.scale)
     if level > 0 && s.cache.pyramids.get_view(Source { id, is_mask: false }) is .Some(pyramid) {
         let size = (1 << level).to_f64()
         return pyramid.levels[level - 1].draw_transformed(area, shape.Matrix.scaling(size, size).then(whole), .Bicubic)

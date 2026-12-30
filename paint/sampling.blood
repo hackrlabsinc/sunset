@@ -289,10 +289,14 @@ pub fn Tiles.draw_mask_transformed(t: Tiles, area: Area, m: shape.Matrix) -> Mas
     t.read_mask(area.transformed(back).grown(3).common(t.area().grown(1))).transformed(back, area, outside)
 }
 
-/// Halves of halves, for drawing at small sizes.
-pub struct Pyramid { pub levels: Vec<Tiles> = [] }
+/// Halves of halves, for drawing at small sizes. They are made when `refresh` asks for them.
+pub struct Pyramid {
+    pub levels: Vec<Tiles> = []
+    /// The tiles of each level that aren't right yet.
+    waiting: Vec<Set<TileKey>> = []
+}
 
-priv const LEVELS: u64 = 7
+pub const LEVELS: u64 = 7
 
 /// The level to draw from at a scale. 0 is the full size.
 pub fn level_for(scale: f64) -> u64 {
@@ -301,35 +305,36 @@ pub fn level_for(scale: f64) -> u64 {
     level
 }
 
-pub fn Pyramid.of(t: Tiles) -> Pyramid needs { std.tasks.Tasks } {
+pub fn Pyramid.of(t: Tiles) -> Pyramid {
     let out = Pyramid {}
-    for level in 0..LEVELS {
-        let next = Tiles { channels: t.channels, empty: t.empty }
-        let below: view Tiles = if level == 0 { t } else { out.levels[level - 1] }
-        let wanted: Set<TileKey> = Set.new()
-        for key in below.keys() { let _ = wanted.insert(halved_key(key)) }
-        let keys = wanted.items()
-        let made = std.tasks.par_map_dynamic(keys, 1) { key => below.halved_tile(key) }
-        let i: u64 = 0
-        for one in move made {
-            if move one is .Some(tile) { next.by_key.insert(keys[i], move tile) }
-            i += 1
-        }
-        out.levels.push(move next)
+    for _ in 0..LEVELS {
+        out.levels.push(Tiles { channels: t.channels, empty: t.empty })
+        out.waiting.push(Set.new())
     }
+    for key in t.keys() { out.mark(key) }
     out
 }
 
-/// Halves again after some tiles of `t` changed.
-pub fn Pyramid.update(mut p: Pyramid, t: Tiles, move keys: Vec<TileKey>) {
-    let changed = move keys
-    for level in 0..p.levels.len() {
-        let next: Vec<TileKey> = []
-        for key in changed { if !next.contains(halved_key(key)) { next.push(halved_key(key)) } }
-        for key in next {
-            let tile = if level == 0 { t.halved_tile(key) } else { p.levels[level - 1].halved_tile(key) }
-            let _ = p.levels[level].swap(TileChange { key, tile: move tile })
+/// Tells that a tile of the full size changed.
+pub fn Pyramid.mark(mut p: Pyramid, key: TileKey) { let _ = p.waiting[0].insert(halved_key(key)) }
+
+/// Halves what changed in `t` again, for the first `count` levels.
+pub fn Pyramid.refresh(mut p: Pyramid, t: Tiles, count: u64) needs { std.tasks.Tasks } {
+    for level in 0..count {
+        if p.waiting[level].is_empty() { continue }
+        let keys = p.waiting[level].items()
+        p.waiting[level].clear()
+        let below: view Tiles = if level == 0 { t } else { p.levels[level - 1] }
+        let made = std.tasks.par_map_dynamic(keys, 1) { key => below.halved_tile(key) }
+        let i: u64 = 0
+        for one in move made {
+            let key = keys[i]
+            i += 1
+            match move one {
+                .Some(tile) => { let _ = p.levels[level].by_key.put(key, move tile) }
+                .None => { let _ = p.levels[level].by_key.remove(key) }
+            }
+            if level + 1 < LEVELS { let _ = p.waiting[level + 1].insert(halved_key(key)) }
         }
-        changed = move next
     }
 }
