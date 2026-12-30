@@ -1,0 +1,100 @@
+namespace files
+
+/// A file with one page, without a table of its parts, so that it also tests the search for them.
+fn small_pdf(content: str, resources: str, others: str) -> Vec<u8> {
+    std.bytes.of_str("%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R /OCProperties << /D << /OFF [9 0 R] >> >> >> endobj\n2 0 obj << /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 80] >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << $resources >> >> endobj\n4 0 obj << /Length 5 >> stream\n$content\nendstream endobj\n$others")
+}
+
+test "the same page after saving and opening a PDF" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = vector_document()
+        let back = open("page.pdf", export_pdf(d, PdfOptions {})?)?
+        assert back.width == 200 && back.height == 160
+        assert differences(document.render_all(d), document.render_all(back)).1 < 1.0
+        let names: Vec<str> = [node.props.name.clone() for node in back.nodes]
+        assert names.view_of()[0..3].to_vec() == ["Line", "Ball", "Mirror"]
+        assert !back.nodes[back.nodes.len() - 1].props.is_visible
+        assert back.nodes[0].content is .Shape(drawing) && drawing.marks[0].ink is .Gradient(_)
+    }
+}
+
+test "paths, colors and clips of a PDF" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let content = "q 10 20 30 40 re W n 1 0 0 rg 0 0 100 80 re f Q 0 1 0 0 k 60 10 20 20 re f q 2 0 0 2 50 50 cm 3 w [4 2] 1 d 0 0 1 RG 0 0 m 10 5 l S Q /OC /L BDC 0 g 0 0 5 5 re f EMC /S cs 0.5 scn 90 70 10 10 re f"
+        let opened = open_with_notes("a.pdf", small_pdf(content, "/Properties << /L 9 0 R >> /ColorSpace << /S [/Separation /Ink /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0.5 1] /N 1 >>] >>", "9 0 obj << /Type /OCG /Name (Secret) >> endobj\n"))?
+        let d = opened.document
+        assert opened.notes.is_empty() && d.width == 100 && d.height == 80 && d.nodes.len() == 5
+        // The page counts from its lower edge.
+        assert d.nodes[0].props.vector_mask is .Some(mask) && mask.path.bounds() == shape.Bounds.of(10.0, 20.0, 30.0, 40.0)
+        let .Shape(square) = d.nodes[1].content else { fail damaged("no shape") }
+        assert square.path.bounds() == shape.Bounds.of(60.0, 50.0, 20.0, 20.0)
+        assert square.marks[0].ink is .Solid(pink) && pink.r == 1.0 && pink.g == 0.0 && pink.b == 1.0
+        let .Shape(line) = d.nodes[2].content else { fail damaged("no line") }
+        assert line.marks[0].kind is .Stroke(stroke) && std.f64.abs(stroke.width - 6.0) < 0.0001 && stroke.dashes == [8.0, 4.0]
+        assert d.nodes[3].props.name == "Secret" && !d.nodes[3].props.is_visible
+        let .Shape(ink) = d.nodes[4].content else { fail damaged("no ink") }
+        assert ink.marks[0].ink is .Solid(half) && half.r == 0.5 && half.g == 0.75 && half.b == 1.0
+    }
+}
+
+test "pictures and masks of a PDF" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let others = "5 0 obj << /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 1 /ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF00>] /Filter /ASCIIHexDecode /SMask 6 0 R /Length 3 >> stream\n40>\nendstream endobj\n6 0 obj << /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /AHx /Length 5 >> stream\nFF80>\nendstream endobj\n"
+        let d = open("a.pdf", small_pdf("q 20 0 0 10 0 70 cm /I Do Q q 10 0 0 10 50 0 cm 0 0 1 rg BI /W 1 /H 1 /IM true /F /AHx ID 00> EI Q", "/XObject << /I 5 0 R >>", others))?
+        assert d.nodes.len() == 2 && d.nodes[0].content is .Placed(placed) && placed.source.view().width == 2
+        let picture = document.render_all(d)
+        let (red, green, blue) = (picture.at(4, 5), picture.at(14, 5), picture.at(55, 75))
+        assert red[0] > 0.9 && red[1] < 0.1 && red[3] > 0.95
+        assert green[0] < 0.1 && std.f32.abs(green[3] - 0.502) < 0.08
+        assert blue[2] > 0.9 && blue[3] > 0.9 && picture.at(30, 40)[3] == 0.0
+    }
+}
+
+test "text of a PDF" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let letters = "BT /F 10 Tf 10 60 Td (Hel) Tj 1 0 0 rg [(lo) -500 (you)] TJ 0 -20 Td <0102> Tj 3 Tr (gone) Tj ET"
+        let font = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /FirstChar 1 /Widths [600 600] /Encoding << /Differences [1 /eacute /f_f] >> >> >>"
+        let d = open("a.pdf", small_pdf(letters, font, ""))?
+        assert d.nodes.len() == 2
+        let .Text(first) = d.nodes[0].content else { fail damaged("no text") }
+        assert first.text == "Hello you" && first.runs.len() >= 2 && first.runs[0].style.font.face.weight == 700
+        assert first.runs[0].style.color == paint.BLACK && first.runs[first.runs.len() - 1].style.color.r == 1.0
+        assert first.matrix.f == 20.0
+        let .Text(second) = d.nodes[1].content else { fail damaged("no text") }
+        assert second.text == "éff" && second.matrix.f == 40.0
+    }
+}
+
+test "pages next to each other" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document { width: 60, height: 40 }
+        d.nodes.push(document.Node { id: 1, content: .Fill(.Solid(paint.Color { g: 1.0 })) })
+        d.reserve_ids()
+        d.setup.artboards = [document.Artboard { name: "A", bounds: shape.Bounds.of(0.0, 0.0, 30.0, 40.0) }, document.Artboard { name: "B", bounds: shape.Bounds.of(30.0, 0.0, 30.0, 20.0) }]
+        let bytes = export_pdf(d, PdfOptions {})?
+        assert pdf_page_count(bytes)? == 2
+        let both = open("a.pdf", bytes)?
+        assert both.setup.artboards.len() == 2 && both.nodes.len() == 2 && both.setup.artboards[1].bounds.height() == 20.0
+        let last = open_pdf("a", bytes, PdfImport { first: 1, count: 1, resolution: 144.0 })?
+        assert last.document.width == 60 && last.document.height == 40 && last.document.setup.artboards.is_empty()
+    }
+}
+
+test "damaged PDF files don't stop the program" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let whole = export_pdf(vector_document(), PdfOptions {})?
+        // Without the table at the end, all parts are still there.
+        let cut = open("a.pdf", whole[0..whole.len() - 300])?
+        assert cut.width == 200 && cut.nodes.len() > 5
+        let seed: u64 = 3
+        for _ in 0..60 {
+            let own = whole.clone()
+            for _ in 0..5 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); let at = (seed >> 20) % own.len(); own[at] = '9' }
+            let _ = try open("a.pdf", own)
+        }
+        let loops = "5 0 obj << /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /X 5 0 R >> >> /Length 6 0 R >> stream\n/X Do\nendstream endobj\n6 0 obj 6 0 R endobj\n"
+        assert open("a.pdf", small_pdf("/X Do", "/XObject << /X 5 0 R >>", loops))?.nodes.is_empty()
+        assert (try open("a.pdf", b"%PDF-1.4 nothing")) is .Err(_)
+        assert (try open("a.pdf", small_pdf("", "", "trailer << /Root 1 0 R /Encrypt << >> >>"))) is .Err(.Unsupported { .. })
+    }
+}

@@ -236,7 +236,7 @@ fn unpack_bits(d: [u8], size: u64) -> Vec<u8> {
 }
 
 /// Each code stands for bytes that already are in the result, so a table of places is enough.
-priv fn unpack_lzw(d: [u8], size: u64) -> Vec<u8> {
+fn unpack_lzw(d: [u8], size: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(size + 4096)
     let starts: [u32; 4097] = [0; 4097]
     let lengths: [u32; 4097] = [0; 4097]

@@ -2,7 +2,7 @@
 namespace files
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Sunset, Png, Jpeg, Webp, Gif, Bmp, Tiff, Tga, Qoi, Pnm, Heif, Svg, Psd }
+pub enum Kind { Sunset, Png, Jpeg, Webp, Gif, Bmp, Tiff, Tga, Qoi, Pnm, Heif, Svg, Psd, Pdf }
 
 /// What a file is, by its content. The name only counts for TGA, which has no mark of its own.
 pub fn kind_of(name: str, d: [u8]) -> Option<Kind> {
@@ -17,6 +17,7 @@ pub fn kind_of(name: str, d: [u8]) -> Option<Kind> {
     if d.len() > 7 && d[0] == 'P' && d[1] >= '1' && d[1] <= '7' && (std.text.is_ascii_space(d[2]) || d[2] == '#') { return .Some(.Pnm) }
     if d.len() >= 12 && std.bytes.eq(d[4..8], b"ftyp") { return .Some(.Heif) }
     if is_psd(d) { return .Some(.Psd) }
+    if is_pdf(d) { return .Some(.Pdf) }
     if is_svg(d) || (starts_with(d, b"\x1f\x8b") && std.text.ascii_lower_str(name).ends_with(".svgz")) { return .Some(.Svg) }
     if std.text.ascii_lower_str(name).ends_with(".tga") { return .Some(.Tga) }
     .None
@@ -39,6 +40,7 @@ pub fn open(name: str, d: [u8]) -> document.Document needs { Native, lettering.N
 pub fn open_with_notes(name: str, d: [u8]) -> Opened needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
     let .Some(kind) = kind_of(name, d) else { fail .Unknown }
     if kind == .Psd { return read_psd(title_of(name), d)? }
+    if kind == .Pdf { return open_pdf(title_of(name), d, PdfImport {})? }
     let out = match kind {
         .Sunset => load(d)?
         .Svg => if starts_with(d, b"\x1f\x8b") { read_svg(title_of(name), unpack_gzip(d)?)? } else { read_svg(title_of(name), d)? }

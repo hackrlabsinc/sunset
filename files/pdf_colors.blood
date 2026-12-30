@@ -1,0 +1,354 @@
+/// Colors, functions and gradients of PDF files.
+namespace files
+
+/// How numbers become other numbers.
+enum PdfFunction {
+    /// A table with some outputs for each step of the inputs.
+    Samples { domain: Vec<f64>, range: Vec<f64>, encode: Vec<f64>, decode: Vec<f64>, sizes: Vec<u64>, values: Vec<f32> }
+    Power { domain: Vec<f64>, from: Vec<f64>, to: Vec<f64>, by: f64 }
+    Pieces { domain: Vec<f64>, bounds: Vec<f64>, encode: Vec<f64>, parts: Vec<PdfFunction> }
+    Program { domain: Vec<f64>, range: Vec<f64>, steps: Vec<PdfStep> }
+    /// One for each output.
+    Each(Vec<PdfFunction>)
+    Same
+}
+
+/// `Block` is only for the `if` or `ifelse` that follows.
+enum PdfStep { Number(f64), Block(Vec<PdfStep>), Do(str) }
+
+priv fn clamped(x: f64, range: [f64], i: u64) -> f64 { if i * 2 + 1 < range.len() { std.num.min(std.num.max(x, range[i * 2]), range[i * 2 + 1]) } else { x } }
+priv fn stretched(x: f64, from: f64, to: f64, low: f64, high: f64) -> f64 { if to == from { low } else { low + (x - from) * (high - low) / (to - from) } }
+
+fn PdfFile.function(mut f: PdfFile, d: [u8], value: PdfValue, depth: u64) -> PdfFunction fails { Error } {
+    if depth > 10 { fail damaged("a function contains itself") }
+    let own = f.follow(d, value)
+    if own is .List(values) { return .Each([f.function(d, part, depth + 1)? for part in values]) }
+    if own is .Name(_) { return .Same }
+    let table = own.table()
+    let domain = f.numbers(d, table, "Domain")
+    let range = f.numbers(d, table, "Range")
+    match (f.item(d, table, "FunctionType").number() ?? -1.0).to_i64() {
+        0 => {
+            let .Stream { part, .. } = own else { fail damaged("a function has no numbers") }
+            let sizes: Vec<u64> = [std.num.max(whole_from(size), 1) for size in f.numbers(d, table, "Size")]
+            let bits = f.item(d, table, "BitsPerSample").whole(8)
+            let outputs = range.len() / 2
+            let count = outputs
+            for size in sizes { count = count.saturating_mul(size) }
+            if sizes.len() * 2 != domain.len() || sizes.len() > 8 || outputs == 0 || bits == 0 || bits > 32 || count > 50_000_000 { fail damaged("a function can't be read") }
+            let bytes = f.unpack(d, table, d[part.at..part.end]).bytes
+            let highest = ((1u64 << bits.to_u32()) - 1).to_f64()
+            let values: Vec<f32> = [(bits_at(bytes, i * bits, bits).to_f64() / highest).to_f32() for i in 0..count]
+            let (encode, decode) = (f.numbers(d, table, "Encode"), f.numbers(d, table, "Decode"))
+            if encode.len() != domain.len() { encode = []; for size in sizes { encode.push(0.0); encode.push((size - 1).to_f64()) } }
+            if decode.len() != range.len() { decode = range.clone() }
+            .Samples { domain: move domain, range: move range, encode: move encode, decode: move decode, sizes: move sizes, values: move values }
+        }
+        2 => {
+            let (from, to) = (f.numbers(d, table, "C0"), f.numbers(d, table, "C1"))
+            if from.is_empty() { from = [0.0] }
+            if to.is_empty() { to = [1.0] }
+            if from.len() != to.len() { fail damaged("a function can't be read") }
+            .Power { domain: move domain, from: move from, to: move to, by: f.item(d, table, "N").number() ?? 1.0 }
+        }
+        3 => {
+            let parts: Vec<PdfFunction> = [f.function(d, part, depth + 1)? for part in f.item(d, table, "Functions").list()]
+            let (bounds, encode) = (f.numbers(d, table, "Bounds"), f.numbers(d, table, "Encode"))
+            if parts.is_empty() || bounds.len() + 1 != parts.len() || encode.len() < parts.len() * 2 || domain.len() < 2 { fail damaged("a function can't be read") }
+            .Pieces { domain: move domain, bounds: move bounds, encode: move encode, parts: move parts }
+        }
+        4 => {
+            let .Stream { part, .. } = own else { fail damaged("a function has no steps") }
+            let bytes = f.unpack(d, table, d[part.at..part.end]).bytes
+            let at: u64 = 0
+            let _ = pdf_value(bytes, mut at, false, 0)
+            .Program { domain: move domain, range: move range, steps: read_steps(bytes, mut at, 0) }
+        }
+        _ => fail unsupported("a kind of function in PDF files")
+    }
+}
+
+/// A number of up to 32 bits that can start anywhere in a byte.
+fn bits_at(d: [u8], bit: u64, bits: u64) -> u64 {
+    if bits == 8 { return if bit / 8 < d.len() { d[bit / 8].to_u64() } else { 0 } }
+    let out: u64 = 0
+    let end = (bit + bits + 7) / 8
+    for i in bit / 8..end { out = out << 8 | if i < d.len() { d[i].to_u64() } else { 0 } }
+    out >> (end * 8 - bit - bits).to_u32() & ((1u64 << bits.to_u32()) - 1)
+}
+
+/// Up to the bracket that ends them.
+priv fn read_steps(d: [u8], mut at: u64, depth: u64) -> Vec<PdfStep> {
+    let out: Vec<PdfStep> = []
+    while pdf_value(d, mut at, false, 0) is .Some(value) {
+        match value {
+            .Number(x) => out.push(.Number(x))
+            .Flag(is_on) => out.push(.Number(if is_on { 1.0 } else { 0.0 }))
+            .Word(word) => { if word == "}" { return out }; if word == "{" { if depth < 30 { out.push(.Block(read_steps(d, mut at, depth + 1))) } } else { out.push(.Do(word.clone())) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn PdfFunction.run(f: PdfFunction, inputs: [f64]) -> Vec<f64> {
+    match f {
+        .Same => inputs.to_vec()
+        .Each(parts) => { let out: Vec<f64> = []; for part in parts { for x in part.run(inputs) { out.push(x) } }; out }
+        .Power { domain, from, to, by } => {
+            let x = clamped(if inputs.is_empty() { 0.0 } else { inputs[0] }, domain, 0)
+            let share = if by == 1.0 { x } else { std.f64.pow(x, by) }
+            [from[i] + share * (to[i] - from[i]) for i in 0..from.len()]
+        }
+        .Pieces { domain, bounds, encode, parts } => {
+            let x = clamped(if inputs.is_empty() { 0.0 } else { inputs[0] }, domain, 0)
+            let i: u64 = 0
+            while i < bounds.len() && x >= bounds[i] { i += 1 }
+            let (low, high) = (if i == 0 { domain[0] } else { bounds[i - 1] }, if i < bounds.len() { bounds[i] } else { domain[1] })
+            parts[i].run([stretched(x, low, high, encode[i * 2], encode[i * 2 + 1])])
+        }
+        .Samples { domain, range, encode, decode, sizes, values } => {
+            let outputs = range.len() / 2
+            let (places, shares): (Vec<u64>, Vec<f64>) = ([], [])
+            for i in 0..sizes.len() {
+                let x = clamped(if i < inputs.len() { inputs[i] } else { 0.0 }, domain, i)
+                let at = std.num.clamp(stretched(x, domain[i * 2], domain[i * 2 + 1], encode[i * 2], encode[i * 2 + 1]), 0.0, (sizes[i] - 1).to_f64())
+                places.push(at.to_u64())
+                shares.push(at - std.f64.floor(at))
+            }
+            let out: Vec<f64> = Vec.filled(outputs, 0.0)
+            // A mix of all corners of the box around the place.
+            for corner in 0..1u64 << sizes.len().to_u32() {
+                let (at, step, weight): (u64, u64, f64) = (0, 1, 1.0)
+                for i in 0..sizes.len() {
+                    let is_far = corner >> i.to_u32() & 1 == 1
+                    weight *= if is_far { shares[i] } else { 1.0 - shares[i] }
+                    at += std.num.min(places[i] + if is_far { 1 } else { 0 }, sizes[i] - 1) * step
+                    step *= sizes[i]
+                }
+                if weight > 0.0 { for k in 0..outputs { out[k] += values[at * outputs + k].to_f64() * weight } }
+            }
+            [clamped(decode[k * 2] + out[k] * (decode[k * 2 + 1] - decode[k * 2]), range, k) for k in 0..outputs]
+        }
+        .Program { domain, range, steps } => {
+            let stack: Vec<f64> = [clamped(inputs[i], domain, i) for i in 0..inputs.len()]
+            run_steps(steps, mut stack)
+            let outputs = range.len() / 2
+            // What it needed on the way can be below the result.
+            for _ in stack.len()..std.num.max(outputs, stack.len()) { stack.push(0.0) }
+            let first = stack.len() - outputs
+            [clamped(stack[first + k], range, k) for k in 0..outputs]
+        }
+    }
+}
+
+priv fn take_last(mut stack: Vec<f64>) -> f64 {
+    if stack.is_empty() { return 0.0 }
+    let out = stack[stack.len() - 1]
+    stack.truncate(stack.len() - 1)
+    out
+}
+
+priv fn truth(is_true: bool) -> f64 { if is_true { 1.0 } else { 0.0 } }
+
+priv fn run_steps(steps: [PdfStep], mut stack: Vec<f64>) {
+    for i in 0..steps.len() {
+        if stack.len() > 1000 { return }
+        let name = match steps[i] { .Number(x) => { stack.push(x); continue }, .Block(_) => continue, .Do(word) => word.clone() }
+        if name == "if" || name == "ifelse" {
+            let is_true = take_last(mut stack) != 0.0
+            let back: u64 = if name == "if" { if is_true { 1 } else { 0 } } else { if is_true { 2 } else { 1 } }
+            if back > 0 && i >= back && steps[i - back] is .Block(inner) { run_steps(inner, mut stack) }
+            continue
+        }
+        let b = take_last(mut stack)
+        let turn = b * std.f64.PI / 180.0
+        // First those that need one number.
+        let one: Option<f64> = match name.clone() {
+            "abs" => .Some(std.f64.abs(b)), "neg" => .Some(-b), "ceiling" => .Some(std.f64.ceil(b)), "floor" => .Some(std.f64.floor(b)), "round" => .Some(std.f64.round(b)), "truncate" | "cvi" => .Some(std.f64.trunc(b)), "cvr" => .Some(b)
+            "sqrt" => .Some(std.f64.sqrt(std.num.max(b, 0.0))), "sin" => .Some(std.f64.sin(turn)), "cos" => .Some(std.f64.cos(turn)), "ln" => .Some(std.f64.ln(std.num.max(b, 1.0e-300))), "log" => .Some(std.f64.log10(std.num.max(b, 1.0e-300))), "not" => .Some(truth(b == 0.0))
+            _ => .None
+        }
+        if one is .Some(x) { stack.push(x); continue }
+        if name == "pop" { continue }
+        if name == "dup" { stack.push(b); stack.push(b); continue }
+        if name == "copy" {
+            let count = std.num.min(whole_from(b), stack.len())
+            let from = stack.len() - count
+            for k in 0..count { stack.push(stack[from + k]) }
+            continue
+        }
+        if name == "index" { let back = whole_from(b); stack.push(if back < stack.len() { stack[stack.len() - 1 - back] } else { 0.0 }); continue }
+        let a = take_last(mut stack)
+        if name == "exch" { stack.push(b); stack.push(a); continue }
+        if name == "roll" {
+            let count = std.num.min(whole_from(a), stack.len())
+            if count == 0 { continue }
+            let from = stack.len() - count
+            let old = stack.view_of()[from..].to_vec()
+            let by = std.num.clamp(b, -1.0e9, 1.0e9).to_i64() % count.to_i64()
+            for k in 0..count { stack[from + ((k.to_i64() + by + count.to_i64()) % count.to_i64()).to_u64()] = old[k] }
+            continue
+        }
+        stack.push(match name.clone() {
+            "add" => a + b, "sub" => a - b, "mul" => a * b, "div" => if b == 0.0 { 0.0 } else { a / b }, "idiv" => if b == 0.0 { 0.0 } else { std.f64.trunc(a / b) }, "mod" => if b == 0.0 { 0.0 } else { a - std.f64.trunc(a / b) * b }
+            "exp" => std.f64.pow(a, b), "atan" => { let angle = std.f64.atan2(a, b) * 180.0 / std.f64.PI; if angle < 0.0 { angle + 360.0 } else { angle } }
+            "eq" => truth(a == b), "ne" => truth(a != b), "gt" => truth(a > b), "ge" => truth(a >= b), "lt" => truth(a < b), "le" => truth(a <= b), "and" => truth(a != 0.0 && b != 0.0), "or" => truth(a != 0.0 || b != 0.0), "xor" => truth((a != 0.0) != (b != 0.0))
+            _ => 0.0
+        })
+    }
+}
+
+/// What the numbers of a color mean.
+enum PdfSpace {
+    Gray, Rgb, Cmyk
+    Lab { range: Vec<f64> }
+    Indexed { base: Box<PdfSpace>, colors: Vec<u8> }
+    /// Inks with names, and the function that gives their color in another space.
+    Tint { count: u64, base: Box<PdfSpace>, function: PdfFunction }
+    Pattern
+}
+
+fn PdfSpace.count(s: PdfSpace) -> u64 { match s { .Gray | .Indexed { .. } => 1, .Rgb | .Lab { .. } => 3, .Cmyk => 4, .Tint { count, .. } => count, .Pattern => 0 } }
+
+/// The numbers of the color to start with.
+fn PdfSpace.first(s: PdfSpace) -> Vec<f64> { match s { .Cmyk => [0.0, 0.0, 0.0, 1.0], .Tint { count, .. } => Vec.filled(count, 1.0), _ => Vec.filled(s.count(), 0.0) } }
+
+/// What the numbers of pictures go from and to.
+fn PdfSpace.ranges(s: PdfSpace, bits: u64) -> Vec<f64> {
+    match s {
+        .Lab { range } => { let out = [0.0, 100.0]; for x in range { out.push(x) }; out }
+        .Indexed { .. } => [0.0, ((1u64 << bits.to_u32()) - 1).to_f64()]
+        _ => { let out: Vec<f64> = []; for _ in 0..s.count() { out.push(0.0); out.push(1.0) }; out }
+    }
+}
+
+priv fn share_from(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
+
+fn PdfSpace.color(s: PdfSpace, v: [f64]) -> [f32; 3] {
+    let n: [f32; 4] = [0.0; 4]
+    for i in 0..std.num.min(v.len(), 4) { n[i] = v[i].to_f32() }
+    match s {
+        .Gray => [share_from(n[0]); 3]
+        .Rgb => [share_from(n[0]), share_from(n[1]), share_from(n[2])]
+        .Cmyk => { let k = 1.0 - share_from(n[3]); [(1.0 - share_from(n[0])) * k, (1.0 - share_from(n[1])) * k, (1.0 - share_from(n[2])) * k] }
+        .Lab { .. } => { let c = lab_to_rgb(n[0], n[1], n[2]); [share_from(c[0]), share_from(c[1]), share_from(c[2])] }
+        .Indexed { base, colors } => {
+            let inner = base.view()
+            let count = inner.count()
+            let at = whole_from(n[0].to_f64()) * count
+            if at + count > colors.len() { return [0.0; 3] }
+            let ranges = inner.ranges(8)
+            inner.color([ranges[k * 2] + colors[at + k].to_f64() / 255.0 * (ranges[k * 2 + 1] - ranges[k * 2]) for k in 0..count])
+        }
+        .Tint { base, function, .. } => base.view().color(function.run(v))
+        .Pattern => [0.0; 3]
+    }
+}
+
+/// `names` are the spaces that the page gives names to.
+fn PdfFile.space(mut f: PdfFile, d: [u8], value: PdfValue, names: PdfTable, depth: u64) -> PdfSpace fails { Error } {
+    if depth > 10 { fail damaged("a color space contains itself") }
+    let own = f.follow(d, value)
+    if own is .Name(name) {
+        return match name.clone() {
+            "DeviceGray" | "G" | "CalGray" => .Gray, "DeviceRGB" | "RGB" | "CalRGB" => .Rgb, "DeviceCMYK" | "CMYK" | "CalCMYK" => .Cmyk, "Pattern" => .Pattern
+            _ => if names.has(name) { f.space(d, names.get(name), PdfTable {}, depth + 1)? } else { .Gray }
+        }
+    }
+    let list = own.list()
+    if list.is_empty() { return .Gray }
+    let kind = f.follow(d, list[0]).name()
+    if list.len() == 1 { return f.space(d, list[0], names, depth + 1)? }
+    match kind.clone() {
+        "CalGray" => .Gray, "CalRGB" => .Rgb, "Pattern" => .Pattern
+        "Lab" => { let range = f.numbers(d, f.follow(d, list[1]).table(), "Range"); .Lab { range: if range.len() == 4 { move range } else { [-100.0, 100.0, -100.0, 100.0] } } }
+        "ICCBased" => {
+            let table = f.follow(d, list[1]).table()
+            match f.item(d, table, "N").whole(3) {
+                1 => .Gray, 4 => .Cmyk
+                _ => { let other = f.item(d, table, "Alternate"); if other is .List(_) { f.space(d, other, names, depth + 1)? } else { .Rgb } }
+            }
+        }
+        "Indexed" | "I" => {
+            if list.len() < 4 { fail damaged("a palette is missing") }
+            let base = f.space(d, list[1], names, depth + 1)?
+            let colors = match f.follow(d, list[3]) { .Text(bytes) => bytes, .Stream { table, part } => f.unpack(d, table, d[part.at..part.end]).bytes, _ => [] }
+            .Indexed { base: Box.new(move base), colors: move colors }
+        }
+        "Separation" | "DeviceN" => {
+            if list.len() < 4 { fail damaged("an ink has no color") }
+            let inks = f.follow(d, list[1]).list().len()
+            .Tint { count: if kind == "DeviceN" { inks } else { 1 }, base: Box.new(f.space(d, list[2], names, depth + 1)?), function: f.function(d, list[3], 0)? }
+        }
+        _ => .Gray
+    }
+}
+
+/// The steps that a gradient with any function is made of.
+priv const GRADIENT_STEPS: u64 = 32
+
+/// A gradient in the space of its file. The places of its stops are from 0 to 1.
+struct PdfGradient { is_radial: bool = false, from: shape.Point = shape.Point {}, to: shape.Point = shape.Point {}, start: f64 = 0.0, end: f64 = 0.0, stops: Vec<paint.Stop> = [] }
+
+/// Lines and circles. Nothing for grids of colors, which Sunset has no ink for.
+fn PdfFile.gradient(mut f: PdfFile, d: [u8], shading: PdfTable, names: PdfTable) -> Option<PdfGradient> fails { Error } {
+    let kind = f.item(d, shading, "ShadingType").number() ?? 0.0
+    let n = f.numbers(d, shading, "Coords")
+    if !(kind == 2.0 && n.len() == 4) && !(kind == 3.0 && n.len() == 6) { return .None }
+    let space = f.space(d, shading.get("ColorSpace"), names, 0)?
+    let function = f.function(d, shading.get("Function"), 0)?
+    let domain = f.numbers(d, shading, "Domain")
+    if domain.len() != 2 { domain = [0.0, 1.0] }
+    let out = if kind == 2.0 { PdfGradient { from: shape.at(n[0], n[1]), to: shape.at(n[2], n[3]) } } else { PdfGradient { is_radial: true, from: shape.at(n[0], n[1]), to: shape.at(n[3], n[4]), start: n[2], end: n[5] } }
+    // Where pieces meet, colors can jump, so there is a stop on both sides.
+    let places: Vec<f64> = [i.to_f64() / GRADIENT_STEPS.to_f64() for i in 0..GRADIENT_STEPS + 1]
+    if function is .Pieces { bounds, .. } && domain[1] != domain[0] {
+        for x in bounds { let at = (x - domain[0]) / (domain[1] - domain[0]); if at > 0.0 && at < 1.0 { places.push(at - 0.00001); places.push(at) } }
+        places.sort_by { a, b => a.cmp(b) }
+    }
+    for at in places {
+        let c = space.color(function.run([domain[0] + at * (domain[1] - domain[0])]))
+        out.stops.push(paint.Stop { at: at.to_f32(), color: paint.Color { r: c[0], g: c[1], b: c[2] } })
+    }
+    out.stops = without_middles(out.stops)
+    .Some(move out)
+}
+
+/// Leaves out the stops that are where the others lead anyway.
+priv fn without_middles(stops: [paint.Stop]) -> Vec<paint.Stop> {
+    let out: Vec<paint.Stop> = []
+    let from: u64 = 0
+    while from < stops.len() {
+        out.push(stops[from])
+        if from + 1 >= stops.len() { break }
+        let to = from + 1
+        while to + 1 < stops.len() && is_even_between(stops[from..to + 2]) { to += 1 }
+        from = to
+    }
+    out
+}
+
+priv fn is_even_between(stops: [paint.Stop]) -> bool {
+    let (a, b) = (stops[0], stops[stops.len() - 1])
+    for i in 1..stops.len() - 1 {
+        let c = a.color.mix(b.color, (stops[i].at - a.at) / std.num.max(b.at - a.at, 0.0000001))
+        let own = stops[i].color
+        if std.f32.abs(c.r - own.r) + std.f32.abs(c.g - own.g) + std.f32.abs(c.b - own.b) > 0.006 { return false }
+    }
+    true
+}
+
+/// The gradient where the matrix puts it, with its start in the middle if it is round.
+fn PdfGradient.placed(g: PdfGradient, m: shape.Matrix) -> paint.Gradient {
+    let stops = g.stops.clone()
+    if !g.is_radial { return paint.Gradient { stops: move stops, from: m.apply(g.from), to: m.apply(g.to), has_dither: false } }
+    // The larger circle is the end. The smaller one is where the first color stops.
+    let is_inward = g.start > g.end
+    let (center, radius, inner) = if is_inward { (g.from, g.start, g.end) } else { (g.to, g.end, g.start) }
+    if is_inward { stops = [paint.Stop { at: 1.0 - stops[stops.len() - 1 - i].at, color: stops[stops.len() - 1 - i].color } for i in 0..stops.len()] }
+    let share = if radius > 0.0 { (inner / radius).to_f32() } else { 0.0 }
+    for stop in mut stops { stop.at = share + stop.at * (1.0 - share) }
+    let middle = m.apply(center)
+    paint.Gradient { kind: .Radial, stops: move stops, from: middle, to: middle.plus(shape.at(radius * m.scale(), 0.0)), has_dither: false }
+}

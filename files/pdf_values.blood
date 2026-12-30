@@ -1,0 +1,507 @@
+/// What PDF files are made of: values, and objects with numbers.
+namespace files
+
+/// `Word` is an operator, or a bracket that ends a list or a table.
+enum PdfValue { Null, Flag(bool), Number(f64), Name(str), Text(Vec<u8>), List(Vec<PdfValue>), Table(PdfTable), Link(u64), Stream { table: PdfTable, part: Cursor }, Word(str) }
+
+struct PdfTable { items: Vec<(str, PdfValue)> = [] }
+
+fn PdfTable.get(t: PdfTable, key: str) -> PdfValue {
+    for i in 0..t.items.len() { if t.items[i].0 == key { return t.items[i].1.clone() } }
+    .Null
+}
+
+fn PdfTable.has(t: PdfTable, key: str) -> bool { t.items.any { item => item.0 == key } }
+
+fn PdfValue.number(v: PdfValue) -> Option<f64> { if v is .Number(x) { .Some(x) } else { .None } }
+/// A count or a place, or `other` if it isn't a number.
+fn PdfValue.whole(v: PdfValue, other: u64) -> u64 { if v is .Number(x) { whole_from(x) } else { other } }
+fn PdfValue.name(v: PdfValue) -> str { if v is .Name(name) { name.clone() } else { "" } }
+fn PdfValue.list(v: PdfValue) -> Vec<PdfValue> { if v is .List(values) { values.clone() } else { [] } }
+/// The values of a list, or the value itself if it isn't one.
+fn PdfValue.each(v: PdfValue) -> Vec<PdfValue> {
+    if v is .List(values) { return values.clone() }
+    let out: Vec<PdfValue> = []
+    if !v.is_null() { out.push(v.clone()) }
+    out
+}
+fn PdfValue.table(v: PdfValue) -> PdfTable { match v { .Table(table) => table.clone(), .Stream { table, .. } => table.clone(), _ => PdfTable {} } }
+fn PdfValue.is_null(v: PdfValue) -> bool { v is .Null }
+
+/// Broken files have numbers of any size, and those below are small enough to add and multiply.
+fn whole_from(x: f64) -> u64 { std.num.clamp(x, 0.0, 1.0e9).to_u64() }
+
+fn numbers_in_list(values: [PdfValue]) -> Vec<f64> { [value.number() ?? 0.0 for value in values] }
+
+fn matrix_from(n: [f64]) -> shape.Matrix { if n.len() == 6 { shape.Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] } } else { shape.Matrix {} } }
+
+/// Null and the spaces, but not other letters that can't be seen.
+fn is_pdf_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13 && c != 11) || c == 0 }
+
+priv fn is_pdf_mark(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+
+fn skip_pdf_spaces(d: [u8], mut at: u64) {
+    while at < d.len() {
+        if d[at] == '%' { while at < d.len() && d[at] != '\n' && d[at] != '\r' { at += 1 } } else if is_pdf_space(d[at]) { at += 1 } else { return }
+    }
+}
+
+/// The next value, or nothing at the end. In objects, three words such as `4 0 R` are a link.
+fn pdf_value(d: [u8], mut at: u64, has_links: bool, depth: u64) -> Option<PdfValue> {
+    skip_pdf_spaces(d, mut at)
+    if at >= d.len() || depth > 100 { return .None }
+    let c = d[at]
+    if c == '/' { at += 1; return .Some(.Name(pdf_name(d, mut at))) }
+    if c == '(' { return .Some(.Text(pdf_string(d, mut at))) }
+    if c == '<' && at + 1 < d.len() && d[at + 1] == '<' {
+        at += 2
+        let table = PdfTable {}
+        loop {
+            let key = pdf_value(d, mut at, has_links, depth + 1) ?? return .Some(.Table(move table))
+            if key is .Word(word) && word == ">>" { return .Some(.Table(move table)) }
+            let .Name(name) = key else { continue }
+            let value = pdf_value(d, mut at, has_links, depth + 1) ?? return .Some(.Table(move table))
+            if value is .Word(word) && word == ">>" { return .Some(.Table(move table)) }
+            table.items.push((name.clone(), move value))
+        }
+    }
+    if c == '<' { return .Some(.Text(pdf_hex(d, mut at))) }
+    if c == '[' {
+        at += 1
+        let values: Vec<PdfValue> = []
+        loop {
+            let value = pdf_value(d, mut at, has_links, depth + 1) ?? return .Some(.List(move values))
+            if value is .Word(word) && word == "]" { return .Some(.List(move values)) }
+            values.push(move value)
+        }
+    }
+    if c == '>' && at + 1 < d.len() && d[at + 1] == '>' { at += 2; return .Some(.Word(">>")) }
+    if is_pdf_mark(c) { at += 1; return .Some(.Word(narrow_to_text([c]))) }
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+        let number = pdf_number(d, mut at)
+        if has_links && c >= '0' && c <= '9' {
+            let ahead = at
+            if pdf_link_end(d, mut ahead) { at = ahead; return .Some(.Link(whole_from(number))) }
+        }
+        return .Some(.Number(number))
+    }
+    let start = at
+    while at < d.len() && !is_pdf_space(d[at]) && !is_pdf_mark(d[at]) { at += 1 }
+    let word = narrow_to_text(d[start..at])
+    match word.clone() { "true" => .Some(.Flag(true)), "false" => .Some(.Flag(false)), "null" => .Some(.Null), _ => .Some(.Word(move word)) }
+}
+
+/// Whether ` 0 R` follows.
+priv fn pdf_link_end(d: [u8], mut at: u64) -> bool {
+    let start = at
+    while at < d.len() && is_pdf_space(d[at]) { at += 1 }
+    let first = at
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+    if first == start || at == first { return false }
+    let last = at
+    while at < d.len() && is_pdf_space(d[at]) { at += 1 }
+    if at == last || at >= d.len() || d[at] != 'R' { return false }
+    at += 1
+    at >= d.len() || is_pdf_space(d[at]) || is_pdf_mark(d[at])
+}
+
+fn pdf_number(d: [u8], mut at: u64) -> f64 {
+    let is_below = false
+    while at < d.len() && (d[at] == '-' || d[at] == '+') { is_below = is_below || d[at] == '-'; at += 1 }
+    let (whole, share): (f64, f64) = (0.0, 0.0)
+    while at < d.len() && ((d[at] >= '0' && d[at] <= '9') || d[at] == '.') {
+        if d[at] == '.' { if share > 0.0 { break }; share = 1.0 } else {
+            whole = whole * 10.0 + (d[at] - '0').to_f64()
+            share *= 10.0
+        }
+        at += 1
+    }
+    // Some programs write a minus in the middle, which ends the number.
+    while at < d.len() && !is_pdf_space(d[at]) && !is_pdf_mark(d[at]) && (d[at] == '-' || d[at] == '.') { at += 1 }
+    let out = if share > 0.0 { whole / share } else { whole }
+    if is_below { -out } else { out }
+}
+
+priv fn pdf_name(d: [u8], mut at: u64) -> str {
+    let bytes: Vec<u8> = []
+    while at < d.len() && !is_pdf_space(d[at]) && !is_pdf_mark(d[at]) {
+        if d[at] == '#' && at + 2 < d.len() && hex_value(d[at + 1]) < 16 && hex_value(d[at + 2]) < 16 {
+            bytes.push(hex_value(d[at + 1]) * 16 + hex_value(d[at + 2]))
+            at += 3
+        } else { bytes.push(d[at]); at += 1 }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn hex_value(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 } }
+
+priv fn pdf_hex(d: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (held, count): (u8, u64) = (0, 0)
+    at += 1
+    while at < d.len() && d[at] != '>' {
+        let value = hex_value(d[at])
+        at += 1
+        if value > 15 { continue }
+        held = (held & 15) * 16 + value
+        count += 1
+        if count % 2 == 0 { out.push(held) }
+    }
+    at = std.num.min(at + 1, d.len())
+    if count % 2 == 1 { out.push((held & 15) * 16) }
+    out
+}
+
+priv fn pdf_string(d: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let depth: u64 = 1
+    at += 1
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == ')' { depth -= 1; if depth == 0 { break } }
+        if c == '(' { depth += 1 }
+        if c != '\\' || at >= d.len() { out.push(c); continue }
+        let next = d[at]
+        at += 1
+        if next >= '0' && next <= '7' {
+            let value = (next - '0').to_u32()
+            for _ in 0..2 { if at < d.len() && d[at] >= '0' && d[at] <= '7' { value = value * 8 + (d[at] - '0').to_u32(); at += 1 } }
+            out.push((value & 255).to_u8())
+        } else if next == '\r' { if at < d.len() && d[at] == '\n' { at += 1 } } else if next != '\n' {
+            out.push(match next { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'f' => 12, _ => next })
+        }
+    }
+    out
+}
+
+/// Where an object is: at a byte of the file, or in a stream with many of them.
+@derive(Copy)
+priv enum PdfPlace { At(u64), Inside { stream: u64, index: u64 } }
+
+/// The objects in one stream, and where each starts.
+priv struct PdfBundle { bytes: Vec<u8>, starts: Vec<(u64, u64)> }
+
+struct PdfFile {
+    priv places: Map<u64, PdfPlace> = Map.new()
+    priv bundles: Map<u64, PdfBundle> = Map.new()
+    trailer: PdfTable = PdfTable {}
+    /// How many objects are being read, since broken files have some that need themselves.
+    priv depth: u64 = 0
+}
+
+priv const DEEPEST_OBJECT: u64 = 30
+
+/// Where some bytes are for the first time.
+fn bytes_in(d: [u8], wanted: [u8]) -> Option<u64> {
+    let at = std.bytes.find(d, 0, d.len(), wanted)
+    if at < d.len() { .Some(at) } else { .None }
+}
+
+fn is_pdf(d: [u8]) -> bool { bytes_in(d[0..std.num.min(d.len(), 1024)], b"%PDF-") is .Some(_) }
+
+fn read_pdf_file(d: [u8]) -> PdfFile fails { Error } {
+    let f = PdfFile {}
+    let is_whole = (try f.read_tables(d)) is .Ok(_) && !f.pages_root(d).items.is_empty()
+    if !is_whole {
+        f = PdfFile {}
+        f.search(d)
+        if f.pages_root(d).items.is_empty() { fail damaged("its pages can't be found") }
+    }
+    if f.trailer.has("Encrypt") { fail unsupported("opening PDF files with a password") }
+    f
+}
+
+fn PdfFile.pages_root(mut f: PdfFile, d: [u8]) -> PdfTable {
+    let root = f.item(d, f.trailer.clone(), "Root").table()
+    f.item(d, root, "Pages").table()
+}
+
+priv fn PdfFile.read_tables(mut f: PdfFile, d: [u8]) fails { Error } {
+    let front = bytes_in(d[0..std.num.min(d.len(), 1024)], b"%PDF-") ?? 0
+    let last = std.bytes.rfind(d, b"startxref") ?? fail damaged("the table of its parts is missing")
+    let at = last + 9
+    skip_pdf_spaces(d, mut at)
+    let next = whole_from(pdf_number(d, mut at))
+    let seen: Vec<u64> = []
+    let waiting: Vec<u64> = [next]
+    // Later tables count more than those they come from.
+    while !waiting.is_empty() {
+        let place = waiting[0] + front
+        waiting = waiting.view_of()[1..].to_vec()
+        if seen.contains(place) || seen.len() > 1000 { continue }
+        if place >= d.len() { fail damaged("the table of its parts is missing") }
+        seen.push(place)
+        let table = f.read_table(d, place, front)?
+        for key in ["XRefStm", "Prev"] { if table.get(key) is .Number(x) && x >= 0.0 { waiting.push(whole_from(x)) } }
+        for item in table.items { if !f.trailer.has(item.0) { f.trailer.items.push((item.0.clone(), item.1.clone())) } }
+    }
+}
+
+priv fn PdfFile.add(mut f: PdfFile, id: u64, place: PdfPlace) { if !f.places.contains(id) { f.places.insert(id, place) } }
+
+priv fn PdfFile.read_table(mut f: PdfFile, d: [u8], from: u64, front: u64) -> PdfTable fails { Error } {
+    let at = from
+    skip_pdf_spaces(d, mut at)
+    if at + 4 < d.len() && std.bytes.eq(d[at..at + 4], b"xref") {
+        at += 4
+        loop {
+            let first = pdf_value(d, mut at, false, 0) ?? fail damaged("the table of its parts ends too early")
+            if first is .Word(word) && word == "trailer" { return (pdf_value(d, mut at, true, 0) ?? PdfValue.Null).table() }
+            let (.Number(start), .Some(.Number(count))) = (first, pdf_value(d, mut at, false, 0)) else { fail damaged("the table of its parts can't be read") }
+            for i in 0..whole_from(count) {
+                skip_pdf_spaces(d, mut at)
+                let place = pdf_number(d, mut at)
+                skip_pdf_spaces(d, mut at)
+                let _ = pdf_number(d, mut at)
+                skip_pdf_spaces(d, mut at)
+                if at >= d.len() { fail damaged("the table of its parts ends too early") }
+                if d[at] == 'n' { f.add(whole_from(start) + i, .At(whole_from(place) + front)) } else if d[at] != 'f' { fail damaged("the table of its parts can't be read") }
+                at += 1
+            }
+        }
+    }
+    let .Some((_, .Stream { table, part })) = f.object_at(d, at) else { fail damaged("the table of its parts can't be read") }
+    let bytes = f.unpack(d, table, d[part.at..part.end]).bytes
+    let widths = numbers_in_list(table.get("W").list())
+    if widths.len() < 3 || (widths.any { width => width < 0.0 || width > 8.0 }) { fail damaged("the table of its parts can't be read") }
+    let ranges = numbers_in_list(table.get("Index").list())
+    if ranges.is_empty() { ranges = [0.0, table.get("Size").number() ?? 0.0] }
+    let c = Cursor { end: bytes.len() }
+    for r in 0..ranges.len() / 2 {
+        for i in 0..whole_from(ranges[r * 2 + 1]) {
+            let row: [u64; 3] = [1, 0, 0]
+            if c.left() < (widths[0] + widths[1] + widths[2]).to_u64() || c.left() == 0 { break }
+            for k in 0..3u64 {
+                if widths[k] > 0.0 { row[k] = 0 }
+                for _ in 0..widths[k].to_u64() { row[k] = row[k] << 8 | c.byte(bytes)? }
+            }
+            let id = whole_from(ranges[r * 2]) + i
+            if row[0] == 1 { f.add(id, .At(row[1].saturating_add(front))) } else if row[0] == 2 { f.add(id, .Inside { stream: row[1], index: row[2] }) }
+        }
+    }
+    table.clone()
+}
+
+/// Finds all objects without the table, for files where it is broken. The last with a number counts.
+priv fn PdfFile.search(mut f: PdfFile, d: [u8]) {
+    let bundles: Vec<u64> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let found = at + (bytes_in(d[at..], b" obj") ?? break)
+        at = found + 4
+        // Two numbers are before it.
+        let start = found
+        while start > 0 && d[start - 1] >= '0' && d[start - 1] <= '9' { start -= 1 }
+        if start == found || start == 0 || !is_pdf_space(d[start - 1]) { continue }
+        start -= 1
+        let end = start
+        while start > 0 && d[start - 1] >= '0' && d[start - 1] <= '9' { start -= 1 }
+        if start == end || end - start > 10 { continue }
+        let place = start
+        let id = whole_from(pdf_number(d, mut place))
+        f.places.insert(id, .At(start))
+        if f.object_at(d, start) is .Some((_, .Stream { table, part })) {
+            at = std.num.max(part.end, at)
+            let kind = table.get("Type").name()
+            if kind == "ObjStm" { bundles.push(id) }
+            if kind == "XRef" { for item in table.items { f.trailer.items.push((item.0.clone(), item.1.clone())) } }
+        }
+    }
+    for id in bundles {
+        if !f.open_bundle(d, id) { continue }
+        let .Some(bundle) = f.bundles.get_view(id) else { continue }
+        for i in 0..bundle.starts.len() { f.add(bundle.starts[i].0, .Inside { stream: id, index: i }) }
+    }
+    at = 0
+    while at < d.len() {
+        at += (bytes_in(d[at..], b"trailer") ?? break) + 7
+        let place = at
+        let table = (pdf_value(d, mut place, true, 0) ?? PdfValue.Null).table()
+        table.items.append_move(std.mem.take(mut f.trailer.items))
+        f.trailer = move table
+    }
+    // Without any trailer, the catalog says what it is.
+    if f.item(d, f.trailer.clone(), "Root").is_null() {
+        let ids: Vec<u64> = [id for id in f.places.keys()]
+        for id in ids { if f.load(d, id).table().get("Type").name() == "Catalog" { f.trailer.items = [("Root", .Link(id))] } }
+    }
+}
+
+/// The number and the value of the object that starts at a byte.
+priv fn PdfFile.object_at(mut f: PdfFile, d: [u8], from: u64) -> Option<(u64, PdfValue)> {
+    let at = from
+    let .Number(id) = pdf_value(d, mut at, false, 0)? else { return .None }
+    let _ = pdf_value(d, mut at, false, 0)?
+    let .Word(word) = pdf_value(d, mut at, false, 0)? else { return .None }
+    if word != "obj" { return .None }
+    let value = pdf_value(d, mut at, true, 0)?
+    let .Table(table) = value else { return .Some((whole_from(id), move value)) }
+    skip_pdf_spaces(d, mut at)
+    if at + 6 > d.len() || !std.bytes.eq(d[at..at + 6], b"stream") { return .Some((whole_from(id), .Table(table.clone()))) }
+    at += 6
+    if at < d.len() && d[at] == '\r' { at += 1 }
+    if at < d.len() && d[at] == '\n' { at += 1 }
+    // The length is another object in many files, and wrong in some.
+    let length = f.item(d, table, "Length").number() ?? -1.0
+    if length >= 0.0 && at + whole_from(length) <= d.len() {
+        let end = at + whole_from(length)
+        let after = end
+        skip_pdf_spaces(d, mut after)
+        if after + 9 <= d.len() && std.bytes.eq(d[after..after + 9], b"endstream") { return .Some((whole_from(id), .Stream { table: table.clone(), part: Cursor { at, end } })) }
+    }
+    let end = at + (bytes_in(d[at..], b"endstream") ?? (d.len() - at))
+    if end > at && d[end - 1] == '\n' { end -= 1 }
+    if end > at && d[end - 1] == '\r' { end -= 1 }
+    .Some((whole_from(id), .Stream { table: table.clone(), part: Cursor { at, end } }))
+}
+
+priv fn PdfFile.open_bundle(mut f: PdfFile, d: [u8], id: u64) -> bool {
+    if f.bundles.contains(id) { return true }
+    let .Some(place) = f.places.get_view(id) else { return false }
+    let .At(at) = place else { return false }
+    let .Some((_, .Stream { table, part })) = f.object_at(d, at) else { return false }
+    let bytes = f.unpack(d, table, d[part.at..part.end]).bytes
+    let first = f.item(d, table, "First").whole(0)
+    let starts: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    for _ in 0..std.num.min(f.item(d, table, "N").whole(0), bytes.len()) {
+        skip_pdf_spaces(bytes, mut next)
+        let number = whole_from(pdf_number(bytes, mut next))
+        skip_pdf_spaces(bytes, mut next)
+        starts.push((number, first + whole_from(pdf_number(bytes, mut next))))
+    }
+    f.bundles.insert(id, PdfBundle { bytes: move bytes, starts: move starts })
+    true
+}
+
+/// The object with a number, or `Null`.
+fn PdfFile.load(mut f: PdfFile, d: [u8], id: u64) -> PdfValue {
+    let place = f.places.get(id) ?? return .Null
+    if f.depth > DEEPEST_OBJECT { return .Null }
+    f.depth += 1
+    let out = f.load_from(d, id, place)
+    f.depth -= 1
+    out
+}
+
+priv fn PdfFile.load_from(mut f: PdfFile, d: [u8], id: u64, place: PdfPlace) -> PdfValue {
+    match place {
+        .At(at) => {
+            let .Some((found, value)) = f.object_at(d, at) else { return .Null }
+            if found == id { value } else { .Null }
+        }
+        .Inside { stream, index } => {
+            if !f.open_bundle(d, stream) { return .Null }
+            let .Some(bundle) = f.bundles.get_view(stream) else { return .Null }
+            if index >= bundle.starts.len() { return .Null }
+            let at = bundle.starts[index].1
+            pdf_value(bundle.bytes, mut at, true, 0) ?? .Null
+        }
+    }
+}
+
+/// The value itself, or what it is a link to.
+fn PdfFile.follow(mut f: PdfFile, d: [u8], value: PdfValue) -> PdfValue {
+    let out = value.clone()
+    for _ in 0..20 {
+        let .Link(id) = out else { return out }
+        out = f.load(d, id)
+    }
+    .Null
+}
+
+fn PdfFile.item(mut f: PdfFile, d: [u8], table: PdfTable, key: str) -> PdfValue { f.follow(d, table.get(key)) }
+
+/// The numbers in a list, where each can be a link.
+fn PdfFile.numbers(mut f: PdfFile, d: [u8], table: PdfTable, key: str) -> Vec<f64> { [f.follow(d, value).number() ?? 0.0 for value in f.item(d, table, key).list()] }
+
+/// The bytes of a stream. A filter for pictures is left for others, with its name and settings.
+struct PdfBytes { bytes: Vec<u8>, picture: str = "", settings: PdfTable = PdfTable {} }
+
+priv const MOST_STREAM_BYTES: u64 = 2_000_000_000
+
+fn PdfFile.unpack(mut f: PdfFile, d: [u8], table: PdfTable, raw: [u8]) -> PdfBytes {
+    // Pictures between operators have short names for everything.
+    let named = f.item(d, table, if table.has("Filter") { "Filter" } else { "F" })
+    let given = f.item(d, table, if table.has("DecodeParms") { "DecodeParms" } else { "DP" })
+    let (filters, settings) = (named.each(), given.each())
+    let bytes = raw.to_vec()
+    for i in 0..filters.len() {
+        let own = if i < settings.len() { f.follow(d, settings[i]).table() } else { PdfTable {} }
+        let name = f.follow(d, filters[i]).name()
+        match name.clone() {
+            "FlateDecode" | "Fl" => {
+                let out: Vec<u8> = []
+                // What comes before broken data still counts.
+                let _ = try std.compress.deflate.inflate_zlib_prefix_into(bytes, std.compress.deflate.Options { max_out: MOST_STREAM_BYTES, size_hint: bytes.len() * 4, max_blocks: std.u64.MAX }, mut out)
+                bytes = undo_pdf_predictor(move out, own)
+            }
+            "LZWDecode" | "LZW" => bytes = undo_pdf_predictor(unpack_lzw(bytes, MOST_STREAM_BYTES), own)
+            "RunLengthDecode" | "RL" => bytes = unpack_bits(bytes, MOST_STREAM_BYTES)
+            "ASCIIHexDecode" | "AHx" => {
+                let text: Vec<u8> = ['<']
+                text.push_bytes(bytes)
+                let at: u64 = 0
+                bytes = pdf_hex(text, mut at)
+            }
+            "ASCII85Decode" | "A85" => bytes = unpack_85(bytes)
+            "Crypt" => {}
+            _ => return PdfBytes { bytes: move bytes, picture: move name, settings: move own }
+        }
+    }
+    PdfBytes { bytes: move bytes }
+}
+
+/// Five letters stand for four bytes.
+priv fn unpack_85(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (held, count): (u64, u64) = (0, 0)
+    for c in d {
+        if c == '~' { break }
+        if c == 'z' && count == 0 { out.push_u32_be(0); continue }
+        if c < '!' || c > 'u' { continue }
+        held = held * 85 + (c - '!').to_u64()
+        count += 1
+        if count == 5 { out.push_u32_be((held & 4294967295).to_u32()); held = 0; count = 0 }
+    }
+    if count > 1 {
+        for _ in count..5 { held = held * 85 + 84 }
+        for i in 0..count - 1 { out.push((held >> (24 - i * 8).to_u32() & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn undo_pdf_predictor(move bytes: Vec<u8>, settings: PdfTable) -> Vec<u8> {
+    let kind = settings.get("Predictor").number() ?? 1.0
+    if kind < 2.0 { return bytes }
+    let (colors, bits, columns) = (settings.get("Colors").whole(1), settings.get("BitsPerComponent").whole(8), settings.get("Columns").whole(1))
+    let row = (colors.saturating_mul(bits).saturating_mul(columns).saturating_add(7)) / 8
+    if row == 0 || row > MOST_STREAM_BYTES { return bytes }
+    if kind == 2.0 { if bits == 16 { swap_bytes(mut bytes, 2) }; if bits >= 8 { undo_predictor(mut bytes, row, colors, bits / 8) }; if bits == 16 { swap_bytes(mut bytes, 2) }; return bytes }
+    let step = std.num.max(colors * bits / 8, 1)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let above: Vec<u8> = Vec.filled(row, 0)
+    let at: u64 = 0
+    while at + 1 < bytes.len() {
+        let filter = bytes[at]
+        let line = bytes.view_of()[at + 1..std.num.min(at + 1 + row, bytes.len())].to_vec()
+        line.resize_u8(row, 0)
+        for i in 0..row {
+            let left = if i >= step { line[i - step].to_u32() } else { 0 }
+            let up = above[i].to_u32()
+            let guess: u32 = match filter {
+                1 => left
+                2 => up
+                3 => (left + up) / 2
+                4 => paeth(left.to_i32(), up.to_i32(), if i >= step { above[i - step].to_i32() } else { 0 }).to_u32()
+                _ => 0
+            }
+            line[i] = line[i].wrapping_add(guess.to_u8())
+        }
+        out.push_bytes(line)
+        above = move line
+        at += row + 1
+    }
+    out
+}

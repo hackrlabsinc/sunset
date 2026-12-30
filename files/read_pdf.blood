@@ -1,0 +1,856 @@
+/// Opens PDF files. Paths, text and pictures become nodes that can be changed.
+namespace files
+
+/// How to open a PDF file.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PdfImport {
+    /// The first page, from 0 on.
+    pub first: u64 = 0
+    /// How many pages, next to each other. Each gets an artboard if there are several.
+    pub count: u64 = 20
+    /// Pixels per inch.
+    pub resolution: f64 = 72.0
+}
+
+/// An ink whose places are those of the document.
+priv enum PdfInk { None, Color(paint.Color), Gradient(paint.Gradient), Tile { id: u64, scale: f64, angle: f64 } }
+
+priv struct PdfPaint { space: u64 = 0, ink: PdfInk = .Color(paint.BLACK) }
+
+/// All that operators change and `q` keeps.
+priv struct PdfLook {
+    matrix: shape.Matrix
+    fill: PdfPaint = PdfPaint {}
+    line: PdfPaint = PdfPaint {}
+    stroke: shape.Stroke = shape.Stroke { width: 1.0, miter_limit: 10.0 }
+    fill_share: f32 = 1.0
+    line_share: f32 = 1.0
+    blend: paint.Blend = .Normal
+    clip: u64 = 0
+    mask: u64 = 0
+    font: Option<u64> = .None
+    size: f64 = 0.0
+    letter_gap: f64 = 0.0
+    word_gap: f64 = 0.0
+    stretch: f64 = 1.0
+    leading: f64 = 0.0
+    rise: f64 = 0.0
+    mode: u64 = 0
+}
+
+/// A node with the clip and the mask that it needs. 0 is for none.
+priv struct PdfPiece { node: document.Node, clip: u64 = 0, mask: u64 = 0 }
+
+priv struct PdfClip { path: shape.Path, box: Option<shape.Bounds> }
+
+/// Text that the next letters may continue.
+priv struct PdfWords { text: document.Text, end: shape.Point, look: PdfLook }
+
+/// What one stream of operators has made so far.
+priv struct PdfRun {
+    /// The number of its resources, and the space that its patterns are in.
+    resources: u64
+    base: shape.Matrix
+    depth: u64 = 0
+    pieces: Vec<PdfPiece> = []
+    words: Option<PdfWords> = .None
+}
+
+priv struct PdfOpener {
+    file: PdfFile
+    made: document.Document
+    page: shape.Bounds = shape.Bounds {}
+    notes: Vec<str> = []
+    clips: Vec<PdfClip> = []
+    masks: Vec<document.LayerMask> = []
+    mask_ids: Map<str, u64> = Map.new()
+    /// The parts of resources, such as `Font`, with all that is in them.
+    resources: Vec<Map<str, PdfTable>> = []
+    resource_ids: Map<u64, u64> = Map.new()
+    spaces: Vec<PdfSpace> = [.Gray, .Rgb, .Cmyk]
+    space_ids: Map<str, u64> = Map.new()
+    fonts: Vec<PdfFont> = []
+    font_ids: Map<str, u64> = Map.new()
+    pictures: Map<u64, document.Placed> = Map.new()
+    families: Vec<str> = []
+    letters: Map<str, str> = Map.new()
+    hidden: Vec<u64> = []
+    /// Families that aren't installed.
+    missing: Vec<str> = []
+}
+
+priv const DEEPEST_FORM: u64 = 24
+
+pub fn pdf_page_count(d: [u8]) -> u64 fails { Error } {
+    let f = read_pdf_file(d)?
+    f.pages(d).len()
+}
+
+/// The pages with all that they get from the nodes above them.
+priv fn PdfFile.pages(mut f: PdfFile, d: [u8]) -> Vec<PdfTable> {
+    let out: Vec<PdfTable> = []
+    let root = f.pages_root(d)
+    let seen: Vec<u64> = []
+    f.add_pages(d, root, 0, mut seen, mut out)
+    out
+}
+
+priv fn PdfFile.add_pages(mut f: PdfFile, d: [u8], node: PdfTable, depth: u64, mut seen: Vec<u64>, mut out: Vec<PdfTable>) {
+    if !node.has("Kids") { out.push(node.clone()); return }
+    if depth > 60 { return }
+    for kid in f.item(d, node, "Kids").list() {
+        if kid is .Link(id) { if seen.contains(id) { continue }; seen.push(id) }
+        let below = f.follow(d, kid).table()
+        for key in ["Resources", "MediaBox", "CropBox", "Rotate"] { if !below.has(key) && node.has(key) { below.items.push((key.clone(), node.get(key))) } }
+        f.add_pages(d, below, depth + 1, mut seen, mut out)
+    }
+}
+
+/// Opens some pages of a PDF file. Pages have no paper behind them.
+pub fn open_pdf(name: str, d: [u8], how: PdfImport) -> Opened needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let f = read_pdf_file(d)?
+    let pages = f.pages(d)
+    if how.first >= pages.len() { fail damaged("it has no pages") }
+    let o = PdfOpener { file: move f, made: document.Document { name: name.clone(), width: 1, height: 1, resolution: how.resolution }, families: lettering.families(), letters: letter_names() }
+    o.clips.push(PdfClip { path: shape.Path {}, box: .None })
+    o.masks.push(document.LayerMask { tiles: paint.Tiles.mask(1.0) })
+    o.find_hidden(d)
+    let end = std.num.min(how.first + std.num.max(how.count, 1), pages.len())
+    let by = std.num.max(how.resolution, 1.0) / 72.0
+    let (left, height): (f64, f64) = (0.0, 0.0)
+    let made: Vec<document.Node> = []
+    for i in how.first..end {
+        let (matrix, size) = o.page_matrix(d, pages[i], by)
+        o.page = shape.Bounds.of(left, 0.0, size.x, size.y)
+        let look = PdfLook { matrix: matrix.then(shape.Matrix.moving(shape.at(left, 0.0))) }
+        let run = PdfRun { resources: o.add_resources(d, pages[i].get("Resources")), base: look.matrix }
+        o.run(d, o.page_bytes(d, pages[i]), look, mut run)
+        let nodes = o.gather(move run.pieces)
+        if end - how.first > 1 {
+            let title = "Page ${i + 1}"
+            o.made.setup.artboards.push(document.Artboard { name: title.clone(), bounds: o.page })
+            let props = document.Props { name: title, blend: .PassThrough, vector_mask: .Some(document.VectorMask { path: shape.rectangle(o.page) }) }
+            made.push(document.Node { id: o.made.take_id(), props: move props, content: .Group, children: move nodes })
+        } else { made.append_move(move nodes) }
+        left += std.f64.ceil(size.x) + PAGE_GAP * by
+        height = std.num.max(height, size.y)
+    }
+    let width = left - PAGE_GAP * by
+    if width > 1.0e6 || height > 1.0e6 { fail .TooLarge }
+    o.made.width = std.num.max(std.f64.ceil(width - 0.001), 1.0).to_u64()
+    o.made.height = std.num.max(std.f64.ceil(height - 0.001), 1.0).to_u64()
+    check_size(o.made.width, o.made.height)?
+    if end - how.first < pages.len() { o.note("Only pages ${how.first + 1} to $end of ${pages.len()} were opened.") }
+    if !o.missing.is_empty() {
+        let list = ""
+        for family in o.missing { if !list.is_empty() { list.push(", ") }; list.push(family) }
+        o.note("Other fonts took the place of some that aren't installed: $list.")
+    }
+    let PdfOpener { made: out, notes, .. } = move o
+    out.nodes = move made
+    out.reserve_ids()
+    Opened { document: move out, notes: move notes }
+}
+
+/// Between pages, in points.
+priv const PAGE_GAP: f64 = 36.0
+
+priv fn PdfOpener.note(mut o: PdfOpener, text: str) { if !o.notes.contains(text) { o.notes.push(text.clone()) } }
+
+priv fn PdfOpener.add_missing(mut o: PdfOpener, family: str) { if !(o.missing.any { known => known == family }) { o.missing.push(family.clone()) } }
+
+/// From the space of the page to pixels from its top left corner, and its size in them.
+priv fn PdfOpener.page_matrix(mut o: PdfOpener, d: [u8], page: PdfTable, by: f64) -> (shape.Matrix, shape.Point) {
+    let n = o.file.numbers(d, page, if page.has("CropBox") { "CropBox" } else { "MediaBox" })
+    let b = if n.len() == 4 { shape.Bounds.between(shape.at(n[0], n[1]), shape.at(n[2], n[3])) } else { shape.Bounds.of(0.0, 0.0, 612.0, 792.0) }
+    if b.width() < 0.01 || b.height() < 0.01 || !is_in_reach(b) { b = shape.Bounds.of(0.0, 0.0, 612.0, 792.0) }
+    let turns = (std.num.clamp((o.file.item(d, page, "Rotate").number() ?? 0.0) / 90.0, -1.0e6, 1.0e6).to_i64() % 4 + 4) % 4
+    let m = match turns {
+        1 => shape.Matrix { a: 0.0, b: 1.0, c: 1.0, d: 0.0, e: -b.top, f: -b.left }
+        2 => shape.Matrix { a: -1.0, d: 1.0, e: b.right, f: -b.top }
+        3 => shape.Matrix { a: 0.0, b: -1.0, c: -1.0, d: 0.0, e: b.bottom, f: b.right }
+        _ => shape.Matrix { a: 1.0, d: -1.0, e: -b.left, f: b.bottom }
+    }
+    let size = if turns % 2 == 1 { shape.at(b.height(), b.width()) } else { shape.at(b.width(), b.height()) }
+    (m.then(shape.Matrix.scaling(by, by)), size.times(by))
+}
+
+priv fn PdfOpener.page_bytes(mut o: PdfOpener, d: [u8], page: PdfTable) -> Vec<u8> {
+    let contents = o.file.item(d, page, "Contents")
+    let out: Vec<u8> = []
+    for value in contents.each() {
+        let .Stream { table, part } = o.file.follow(d, value) else { continue }
+        let unpacked = o.file.unpack(d, table, d[part.at..part.end])
+        out.push_bytes(unpacked.bytes)
+        out.push('\n')
+    }
+    out
+}
+
+priv fn PdfOpener.find_hidden(mut o: PdfOpener, d: [u8]) {
+    let root = o.file.item(d, o.file.trailer.clone(), "Root").table()
+    let layers = o.file.item(d, root, "OCProperties").table()
+    let usual = o.file.item(d, layers, "D").table()
+    for value in o.file.item(d, usual, "OFF").list() { if value is .Link(id) { o.hidden.push(id) } }
+}
+
+/// The number of some resources, which many forms can share.
+priv fn PdfOpener.add_resources(mut o: PdfOpener, d: [u8], value: PdfValue) -> u64 {
+    if value is .Link(id) && o.resource_ids.get_view(id) is .Some(known) { return known }
+    let table = o.file.follow(d, value).table()
+    let out: Map<str, PdfTable> = Map.new()
+    for item in table.items { out.insert(item.0.clone(), o.file.follow(d, item.1).table()) }
+    o.resources.push(move out)
+    if value is .Link(id) { o.resource_ids.insert(id, o.resources.len() - 1) }
+    o.resources.len() - 1
+}
+
+priv fn PdfOpener.resource(o: PdfOpener, r: u64, kind: str, name: str) -> PdfValue { if o.resources[r].get_view(kind) is .Some(table) { table.get(name) } else { .Null } }
+
+priv fn PdfOpener.space_names(o: PdfOpener, r: u64) -> PdfTable { if o.resources[r].get_view("ColorSpace") is .Some(table) { table.to_owned() } else { PdfTable {} } }
+
+/// The number of a color space.
+priv fn PdfOpener.add_space(mut o: PdfOpener, d: [u8], r: u64, name: str) -> u64 {
+    match name { "DeviceGray" => return 0, "DeviceRGB" => return 1, "DeviceCMYK" => return 2, _ => {} }
+    let key = "$r/$name"
+    if o.space_ids.get_view(key) is .Some(known) { return known }
+    let names = o.space_names(r)
+    let space = match try { o.file.space(d, .Name(name.clone()), names, 0)? } { .Ok(found) => found, .Err(_) => { o.note("Some colors can't be read, so they became gray."); PdfSpace.Gray } }
+    o.spaces.push(move space)
+    o.space_ids.insert(key, o.spaces.len() - 1)
+    o.spaces.len() - 1
+}
+
+priv fn PdfOpener.color(o: PdfOpener, space: u64, numbers: [f64]) -> PdfInk {
+    let c = o.spaces[space].color(numbers)
+    .Color(paint.Color { r: c[0], g: c[1], b: c[2] })
+}
+
+/// `bounds` are what the shares of gradients are of.
+priv fn PdfInk.for_bounds(ink: PdfInk, bounds: shape.Bounds) -> document.Ink {
+    match ink {
+        .None => .None
+        .Color(color) => .Solid(color)
+        .Tile { id, scale, angle } => .Pattern { id, scale, angle }
+        .Gradient(g) => {
+            if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return if g.stops.is_empty() { .None } else { .Solid(g.stops[0].color) } }
+            let back = shape.Matrix.fitting(bounds, shape.Bounds.of(0.0, 0.0, 1.0, 1.0))
+            .Gradient(paint.Gradient { from: back.apply(g.from), to: back.apply(g.to), ..g.clone() })
+        }
+    }
+}
+
+/// The box that a path is, if it is one with level sides.
+priv fn box_of_path(path: shape.Path) -> Option<shape.Bounds> {
+    if path.contours.len() != 1 { return .None }
+    let anchors = path.contours[0].anchors.clone()
+    if anchors.len() == 5 && anchors[0].point == anchors[4].point { anchors.truncate(4) }
+    if anchors.len() != 4 || (anchors.any { anchor => anchor.has_before() || anchor.has_after() }) { return .None }
+    let b = path.bounds()
+    for i in 0..4u64 {
+        let (p, q) = (anchors[i].point, anchors[(i + 1) % 4].point)
+        if std.f64.abs(p.x - q.x) > 0.0001 && std.f64.abs(p.y - q.y) > 0.0001 { return .None }
+    }
+    .Some(b)
+}
+
+priv fn holds(outer: shape.Bounds, inner: shape.Bounds) -> bool { inner.left >= outer.left - 0.01 && inner.top >= outer.top - 0.01 && inner.right <= outer.right + 0.01 && inner.bottom <= outer.bottom + 0.01 }
+
+/// The number of a clip that is inside of another.
+priv fn PdfOpener.add_clip(mut o: PdfOpener, outer: u64, path: shape.Path, rule: shape.FillRule) -> u64 {
+    let box = box_of_path(path)
+    if box is .None && !is_in_reach(path.bounds()) && !path.is_empty() { return outer }
+    if box is .Some(own) && !is_in_reach(own) {
+        let near = own.common(shape.Bounds { left: -PDF_REACH + 1.0, top: -PDF_REACH + 1.0, right: PDF_REACH - 1.0, bottom: PDF_REACH - 1.0 })
+        return if near.is_nothing() { o.add_clip(outer, shape.Path {}, .NonZero) } else { o.add_clip(outer, shape.rectangle(near), .NonZero) }
+    }
+    let made = PdfClip { path: as_union(path, rule), box }
+    if outer > 0 {
+        let around = o.clips[outer].path.bounds()
+        if box is .Some(own) && holds(own, around) { return outer }
+        let is_inside = o.clips[outer].box is .Some(old) && holds(old, path.bounds())
+        if !is_inside {
+            if box is .Some(own) && o.clips[outer].box is .Some(old) {
+                let common = own.common(old)
+                made = if common.is_nothing() { PdfClip { path: shape.Path {}, box: .Some(shape.Bounds {}) } } else { PdfClip { path: shape.rectangle(common), box: .Some(common) } }
+            } else { made = PdfClip { path: shape.combine([o.clips[outer].path.clone(), path.clone()], [.NonZero, rule], .Intersect), box: .None } }
+        }
+    }
+    o.clips.push(move made)
+    o.clips.len() - 1
+}
+
+/// Nodes with the clips and masks around those that share them.
+priv fn PdfOpener.gather(mut o: PdfOpener, move pieces: Vec<PdfPiece>) -> Vec<document.Node> {
+    let out: Vec<document.Node> = []
+    let (waiting, clip, mask): (Vec<document.Node>, u64, u64) = ([], 0, 0)
+    for piece in move pieces {
+        if piece.clip != clip || piece.mask != mask {
+            o.put_around(std.mem.take(mut waiting), clip, mask, mut out)
+            clip = piece.clip
+            mask = piece.mask
+        }
+        waiting.push(move piece.node)
+    }
+    o.put_around(move waiting, clip, mask, mut out)
+    out
+}
+
+priv fn PdfOpener.put_around(mut o: PdfOpener, move nodes: Vec<document.Node>, clip: u64, mask: u64, mut out: Vec<document.Node>) {
+    if nodes.is_empty() { return }
+    let page = o.page
+    let is_cut = clip > 0
+    if o.clips[clip].box is .Some(box) { is_cut = nodes.any { node => !holds(box, (node.reach() ?? page).common(page)) } }
+    if !is_cut && mask == 0 { return out.append_move(move nodes) }
+    let props = document.Props { name: "Clip", blend: .PassThrough }
+    let is_free = nodes.len() == 1 && nodes[0].props.vector_mask is .None && nodes[0].mask is .None
+    let whole = if is_free { std.mem.replace(mut nodes[0], document.Node { id: 1, content: .Group }) } else { document.Node { id: o.made.take_id(), props: move props, content: .Group, children: move nodes } }
+    if is_cut { whole.props.vector_mask = .Some(document.VectorMask { path: o.clips[clip].path.clone() }) }
+    if mask > 0 { whole.mask = .Some(o.masks[mask].clone()) }
+    out.push(move whole)
+}
+
+/// Broken files place things too far away to count in pixels.
+priv const PDF_REACH: f64 = 1.0e7
+
+priv fn is_in_reach(b: shape.Bounds) -> bool { b.left > -PDF_REACH && b.top > -PDF_REACH && b.right < PDF_REACH && b.bottom < PDF_REACH }
+
+priv fn PdfOpener.put(mut o: PdfOpener, mut run: PdfRun, look: PdfLook, move node: document.Node) {
+    if node.reach() is .Some(bounds) && !is_in_reach(bounds) { return o.note("Something far outside of the page was left out.") }
+    run.pieces.push(PdfPiece { node: move node, clip: look.clip, mask: look.mask })
+}
+
+priv fn PdfOpener.add(mut o: PdfOpener, mut run: PdfRun, look: PdfLook, name: str, move content: document.Content, opacity: f32) needs { lettering.Native } {
+    o.end_words(mut run)
+    let props = document.Props { name: name.clone(), opacity, blend: look.blend }
+    o.put(mut run, look, document.Node { id: o.made.take_id(), props: move props, content: move content })
+}
+
+/// The marks of a path or of letters, and the opacity for all of them.
+priv fn marks_of(look: PdfLook, bounds: shape.Bounds, has_fill: bool, has_line: bool) -> (Vec<document.Mark>, f32) {
+    let out: Vec<document.Mark> = []
+    let is_even = !(has_fill && has_line) || look.fill_share == look.line_share
+    if has_fill { out.push(document.Mark { ink: look.fill.ink.for_bounds(bounds), opacity: if is_even { 1.0 } else { look.fill_share } }) }
+    if has_line {
+        let s = look.stroke.scaled(look.matrix.scale())
+        // The thinnest line that can be drawn.
+        if s.width <= 0.0 { s.width = 1.0 }
+        out.push(document.Mark { kind: .Stroke(s.clone()), ink: look.line.ink.for_bounds(bounds.grown(s.width * 0.5)), opacity: if is_even { 1.0 } else { look.line_share } })
+    }
+    (move out, if !is_even { 1.0 } else if has_fill { look.fill_share } else { look.line_share })
+}
+
+priv fn PdfOpener.run(mut o: PdfOpener, d: [u8], bytes: [u8], start: PdfLook, mut run: PdfRun) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let look = start.clone()
+    let kept: Vec<PdfLook> = []
+    let v: Vec<PdfValue> = []
+    let at: u64 = 0
+    let path = shape.Path {}
+    let (first, here, is_open) = (shape.Point {}, shape.Point {}, false)
+    let cut: Option<shape.FillRule> = .None
+    let (text_matrix, line_matrix) = (shape.Matrix {}, shape.Matrix {})
+    // Where each layer starts, and its name and whether it shows.
+    let layers: Vec<(u64, Option<(str, bool)>)> = []
+    while pdf_value(bytes, mut at, false, 0) is .Some(value) {
+        let .Word(word) = value else { if v.len() < 1000 { v.push(move value) }; continue }
+        let n = numbers_in_list(v)
+        let m = look.matrix
+        match word.clone() {
+            "q" => { if kept.len() < 10000 { kept.push(look.clone()) } }
+            "Q" => { if !kept.is_empty() { look = kept[kept.len() - 1].clone(); kept.truncate(kept.len() - 1) } }
+            "cm" => { if n.len() == 6 { look.matrix = matrix_from(n).then(m) } }
+            "w" => { if n.len() == 1 { look.stroke.width = n[0] } }
+            "J" => { if n.len() == 1 { look.stroke.cap = if n[0] == 1.0 { .Round } else if n[0] == 2.0 { .Square } else { .Butt } } }
+            "j" => { if n.len() == 1 { look.stroke.join = if n[0] == 1.0 { .Round } else if n[0] == 2.0 { .Bevel } else { .Miter } } }
+            "M" => { if n.len() == 1 { look.stroke.miter_limit = n[0] } }
+            "d" => { if v.len() == 2 { look.stroke.dashes = numbers_in_list(v[0].list()); look.stroke.dash_offset = n[1]; if (look.stroke.dashes.all { dash => dash <= 0.0 }) { look.stroke.dashes = [] } } }
+            "gs" => { if v.len() == 1 { o.set_state(d, o.resource(run.resources, "ExtGState", v[0].name()), mut look, run) } }
+            "m" => { if n.len() == 2 { here = m.apply(shape.at(n[0], n[1])); first = here; path.move_to(here); is_open = true } }
+            "l" => { if n.len() == 2 { if !is_open { path.move_to(first); is_open = true }; here = m.apply(shape.at(n[0], n[1])); path.line_to(here) } }
+            "c" | "v" | "y" => {
+                if n.len() != (if word == "c" { 6 } else { 4 }) { v.clear(); continue }
+                if !is_open { path.move_to(first); is_open = true }
+                let last = m.apply(shape.at(n[n.len() - 2], n[n.len() - 1]))
+                let a = if word == "v" { here } else { m.apply(shape.at(n[0], n[1])) }
+                let b = if word == "c" { m.apply(shape.at(n[2], n[3])) } else if word == "v" { m.apply(shape.at(n[0], n[1])) } else { last }
+                path.curve_to(a, b, last)
+                here = last
+            }
+            "h" => { if is_open { path.close(); is_open = false; here = first } }
+            "re" => {
+                if n.len() == 4 {
+                    let corners = shape.Bounds { left: n[0], top: n[1], right: n[0] + n[2], bottom: n[1] + n[3] }.corners()
+                    path.contours.push(shape.Contour { anchors: [shape.Anchor.corner(m.apply(corner)) for corner in corners], is_closed: true })
+                    first = m.apply(corners[0])
+                    here = first
+                    is_open = false
+                }
+            }
+            "W" => cut = .Some(.NonZero)
+            "W*" => cut = .Some(.EvenOdd)
+            "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n" => {
+                if (word == "s" || word == "b" || word == "b*") && is_open { path.close() }
+                let rule: shape.FillRule = if word.ends_with("*") { .EvenOdd } else { .NonZero }
+                let has_line = word == "S" || word == "s" || word.starts_with("B") || word.starts_with("b")
+                let has_fill = word != "n" && word != "S" && word != "s"
+                let whole = std.mem.replace(mut path, shape.Path {})
+                is_open = false
+                if (has_fill || has_line) && !whole.is_empty() {
+                    let (marks, opacity) = marks_of(look, whole.bounds(), has_fill, has_line)
+                    o.add(mut run, look, "Path", .Shape(document.Drawing { path: whole.clone(), rule, marks: move marks }), opacity)
+                }
+                if cut is .Some(how) { look.clip = o.add_clip(look.clip, whole, how) }
+                cut = .None
+            }
+            "g" | "G" | "rg" | "RG" | "k" | "K" => {
+                let space: u64 = if word == "g" || word == "G" { 0 } else if word == "rg" || word == "RG" { 1 } else { 2 }
+                let own = PdfPaint { space, ink: o.color(space, n) }
+                if word == "g" || word == "rg" || word == "k" { look.fill = move own } else { look.line = move own }
+            }
+            "cs" | "CS" => {
+                if v.len() == 1 {
+                    let space = o.add_space(d, run.resources, v[0].name())
+                    let own = PdfPaint { space, ink: o.color(space, o.spaces[space].first()) }
+                    if word == "cs" { look.fill = move own } else { look.line = move own }
+                }
+            }
+            "sc" | "scn" | "SC" | "SCN" => {
+                let is_fill = word == "sc" || word == "scn"
+                let space = if is_fill { look.fill.space } else { look.line.space }
+                let ink = if !v.is_empty() && v[v.len() - 1] is .Name(name) { o.pattern(d, name, n[0..n.len() - 1].to_vec(), run) } else { o.color(space, n) }
+                if is_fill { look.fill.ink = move ink } else { look.line.ink = move ink }
+            }
+            "sh" => { if v.len() == 1 { o.shade(d, o.resource(run.resources, "Shading", v[0].name()), look, mut run) } }
+            "Do" => { if v.len() == 1 { o.draw(d, o.resource(run.resources, "XObject", v[0].name()), look, mut run) } }
+            "BI" => {
+                let table = PdfTable {}
+                while pdf_value(bytes, mut at, false, 0) is .Some(key) {
+                    let .Name(name) = key else { break }
+                    table.items.push((name.clone(), pdf_value(bytes, mut at, false, 0) ?? PdfValue.Null))
+                }
+                at = std.num.min(at + 1, bytes.len())
+                let end = inline_end(bytes, at)
+                o.draw_picture(d, table, bytes[at..end], look, mut run, 0)
+                at = std.num.min(end + 3, bytes.len())
+            }
+            "BT" => { text_matrix = shape.Matrix {}; line_matrix = shape.Matrix {} }
+            "Tc" => { if n.len() == 1 { look.letter_gap = n[0] } }
+            "Tw" => { if n.len() == 1 { look.word_gap = n[0] } }
+            "Tz" => { if n.len() == 1 { look.stretch = n[0] / 100.0 } }
+            "TL" => { if n.len() == 1 { look.leading = n[0] } }
+            "Ts" => { if n.len() == 1 { look.rise = n[0] } }
+            "Tr" => { if n.len() == 1 { look.mode = whole_from(n[0]) } }
+            "Tf" => { if v.len() == 2 { look.font = o.add_font(d, v[0].name(), run.resources); look.size = n[1] } }
+            "Tm" => { if n.len() == 6 { line_matrix = matrix_from(n); text_matrix = line_matrix } }
+            "Td" | "TD" => {
+                if n.len() == 2 {
+                    if word == "TD" { look.leading = -n[1] }
+                    line_matrix = shape.Matrix.moving(shape.at(n[0], n[1])).then(line_matrix)
+                    text_matrix = line_matrix
+                }
+            }
+            "T*" => { line_matrix = shape.Matrix.moving(shape.at(0.0, -look.leading)).then(line_matrix); text_matrix = line_matrix }
+            "Tj" | "TJ" | "'" | "\"" => {
+                if word == "\"" && n.len() == 3 { look.word_gap = n[0]; look.letter_gap = n[1] }
+                if word == "'" || word == "\"" { line_matrix = shape.Matrix.moving(shape.at(0.0, -look.leading)).then(line_matrix); text_matrix = line_matrix }
+                if !v.is_empty() {
+                    for part in v[v.len() - 1].each() {
+                        match part {
+                            .Text(codes) => o.show(d, codes, look, mut text_matrix, mut run)
+                            .Number(back) => text_matrix = shape.Matrix.moving(shape.at(-back / 1000.0 * look.size * look.stretch, 0.0)).then(text_matrix)
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "BDC" | "BMC" => {
+                o.end_words(mut run)
+                let own: Option<(str, bool)> = .None
+                if v.len() == 2 && v[0].name() == "OC" { own = o.layer(d, o.resource(run.resources, "Properties", v[1].name())) }
+                layers.push((run.pieces.len(), move own))
+            }
+            "EMC" => {
+                o.end_words(mut run)
+                if !layers.is_empty() {
+                    let (from, own) = layers[layers.len() - 1].clone()
+                    layers.truncate(layers.len() - 1)
+                    if own is .Some((title, is_shown)) { o.end_layer(mut run, from, title, is_shown) }
+                }
+            }
+            _ => {}
+        }
+        v.clear()
+    }
+    o.end_words(mut run)
+}
+
+/// Where the bytes of a picture between operators end, which only the word after them tells.
+priv fn inline_end(d: [u8], from: u64) -> u64 {
+    for i in from..d.len() {
+        if i + 3 > d.len() || !is_pdf_space(d[i]) || d[i + 1] != 'E' || d[i + 2] != 'I' || (i + 3 < d.len() && !is_pdf_space(d[i + 3])) { continue }
+        // Pictures can have these bytes too, but then no plain text follows.
+        let is_text = true
+        for k in i + 3..std.num.min(i + 13, d.len()) { if d[k] > 126 || (d[k] < 32 && !is_pdf_space(d[k])) { is_text = false } }
+        if is_text { return i }
+    }
+    d.len()
+}
+
+/// The name of a layer, and whether it shows.
+priv fn PdfOpener.layer(mut o: PdfOpener, d: [u8], value: PdfValue) -> Option<(str, bool)> {
+    let is_hidden = value is .Link(id) && o.hidden.contains(id)
+    let table = o.file.follow(d, value).table()
+    let .Text(bytes) = o.file.item(d, table, "Name") else { return .None }
+    .Some((if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { wide_to_text(bytes, 2, bytes.len() / 2 - 1) } else { narrow_to_text(bytes) }, !is_hidden))
+}
+
+priv fn PdfOpener.end_layer(mut o: PdfOpener, mut run: PdfRun, from: u64, name: str, is_visible: bool) {
+    if from >= run.pieces.len() { return }
+    let inside: Vec<PdfPiece> = []
+    let all = std.mem.take(mut run.pieces)
+    let i: u64 = 0
+    for piece in move all { if i < from { run.pieces.push(move piece) } else { inside.push(move piece) }; i += 1 }
+    let nodes = o.gather(move inside)
+    if nodes.len() == 1 {
+        let node = std.mem.replace(mut nodes[0], document.Node { id: 1, content: .Group })
+        node.props.name = name.clone()
+        node.props.is_visible = is_visible
+        run.pieces.push(PdfPiece { node: move node })
+        return
+    }
+    let props = document.Props { name: name.clone(), is_visible, blend: .PassThrough }
+    run.pieces.push(PdfPiece { node: document.Node { id: o.made.take_id(), props: move props, content: .Group, children: move nodes } })
+}
+
+priv fn PdfOpener.set_state(mut o: PdfOpener, d: [u8], value: PdfValue, mut look: PdfLook, run: PdfRun) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let table = o.file.follow(d, value).table()
+    for item in table.items {
+        let own = o.file.follow(d, item.1)
+        let x = own.number() ?? 0.0
+        match item.0.clone() {
+            "ca" => look.fill_share = std.num.clamp(x, 0.0, 1.0).to_f32()
+            "CA" => look.line_share = std.num.clamp(x, 0.0, 1.0).to_f32()
+            "LW" => look.stroke.width = x
+            "LC" => look.stroke.cap = if x == 1.0 { .Round } else if x == 2.0 { .Square } else { .Butt }
+            "LJ" => look.stroke.join = if x == 1.0 { .Round } else if x == 2.0 { .Bevel } else { .Miter }
+            "ML" => look.stroke.miter_limit = x
+            "BM" => {
+                let names = own.each()
+                look.blend = if names.is_empty() { .Normal } else { blend_from_pdf(names[0].name()) }
+            }
+            "SMask" => look.mask = if own is .Table(mask) { o.add_mask(d, mask, "${if value is .Link(id) { "$id" } else { "" }} ${look.matrix}", value is .Link(_), look, run) } else { 0 }
+            _ => {}
+        }
+    }
+}
+
+priv fn blend_from_pdf(name: str) -> paint.Blend {
+    let out = ""
+    for c in name.chars() { if c >= 'A' && c <= 'Z' { if !out.is_empty() { out.push("-") }; out.push_scalar(c + 32) } else { out.push_scalar(c) } }
+    blend_from_name(out)
+}
+
+/// Draws a form and takes its brightness or its alpha as a mask.
+priv fn PdfOpener.add_mask(mut o: PdfOpener, d: [u8], mask: PdfTable, key: str, is_shared: bool, look: PdfLook, run: PdfRun) -> u64 needs { Native, lettering.Native, std.tasks.Tasks } {
+    if is_shared && o.mask_ids.get_view(key) is .Some(known) { return known }
+    let .Stream { table, part } = o.file.item(d, mask, "G") else { return 0 }
+    if run.depth >= DEEPEST_FORM { return 0 }
+    let plain = PdfLook { matrix: look.matrix }
+    let pieces = o.form(d, table, part, plain, run)
+    let nodes = o.gather(move pieces)
+    let area = paint.Area.of_bounds(o.page)
+    let picture = document.render_part(with_nodes(o.made, move nodes), area, 1.0)
+    let has_light = o.file.item(d, mask, "S").name() != "Alpha"
+    let outside: f32 = 0.0
+    let back = o.file.numbers(d, mask, "BC")
+    if has_light && !back.is_empty() {
+        let c = (match back.len() { 1 => PdfSpace.Gray, 4 => PdfSpace.Cmyk, _ => PdfSpace.Rgb }).color(back)
+        outside = c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
+    }
+    let values: Vec<f32> = Vec.with_capacity(area.pixels())
+    for i in 0..area.pixels() {
+        let p = picture.pixels.view_of()[i * 4..i * 4 + 4]
+        values.push(if has_light { p[0] * 0.3 + p[1] * 0.59 + p[2] * 0.11 + outside * (1.0 - p[3]) } else { p[3] })
+    }
+    let tiles = paint.Tiles.mask(outside)
+    let journal: Vec<paint.TileChange> = []
+    tiles.write_mask(paint.Mask { area, values: move values }, mut journal)
+    o.masks.push(document.LayerMask { tiles: move tiles })
+    if is_shared { o.mask_ids.insert(key.clone(), o.masks.len() - 1) }
+    o.masks.len() - 1
+}
+
+/// What a form draws, each with the clips and masks that it needs.
+priv fn PdfOpener.form(mut o: PdfOpener, d: [u8], table: PdfTable, part: Cursor, look: PdfLook, run: PdfRun) -> Vec<PdfPiece> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let inner = look.clone()
+    inner.matrix = matrix_from(o.file.numbers(d, table, "Matrix")).then(look.matrix)
+    let box = o.file.numbers(d, table, "BBox")
+    if box.len() == 4 { inner.clip = o.add_clip(look.clip, shape.rectangle(shape.Bounds.between(shape.at(box[0], box[1]), shape.at(box[2], box[3]))).transformed(inner.matrix), .NonZero) }
+    let resources = if table.has("Resources") { o.add_resources(d, table.get("Resources")) } else { run.resources }
+    let own = PdfRun { resources, base: inner.matrix, depth: run.depth + 1 }
+    let bytes = o.file.unpack(d, table, d[part.at..part.end]).bytes
+    o.run(d, bytes, inner, mut own)
+    std.mem.take(mut own.pieces)
+}
+
+priv fn PdfOpener.draw(mut o: PdfOpener, d: [u8], value: PdfValue, look: PdfLook, mut run: PdfRun) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let .Stream { table, part } = o.file.follow(d, value) else { return }
+    if table.has("OC") && o.layer(d, table.get("OC")) is .Some((_, false)) { return }
+    if o.file.item(d, table, "Subtype").name() == "Image" {
+        let id: u64 = if value is .Link(own) { own } else { 0 }
+        return o.draw_picture(d, table, d[part.at..part.end], look, mut run, id)
+    }
+    if run.depth >= DEEPEST_FORM { return }
+    o.end_words(mut run)
+    let group = o.file.item(d, table, "Group").table()
+    let is_changed = look.fill_share < 1.0 || look.blend != .Normal || look.mask > 0
+    if group.items.is_empty() || !is_changed {
+        let pieces = o.form(d, table, part, look, run)
+        let is_apart = o.file.item(d, group, "I") is .Flag(true) && (pieces.any { piece => piece.node.props.blend != .Normal && piece.node.props.blend != .PassThrough })
+        if !is_apart { return run.pieces.append_move(move pieces) }
+        let children = o.gather(move pieces)
+        return run.pieces.push(PdfPiece { node: document.Node { id: o.made.take_id(), props: document.Props { name: "Group" }, content: .Group, children: move children } })
+    }
+    // The group is drawn on its own first, and what changes it comes after that.
+    let plain = look.clone()
+    plain.fill_share = 1.0
+    plain.line_share = 1.0
+    plain.blend = .Normal
+    plain.mask = 0
+    let pieces = o.form(d, table, part, plain, run)
+    let children = o.gather(move pieces)
+    if children.is_empty() { return }
+    let is_single = children.len() == 1 && children[0].props.opacity == 1.0 && children[0].mask is .None && (children[0].props.blend == .Normal || children[0].props.blend == .PassThrough)
+    let node = if is_single { std.mem.replace(mut children[0], document.Node { id: 1, content: .Group }) } else { document.Node { id: o.made.take_id(), props: document.Props { name: "Group" }, content: .Group, children: move children } }
+    node.props.opacity = look.fill_share
+    node.props.blend = look.blend
+    run.pieces.push(PdfPiece { node: move node, mask: look.mask })
+}
+
+priv fn PdfOpener.draw_picture(mut o: PdfOpener, d: [u8], table: PdfTable, raw: [u8], look: PdfLook, mut run: PdfRun, id: u64) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let is_stencil = o.file.either(d, table, "ImageMask", "IM") is .Flag(true)
+    let source: Option<document.Placed> = .None
+    if !is_stencil && o.pictures.get_view(id) is .Some(known) { source = .Some(known.to_owned()) }
+    if source is .None {
+        let result = if is_stencil { try { o.stencil(d, table, raw, look)? } } else { let names = o.space_names(run.resources); try { o.file.picture(d, table, raw, names)? } }
+        match move result {
+            .Ok(made) => source = .Some(document.Placed { source: Box.new(move made), version: o.made.take_id() })
+            .Err(e) => return o.note("A picture was left out. ${e.message()}")
+        }
+    }
+    let .Some(placed) = move source else { return }
+    if !is_stencil && id > 0 && !o.pictures.contains(id) { o.pictures.insert(id, placed.clone()) }
+    let (width, height) = (placed.source.view().width.to_f64(), placed.source.view().height.to_f64())
+    placed.matrix = shape.Matrix { a: 1.0 / width, d: -1.0 / height, f: 1.0 }.then(look.matrix)
+    o.add(mut run, look, "Image", .Placed(move placed), look.fill_share)
+}
+
+/// A shape made of pixels, in the color for fills.
+priv fn PdfOpener.stencil(mut o: PdfOpener, d: [u8], table: PdfTable, raw: [u8], look: PdfLook) -> document.Document needs { Native } fails { Error } {
+    let plane = o.file.plane(d, table, raw, true)?
+    let out = document.Document { name: "Image", width: plane.width, height: plane.height }
+    let ink = look.fill.ink.for_bounds(out.bounds())
+    if !(ink is .Solid(_)) { o.note("A picture with one color has a gradient or pattern that can't be placed exactly.") }
+    let mask = document.LayerMask { tiles: paint.Tiles.of_mask(paint.Mask { area: out.area(), values: move plane.values }) }
+    out.nodes.push(document.Node { id: 1, props: document.Props { name: "Image" }, mask: .Some(move mask), content: .Fill(move ink) })
+    out.reserve_ids()
+    out
+}
+
+/// Fills the clip with a gradient.
+priv fn PdfOpener.shade(mut o: PdfOpener, d: [u8], value: PdfValue, look: PdfLook, mut run: PdfRun) needs { lettering.Native } {
+    let ink = o.gradient(d, o.file.follow(d, value).table(), look.matrix, run.resources)
+    let clip = o.clips[look.clip].path.clone()
+    let path = if look.clip == 0 { shape.rectangle(o.page) } else { move clip }
+    if path.is_empty() { return }
+    let mark = document.Mark { ink: ink.for_bounds(path.bounds()) }
+    let free = look.clone()
+    free.clip = 0
+    o.add(mut run, free, "Gradient", .Shape(document.Drawing { path: move path, marks: [move mark] }), look.fill_share)
+}
+
+priv fn PdfOpener.gradient(mut o: PdfOpener, d: [u8], shading: PdfTable, m: shape.Matrix, r: u64) -> PdfInk {
+    let names = o.space_names(r)
+    if try { o.file.gradient(d, shading, names)? } is .Ok(.Some(found)) { return .Gradient(found.placed(m)) }
+    o.note("A gradient that isn't a line or a circle was left out.")
+    .None
+}
+
+priv fn PdfOpener.pattern(mut o: PdfOpener, d: [u8], name: str, numbers: [f64], run: PdfRun) -> PdfInk needs { Native, lettering.Native, std.tasks.Tasks } {
+    let value = o.file.follow(d, o.resource(run.resources, "Pattern", name))
+    let table = value.table()
+    let m = matrix_from(o.file.numbers(d, table, "Matrix")).then(run.base)
+    if (o.file.item(d, table, "PatternType").number() ?? 0.0) == 2.0 { return o.gradient(d, o.file.item(d, table, "Shading").table(), m, run.resources) }
+    let .Stream { part, .. } = value else { return .None }
+    let box = o.file.numbers(d, table, "BBox")
+    let (step_x, step_y) = (std.f64.abs(o.file.item(d, table, "XStep").number() ?? 0.0), std.f64.abs(o.file.item(d, table, "YStep").number() ?? 0.0))
+    let (sx, sy) = (shape.at(m.a, m.b).length(), shape.at(m.c, m.d).length())
+    if box.len() != 4 || step_x * sx < 0.01 || step_y * sy < 0.01 || run.depth >= DEEPEST_FORM { return .None }
+    // One pixel for each of the document, but tiles have whole pixels.
+    let (width, height) = (std.num.clamp(std.f64.round(step_x * sx), 1.0, 4096.0), std.num.clamp(std.f64.round(step_y * sy), 1.0, 4096.0))
+    let angle = std.f64.atan2(m.b, m.a)
+    let flat = m.then(shape.Matrix.turning(-angle))
+    let fit = shape.Matrix.scaling(width / (step_x * sx), height / (step_y * sy))
+    let whole = flat.then(fit)
+    let look = PdfLook { matrix: whole }
+    if !numbers.is_empty() { look.fill = PdfPaint { ink: o.color(match numbers.len() { 1 => 0, 4 => 2, _ => 1 }, numbers) }; look.line = look.fill.clone() }
+    let drawn = whole.apply_bounds(shape.Bounds.between(shape.at(box[0], box[1]), shape.at(box[2], box[3])))
+    let page = std.mem.replace(mut o.page, shape.Bounds.of(0.0, 0.0, width, height))
+    let nodes: Vec<document.Node> = []
+    // Everything that reaches into the tile, also from the tiles around it.
+    let (first_x, first_y) = (-std.f64.ceil(drawn.right / width), -std.f64.ceil(drawn.bottom / height))
+    for j in 0..std.num.min(whole_from(std.f64.ceil(drawn.height() / height)) + 2, 8) {
+        for i in 0..std.num.min(whole_from(std.f64.ceil(drawn.width() / width)) + 2, 8) {
+            let by = shape.at((first_x + i.to_f64() + 0.0) * width, (first_y + j.to_f64()) * height)
+            if !drawn.moved(by).overlaps(o.page) { continue }
+            let placed = look.clone()
+            placed.matrix = whole.then(shape.Matrix.moving(by))
+            let pieces = o.form(d, PdfTable { items: [item.clone() for item in table.items if item.0 != "Matrix"] }, part, placed, run)
+            nodes.append_move(o.gather(move pieces))
+        }
+    }
+    let tile = with_nodes(o.made, move nodes)
+    tile.width = width.to_u64()
+    tile.height = height.to_u64()
+    let picture = document.render_all(tile)
+    o.page = page
+    let id = o.made.take_id()
+    o.made.patterns.push(document.Pattern { id, name: "Pattern", width: tile.width, height: tile.height, tiles: paint.Tiles.of(picture) })
+    .Tile { id, scale: (step_x * sx / width + step_y * sy / height) * 0.5, angle: angle * 180.0 / std.f64.PI }
+}
+
+priv fn PdfOpener.add_font(mut o: PdfOpener, d: [u8], name: str, r: u64) -> Option<u64> needs { lettering.Native } {
+    let value = o.resource(r, "Font", name)
+    let key = if value is .Link(id) { "$id" } else { "$r/$name" }
+    if o.font_ids.get_view(key) is .Some(known) { return .Some(known) }
+    let table = o.file.follow(d, value).table()
+    if table.items.is_empty() { return .None }
+    let font = o.file.font(d, table, o.letters, o.families)
+    if !font.missing.is_empty() && !font.is_drawn { o.add_missing(font.missing) }
+    o.fonts.push(move font)
+    o.font_ids.insert(key, o.fonts.len() - 1)
+    .Some(o.fonts.len() - 1)
+}
+
+/// Shows letters, and moves the matrix to where the next ones go.
+priv fn PdfOpener.show(mut o: PdfOpener, d: [u8], codes: [u8], look: PdfLook, mut matrix: shape.Matrix, mut run: PdfRun) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let index = look.font ?? return
+    let (is_wide, is_drawn, by) = (o.fonts[index].is_wide, o.fonts[index].is_drawn, if o.fonts[index].is_drawn { o.fonts[index].matrix.a } else { 0.001 })
+    let step: u64 = if is_wide { 2 } else { 1 }
+    let (text, advance): (str, f64) = ("", 0.0)
+    for i in 0..codes.len() / step {
+        let code = if is_wide { std.bytes.load_u16_be(codes, i * 2).to_u64() } else { codes[i].to_u64() }
+        let own = (o.fonts[index].width(code) * by * look.size + look.letter_gap + if code == 32 && !is_wide { look.word_gap } else { 0.0 }) * look.stretch
+        if is_drawn {
+            if look.mode != 3 && o.fonts[index].drawings.get_cloned(code) is .Some(drawing) { o.show_drawing(d, index, drawing, look, shape.Matrix.moving(shape.at(advance, 0.0)).then(matrix), mut run) }
+        } else if o.fonts[index].letters.get_view(code) is .Some(letters) { text.push(letters) } else { o.note("Some letters are in a font that doesn't say which they are, so they were left out.") }
+        advance += own
+    }
+    if !is_drawn && look.mode != 3 && look.mode != 7 { o.add_words(mut run, look, matrix, text, advance) }
+    matrix = shape.Matrix.moving(shape.at(advance, 0.0)).then(matrix)
+}
+
+/// A letter that is made of operators.
+priv fn PdfOpener.show_drawing(mut o: PdfOpener, d: [u8], index: u64, drawing: PdfValue, look: PdfLook, matrix: shape.Matrix, mut run: PdfRun) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let .Stream { table, part } = o.file.follow(d, drawing) else { return }
+    if run.depth >= DEEPEST_FORM { return }
+    o.end_words(mut run)
+    let inner = look.clone()
+    inner.matrix = o.fonts[index].matrix.then(shape.Matrix { a: look.size * look.stretch, d: look.size, f: look.rise }).then(matrix).then(look.matrix)
+    let given = o.fonts[index].resources.clone()
+    let resources = if given.items.is_empty() { run.resources } else { o.add_resources(d, .Table(given)) }
+    let own = PdfRun { resources, base: inner.matrix, depth: run.depth + 1 }
+    let bytes = o.file.unpack(d, table, d[part.at..part.end]).bytes
+    o.run(d, bytes, inner, mut own)
+    run.pieces.append_move(std.mem.take(mut own.pieces))
+}
+
+/// Adds letters to the text before them if they are on the same line, or starts another text.
+priv fn PdfOpener.add_words(mut o: PdfOpener, mut run: PdfRun, look: PdfLook, matrix: shape.Matrix, text: str, advance: f64) needs { lettering.Native } {
+    let .Some(index) = look.font else { return }
+    let outer = matrix.then(look.matrix)
+    let whole = shape.Matrix { a: look.size * look.stretch, d: look.size, f: look.rise }.then(outer)
+    let size = shape.at(whole.c, whole.d).length()
+    let across = shape.at(whole.a, whole.b).length()
+    if size < 0.01 || across < 0.0001 || text.is_empty() { return }
+    let place = shape.Matrix { a: whole.a / size, b: whole.b / size, c: -whole.c / size, d: -whole.d / size, e: whole.e, f: whole.f }
+    let end = outer.apply(shape.at(advance, look.rise))
+    let stretch = across / size
+    let has_fill = look.mode % 4 != 1
+    let color = if has_fill && look.fill.ink is .Color(own) { own } else { paint.BLACK }
+    if !has_fill { color.a = 0.0 }
+    let style = document.TextStyle { font: lettering.Type { face: o.fonts[index].face.clone(), size }, color }
+    // Letters that are a little apart or together keep the width that the page gives them.
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    let natural = lettering.measure(text, style.font).width
+    let wanted = outer.apply(shape.at(0.0, look.rise)).distance(end) / stretch
+    let tracking = std.num.clamp((wanted - natural) / count.to_f64() / size * 1000.0, -200.0, 1000.0)
+    if std.f64.abs(tracking) > 2.0 { style.font.tracking = std.f64.round(tracking) }
+    if run.words is .Some(old) {
+        let last = old.text.matrix
+        let unit = shape.at(place.a, place.b).unit()
+        let gap = shape.at(place.e, place.f).minus(old.end)
+        let (along, off) = (gap.dot(unit), std.f64.abs(gap.cross(unit)))
+        let is_turned_alike = std.f64.abs(last.a - place.a) + std.f64.abs(last.b - place.b) + std.f64.abs(last.c - place.c) + std.f64.abs(last.d - place.d) < 0.01
+        let is_alike = old.look.clip == look.clip && old.look.mask == look.mask && old.look.blend == look.blend && old.look.fill_share == look.fill_share && old.look.mode == look.mode && (look.mode % 4 == 0 || old.look.size == look.size)
+        if is_turned_alike && is_alike && off < size * 0.05 && along > -size * 0.2 && along < size * 1.5 {
+            let words = std.mem.take(mut run.words) ?? PdfWords { text: document.Text {}, end, look: look.clone() }
+            let is_gap = along > size * LARGEST_SPACING
+            if !is_gap && std.f64.abs(along) > size * 0.01 { words.text.widen_last(along / stretch / size * 1000.0) }
+            if is_gap && !words.text.text.ends_with(" ") && !text.starts_with(" ") {
+                let space = style.clone()
+                space.font.tracking = 0.0
+                space.font.tracking = std.num.clamp((along / stretch - lettering.measure(" ", space.font).width) / size * 1000.0, -200.0, 2000.0)
+                push_run(mut words.text, " ", space)
+            }
+            push_run(mut words.text, text, style)
+            words.end = end
+            run.words = .Some(move words)
+            return
+        }
+    }
+    o.end_words(mut run)
+    if text.trim().is_empty() { return }
+    let made = document.Text { runs: [], matrix: place }
+    push_run(mut made, text, style)
+    run.words = .Some(PdfWords { text: move made, end, look: look.clone() })
+}
+
+/// Letters that are further apart, as a share of their size, have a space between them.
+priv const LARGEST_SPACING: f64 = 0.18
+
+/// Adds to the space after the last letter.
+priv fn document.Text.widen_last(mut t: document.Text, by: f64) {
+    let start = t.text.len()
+    while start > 0 { start -= 1; if t.text.byte(start) < 128 || t.text.byte(start) >= 192 { break } }
+    let end = t.text.len()
+    t.restyle(start, end) { mut style => style.font.tracking = std.f64.round(style.font.tracking + by) }
+}
+
+priv fn push_run(mut t: document.Text, text: str, style: document.TextStyle) {
+    t.text.push(text)
+    let last = t.runs.len()
+    if last > 0 && t.runs[last - 1].style == style { t.runs[last - 1].length += text.len() } else { t.runs.push(document.TextRun { length: text.len(), style: style.clone() }) }
+}
+
+priv fn PdfOpener.end_words(mut o: PdfOpener, mut run: PdfRun) needs { lettering.Native } {
+    let .Some(words) = std.mem.take(mut run.words) else { return }
+    let look = words.look.clone()
+    let text = (move words.text).measured()
+    let bounds = text.extent
+    let has_line = look.mode % 4 == 1 || look.mode % 4 == 2
+    if !(look.fill.ink is .Color(_)) && look.mode % 4 != 1 {
+        // Letters with a gradient have it as a mark over a color that doesn't show.
+        text.marks.push(document.Mark { ink: look.fill.ink.for_bounds(text.matrix.apply_bounds(bounds)) })
+        for part in mut text.runs { part.style.color.a = 0.0 }
+    }
+    if has_line {
+        let s = look.stroke.scaled(look.matrix.scale() / std.num.max(text.matrix.scale(), 0.0001))
+        text.marks.push(document.Mark { kind: .Stroke(move s), ink: look.line.ink.for_bounds(text.matrix.apply_bounds(bounds)) })
+    }
+    let title = text.text.trim().clone()
+    if title.len() > 40 { let end: u64 = 40; while title.byte(end) >= 128 && title.byte(end) < 192 { end -= 1 }; title = title[0..end].clone() }
+    let props = document.Props { name: title, opacity: if look.mode % 4 == 1 { look.line_share } else { look.fill_share }, blend: look.blend }
+    o.put(mut run, look, document.Node { id: o.made.take_id(), props: move props, content: .Text(move text) })
+}

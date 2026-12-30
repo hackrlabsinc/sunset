@@ -1,0 +1,239 @@
+/// The letters of PDF files. Text comes as codes, and each font says which letters they are.
+namespace files
+
+/// The names of letters, from the code 32 on.
+priv const LETTER_NAMES: [str; 9] = [
+    "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine"
+    "colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e f g h i"
+    "j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde bullet Euro bullet quotesinglbase florin quotedblbase ellipsis dagger daggerdbl circumflex perthousand Scaron"
+    "guilsinglleft OE bullet Zcaron bullet bullet quoteleft quoteright quotedblleft quotedblright bullet endash emdash tilde trademark scaron guilsinglright oe bullet zcaron Ydieresis"
+    "space exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior"
+    "threesuperior acute mu paragraph periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown Agrave Aacute Acircumflex Atilde"
+    "Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave"
+    "Uacute Ucircumflex Udieresis Yacute Thorn germandbls agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex edieresis igrave iacute icircumflex"
+    "idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis"
+]
+
+/// The letters for the same codes.
+priv const LETTERS: str = " !\"#$$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~•€•‚ƒ„…†‡ˆ‰Š‹Œ•Ž••‘’“”•–—˜™š›œ•žŸ ¡¢£¤¥¦§¨©ª«¬-®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
+
+/// The letters from the code 128 on in files from old Macs.
+priv const MAC_LETTERS: str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»… ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ•ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
+
+priv const MORE_LETTERS: [(str, str); 60] = [
+    ("fi", "fi"), ("fl", "fl"), ("ff", "ff"), ("ffi", "ffi"), ("ffl", "ffl"), ("dotlessi", "ı"), ("lslash", "ł"), ("Lslash", "Ł"), ("fraction", "⁄"), ("minus", "−"), ("nbspace", " "), ("thinspace", " ")
+    ("softhyphen", "-"), ("caron", "ˇ"), ("breve", "˘"), ("dotaccent", "˙"), ("ring", "˚"), ("ogonek", "˛"), ("hungarumlaut", "˝"), ("Gbreve", "Ğ"), ("gbreve", "ğ")
+    ("Idotaccent", "İ"), ("Scedilla", "Ş"), ("scedilla", "ş"), ("Cacute", "Ć"), ("cacute", "ć"), ("Ccaron", "Č"), ("ccaron", "č"), ("Eogonek", "Ę"), ("eogonek", "ę"), ("Aogonek", "Ą")
+    ("aogonek", "ą"), ("Nacute", "Ń"), ("nacute", "ń"), ("Sacute", "Ś"), ("sacute", "ś"), ("Zacute", "Ź"), ("zacute", "ź"), ("Zdotaccent", "Ż"), ("zdotaccent", "ż"), ("Ecaron", "Ě")
+    ("ecaron", "ě"), ("Rcaron", "Ř"), ("rcaron", "ř"), ("Uring", "Ů"), ("uring", "ů"), ("infinity", "∞"), ("notequal", "≠"), ("lessequal", "≤"), ("greaterequal", "≥")
+    ("partialdiff", "∂"), ("summation", "∑"), ("product", "∏"), ("pi", "π"), ("integral", "∫"), ("Omega", "Ω"), ("radical", "√"), ("approxequal", "≈"), ("Delta", "∆"), ("lozenge", "◊")
+]
+
+struct PdfFont {
+    face: lettering.Face = lettering.Face {}
+    /// Whether each code has two bytes.
+    is_wide: bool = false
+    letters: Map<u64, str> = Map.new()
+    /// In thousandths of the size.
+    widths: Map<u64, f64> = Map.new()
+    usual_width: f64 = 0.0
+    /// The drawings of a font that has its letters as operators, by their codes.
+    drawings: Map<u64, PdfValue> = Map.new()
+    matrix: shape.Matrix = shape.Matrix { a: 0.001, d: 0.001 }
+    resources: PdfTable = PdfTable {}
+    /// The family that the file wants, if another takes its place.
+    missing: str = ""
+    is_drawn: bool = false
+}
+
+/// All letters by their names.
+fn letter_names() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let letters: Vec<str> = []
+    for c in LETTERS.chars() { letters.push(letter_text(c)) }
+    let i: u64 = 0
+    for line in LETTER_NAMES { for name in line.split(" ") { if !out.contains(name) { out.insert(name.clone(), letters[i].clone()) }; i += 1 } }
+    for (name, letter) in MORE_LETTERS { out.insert(name.clone(), letter.clone()) }
+    out
+}
+
+priv fn letter_text(c: u32) -> str {
+    let out = ""
+    out.push_scalar(c)
+    out
+}
+
+/// Names such as `uni00e9` say it themselves.
+priv fn letter_for(name: str, names: Map<str, str>) -> Option<str> {
+    if names.get_view(name) is .Some(letter) { return .Some(letter.to_owned()) }
+    let dot = name.find(".") ?? name.len()
+    if dot > 0 && dot < name.len() { return letter_for(name[0..dot], names) }
+    if name.contains("_") {
+        // Letters that are drawn as one.
+        let out = ""
+        for part in name.split("_") { out.push(letter_for(part, names)?) }
+        return .Some(out)
+    }
+    let digits = if name.starts_with("uni") && name.len() >= 7 { name[3..7].clone() } else if name.starts_with("u") && name.len() >= 5 { name[1..name.len()].clone() } else { return .None }
+    let code = std.num.parse_u64_radix(digits, 16) ?? return .None
+    if code < 32 || code > 1114111 || (code >= 55296 && code < 57344) { .None } else { .Some(letter_text(code.to_u32())) }
+}
+
+fn PdfFile.font(mut f: PdfFile, d: [u8], table: PdfTable, names: Map<str, str>, known: [str]) -> PdfFont needs { lettering.Native } {
+    let out = PdfFont {}
+    let kind = f.item(d, table, "Subtype").name()
+    let inner = table.clone()
+    if kind == "Type0" {
+        let below = f.item(d, table, "DescendantFonts").list()
+        if !below.is_empty() { inner = f.follow(d, below[0]).table() }
+        out.is_wide = true
+        out.usual_width = f.item(d, inner, "DW").number() ?? 1000.0
+        f.read_wide_widths(d, inner, mut out)
+    } else {
+        let first = f.item(d, table, "FirstChar").whole(0)
+        let widths = f.numbers(d, table, "Widths")
+        for i in 0..widths.len() { out.widths.insert(first + i, widths[i]) }
+        f.read_encoding(d, table, names, mut out)
+    }
+    let about = f.item(d, inner, "FontDescriptor").table()
+    if kind != "Type0" { out.usual_width = f.item(d, about, "MissingWidth").number() ?? 0.0 }
+    let name = f.item(d, table, "BaseFont").name()
+    // Fonts with only some of their letters have six letters and a plus before the name.
+    if name.len() > 7 && name.byte(6) == '+' { name = name[7..name.len()].clone() }
+    out.face = face_of(name.replace(",", "-"), known)
+    let flags = std.num.clamp(f.item(d, about, "Flags").number() ?? 0.0, 0.0, 4.0e9).to_u64()
+    if !has_family(known, out.face.family) {
+        out.missing = out.face.family.clone()
+        out.face.family = stand_in(name, flags, known) ?? out.face.family
+    }
+    let weight = f.item(d, about, "FontWeight").number() ?? if name.contains("Bold") || name.contains("CMBX") || name.ends_with("-Medi") || name.contains("-MediItal") || flags & 262144 > 0 { 700.0 } else { 400.0 }
+    if out.face.weight == 400 && weight >= 100.0 && weight <= 900.0 { out.face.weight = weight.to_u32() }
+    if (f.item(d, about, "ItalicAngle").number() ?? 0.0) != 0.0 || name.ends_with("Ital") { out.face.is_italic = true }
+    if kind != "Type0" && !table.has("Encoding") && f.item(d, about, "FontFile") is .Stream { table: own, part } { read_own_names(f.unpack(d, own, d[part.at..part.end]).bytes, names, mut out) }
+    if f.item(d, table, "ToUnicode") is .Stream { table: own, part } { read_letters(f.unpack(d, own, d[part.at..part.end]).bytes, mut out) }
+    if kind == "Type3" { f.read_drawings(d, table, mut out) } else if kind != "Type0" && out.widths.is_empty() {
+        // Files leave out the widths of fonts that every reader has.
+        let measured = lettering.Type { face: out.face.clone(), size: 1000.0 }
+        for code in 32..256u64 { if out.letters.get_view(code) is .Some(letter) { out.widths.insert(code, lettering.measure(letter.to_owned(), measured).width) } }
+    }
+    out
+}
+
+priv const SERIF_FAMILIES: [str; 7] = ["Times New Roman", "Liberation Serif", "Nimbus Roman", "Times", "Noto Serif", "DejaVu Serif", "Georgia"]
+priv const MONO_FAMILIES: [str; 7] = ["Courier New", "Liberation Mono", "Nimbus Mono PS", "Courier", "Noto Sans Mono", "DejaVu Sans Mono", "Menlo"]
+priv const PLAIN_FAMILIES: [str; 7] = ["Arial", "Liberation Sans", "Nimbus Sans", "Helvetica", "Noto Sans", "DejaVu Sans", "Helvetica Neue"]
+
+priv fn has_family(known: [str], family: str) -> bool { known.any { other => other == family } }
+
+/// A family that looks a little like one that isn't there. The first two flags are for even widths and serifs.
+priv fn stand_in(name: str, flags: u64, known: [str]) -> Option<str> {
+    let is_mono = flags & 1 > 0 || name.contains("Courier") || name.contains("Mono") || name.contains("NimbusMon") || name.starts_with("CMTT")
+    let is_serif = flags & 2 > 0 || name.contains("Times") || name.contains("NimbusRom") || name.contains("Serif") || name.starts_with("CM")
+    for family in if is_mono { MONO_FAMILIES } else if is_serif { SERIF_FAMILIES } else { PLAIN_FAMILIES } { if has_family(known, family) { return .Some(family.clone()) } }
+    .None
+}
+
+/// The names that a font has for its codes itself, as in `dup 65 /A put`.
+priv fn read_own_names(d: [u8], names: Map<str, str>, mut out: PdfFont) {
+    let at = bytes_in(d, b"/Encoding") ?? return
+    let end = at + (bytes_in(d[at..], b"readonly def") ?? return)
+    while at < end {
+        at += (bytes_in(d[at..end], b"dup ") ?? return) + 4
+        let (.Some(.Number(code)), .Some(.Name(name))) = (pdf_value(d, mut at, false, 0), pdf_value(d, mut at, false, 0)) else { continue }
+        if code >= 0.0 && code < 256.0 && letter_for(name, names) is .Some(letter) { out.letters.insert(code.to_u64(), move letter) }
+    }
+}
+
+priv fn PdfFile.read_wide_widths(mut f: PdfFile, d: [u8], table: PdfTable, mut out: PdfFont) {
+    let list = f.item(d, table, "W").list()
+    let i: u64 = 0
+    while i + 1 < list.len() {
+        let first = f.follow(d, list[i]).whole(0)
+        let next = f.follow(d, list[i + 1])
+        if next is .List(widths) {
+            for k in 0..widths.len() { out.widths.insert(first + k, f.follow(d, widths[k]).number() ?? 0.0) }
+            i += 2
+        } else {
+            if i + 2 >= list.len() { return }
+            let width = f.follow(d, list[i + 2]).number() ?? 0.0
+            for code in first..std.num.min(next.whole(0) + 1, 65536) { out.widths.insert(code, width) }
+            i += 3
+        }
+    }
+}
+
+priv fn PdfFile.read_encoding(mut f: PdfFile, d: [u8], table: PdfTable, names: Map<str, str>, mut out: PdfFont) {
+    let encoding = f.item(d, table, "Encoding")
+    let base = if encoding is .Name(name) { name.clone() } else { f.item(d, encoding.table(), "BaseEncoding").name() }
+    let code: u64 = 32
+    for c in LETTERS.chars() { out.letters.insert(code, letter_text(c)); code += 1 }
+    if base == "MacRomanEncoding" { code = 128; for c in MAC_LETTERS.chars() { out.letters.insert(code, letter_text(c)); code += 1 } }
+    code = 0
+    for value in f.item(d, encoding.table(), "Differences").list() {
+        if value is .Number(x) { code = whole_from(x) }
+        if value is .Name(name) {
+            if letter_for(name, names) is .Some(letter) { out.letters.insert(code, move letter) } else { let _ = out.letters.remove(code) ?? "" }
+            code += 1
+        }
+    }
+}
+
+priv fn code_from(bytes: [u8]) -> u64 {
+    let out: u64 = 0
+    for byte in bytes { out = out << 8 | byte.to_u64() }
+    out
+}
+
+/// Letters that aren't known stay as they were.
+priv fn PdfFont.set_letters(mut f: PdfFont, code: u64, wide: [u8]) {
+    let letters = ""
+    // Tabs and line ends would move what comes after them.
+    for c in wide_to_text(wide, 0, wide.len() / 2).chars() { letters.push_scalar(if c < 32 { 32 } else { c }) }
+    if !letters.is_empty() && !letters.contains("\u{fffd}") { f.letters.insert(code, move letters) }
+}
+
+/// A table that tells which letters each code stands for.
+priv fn read_letters(d: [u8], mut out: PdfFont) {
+    let at: u64 = 0
+    let waiting: Vec<PdfValue> = []
+    while pdf_value(d, mut at, false, 0) is .Some(value) {
+        let .Word(word) = value else { waiting.push(move value); continue }
+        if word == "endbfchar" {
+            for i in 0..waiting.len() / 2 { if waiting[i * 2] is .Text(code) && waiting[i * 2 + 1] is .Text(letters) { out.set_letters(code_from(code), letters) } }
+        }
+        if word == "endbfrange" {
+            for i in 0..waiting.len() / 3 {
+                let (.Text(first), .Text(last)) = (waiting[i * 3].clone(), waiting[i * 3 + 1].clone()) else { continue }
+                let (from, to) = (code_from(first), code_from(last))
+                if to < from || to - from > 65535 { continue }
+                match waiting[i * 3 + 2] {
+                    .Text(letters) => {
+                        // Only the last letter counts up.
+                        let own = letters.clone()
+                        for code in from..to + 1 {
+                            out.set_letters(code, own)
+                            if own.len() >= 2 { let last = own.len() - 2; own.put_u16_be(last, std.bytes.load_u16_be(own, last).wrapping_add(1)) }
+                        }
+                    }
+                    .List(many) => { for k in 0..std.num.min(many.len(), to - from + 1) { if many[k] is .Text(letters) { out.set_letters(from + k, letters) } } }
+                    _ => {}
+                }
+            }
+        }
+        waiting.clear()
+    }
+}
+
+priv fn PdfFile.read_drawings(mut f: PdfFile, d: [u8], table: PdfTable, mut out: PdfFont) {
+    out.is_drawn = true
+    out.matrix = matrix_from(f.numbers(d, table, "FontMatrix"))
+    out.resources = f.item(d, table, "Resources").table()
+    let glyphs = f.item(d, table, "CharProcs").table()
+    let code: u64 = 0
+    for value in f.item(d, f.item(d, table, "Encoding").table(), "Differences").list() {
+        if value is .Number(x) { code = whole_from(x) }
+        if value is .Name(name) { if glyphs.has(name) { out.drawings.insert(code, glyphs.get(name)) }; code += 1 }
+    }
+}
+
+fn PdfFont.width(f: PdfFont, code: u64) -> f64 { f.widths.get(code) ?? f.usual_width }
