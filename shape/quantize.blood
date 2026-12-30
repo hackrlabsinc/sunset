@@ -1,0 +1,141 @@
+/// Finds the few colors that a picture can do with.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgb { pub r: f32, pub g: f32, pub b: f32 }
+
+priv fn Rgb.off(c: Rgb, other: Rgb) -> f32 {
+    let (r, g, b) = (c.r - other.r, c.g - other.g, c.b - other.b)
+    r * r + g * g + b * b
+}
+
+/// All pixels whose colors are almost the same.
+@derive(Copy)
+priv struct ColorCell { color: Rgb, count: f32 }
+
+/// How many steps of each channel are told apart.
+priv const LEVELS: u64 = 32
+
+@inline
+priv fn level_of(value: f32) -> u64 { std.num.clamp(value * 32.0, 0.0, 31.0).to_u64() }
+
+@inline
+priv fn cell_of(r: f32, g: f32, b: f32) -> u64 { (level_of(r) * LEVELS + level_of(g)) * LEVELS + level_of(b) }
+
+/// A picture with an index into `colors` for each pixel.
+pub struct Quantized { pub colors: Vec<Rgb>, pub labels: Vec<u32> }
+
+/// Picks up to `count` colors for pixels that are three numbers from 0 to 1 each, and gives each
+/// pixel the closest one. With `alpha`, pixels that are less than half there get `NO_LABEL`.
+pub fn quantize(pixels: [f32], alpha: Option<[f32]>, count: u64) -> Quantized {
+    let total = pixels.len() / 3
+    let sums: Vec<ColorCell> = Vec.filled(LEVELS * LEVELS * LEVELS, ColorCell { color: Rgb { r: 0.0, g: 0.0, b: 0.0 }, count: 0.0 })
+    let is_shown: Vec<bool> = Vec.filled(total, true)
+    if alpha is .Some(values) { for i in 0..std.num.min(total, values.len()) { is_shown[i] = values[i] >= 0.5 } }
+    for i in 0..total {
+        if !is_shown[i] { continue }
+        let (r, g, b) = (pixels[i * 3], pixels[i * 3 + 1], pixels[i * 3 + 2])
+        let cell = cell_of(r, g, b)
+        let old = sums[cell]
+        // A running mean stays exact where a large sum would not.
+        let by = 1.0 / (old.count + 1.0)
+        sums[cell] = ColorCell { color: Rgb { r: old.color.r + (r - old.color.r) * by, g: old.color.g + (g - old.color.g) * by, b: old.color.b + (b - old.color.b) * by }, count: old.count + 1.0 }
+    }
+    let cells = [cell for cell in sums if cell.count > 0.0]
+    let colors = settled(cells, median_cut(cells, count))
+    // Pixels in one cell are so close that they can share a color.
+    let nearest: Vec<u32> = [if cell.count > 0.0 { nearest_color(colors, cell.color) } else { NO_LABEL } for cell in sums]
+    let labels: Vec<u32> = Vec.filled(total, NO_LABEL)
+    for i in 0..total { if is_shown[i] { labels[i] = nearest[cell_of(pixels[i * 3], pixels[i * 3 + 1], pixels[i * 3 + 2])] } }
+    Quantized { colors: move colors, labels: move labels }
+}
+
+/// Gives each pixel the closest of some given colors.
+pub fn match_colors(pixels: [f32], colors: [Rgb]) -> Vec<u32> {
+    [nearest_color(colors, Rgb { r: pixels[i * 3], g: pixels[i * 3 + 1], b: pixels[i * 3 + 2] }) for i in 0..pixels.len() / 3]
+}
+
+priv fn nearest_color(colors: [Rgb], to: Rgb) -> u32 {
+    let (best, least): (u32, f32) = (0, std.f32.INFINITY)
+    for i in 0..colors.len() {
+        let off = colors[i].off(to)
+        if off < least { least = off; best = i.to_u32() }
+    }
+    best
+}
+
+/// Splits the colors in two over and over, each time where they differ the most.
+priv fn median_cut(cells: [ColorCell], count: u64) -> Vec<Rgb> {
+    if cells.is_empty() || count == 0 { return [] }
+    let groups: Vec<Vec<ColorCell>> = [cells.to_vec()]
+    while groups.len() < count {
+        let (widest, most): (Option<(u64, u64)>, f32) = (.None, 0.0)
+        for i in 0..groups.len() {
+            let (channel, spread) = spread_of(groups[i])
+            if groups[i].len() > 1 && spread > most { most = spread; widest = .Some((i, channel)) }
+        }
+        let .Some((index, channel)) = widest else { break }
+        let group = groups[index].clone()
+        group.sort_by { (a: ColorCell, b: ColorCell) -> std.Ordering => order(a.color.channel(channel).to_f64(), b.color.channel(channel).to_f64()) }
+        let mean = mean_of(group).channel(channel)
+        let cut: u64 = 1
+        while cut + 1 < group.len() && group[cut].color.channel(channel) <= mean { cut += 1 }
+        groups.push(group[cut..group.len()].to_vec())
+        groups[index] = group[0..cut].to_vec()
+    }
+    [mean_of(group) for group in groups]
+}
+
+priv fn Rgb.channel(c: Rgb, index: u64) -> f32 { match index { 0 => c.r, 1 => c.g, _ => c.b } }
+
+priv fn mean_of(cells: [ColorCell]) -> Rgb {
+    let (r, g, b, count): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for cell in cells { r += cell.color.r * cell.count; g += cell.color.g * cell.count; b += cell.color.b * cell.count; count += cell.count }
+    let by = 1.0 / std.num.max(count, 1.0)
+    Rgb { r: r * by, g: g * by, b: b * by }
+}
+
+/// The channel that differs the most, and how much all of its pixels are off together.
+priv fn spread_of(cells: [ColorCell]) -> (u64, f32) {
+    let mean = mean_of(cells)
+    let (best, most): (u64, f32) = (0, 0.0)
+    for channel in 0..3u64 {
+        let sum: f32 = 0.0
+        for cell in cells { let off = cell.color.channel(channel) - mean.channel(channel); sum += off * off * cell.count }
+        if sum > most { most = sum; best = channel }
+    }
+    (best, most)
+}
+
+/// Moves each color to the middle of the pixels that are closest to it, until they stay.
+priv fn settled(cells: [ColorCell], colors: [Rgb]) -> Vec<Rgb> {
+    let out = colors.to_vec()
+    for _ in 0..20 {
+        let sums: Vec<ColorCell> = Vec.filled(out.len(), ColorCell { color: Rgb { r: 0.0, g: 0.0, b: 0.0 }, count: 0.0 })
+        for cell in cells {
+            let i = nearest_color(out, cell.color).to_u64()
+            let (old, by) = (sums[i], cell.count)
+            sums[i] = ColorCell { color: Rgb { r: old.color.r + cell.color.r * by, g: old.color.g + cell.color.g * by, b: old.color.b + cell.color.b * by }, count: old.count + by }
+        }
+        let most: f32 = 0.0
+        for i in 0..out.len() {
+            if sums[i].count <= 0.0 { continue }
+            let by = 1.0 / sums[i].count
+            let next = Rgb { r: sums[i].color.r * by, g: sums[i].color.g * by, b: sums[i].color.b * by }
+            most = std.num.max(most, next.off(out[i]))
+            out[i] = next
+        }
+        if most < 0.0000001 { break }
+    }
+    out
+}
+
+/// A shape of a traced picture with its color.
+pub struct TracedColor { pub color: Rgb, pub path: Path }
+
+/// Traces a picture with up to `count` colors, from back to front. Its pixels are three numbers
+/// from 0 to 1 each.
+pub fn trace_image(pixels: [f32], alpha: Option<[f32]>, width: u64, height: u64, count: u64, options: TraceOptions) -> Vec<TracedColor> {
+    let found = quantize(pixels, alpha, count)
+    [TracedColor { color: found.colors[layer.label.to_u64()], path: layer.path.clone() } for layer in trace_labels(found.labels, width, height, options)]
+}

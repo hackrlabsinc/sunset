@@ -1,0 +1,440 @@
+/// Finds the shapes in a picture. A picture is given as plain numbers, row by row from the top.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TraceOptions {
+    /// How far curves may be from the edges, in pixels. Less makes more anchors.
+    pub tolerance: f64 = 0.8
+    /// The turn that makes a corner, in radians. More makes rounder shapes.
+    pub corner: f64 = 0.8
+    /// Areas with fewer pixels become part of what is around them.
+    pub noise: u64 = 16
+    /// Layers go on behind those in front of them, so that no gaps can show. Without it, areas
+    /// share their edges exactly.
+    pub is_stacked: bool = false
+}
+
+/// All areas with one label.
+@derive(Eq, Show)
+pub struct TracedLayer { pub label: u32, pub path: Path }
+
+/// The label of what is outside of the picture, and of pixels that should be left out.
+pub const NO_LABEL: u32 = 0xffffffff
+
+/// Traces areas of pixels with the same label, such as an index into a list of colors. The layers
+/// are in order from back to front, with the largest at the back.
+pub fn trace_labels(labels: [u32], width: u64, height: u64, options: TraceOptions) -> Vec<TracedLayer> {
+    if width == 0 || height == 0 || labels.len() < width * height { return [] }
+    let grid = LabelGrid { labels: labels[0..width * height].to_vec(), width, height }
+    grid.remove_noise(options.noise)
+    let sorted = grid.by_size()
+    if !options.is_stacked {
+        let paths = grid.trace(options)
+        let out: Vec<TracedLayer> = []
+        for label in sorted { if paths.get_view(label) is .Some(path) { out.push(TracedLayer { label, path: path.to_owned() }) } }
+        return out
+    }
+    let ranks: Map<u32, u32> = Map.new()
+    for i in 0..sorted.len() { ranks.insert(sorted[i], i.to_u32()) }
+    let ranked = [if label == NO_LABEL { NO_LABEL } else { ranks.get(label) ?? NO_LABEL } for label in grid.labels]
+    let out: Vec<TracedLayer> = []
+    for i in 0..sorted.len() {
+        // What is in front counts as a part of the layer too.
+        let layer = LabelGrid { labels: [if rank != NO_LABEL && rank >= i.to_u32() { 1 } else { NO_LABEL } for rank in ranked], width, height }
+        let paths = layer.trace(options)
+        if paths.get_view(1) is .Some(path) { out.push(TracedLayer { label: sorted[i], path: path.to_owned() }) }
+    }
+    out
+}
+
+priv struct LabelGrid { labels: Vec<u32>, width: u64, height: u64 }
+
+@inline
+priv fn LabelGrid.at(g: LabelGrid, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= g.width.to_i64() || y >= g.height.to_i64() { NO_LABEL } else { g.labels[y.to_u64() * g.width + x.to_u64()] }
+}
+
+/// The labels, starting with the one that has the most pixels.
+priv fn LabelGrid.by_size(g: LabelGrid) -> Vec<u32> {
+    let counts: Map<u32, u64> = Map.new()
+    let (last, run): (u32, u64) = (NO_LABEL, 0)
+    for label in g.labels {
+        if label == last { run += 1; continue }
+        if last != NO_LABEL { counts.insert(last, (counts.get(last) ?? 0) + run) }
+        last = label
+        run = 1
+    }
+    if last != NO_LABEL { counts.insert(last, (counts.get(last) ?? 0) + run) }
+    let out: Vec<u32> = counts.keys_view().to_vec()
+    out.sort_by { (a: u32, b: u32) -> std.Ordering =>
+        let (x, y) = (counts.get(a) ?? 0, counts.get(b) ?? 0)
+        if x != y { y.cmp(x) } else { a.cmp(b) }
+    }
+    out
+}
+
+/// Gives small areas the label that most of their edge touches.
+priv fn LabelGrid.remove_noise(mut g: LabelGrid, least: u64) {
+    if least < 2 { return }
+    let count = g.labels.len()
+    // An area can grow when a small one next to it takes its label, so a few rounds are needed.
+    for _ in 0..4 {
+        let has_change = false
+        let is_seen: Vec<bool> = Vec.filled(count, false)
+        let area: Vec<u64> = []
+        for start in 0..count {
+            if is_seen[start] { continue }
+            let label = g.labels[start]
+            is_seen[start] = true
+            area.clear()
+            area.push(start)
+            let next: u64 = 0
+            while next < area.len() {
+                let i = area[next]
+                next += 1
+                for d in 0..4u64 { if g.neighbor(i, d) is .Some(j) && !is_seen[j] && g.labels[j] == label { is_seen[j] = true; area.push(j) } }
+            }
+            if area.len() >= least { continue }
+            let around: Vec<(u32, u64)> = []
+            for i in area {
+                for d in 0..4u64 {
+                    let .Some(j) = g.neighbor(i, d) else { continue }
+                    let other = g.labels[j]
+                    if other == label { continue }
+                    let is_known = false
+                    for k in 0..around.len() { if around[k].0 == other { around[k].1 += 1; is_known = true } }
+                    if !is_known { around.push((other, 1)) }
+                }
+            }
+            if around.is_empty() { continue }
+            let best = around[0]
+            for found in around { if found.1 > best.1 { best = found } }
+            for i in area { g.labels[i] = best.0 }
+            has_change = true
+        }
+        if !has_change { return }
+    }
+}
+
+/// The pixel to the right, below, to the left or above.
+@inline
+priv fn LabelGrid.neighbor(g: LabelGrid, i: u64, direction: u64) -> Option<u64> {
+    match direction {
+        0 => if (i + 1) % g.width != 0 { .Some(i + 1) } else { .None }
+        1 => if i + g.width < g.labels.len() { .Some(i + g.width) } else { .None }
+        2 => if i % g.width != 0 { .Some(i - 1) } else { .None }
+        _ => if i >= g.width { .Some(i - g.width) } else { .None }
+    }
+}
+
+/// A line between two areas, from one crossing of such lines to the next.
+priv struct Border {
+    curves: Vec<Cubic>
+    /// The labels on both sides. The first is a turn from x towards y from its direction.
+    inner: u32
+    outer: u32
+    /// The corner and direction that it ends with, and none for a closed line.
+    end: Option<(u64, u64)>
+}
+
+/// The steps to the right, down, to the left and up. Each is a turn from the one before.
+priv const STEP_X: [i64; 4] = [1, 0, -1, 0]
+priv const STEP_Y: [i64; 4] = [0, 1, 0, -1]
+
+/// Traces all labels at once. Every border is only made once, for the areas on both of its sides.
+priv fn LabelGrid.trace(g: LabelGrid, options: TraceOptions) -> Map<u32, Path> {
+    let (across, down) = (g.width + 1, g.height + 1)
+    // Which of the four directions have a border at each corner of the pixels.
+    let ways: Vec<u8> = Vec.filled(across * down, 0)
+    for y in 0..down {
+        for x in 0..across {
+            let (i, j) = (x.to_i64(), y.to_i64())
+            let here = y * across + x
+            if x < g.width && g.at(i, j - 1) != g.at(i, j) { ways[here] = ways[here] | 1; ways[here + 1] = ways[here + 1] | 4 }
+            if y < g.height && g.at(i - 1, j) != g.at(i, j) { ways[here] = ways[here] | 2; ways[here + across] = ways[here + across] | 8 }
+        }
+    }
+    let is_stop: Vec<bool> = [way_count(way) > 2 for way in ways]
+    for corner in [0u64, across - 1, across * (down - 1), across * down - 1] { is_stop[corner] = ways[corner] != 0 }
+    let is_used: Vec<u8> = Vec.filled(across * down, 0)
+    let borders: Vec<Border> = []
+    // Where to go on from a crossing: twice the border, and one more to follow it backwards.
+    let leaving: Map<u64, u64> = Map.new()
+    for is_loop in [false, true] {
+        for start in 0..ways.len() {
+            if ways[start] == 0 || (!is_loop && !is_stop[start]) { continue }
+            for d in 0..4u64 {
+                let bit = 1u8 << d.to_u8()
+                if ways[start] & bit == 0 || is_used[start] & bit != 0 { continue }
+                let border = g.follow(start, d, ways, is_stop, mut is_used, options)
+                if border.end is .Some((corner, back)) {
+                    leaving.insert(start * 4 + d, borders.len() * 2)
+                    leaving.insert(corner * 4 + back, borders.len() * 2 + 1)
+                }
+                borders.push(move border)
+            }
+        }
+    }
+    let starts: Vec<(u64, u64)> = Vec.filled(borders.len(), (0, 0))
+    for key in leaving.keys_view() {
+        let side = leaving.get(key) ?? 0
+        if side % 2 == 0 { starts[side / 2].0 = key } else { starts[side / 2].1 = key }
+    }
+    let out: Map<u32, Path> = Map.new()
+    let is_done: Vec<bool> = Vec.filled(borders.len() * 2, false)
+    for first in 0..borders.len() * 2 {
+        let label = if first % 2 == 0 { borders[first / 2].inner } else { borders[first / 2].outer }
+        if is_done[first] || label == NO_LABEL { continue }
+        let curves: Vec<Cubic> = []
+        let side = first
+        while !is_done[side] {
+            is_done[side] = true
+            let count = borders[side / 2].curves.len()
+            for i in 0..count { curves.push(if side % 2 == 0 { borders[side / 2].curves[i] } else { borders[side / 2].curves[count - 1 - i].reversed() }) }
+            if borders[side / 2].end is .None { break }
+            // The way back from where it ends. Turning from there around the area finds the next one.
+            let back = if side % 2 == 0 { starts[side / 2].1 } else { starts[side / 2].0 }
+            for turn in [3u64, 2, 1] { if leaving.get_view(back / 4 * 4 + (back % 4 + turn) % 4) is .Some(next) { side = next; break } }
+        }
+        let contour = Contour.from_curves(curves, true)
+        if contour.anchors.len() < 2 { continue }
+        let path = out.get(label) ?? Path {}
+        path.contours.push(move contour)
+        out.insert(label, move path)
+    }
+    out
+}
+
+@inline
+priv fn way_count(ways: u8) -> u8 { (ways & 1) + (ways >> 1 & 1) + (ways >> 2 & 1) + (ways >> 3 & 1) }
+
+/// The border that leaves a corner in a direction.
+priv fn LabelGrid.follow(g: LabelGrid, start: u64, direction: u64, ways: [u8], is_stop: [bool], mut is_used: Vec<u8>, options: TraceOptions) -> Border {
+    let across = g.width + 1
+    let (x, y) = ((start % across).to_i64(), (start / across).to_i64())
+    let (inner, outer) = match direction {
+        0 => (g.at(x, y), g.at(x, y - 1)), 1 => (g.at(x - 1, y), g.at(x, y)), 2 => (g.at(x - 1, y - 1), g.at(x - 1, y)), _ => (g.at(x, y - 1), g.at(x - 1, y - 1))
+    }
+    // The middles of the sides of pixels are closer to the real edge than their corners.
+    let points: Vec<Point> = []
+    let (corner, d) = (start, direction)
+    let is_closed = false
+    while true {
+        is_used[corner] = is_used[corner] | 1u8 << d.to_u8()
+        points.push(at(x.to_f64() + STEP_X[d].to_f64() * 0.5, y.to_f64() + STEP_Y[d].to_f64() * 0.5))
+        x += STEP_X[d]
+        y += STEP_Y[d]
+        corner = y.to_u64() * across + x.to_u64()
+        let back = (d + 2) % 4
+        is_used[corner] = is_used[corner] | 1u8 << back.to_u8()
+        if is_stop[corner] { d = back; break }
+        if corner == start { is_closed = true; break }
+        for next in 0..4u64 { if next != back && ways[corner] & 1u8 << next.to_u8() != 0 { d = next; break } }
+    }
+    let curves: Vec<Cubic> = []
+    if is_closed {
+        trace_line(points, true, 4.0, options, mut curves)
+        return Border { curves: move curves, inner, outer, end: .None }
+    }
+    let first = at((start % across).to_f64(), (start / across).to_f64())
+    let last = at(x.to_f64(), y.to_f64())
+    if inner == NO_LABEL && outer == NO_LABEL || is_on_frame(first, last, g) && points.len().to_f64() == first.distance(last) { curves.push(Cubic.line(first, last)) } else {
+        let whole: Vec<Point> = [first]
+        for point in points { whole.push(point) }
+        whole.push(last)
+        trace_line(whole, false, 4.0, options, mut curves)
+    }
+    Border { curves: move curves, inner, outer, end: .Some((corner, d)) }
+}
+
+/// Whether both places are on the same side of the picture.
+priv fn is_on_frame(a: Point, b: Point, g: LabelGrid) -> bool {
+    (a.x == b.x && (a.x == 0.0 || a.x == g.width.to_f64())) || (a.y == b.y && (a.y == 0.0 || a.y == g.height.to_f64()))
+}
+
+/// Makes curves out of the points of an edge, which are about a pixel apart. `reach` is how many
+/// pixels it takes to be sure about a direction.
+priv fn trace_line(points: [Point], is_closed: bool, reach: f64, options: TraceOptions, mut out: Vec<Cubic>) {
+    let count = points.len()
+    let length = Polyline { points: points.to_vec(), is_closed }.length()
+    if count < 3 || length < 3.0 {
+        for i in 1..count { out.push(Cubic.line(points[i - 1], points[i])) }
+        if is_closed && count > 1 { out.push(Cubic.line(points[count - 1], points[0])) }
+        return
+    }
+    // A small circle turns as much within a few pixels as a corner does.
+    let near = std.num.clamp(length / 10.0, 1.0, reach)
+    let corners = find_corners(points, near, is_closed, options.corner)
+    let start = if is_closed && !corners.is_empty() { corners[0] } else { 0 }
+    let round: Vec<Point> = [points[(start + i) % count] for i in 0..if is_closed { count + 1 } else { count }]
+    let last = round.len() - 1
+    if is_closed && corners.is_empty() {
+        let calm = calmed(points, true)
+        let c = fit_points_with(calm, options.tolerance, true, std.f64.TAU)
+        for curve in c.curves() { out.push(curve) }
+        return
+    }
+    let stops: Vec<u64> = [0]
+    for corner in corners { if corner != start || !is_closed { stops.push((corner + count - start) % count) } }
+    stops.push(last)
+    let places: Vec<Point> = [round[stop] for stop in stops]
+    for i in 0..stops.len() {
+        // Without a corner, the ends of open lines have to stay where others start.
+        let is_end = i == 0 || i + 1 == stops.len()
+        if is_end && !is_closed { continue }
+        let before: (u64, u64) = if i > 0 { (stops[i - 1], stops[i]) } else { (stops[stops.len() - 2], last) }
+        let after: (u64, u64) = if i + 1 < stops.len() { (stops[i], stops[i + 1]) } else { (0, stops[1]) }
+        if sharp_corner(round, before, after, round[stops[i]]) is .Some(place) { places[i] = place }
+    }
+    for i in 1..stops.len() {
+        let part: Vec<Point> = [places[i - 1]]
+        for k in stops[i - 1] + 1..stops[i] {
+            let point = round[k]
+            // Points right next to a corner cut it off.
+            if (point.distance(places[i - 1]) < 1.2 && (is_closed || i > 1)) || (point.distance(places[i]) < 1.2 && (is_closed || i + 1 < stops.len())) { continue }
+            part.push(point)
+        }
+        part.push(places[i])
+        let calm = calmed(part, false)
+        if calm.len() < 3 { if calm[0] != calm[1] { out.push(Cubic.line(calm[0], calm[1])) }; continue }
+        let (ahead, along) = (direction_at(calm, 0, reach, false), direction_at(calm, calm.len() - 1, reach, false))
+        let (first, end) = (calm[0], calm[calm.len() - 1])
+        let straight = end.minus(first).unit()
+        let is_straight = for point in calm { if std.f64.abs(straight.cross(point.minus(first))) > options.tolerance * 0.75 { break false } } else { true }
+        if is_straight && first != end { out.push(Cubic.line(first, end)) } else { fit_run(calm, ahead, along.times(-1.0), options.tolerance, mut out) }
+    }
+}
+
+/// Takes the steps of pixels out of a line. No point moves by more than half a pixel.
+priv fn calmed(points: [Point], is_closed: bool) -> Vec<Point> {
+    let count = points.len()
+    let out = points.to_vec()
+    if count < 4 { return out }
+    let next = out.clone()
+    for _ in 0..3 {
+        for i in 0..count {
+            if !is_closed && (i == 0 || i + 1 == count) { continue }
+            let middle = out[(i + count - 1) % count].mix(out[(i + 1) % count], 0.5)
+            let to = out[i].mix(middle, 0.5)
+            let off = to.minus(points[i])
+            next[i] = if off.length() > 0.5 { points[i].plus(off.unit().times(0.5)) } else { to }
+        }
+        let swapped = std.mem.replace(mut out, std.mem.take(mut next))
+        next = move swapped
+    }
+    out
+}
+
+/// Where the lines on both sides of a corner would meet. None if that is somewhere else.
+priv fn sharp_corner(points: [Point], before: (u64, u64), after: (u64, u64), corner: Point) -> Option<Point> {
+    let .Some((a, along)) = line_near(points, before.0, before.1, corner) else { return .None }
+    let .Some((b, beside)) = line_near(points, after.0, after.1, corner) else { return .None }
+    let turn = along.cross(beside)
+    if std.f64.abs(turn) < 0.3 { return .None }
+    let place = a.plus(along.times(b.minus(a).cross(beside) / turn))
+    if place.distance(corner) <= 1.5 { .Some(place) } else { .None }
+}
+
+/// The best line through the points of a range that are a few pixels from a place: its middle and
+/// its direction.
+priv fn line_near(points: [Point], from: u64, to: u64, place: Point) -> Option<(Point, Point)> {
+    let (sum, count) = (Point {}, 0.0f64)
+    for i in from..=to {
+        let away = points[i].distance(place)
+        if away >= 1.0 && away <= 6.0 { sum = sum.plus(points[i]); count += 1.0 }
+    }
+    if count < 2.0 { return .None }
+    let middle = sum.times(1.0 / count)
+    let (xx, xy, yy): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in from..=to {
+        let away = points[i].distance(place)
+        if away < 1.0 || away > 6.0 { continue }
+        let off = points[i].minus(middle)
+        xx += off.x * off.x
+        xy += off.x * off.y
+        yy += off.y * off.y
+    }
+    let angle = 0.5 * std.f64.atan2(2.0 * xy, xx - yy)
+    .Some((middle, at(std.f64.cos(angle), std.f64.sin(angle))))
+}
+
+/// Traces where values are above `threshold`, such as the alpha of a layer or a selection. Values
+/// between those of neighbors put the edge between their pixels.
+pub fn trace_coverage(values: [f32], width: u64, height: u64, threshold: f32, options: TraceOptions) -> Path {
+    if width == 0 || height == 0 || values.len() < width * height { return Path {} }
+    let out = Path {}
+    for points in contour_lines(values, width, height, threshold) {
+        let line = Polyline { points: points.clone(), is_closed: true }
+        if std.f64.abs(polygon(points).area()) < options.noise.to_f64() || line.length() < 3.0 { continue }
+        let curves: Vec<Cubic> = []
+        trace_line(points, true, 3.0, options, mut curves)
+        let contour = Contour.from_curves(curves, true)
+        if contour.anchors.len() > 1 { out.contours.push(move contour) }
+    }
+    out
+}
+
+/// The closed lines where values cross a threshold, by marching squares. What is above is a turn
+/// from x towards y from their direction.
+priv fn contour_lines(values: [f32], width: u64, height: u64, threshold: f32) -> Vec<Vec<Point>> {
+    // Squares have their corners at the middles of pixels, with an empty row around the picture.
+    // Each square owns the side above it, and the one on its left.
+    let across = width + 2
+    let sides = across * (height + 2) * 2
+    let next: Vec<u32> = Vec.filled(sides, NO_LABEL)
+    let value = PaddedValues { values, width, height }
+    for y in 0..=height {
+        for x in 0..=width {
+            let (a, b, c, d) = (value.at(x, y), value.at(x + 1, y), value.at(x + 1, y + 1), value.at(x, y + 1))
+            let kind = (if a > threshold { 1u8 } else { 0 }) + (if b > threshold { 2 } else { 0 }) + (if c > threshold { 4 } else { 0 }) + if d > threshold { 8 } else { 0 }
+            if kind == 0 || kind == 15 { continue }
+            let here = (y * across + x) * 2
+            let (top, left, bottom, right) = (here, here + 1, here + across * 2, here + 3)
+            let is_joined = (a + b + c + d) * 0.25 > threshold
+            match kind {
+                1 => next[top] = left.to_u32()
+                2 => next[right] = top.to_u32()
+                3 => next[right] = left.to_u32()
+                4 => next[bottom] = right.to_u32()
+                5 => if is_joined { next[top] = right.to_u32(); next[bottom] = left.to_u32() } else { next[top] = left.to_u32(); next[bottom] = right.to_u32() }
+                6 => next[bottom] = top.to_u32()
+                7 => next[bottom] = left.to_u32()
+                8 => next[left] = bottom.to_u32()
+                9 => next[top] = bottom.to_u32()
+                10 => if is_joined { next[left] = top.to_u32(); next[right] = bottom.to_u32() } else { next[right] = top.to_u32(); next[left] = bottom.to_u32() }
+                11 => next[right] = bottom.to_u32()
+                12 => next[left] = right.to_u32()
+                13 => next[top] = right.to_u32()
+                _ => next[left] = top.to_u32()
+            }
+        }
+    }
+    let out: Vec<Vec<Point>> = []
+    for first in 0..sides {
+        if next[first] == NO_LABEL { continue }
+        let points: Vec<Point> = []
+        let side = first
+        while next[side] != NO_LABEL {
+            let (x, y) = (side / 2 % across, side / 2 / across)
+            let from = value.at(x, y)
+            let to = if side % 2 == 0 { value.at(x + 1, y) } else { value.at(x, y + 1) }
+            let share = ((threshold - from) / (to - from)).to_f64()
+            let (left, top) = (x.to_f64() - 0.5, y.to_f64() - 0.5)
+            points.push(if side % 2 == 0 { at(left + share, top) } else { at(left, top + share) })
+            let after = next[side].to_u64()
+            next[side] = NO_LABEL
+            side = after
+        }
+        out.push(move points)
+    }
+    out
+}
+
+/// Values with an empty pixel on every side.
+@derive(Copy)
+priv struct PaddedValues { values: [f32], width: u64, height: u64 }
+
+@inline
+priv fn PaddedValues.at(v: PaddedValues, x: u64, y: u64) -> f32 {
+    if x == 0 || y == 0 || x > v.width || y > v.height { 0.0 } else { v.values[(y - 1) * v.width + x - 1] }
+}

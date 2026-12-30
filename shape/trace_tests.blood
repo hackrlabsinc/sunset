@@ -1,0 +1,118 @@
+namespace shape
+
+/// Labels for a picture from a function of the middle of each pixel.
+fn painted(width: u64, height: u64, label: Point -> u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for y in 0..height { for x in 0..width { out.push(label(at(x.to_f64() + 0.5, y.to_f64() + 0.5))) } }
+    out
+}
+
+fn layer_of(layers: [TracedLayer], label: u32) -> Path {
+    for layer in layers { if layer.label == label { return layer.path.clone() } }
+    Path {}
+}
+
+test "a traced rectangle is exact" {
+    let labels = painted(60, 50) { p => if p.x > 10.0 && p.x < 40.0 && p.y > 15.0 && p.y < 35.0 { 1 } else { 0 } }
+    let layers = trace_labels(labels, 60, 50, TraceOptions {})
+    assert layers.len() == 2 && layers[0].label == 0
+    let inside = layer_of(layers, 1)
+    assert inside.anchor_count() == 4 && is_close(inside.area(), 600.0, 0.5)
+    for anchor in inside.contours[0].anchors {
+        let .Some(near) = rectangle(Bounds.of(10.0, 15.0, 30.0, 20.0)).nearest_anchor(anchor.point) else { assert false; return }
+        assert near.2 < 0.05
+    }
+    assert is_close(layer_of(layers, 0).area(), 2400.0, 0.5) && layer_of(layers, 0).contours.len() == 2
+}
+
+test "a traced circle is round with few anchors" {
+    let labels = painted(120, 120) { p => if p.distance(at(60.0, 60.0)) < 45.0 { 7 } else { 0 } }
+    let circle = layer_of(trace_labels(labels, 120, 120, TraceOptions {}), 7)
+    assert circle.contours.len() == 1 && circle.anchor_count() <= 12
+    assert is_close(circle.area(), std.f64.PI * 45.0 * 45.0, 40.0)
+    for curve in circle.contours[0].curves() { for t in [0.0f64, 0.3, 0.7] { assert is_close(curve.at(t).distance(at(60.0, 60.0)), 45.0, 0.9) } }
+}
+
+test "areas next to each other share their edges" {
+    let labels = painted(100, 80) { p => if p.y > 40.0 + 12.0 * std.f64.sin(p.x * 0.08) { 2 } else if p.x < 45.0 { 0 } else { 1 } }
+    let layers = trace_labels(labels, 100, 80, TraceOptions {})
+    assert layers.len() == 3
+    let whole: f64 = 0.0
+    for layer in layers { assert layer.path.contours.len() == 1; whole += layer.path.area() }
+    assert is_near(whole, 8000.0)
+    // Nothing is covered twice.
+    let both = combine([layers[0].path.clone(), layers[1].path.clone(), layers[2].path.clone()], [], .Unite)
+    assert is_close(both.area(), 8000.0, 0.01)
+}
+
+test "stacked layers go on behind others" {
+    let labels = painted(60, 60) { p => if p.distance(at(30.0, 30.0)) < 10.0 { 1 } else { 0 } }
+    let layers = trace_labels(labels, 60, 60, TraceOptions { is_stacked: true })
+    assert layers.len() == 2 && layers[0].label == 0 && layers[0].path.contours.len() == 1 && is_near(layers[0].path.area(), 3600.0)
+}
+
+test "noise goes away and holes stay" {
+    let labels = painted(80, 80) { p => if p.distance(at(20.0, 20.0)) < 1.5 { 3 } else if p.distance(at(45.0, 45.0)) < 25.0 && p.distance(at(45.0, 45.0)) > 12.0 { 1 } else { 0 } }
+    let layers = trace_labels(labels, 80, 80, TraceOptions {})
+    assert layers.len() == 2 && layer_of(layers, 1).contours.len() == 2
+    assert is_close(layer_of(layers, 1).area(), std.f64.PI * (625.0 - 144.0), 30.0)
+    assert trace_labels(labels, 80, 80, TraceOptions { noise: 0 }).len() == 3
+}
+
+test "areas that only touch at a corner" {
+    let labels = painted(40, 40) { p => if (p.x < 20.0) == (p.y < 20.0) { 0 } else { 1 } }
+    let layers = trace_labels(labels, 40, 40, TraceOptions {})
+    assert layers.len() == 2 && layers[0].path.contours.len() == 2 && is_near(layers[0].path.area(), 800.0) && is_near(layers[1].path.area(), 800.0)
+}
+
+test "coverage gives edges between pixels" {
+    let circle = disc(50.3, 49.6, 30.0)
+    let values = filled(circle, .NonZero, 100, 100)
+    let out = trace_coverage(values, 100, 100, 0.5, TraceOptions { tolerance: 0.2 })
+    assert out.contours.len() == 1 && is_close(out.area(), circle.area(), 6.0) && out.bounds().center().distance(at(50.3, 49.6)) < 0.1
+    for curve in out.contours[0].curves() { for t in [0.0f64, 0.4, 0.8] { assert is_close(curve.at(t).distance(at(50.3, 49.6)), 30.0, 0.25) } }
+}
+
+test "a picture gets its main colors" {
+    let pixels: Vec<f32> = []
+    let r = std.rand.seeded(5)
+    for y in 0..60u64 {
+        for x in 0..60u64 {
+            let noise = r.range_f64(-0.02, 0.02).to_f32()
+            let (red, green, blue): (f32, f32, f32) = if x < 20 { (0.9, 0.1, 0.1) } else if y < 30 { (0.1, 0.8, 0.2) } else { (0.1, 0.2, 0.9) }
+            pixels.push(red + noise)
+            pixels.push(green + noise)
+            pixels.push(blue + noise)
+        }
+    }
+    let found = quantize(pixels, .None, 3)
+    assert found.colors.len() == 3
+    let red = found.colors[found.labels[0].to_u64()]
+    assert std.f32.abs(red.r - 0.9) < 0.01 && std.f32.abs(red.g - 0.1) < 0.01
+    let layers = trace_image(pixels, .None, 60, 60, 3, TraceOptions {})
+    assert layers.len() == 3
+    for layer in layers { assert is_close(layer.path.area(), 1200.0, 0.5) }
+    let alpha: Vec<f32> = [if i % 60 < 20 { 0.0 } else { 1.0 } for i in 0..3600u64]
+    assert trace_image(pixels, .Some(alpha), 60, 60, 2, TraceOptions {}).len() == 2
+}
+
+/// Bands that wind through a picture, with many thin places and crossings.
+fn random_labels(seed: u64) -> Vec<u32> {
+    let r = std.rand.seeded(seed)
+    let scale = 0.05 + 0.02 * (seed % 10).to_f64()
+    let (a, b) = (r.range_f64(0.0, 6.0), r.range_f64(0.0, 6.0))
+    painted(90, 70) { p => ((std.f64.sin(p.x * scale + a) + std.f64.cos(p.y * scale * 1.3 + b) + std.f64.sin((p.x + p.y) * scale * 0.7)) * 1.4 + 4.5).to_u32() }
+}
+
+test "random pictures are covered once everywhere" {
+    for seed in [3u64, 8, 17, 28, 36, 57] {
+        for noise in [0u64, 12] {
+            let (whole, cleaned): (f64, f64) = (0.0, 0.0)
+            for layer in trace_labels(random_labels(seed), 90, 70, TraceOptions { noise }) {
+                whole += layer.path.area()
+                cleaned += layer.path.cleaned(.NonZero).area()
+            }
+            assert is_close(whole, 6300.0, 0.001) && is_close(cleaned, 6300.0, 3.0)
+        }
+    }
+}
