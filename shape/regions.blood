@@ -120,17 +120,29 @@ pub fn region_at(regions: [Region], p: Point) -> Option<u64> {
     .None
 }
 
+priv fn Bounds.around(lines: [Polyline]) -> Bounds {
+    let out = Bounds.nothing()
+    for line in lines { for p in line.points { out = out.with_point(p) } }
+    out
+}
+
 /// The regions that a line passes through, in order, as when dragging over them.
 pub fn regions_along(regions: [Region], points: [Point]) -> Vec<u64> {
     let out: Vec<u64> = []
     let shapes = [found.path.flatten(Matrix {}, 0.1) for found in regions]
+    let bounds = [Bounds.around(lines) for lines in shapes]
+    let is_found: Vec<bool> = Vec.filled(regions.len(), false)
     let smallest: f64 = 4.0
     for i in 0..points.len() {
         let before = points[if i > 0 { i - 1 } else { 0 }]
         let steps = std.num.clamp(std.f64.ceil(before.distance(points[i]) / smallest), 1.0, 1000.0).to_u64()
         for step in 1..=steps {
             let p = before.mix(points[i], step.to_f64() / steps.to_f64())
-            for r in 0..shapes.len() { if !out.contains(r) && winding_at(shapes[r], p) != 0 { out.push(r) } }
+            for r in 0..shapes.len() {
+                if is_found[r] || !bounds[r].contains(p) || winding_at(shapes[r], p) == 0 { continue }
+                is_found[r] = true
+                out.push(r)
+            }
         }
     }
     out
