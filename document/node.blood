@@ -195,8 +195,11 @@ priv fn stroke_reach(marks: [Mark]) -> f64 {
 pub fn Drawing.transformed(d: Drawing, m: shape.Matrix, scales_strokes: bool) -> Drawing {
     let marks = d.marks.clone()
     let by = m.scale()
+    // Only gradients need them, and they take a look at every point.
+    let has_gradient = for mark in marks { if mark.ink is .Gradient(_) { break true } } else { false }
+    let bounds = if has_gradient { d.path.bounds() } else { shape.Bounds.nothing() }
     for mark in mut marks {
-        mark.ink = mark.ink.transformed(d.path.bounds(), m)
+        mark.ink = mark.ink.transformed(bounds, m)
         if !scales_strokes { continue }
         if mark.kind.clone() is .Stroke(stroke) { mark.kind = .Stroke(stroke.scaled(by)) }
     }
