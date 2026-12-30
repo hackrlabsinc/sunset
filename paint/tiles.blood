@@ -302,6 +302,15 @@ pub fn Tiles.write_mask(mut t: Tiles, m: Mask, mut journal: Vec<TileChange>) {
     }
 }
 
+/// Puts the tiles of others in, in place of those there.
+pub fn Tiles.take_in(mut t: Tiles, move other: Tiles) {
+    for key in other.by_key.keys_view().to_vec() {
+        if other.by_key.remove(key) is .Some(tile) { let _ = t.by_key.put(key, move tile) }
+        let _ = t.used.remove(key)
+        if other.used.remove(key) is .Some(area) { t.used.insert(key, area) }
+    }
+}
+
 /// Takes out tiles with nothing in them, which filters and erasers leave.
 pub fn Tiles.drop_empty(mut t: Tiles, mut journal: Vec<TileChange>) {
     for key in t.by_key.keys_view().to_vec() {

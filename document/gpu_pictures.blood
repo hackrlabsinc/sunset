@@ -51,20 +51,33 @@ fn Node.plan(n: Node, scale: f64) -> NodePlan {
     out
 }
 
-/// One square of the pictures of a node.
-struct DrawnPart { id: u64, key: paint.TileKey, pictures: Vec<paint.Picture> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Mask> = .None }
+/// One square of the pictures of a node, as tiles that only have to be put with the others.
+struct DrawnPart { id: u64, key: paint.TileKey, pictures: Vec<paint.Tiles> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Tiles> = .None }
+
+/// The same before that.
+priv struct PartPixels { pictures: Vec<paint.Picture> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Mask> = .None }
 
 /// Draws like `Scene.draw_with`, but keeps what goes below the content apart. `x` and `y` are how far
 /// the node moved since its first parts.
 fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey, x: i64, y: i64) -> DrawnPart {
-    let out = s.drawn_part(node, key, part_area(key).moved(x, y))
-    for picture in mut out.pictures { picture.area = picture.area.moved(-x, -y) }
-    if std.mem.take(mut out.mask) is .Some(mask) { mask.area = mask.area.moved(-x, -y); out.mask = .Some(move mask) }
+    let PartPixels { pictures, blends, mask } = s.part_pixels(node, part_area(key).moved(x, y))
+    let out = DrawnPart { id: node.id, key, blends: move blends }
+    for picture in mut pictures {
+        picture.area = picture.area.moved(-x, -y)
+        let tiles = paint.Tiles.colors()
+        if !picture.is_clear() {
+            tiles = paint.Tiles.of(picture)
+            let journal: Vec<paint.TileChange> = []
+            tiles.drop_empty(mut journal)
+        }
+        out.pictures.push(move tiles)
+    }
+    if move mask is .Some(pixels) { pixels.area = pixels.area.moved(-x, -y); out.mask = .Some(paint.Tiles.of_mask(pixels)) }
     out
 }
 
-priv fn Scene.drawn_part(s: Scene, node: Node, key: paint.TileKey, square: paint.Area) -> DrawnPart {
-    let out = DrawnPart { id: node.id, key }
+priv fn Scene.part_pixels(s: Scene, node: Node, square: paint.Area) -> PartPixels {
+    let out = PartPixels {}
     // Text is often much smaller than a square.
     let area = if s.shown_part(node) is .Some(part) { square.common(part) } else { square }
     if area.is_empty() { return move out }
@@ -155,16 +168,15 @@ fn parts_in(area: paint.Area) -> Vec<paint.TileKey> {
 fn NodePictures.add(mut n: NodePictures, move part: DrawnPart) {
     let DrawnPart { id: _, key, pictures, blends, mask } = move part
     while n.pictures.len() < pictures.len() { n.pictures.push(paint.Tiles.colors()) }
-    for i in 0..pictures.len() {
-        // A journal is for the tiles of one picture.
-        let journal: Vec<paint.TileChange> = []
-        if !pictures[i].is_clear() { n.pictures[i].write(pictures[i], mut journal) }
+    let at: u64 = 0
+    for tiles in move pictures {
+        n.pictures[at].take_in(move tiles)
+        at += 1
     }
     if !blends.is_empty() { n.blends = move blends }
-    if move mask is .Some(pixels) {
+    if move mask is .Some(fresh) {
         let tiles = std.mem.take(mut n.mask) ?? paint.Tiles.mask(0.0)
-        let journal: Vec<paint.TileChange> = []
-        tiles.write_mask(pixels, mut journal)
+        tiles.take_in(move fresh)
         n.mask = .Some(move tiles)
     }
     let _ = n.done.put(key, true)
