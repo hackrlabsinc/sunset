@@ -94,3 +94,20 @@ test "a gate only lets a stroke change one color" {
     stroke.draw(mut t, .None, .None, mut journal)
     assert t.color_at(45, 30).a == 0.0 && t.color_at(55, 30).a == 1.0 && t.color_at(10, 30).a == 1.0
 }
+
+test "a red pupil gets dark, and skin and the reflection stay" {
+    let p = Picture.filled(Area { width: 60, height: 60 }, Color { r: 0.8, g: 0.62, b: 0.52 })
+    for y in 0..60i64 {
+        for x in 0..60i64 {
+            let away = std.f32.hypot((x - 32).to_f32(), (y - 30).to_f32())
+            let i = p.area.index(x, y) * 4
+            let c = if away < 2.0 { [1.0f32, 1.0, 1.0] } else if away < 9.0 { [0.85f32, 0.15, 0.12] } else { continue }
+            for k in 0..3u64 { p.pixels[i + k] = c[k] }
+        }
+    }
+    let (skin, light) = (p.at(10, 10), p.at(32, 30))
+    assert p.fix_red_eye(27, 28, 20, 0.5)
+    let pupil = p.at(32, 36)
+    assert pupil[0] < 0.2 && is_near(pupil[0], pupil[1], 0.05) && p.at(10, 10) == skin && is_near(p.at(32, 30)[1], light[1], 0.05)
+    assert !p.fix_red_eye(27, 28, 20, 0.5)
+}

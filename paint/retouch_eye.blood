@@ -1,0 +1,46 @@
+/// Takes the red out of eyes that a flash lit up.
+namespace paint
+
+/// How much redder a color is than its other parts say, from 0 to 1.
+priv fn redness(r: f32, g: f32, b: f32) -> f32 {
+    if r <= 0.0 { return 0.0 }
+    std.num.clamp((r - std.num.max(g, b)) / r, 0.0, 1.0)
+}
+
+/// The area to read and change for an eye at `(x, y)`.
+pub fn eye_area(x: i64, y: i64, radius: u64) -> Area { Area { x, y, width: 1, height: 1 }.grown(radius + 4) }
+
+/// Darkens the red pupil closest to `(x, y)`, no further away than `radius`. `darkness` goes from
+/// 0 to 1. False if nothing there is red.
+pub fn Picture.fix_red_eye(mut p: Picture, x: i64, y: i64, radius: u64, darkness: f32) -> bool {
+    let red = Mask.filled(p.area, 0.0)
+    let limit = radius.to_f32()
+    let best: Option<(i64, i64)> = .None
+    let nearest = limit
+    for row in p.area.y..p.area.bottom() {
+        for column in p.area.x..p.area.right() {
+            let i = p.area.index(column, row)
+            let away = std.f32.hypot((column - x).to_f32(), (row - y).to_f32())
+            if away > limit { continue }
+            // Skin is a little red too, so start above that.
+            let value = std.f32.smoothstep(0.3, 0.55, redness(p.pixels[i * 4], p.pixels[i * 4 + 1], p.pixels[i * 4 + 2]))
+            red.values[i] = value
+            if value > 0.5 && away <= nearest { nearest = away; best = .Some((column, row)) }
+        }
+    }
+    let .Some((column, row)) = best else { return false }
+    red.keep_connected(column, row)
+    let edge = red.values.clone()
+    soften(mut edge, red.area.width, 1, 0.7)
+    for i in 0..red.values.len() {
+        let share = std.num.max(red.values[i], edge[i])
+        if share <= 0.0 { continue }
+        let gray = (p.pixels[i * 4 + 1] + p.pixels[i * 4 + 2]) * 0.5 * (1.0 - darkness * 0.8)
+        for k in 0..3u64 {
+            // The small reflection of the light stays white.
+            let calm = if k == 0 { gray } else { std.num.min(gray, p.pixels[i * 4 + k]) }
+            p.pixels[i * 4 + k] += (calm - p.pixels[i * 4 + k]) * share
+        }
+    }
+    true
+}

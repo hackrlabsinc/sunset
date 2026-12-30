@@ -224,7 +224,7 @@ priv fn near_color(p: Picture, color: Color, tolerance: f32) -> Mask {
 }
 
 /// Takes out what doesn't hang together with a pixel.
-priv fn Mask.keep_connected(mut m: Mask, x: i64, y: i64) {
+fn Mask.keep_connected(mut m: Mask, x: i64, y: i64) {
     let kept: Vec<bool> = Vec.filled(m.values.len(), false)
     let open: Vec<u64> = []
     if m.at(x, y) > 0.0 { open.push(m.area.index(x, y)); kept[m.area.index(x, y)] = true }
