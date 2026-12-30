@@ -49,49 +49,120 @@ fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32
     let half = whole(radius)
     if half == 0 || (strength <= 0.0 && color <= 0.0) || inner.is_empty() { return }
     let from = p.divided()
-    let values = from.pixels.view_of()
-    let lights = from.lights()
     // Colors are compared with a soft version, so that a single wrong pixel doesn't keep its color.
     let soft = p.soft(p.area, std.num.max(radius * 0.3, 0.5))
+    let planes = NoisePlanes.of(from, soft)
     let spread = std.num.max(share_of(strength) * (0.25 - share_of(details) * 0.17), 0.0001)
     let color_spread = std.num.max(share_of(color) * 0.2, 0.0001)
+    let (narrow, wide) = (1.0 / (spread * spread), 1.0 / (color_spread * color_spread))
     let (width, side) = (p.area.width, half * 2 + 1)
-    let falls: Vec<f32> = []
+    // How far each pixel around is, and how much it counts for that.
+    let around: Vec<(u64, f32)> = []
     for j in 0..side {
         for i in 0..side {
             let (dx, dy) = ((i.to_f32() - half.to_f32()) / (radius + 0.5), (j.to_f32() - half.to_f32()) / (radius + 0.5))
-            falls.push(std.num.max(1.0 - (dx * dx + dy * dy) * 0.7, 0.0))
+            let fall = 1.0 - (dx * dx + dy * dy) * 0.7
+            if fall > 0.0 { around.push((j * width + i, fall)) }
         }
     }
-    let (narrow, wide) = (1.0 / (spread * spread), 1.0 / (color_spread * color_spread))
-    p.repaint(inner) { at, _, _ =>
-        let light = lights[at]
-        let c = rgb_at(values, at)
-        let near = rgb_at(soft.pixels, at)
-        let (sum, total): (f32, f32) = (0.0, 0.0)
-        let tints: [f32; 3] = [0.0; 3]
-        let tint_total: f32 = 0.0
-        for j in 0..side {
-            let first = at + j * width - half * width - half
-            for i in 0..side {
-                let one = first + i
-                if values[one * 4 + 3] <= 0.0 { continue }
-                let fall = falls[j * side + i]
-                let away = lights[one] - light
-                let weight = fall / (1.0 + away * away * narrow * (1.0 + away * away * narrow))
-                sum += lights[one] * weight
-                total += weight
-                let other = rgb_at(soft.pixels, one)
-                let (r, g, b) = (other[0] - near[0], other[1] - near[1], other[2] - near[2])
-                let apart = (r * r + g * g + b * b) * wide
-                let share = fall / (1.0 + apart * apart)
-                for k in 0..3u64 { tints[k] += (values[one * 4 + k] - lights[one]) * share }
-                tint_total += share
+    // Six for each pixel: lights and their weights, three tints and their weights.
+    let sums: Vec<f32> = Vec.filled(NOISE_PART * 6, 0.0)
+    for y in inner.y..inner.bottom() {
+        let start: u64 = 0
+        while start < inner.width {
+            let count = std.num.min(NOISE_PART, inner.width - start)
+            let first = p.area.index(inner.x, y) + start
+            for value in mut sums { value = 0.0 }
+            for (place, fall) in around {
+                let other = first - half * width - half + place
+                if strength > 0.0 { planes.add_lights(first, other, fall, narrow, count, mut sums.view_of_mut()) }
+                if color > 0.0 { planes.add_tints(first, other, fall, wide, count, mut sums.view_of_mut()) }
             }
+            for i in 0..count {
+                let at = first + i
+                let a = p.pixels[at * 4 + 3]
+                if a <= 0.0 { continue }
+                let light = planes.lights[at]
+                let to = if strength > 0.0 { sums[i] / sums[NOISE_PART + i] } else { light }
+                for k in 0..3u64 {
+                    let c = if color <= 0.0 { from.pixels[at * 4 + k] - light + to } else { to + sums[NOISE_PART * (2 + k) + i] / sums[NOISE_PART * 5 + i] }
+                    p.pixels[at * 4 + k] = unit(c) * a
+                }
+            }
+            start += count
         }
-        let to = if strength > 0.0 { sum / total } else { light }
-        if color <= 0.0 { return [c[0] - light + to, c[1] - light + to, c[2] - light + to] }
-        [to + tints[0] / tint_total, to + tints[1] / tint_total, to + tints[2] / tint_total]
+    }
+}
+
+/// How many pixels of a row look at the same neighbor at once.
+priv const NOISE_PART: u64 = 256
+
+/// What `reduce_noise` compares, each in a list of its own so that eight pixels go at once: the light,
+/// what each channel adds to that, the soft color, and 0 for transparent pixels or 1.
+priv struct NoisePlanes { lights: Vec<f32>, tints: Vec<Vec<f32>>, soft: Vec<Vec<f32>>, exists: Vec<f32> }
+
+priv fn NoisePlanes.of(from: Picture, soft: Picture) -> NoisePlanes {
+    // So that the last eight pixels can be read as a whole.
+    let size = from.area.pixels() + 8
+    let out = NoisePlanes { lights: Vec.filled(size, 0.0), tints: [Vec.filled(size, 0.0) for _ in 0..3u64], soft: [Vec.filled(size, 0.0) for _ in 0..3u64], exists: Vec.filled(size, 0.0) }
+    for i in 0..from.area.pixels() {
+        let light = luminance(rgb_at(from.pixels, i))
+        out.lights[i] = light
+        out.exists[i] = if from.pixels[i * 4 + 3] > 0.0 { 1.0 } else { 0.0 }
+    }
+    for k in 0..3u64 {
+        let (tints, colors) = (std.mem.take(mut out.tints[k]), std.mem.take(mut out.soft[k]))
+        for i in 0..from.area.pixels() {
+            tints[i] = from.pixels[i * 4 + k] - out.lights[i]
+            colors[i] = soft.pixels[i * 4 + k]
+        }
+        out.tints[k] = move tints
+        out.soft[k] = move colors
+    }
+    out
+}
+
+/// Adds to eight pixels of a sum.
+@inline(always)
+priv fn add_eight(mut sums: [f32], at: u64, by: simd<f32, 8>) { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(sums, at) + by, mut sums, at) }
+
+/// Adds the lights from `other` on to the first two sums of the pixels from `first` on.
+priv fn NoisePlanes.add_lights(s: NoisePlanes, first: u64, other: u64, fall: f32, narrow: f32, count: u64, mut sums: [f32]) {
+    let (one, falls, by) = (std.simd.f32x8.splat(1.0), std.simd.f32x8.splat(fall), std.simd.f32x8.splat(narrow))
+    let size = (count + 7) / 8 * 8
+    let (own, lights, exists) = (s.lights.view_of()[first..first + size], s.lights.view_of()[other..other + size], s.exists.view_of()[other..other + size])
+    let i: u64 = 0
+    while i < size {
+        let light = std.simd.f32x8.load_slice(lights, i)
+        let away = light - std.simd.f32x8.load_slice(own, i)
+        let gap = away * away * by
+        let weight = falls / (one + gap * (one + gap)) * std.simd.f32x8.load_slice(exists, i)
+        add_eight(mut sums, i, light * weight)
+        add_eight(mut sums, NOISE_PART + i, weight)
+        i += 8
+    }
+}
+
+/// The same with the colors, for the other sums.
+priv fn NoisePlanes.add_tints(s: NoisePlanes, first: u64, other: u64, fall: f32, wide: f32, count: u64, mut sums: [f32]) {
+    let (one, falls, by) = (std.simd.f32x8.splat(1.0), std.simd.f32x8.splat(fall), std.simd.f32x8.splat(wide))
+    let size = (count + 7) / 8 * 8
+    let (r_own, g_own, b_own) = (s.soft[0].view_of()[first..first + size], s.soft[1].view_of()[first..first + size], s.soft[2].view_of()[first..first + size])
+    let (reds, greens, blues) = (s.soft[0].view_of()[other..other + size], s.soft[1].view_of()[other..other + size], s.soft[2].view_of()[other..other + size])
+    let (r_tints, g_tints, b_tints) = (s.tints[0].view_of()[other..other + size], s.tints[1].view_of()[other..other + size], s.tints[2].view_of()[other..other + size])
+    let exists = s.exists.view_of()[other..other + size]
+    let i: u64 = 0
+    while i < size {
+        let r = std.simd.f32x8.load_slice(reds, i) - std.simd.f32x8.load_slice(r_own, i)
+        let g = std.simd.f32x8.load_slice(greens, i) - std.simd.f32x8.load_slice(g_own, i)
+        let b = std.simd.f32x8.load_slice(blues, i) - std.simd.f32x8.load_slice(b_own, i)
+        let apart = (r * r + g * g + b * b) * by
+        let share = falls / (one + apart * apart) * std.simd.f32x8.load_slice(exists, i)
+        add_eight(mut sums, NOISE_PART * 2 + i, std.simd.f32x8.load_slice(r_tints, i) * share)
+        add_eight(mut sums, NOISE_PART * 3 + i, std.simd.f32x8.load_slice(g_tints, i) * share)
+        add_eight(mut sums, NOISE_PART * 4 + i, std.simd.f32x8.load_slice(b_tints, i) * share)
+        add_eight(mut sums, NOISE_PART * 5 + i, share)
+        i += 8
     }
 }
 
