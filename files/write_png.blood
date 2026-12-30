@@ -1,0 +1,112 @@
+/// Writes PNG files.
+namespace files
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8; 4], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(body)
+    let check = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(check)
+}
+
+/// What comes before the pixels.
+priv fn png_front(width: u64, height: u64, depth: u8, kind: u8, resolution: f64) -> Vec<u8> {
+    let out: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+    let header: Vec<u8> = []
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push_bytes([depth, kind, 0, 0, 0])
+    push_chunk(mut out, ['I', 'H', 'D', 'R'], header)
+    push_chunk(mut out, ['s', 'R', 'G', 'B'], [0])
+    // Pixels per meter.
+    let size: Vec<u8> = []
+    for _ in 0..2 { size.push_u32_be(std.f64.round(resolution / 0.0254).to_u32()) }
+    size.push(1)
+    push_chunk(mut out, ['p', 'H', 'Y', 's'], size)
+    out
+}
+
+/// Files have at most 2 GB in one chunk.
+priv const CHUNK: u64 = 268_435_456
+
+priv fn push_png_pixels(mut out: Vec<u8>, rows: [u8]) needs { Native, std.tasks.Tasks } {
+    let data = pack_zlib(rows)
+    let sent: u64 = 0
+    while sent < data.len() {
+        let end = std.num.min(sent + CHUNK, data.len())
+        push_chunk(mut out, ['I', 'D', 'A', 'T'], data.view_of()[sent..end])
+        sent = end
+    }
+    push_chunk(mut out, ['I', 'E', 'N', 'D'], [])
+}
+
+fn write_png(f: Flat, resolution: f64) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+    let step = f.step()
+    let stride = f.width * step
+    let rows: Vec<u8> = Vec.filled((stride + 1) * f.height, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut rows.view_of_mut(), (stride + 1) * PNG_ROWS) { block, mut part =>
+        let (row, above): (Vec<u8>, Vec<u8>) = (Vec.filled(stride, 0), Vec.filled(stride, 0))
+        let y = block * PNG_ROWS
+        if y > 0 { f.row_bytes(y - 1, mut above.view_of_mut()) }
+        for i in 0..part.len() / (stride + 1) {
+            f.row_bytes(y + i, mut row.view_of_mut())
+            filter_png_row(row, above, step, mut part, i * (stride + 1))
+            std.mem.swap(mut row, mut above)
+        }
+    }
+    let out = png_front(f.width, f.height, if f.is_deep() { 16 } else { 8 }, if f.is_opaque { 2 } else { 6 }, resolution)
+    push_png_pixels(mut out, rows)
+    out
+}
+
+/// The rows that a thread does at a time.
+priv const PNG_ROWS: u64 = 16
+
+/// Keeps the kind of difference to the pixels around that has the smallest numbers.
+priv fn filter_png_row(row: [u8], above: [u8], step: u64, mut out: [u8], at: u64) {
+    let (best, least): (u8, u64) = (0, std.u64.MAX)
+    for filter in [0u8, 1, 2, 4] {
+        let sum: u64 = 0
+        for i in 0..row.len() {
+            let change = row[i].wrapping_sub(png_guess(filter, row, above, step, i))
+            sum += (if change < 128 { change } else { 255 - change + 1 }).to_u64()
+        }
+        if sum < least { least = sum; best = filter }
+    }
+    out[at] = best
+    for i in 0..row.len() { out[at + 1 + i] = row[i].wrapping_sub(png_guess(best, row, above, step, i)) }
+}
+
+@inline(always)
+priv fn png_guess(filter: u8, row: [u8], above: [u8], step: u64, i: u64) -> u8 {
+    if filter == 0 { return 0 }
+    if filter == 2 { return above[i] }
+    let left = if i >= step { row[i - step] } else { 0 }
+    if filter == 1 { return left }
+    paeth(left.to_i32(), above[i].to_i32(), if i >= step { above[i - step].to_i32() } else { 0 }).to_u8()
+}
+
+/// The fewest bits that can number this many colors.
+fn bits_for(count: u64) -> u64 { if count <= 2 { 1 } else if count <= 4 { 2 } else if count <= 16 { 4 } else { 8 } }
+
+fn write_png_indexed(p: Indexed, resolution: f64) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+    let depth = bits_for(p.palette.len())
+    let out = png_front(p.width, p.height, depth.to_u8(), 3, resolution)
+    let (colors, alphas): (Vec<u8>, Vec<u8>) = ([], [])
+    for color in p.palette { colors.push_bytes(color[0..3]); alphas.push(color[3]) }
+    push_chunk(mut out, ['P', 'L', 'T', 'E'], colors)
+    // Colors that are left out are opaque.
+    while !alphas.is_empty() && alphas[alphas.len() - 1] == 255 { alphas.truncate(alphas.len() - 1) }
+    if !alphas.is_empty() { push_chunk(mut out, ['t', 'R', 'N', 'S'], alphas) }
+    let stride = (p.width * depth + 7) / 8
+    let rows: Vec<u8> = Vec.filled((stride + 1) * p.height, 0)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let at = y * (stride + 1) + 1 + x * depth / 8
+            rows[at] = rows[at] | (p.pixels[y * p.width + x] << (8 - depth - x * depth % 8).to_u8())
+        }
+    }
+    push_png_pixels(mut out, rows)
+    out
+}

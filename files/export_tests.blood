@@ -1,0 +1,187 @@
+namespace files
+
+/// Colors that change slowly, with a round hole if `has_hole`, and 8 bits so that nothing is lost.
+fn painted(width: u64, height: u64, has_hole: bool) -> document.Document {
+    let p = paint.Picture.clear(paint.Area { width, height })
+    let i: u64 = 0
+    for y in 0..height {
+        for x in 0..width {
+            let a = if has_hole { ((x * 5 + y * 3) % 256).to_f32() / 255.0 } else { 1.0 }
+            let color = [(x * 255 / width).to_f32() / 255.0, (y * 255 / height).to_f32() / 255.0, ((x + y) % 64 + 90).to_f32() / 255.0]
+            for k in 0..3u64 { p.pixels[i + k] = color[k] * a }
+            p.pixels[i + 3] = a
+            i += 4
+        }
+    }
+    let d = document.Document { name: "Painted", width, height, resolution: 144.0 }
+    d.nodes.push(document.Node { id: 1, props: document.Props { name: "Colors" }, content: .Pixels(document.Pixels { tiles: paint.Tiles.of(p) }) })
+    d.reserve_ids()
+    d
+}
+
+/// The largest and the average difference between two pictures, in steps of 8 bits.
+fn differences(a: paint.Picture, b: paint.Picture) -> (f32, f32) {
+    if a.area != b.area { return (1000.0, 1000.0) }
+    let (most, sum): (f32, f32) = (0.0, 0.0)
+    for i in 0..a.pixels.len() {
+        let away = std.f32.abs(a.pixels[i] - b.pixels[i]) * 255.0
+        most = std.num.max(most, away)
+        sum += away
+    }
+    (most, sum / a.pixels.len().to_f32())
+}
+
+/// A picture of 256 by 256 with one pixel for each 16 by 16, without those at the edges.
+fn averaged(p: paint.Picture) -> paint.Picture {
+    let out = paint.Picture.clear(paint.Area { width: 14, height: 14 })
+    for y in 16..240u64 { for x in 16..240u64 { for k in 0..4u64 { out.pixels[((y / 16 - 1) * 14 + x / 16 - 1) * 4 + k] += p.pixels[(y * 256 + x) * 4 + k] / 256.0 } } }
+    out
+}
+
+fn reopened(bytes: [u8], ending: str) -> document.Document needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } { open("a.$ending", bytes)? }
+
+test "files without loss give the same picture" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        for has_hole in [false, true] {
+            let d = painted(300, 90, has_hole)
+            let want = document.render_all(d)
+            for e in [
+                Export {}, Export { bits: 16 }, Export { format: .Tiff }, Export { format: .Tiff, bits: 16 }, Export { format: .Webp, is_lossless: true }, Export { format: .Qoi }
+                Export { format: .Bmp }, Export { format: .Tga }
+            ] {
+                let back = reopened(export(d, e)?, e.format.ending())?
+                let (most, _) = differences(want, document.render_all(back))
+                if most > (if e.bits == 16 { 0.01 } else { 0.52 }) { std.r#test.fail_msg("${e.format} with ${e.bits} bits is off by $most") }
+                if e.format == .Png || e.format == .Tiff || e.format == .Bmp { assert back.resolution == 144.0 }
+            }
+        }
+    }
+}
+
+test "JPEG and WebP follow the quality" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = painted(300, 200, false)
+        let want = document.render_all(d)
+        for format in [Format.Jpeg, Format.Webp] {
+            let good = export(d, Export { format, quality: 95, has_full_color: true })?
+            let small = export(d, Export { format, quality: 30 })?
+            let (_, away) = differences(want, document.render_all(reopened(good, "")?))
+            assert away < 2.5 && small.len() * 2 < good.len()
+        }
+        let progressive = export(d, Export { format: .Jpeg, is_progressive: true })?
+        assert std.bytes.find(progressive, 0, progressive.len(), b"\xff\xc2") < progressive.len()
+        assert reopened(progressive, "")?.resolution == 144.0
+    }
+}
+
+test "a background shows through transparent parts" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(16, 16)
+        let jpeg = document.render_all(reopened(export(d, Export { format: .Jpeg })?, "")?)
+        assert jpeg.at(5, 5) == [1.0, 1.0, 1.0, 1.0]
+        let png = document.render_all(reopened(export(d, Export { background: .Some(paint.Color { g: 1.0 }) })?, "")?)
+        assert png.at(5, 5) == [0.0, 1.0, 0.0, 1.0]
+    }
+}
+
+test "few colors stay exact, and many become close ones" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(64, 64)
+        d.nodes.push(document.Node { id: 1, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(8.0, 8.0, 20.0, 30.0)), marks: [document.Mark.fill(paint.Color.from_rgb(0x123456))] }) })
+        for format in [Format.Png, Format.Gif] {
+            let bytes = export(d, Export { format, colors: 16 })?
+            let (most, _) = differences(document.render_all(d), document.render_all(reopened(bytes, "")?))
+            assert most < 0.01 && bytes.len() < 300
+        }
+        let smooth = painted(256, 256, false)
+        let want = document.render_all(smooth)
+        let few = export(smooth, Export { colors: 32 })?
+        let shown = document.render_all(reopened(few, "")?)
+        let count: Map<u32, bool> = Map.new()
+        for i in 0..shown.area.pixels() { count.insert(paint.Color.from_pixel(shown.at((i % 256).to_i64(), (i / 256).to_i64())).rgb(), true) }
+        assert count.len() <= 32 && count.len() > 24
+        // Noise hides it: the average of a neighborhood stays right.
+        let (_, with_dither) = differences(averaged(want), averaged(shown))
+        let plain = document.render_all(reopened(export(smooth, Export { colors: 32, dither: 0.0 })?, "")?)
+        let (_, without) = differences(averaged(want), averaged(plain))
+        assert with_dither < 5.0 && with_dither * 1.7 < without
+    }
+}
+
+test "a palette can be partly transparent in PNG, but not in GIF" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = painted(128, 128, true)
+        let want = document.render_all(d)
+        let (_, away) = differences(want, document.render_all(reopened(export(d, Export { colors: 256 })?, "")?))
+        assert away < 6.0
+        let gif = document.render_all(reopened(export(d, Export { format: .Gif })?, "")?)
+        for i in 0..gif.area.pixels() {
+            let (a, before) = (gif.pixels[i * 4 + 3], want.pixels[i * 4 + 3])
+            assert a == if before * 255.0 >= 127.5 { 1.0 } else { 0.0 }
+        }
+    }
+}
+
+test "size, parts and names" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = painted(200, 100, false)
+        let twice = reopened(export(d, Export { scale: 2.0 })?, "")?
+        assert twice.width == 400 && twice.height == 200 && twice.resolution == 288.0
+        d.setup.artboards = [document.Artboard { name: "Home", bounds: shape.Bounds.of(0.0, 0.0, 50.0, 40.0) }, document.Artboard { name: "a/b", bounds: shape.Bounds.of(100.0, 20.0, 60.0, 40.0) }, document.Artboard { name: "home", bounds: shape.Bounds.of(0.0, 0.0, 10.0, 10.0) }]
+        let files = export_pieces(d, .Artboards, Export { suffix: "@2x", scale: 2.0 })?
+        assert files.len() == 3 && files[0].name == "Home@2x.png" && files[1].name == "a-b@2x.png" && files[2].name == "home 2@2x.png"
+        let board = reopened(files[1].bytes, "")?
+        assert board.width == 120 && board.height == 80
+        let part = document.render_part(d, paint.Area { x: 200, y: 40, width: 120, height: 80 }, 2.0)
+        part.area = paint.Area { width: 120, height: 80 }
+        let (most, _) = differences(part, document.render_all(board))
+        assert most < 0.52
+
+        d.nodes.push(document.Node { id: 9, props: document.Props { name: "Dot", is_visible: false, blend: .Multiply }, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(30.0, 20.0, 12.0, 9.0)), marks: [document.Mark.fill(paint.Color { r: 1.0 })] }) })
+        let nodes = export_pieces(d, .Nodes([9, 1, 1234]), Export {})?
+        assert nodes.len() == 2 && nodes[0].name == "Dot.png"
+        let dot = reopened(nodes[0].bytes, "")?
+        assert dot.width == 12 && dot.height == 9 && document.render_all(dot).at(3, 3) == [1.0, 0.0, 0.0, 1.0]
+    }
+}
+
+test "frames become a moving picture" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        for is_opaque in [true, false] {
+            let d = document.Document.new(40, 30)
+            for i in 0..3u64 {
+                let children: Vec<document.Node> = []
+                if is_opaque { children.push(document.Node { id: 10 + i, content: .Fill(.Solid(paint.WHITE)) }) }
+                children.push(document.Node { id: 20 + i, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(i.to_f64() * 10.0, 5.0, 10.0, 10.0)), marks: [document.Mark.fill(paint.Color { r: 1.0 })] }) })
+                d.nodes.push(document.Node { id: 1 + i, content: .Group, children: move children })
+            }
+            let bytes = export_animation(d, [1, 2, 3], Animation { milliseconds: 250 }, Export {})?
+            let reader = image.gif_open(bytes, image.Caps {})?
+            for i in 0..3u64 {
+                let .Some(timing) = image.gif_next(bytes, mut reader)? else { assert false; return }
+                assert timing.delay_ms == 250
+                let pixels = reader.frame().pixels.view_of()
+                for x in 0..40u64 {
+                    let at = (8 * 40 + x) * 4
+                    let is_red = x / 10 == i
+                    assert pixels[at..at + 4] == (if is_red { [255, 0, 0, 255] } else if is_opaque { [255, 255, 255, 255] } else { [0, 0, 0, 0] })
+                }
+            }
+            assert image.gif_next(bytes, mut reader)? is .None && reader.loop_count() == .Some(0)
+        }
+    }
+}
+
+test "an estimate is close to the size" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = painted(2400, 1800, false)
+        let grain = paint.Picture.clear(d.area())
+        for i in 0..grain.pixels.len() { grain.pixels[i] = paint.chance(i.to_i64(), 5) * 0.1 }
+        d.nodes.push(document.Node { id: 5, content: .Pixels(document.Pixels { tiles: paint.Tiles.of(grain) }) })
+        for e in [Export {}, Export { format: .Jpeg }] {
+            let real = export(d, e)?.len().to_f64()
+            let guess = estimate(d, d.bounds(), e)?.to_f64()
+            if guess < real * 0.6 || guess > real * 1.6 { std.r#test.fail_msg("$guess for $real") }
+        }
+    }
+}

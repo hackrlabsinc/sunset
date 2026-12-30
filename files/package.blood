@@ -15,8 +15,8 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: ["sunset_files_*"]
-        common: Link { c_sources: ["native/blob.c", "native/heif.c", "native/icc.c", "native/jpeg.c", "native/webp.c"], c_flags: ["-std=c23"] }
-        linux: Link { libs: ["optional=turbojpeg", "optional=webp", "optional=heif", "optional=lcms2"] }
-        macos: Link { libs: ["turbojpeg", "webp", "heif", "lcms2"] }
+        common: Link { c_sources: ["native/blob.c", "native/heif.c", "native/icc.c", "native/jpeg.c", "native/pack.c", "native/webp.c"], c_flags: ["-std=c23"] }
+        linux: Link { libs: ["optional=turbojpeg", "optional=webp", "optional=heif", "optional=lcms2", "optional=z"] }
+        macos: Link { libs: ["turbojpeg", "webp", "heif", "lcms2", "z"] }
     } }
 }

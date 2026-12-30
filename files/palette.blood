@@ -1,0 +1,207 @@
+/// Pictures with few colors.
+namespace files
+
+/// Colors, and which of them each pixel has.
+struct Indexed { width: u64, height: u64, palette: Vec<[u8; 4]>, pixels: Vec<u8> }
+
+/// Colors that are alike, and how many pixels have them. The numbers are multiplied by the alpha,
+/// so that nearly transparent pixels count as nearly the same.
+@derive(Copy)
+priv struct Pile { color: [f32; 4], count: f32 }
+
+priv const OPAQUE_CELLS: u64 = 262_144
+priv const CLEAR_CELLS: u64 = 524_288
+
+/// A number for all colors that are close to this one.
+@inline(always)
+priv fn cell_of(c: [f32; 4], is_opaque: bool) -> u64 {
+    if is_opaque { return c[0].to_u64() / 4 * 4096 + c[1].to_u64() / 4 * 64 + c[2].to_u64() / 4 }
+    c[0].to_u64() / 8 * 16384 + c[1].to_u64() / 8 * 512 + c[2].to_u64() / 8 * 16 + c[3].to_u64() / 16
+}
+
+@inline(always)
+priv fn multiplied(d: [u8], at: u64) -> [f32; 4] {
+    let a = d[at + 3].to_f32() * (1.0 / 255.0)
+    [d[at].to_f32() * a, d[at + 1].to_f32() * a, d[at + 2].to_f32() * a, d[at + 3].to_f32()]
+}
+
+@inline(always)
+priv fn square_distance(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let (r, g, bl, al) = (a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3])
+    // Eyes are best at green.
+    r * r * 0.8 + g * g * 1.4 + bl * bl * 0.6 + al * al
+}
+
+/// Finds at most `count` colors, up to 256, and gives each pixel one. `dither` is how much of what
+/// is lost goes to the pixels around, up to 1. `hides_alpha` makes every pixel either opaque or
+/// transparent.
+fn Flat.indexed(f: Flat, count: u64, dither: f32, hides_alpha: bool) -> Indexed {
+    let most = std.num.clamp(count, 2, 256)
+    if hides_alpha && !f.is_opaque {
+        let bytes = f.bytes.clone()
+        for i in 0..bytes.len() / 4 {
+            if bytes[i * 4 + 3] >= 128 { bytes[i * 4 + 3] = 255 } else { for k in 0..4u64 { bytes[i * 4 + k] = 0 } }
+        }
+        return Flat { width: f.width, height: f.height, bytes: move bytes, is_opaque: false }.indexed_as_is(most, dither, true)
+    }
+    f.indexed_as_is(most, dither, false)
+}
+
+priv fn Flat.indexed_as_is(f: Flat, most: u64, dither: f32, is_hard: bool) -> Indexed {
+    if f.exact_palette(most) is .Some(exact) { return exact }
+    let palette = f.best_palette(if is_hard { most - 1 } else { most }, is_hard)
+    let pixels = f.match_palette(palette, std.num.clamp(dither, 0.0, 1.0), is_hard)
+    Indexed { width: f.width, height: f.height, palette: move palette, pixels: move pixels }
+}
+
+/// The picture without any loss, if it has so few colors.
+priv fn Flat.exact_palette(f: Flat, most: u64) -> Option<Indexed> {
+    let d = f.bytes.view_of()
+    let places: Map<u32, u8> = Map.new()
+    let palette: Vec<[u8; 4]> = []
+    let pixels: Vec<u8> = Vec.with_capacity(d.len() / 4)
+    let last: Option<(u32, u8)> = .None
+    for i in 0..d.len() / 4 {
+        let color = std.bytes.load_u32_le(d, i * 4)
+        if last is .Some((same, index)) && same == color { pixels.push(index); continue }
+        let index = if places.get_view(color) is .Some(found) { found } else {
+            if palette.len() == most { return .None }
+            palette.push([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]])
+            places.insert(color, (palette.len() - 1).to_u8())
+            (palette.len() - 1).to_u8()
+        }
+        pixels.push(index)
+        last = .Some((color, index))
+    }
+    .Some(Indexed { width: f.width, height: f.height, palette: move palette, pixels: move pixels })
+}
+
+priv fn Flat.piles(f: Flat, is_hard: bool) -> Vec<Pile> {
+    let d = f.bytes.view_of()
+    let cells: Vec<Pile> = Vec.filled(if f.is_opaque { OPAQUE_CELLS } else { CLEAR_CELLS }, Pile { color: [0.0; 4], count: 0.0 })
+    // Every pixel of a huge picture isn't needed to know its colors.
+    let step = std.num.max(d.len() / 4 / 4_000_000, 1)
+    let i: u64 = 0
+    while i < d.len() / 4 {
+        let c = multiplied(d, i * 4)
+        i += step
+        if is_hard && c[3] == 0.0 { continue }
+        let cell = cell_of(c, f.is_opaque)
+        for k in 0..4u64 { cells[cell].color[k] += c[k] }
+        cells[cell].count += 1.0
+    }
+    let out: Vec<Pile> = []
+    for pile in cells { if pile.count > 0.0 { out.push(Pile { color: [pile.color[0] / pile.count, pile.color[1] / pile.count, pile.color[2] / pile.count, pile.color[3] / pile.count], count: pile.count }) } }
+    out
+}
+
+/// Some of the piles, from `from` to `to`, that share a color.
+@derive(Copy)
+priv struct Box4 { from: u64, to: u64, axis: u64, badness: f32 }
+
+/// Measures how far apart the colors of these piles are, and along which channel the most.
+priv fn box_of(piles: [Pile], from: u64, to: u64) -> Box4 {
+    let (sum, squares, count): ([f32; 4], [f32; 4], f32) = ([0.0; 4], [0.0; 4], 0.0)
+    for i in from..to { for k in 0..4u64 { sum[k] += piles[i].color[k] * piles[i].count }; count += piles[i].count }
+    for i in from..to { for k in 0..4u64 { let away = piles[i].color[k] - sum[k] / count; squares[k] += away * away * piles[i].count } }
+    let axis: u64 = 0
+    for k in 1..4u64 { if squares[k] > squares[axis] { axis = k } }
+    Box4 { from, to, axis, badness: squares[0] + squares[1] + squares[2] + squares[3] }
+}
+
+/// Splits the colors where they differ the most, and then moves each color of the palette to the
+/// middle of the pixels that are closest to it.
+priv fn Flat.best_palette(f: Flat, most: u64, is_hard: bool) -> Vec<[u8; 4]> {
+    let piles = f.piles(is_hard)
+    if piles.is_empty() { return [[0, 0, 0, 0]] }
+    let boxes: Vec<Box4> = [box_of(piles, 0, piles.len())]
+    while boxes.len() < most {
+        let worst: u64 = 0
+        for i in 1..boxes.len() { if boxes[i].badness > boxes[worst].badness { worst = i } }
+        let box = boxes[worst]
+        if box.badness <= 0.0 { break }
+        let part = piles.view_of()[box.from..box.to].to_vec()
+        part.sort_by { a, b => a.color[box.axis].cmp(b.color[box.axis]) }
+        let (sum, count): (f32, f32) = (0.0, 0.0)
+        for i in 0..part.len() { piles[box.from + i] = part[i]; sum += part[i].color[box.axis] * part[i].count; count += part[i].count }
+        let cut = box.from + 1
+        while cut < box.to - 1 && piles[cut].color[box.axis] < sum / count { cut += 1 }
+        boxes[worst] = box_of(piles, box.from, cut)
+        boxes.push(box_of(piles, cut, box.to))
+    }
+    let centers: Vec<[f32; 4]> = [center_of(piles.view_of()[box.from..box.to]) for box in boxes]
+    for _ in 0..4 {
+        let sums: Vec<Pile> = Vec.filled(centers.len(), Pile { color: [0.0; 4], count: 0.0 })
+        for pile in piles {
+            let i = nearest(centers, pile.color)
+            for k in 0..4u64 { sums[i].color[k] += pile.color[k] * pile.count }
+            sums[i].count += pile.count
+        }
+        for i in 0..centers.len() { if sums[i].count > 0.0 { for k in 0..4u64 { centers[i][k] = sums[i].color[k] / sums[i].count } } }
+    }
+    let out: Vec<[u8; 4]> = []
+    for center in centers {
+        let a = std.num.clamp(center[3], 0.0, 255.0)
+        let color: [u8; 4] = [0, 0, 0, (a + 0.5).to_u8()]
+        for k in 0..3u64 { color[k] = if a > 0.0 { std.num.clamp(center[k] * 255.0 / a + 0.5, 0.0, 255.0).to_u8() } else { 0 } }
+        out.push(color)
+    }
+    if is_hard { out.push([0, 0, 0, 0]) }
+    out
+}
+
+priv fn center_of(piles: [Pile]) -> [f32; 4] {
+    let (sum, count): ([f32; 4], f32) = ([0.0; 4], 0.0)
+    for pile in piles { for k in 0..4u64 { sum[k] += pile.color[k] * pile.count }; count += pile.count }
+    [sum[0] / count, sum[1] / count, sum[2] / count, sum[3] / count]
+}
+
+priv fn nearest(centers: [[f32; 4]], c: [f32; 4]) -> u64 {
+    let (best, least): (u64, f32) = (0, std.f32.MAX)
+    for i in 0..centers.len() {
+        let away = square_distance(centers[i], c)
+        if away < least { least = away; best = i }
+    }
+    best
+}
+
+priv const UNKNOWN: u16 = 65535
+
+/// Goes back and forth over the rows, and hands on what each pixel lost to its neighbors.
+priv fn Flat.match_palette(f: Flat, palette: [[u8; 4]], dither: f32, is_hard: bool) -> Vec<u8> {
+    let d = f.bytes.view_of()
+    let centers: Vec<[f32; 4]> = [multiplied(color, 0) for color in palette]
+    let clear = if is_hard { (palette.len() - 1).to_u8() } else { 0 }
+    let shown = if is_hard { centers.view_of()[0..centers.len() - 1] } else { centers.view_of() }
+    let known: Vec<u16> = Vec.filled(if f.is_opaque { OPAQUE_CELLS } else { CLEAR_CELLS }, UNKNOWN)
+    let out: Vec<u8> = Vec.filled(f.width * f.height, 0)
+    // One more pixel on each side, so that the edges need no checks.
+    let here: Vec<[f32; 4]> = Vec.filled(f.width + 2, [0.0; 4])
+    let below: Vec<[f32; 4]> = Vec.filled(f.width + 2, [0.0; 4])
+    for y in 0..f.height {
+        let is_back = y % 2 == 1
+        for n in 0..f.width {
+            let x = if is_back { f.width - 1 - n } else { n }
+            let at = y * f.width + x
+            let c = multiplied(d, at * 4)
+            if is_hard && c[3] == 0.0 { out[at] = clear; continue }
+            if dither > 0.0 { for k in 0..4u64 { c[k] = std.num.clamp(c[k] + here[x + 1][k], 0.0, 255.0) } }
+            let cell = cell_of(c, f.is_opaque)
+            if known[cell] == UNKNOWN { known[cell] = nearest(shown, c).to_u16() }
+            let index = known[cell]
+            out[at] = index.to_u8()
+            if dither <= 0.0 { continue }
+            let (ahead, behind) = if is_back { (x, x + 2) } else { (x + 2, x) }
+            for k in 0..4u64 {
+                let lost = (c[k] - shown[index.to_u64()][k]) * dither / 16.0
+                here[ahead][k] += lost * 7.0
+                below[behind][k] += lost * 3.0
+                below[x + 1][k] += lost * 5.0
+                below[ahead][k] += lost
+            }
+        }
+        std.mem.swap(mut here, mut below)
+        for value in mut below { value = [0.0; 4] }
+    }
+    out
+}

@@ -1,0 +1,141 @@
+/// Writes the other kinds of pictures.
+namespace files
+
+fn write_jpeg(f: Flat, quality: u64, is_progressive: bool, has_full_color: bool, resolution: f64) -> Vec<u8> needs { Native } fails { Error } {
+    if f.width > 65500 || f.height > 65500 { fail .TooLarge }
+    let level = std.num.clamp(quality, 1, 100).to_u32()
+    let out = take_blob(Native.jpeg_encode(f.bytes, f.width.to_u32(), f.height.to_u32(), level, if is_progressive { 1 } else { 0 }, if has_full_color { 1 } else { 0 }))
+    if out.is_empty() {
+        let picture = image.Image { w: f.width.to_u32(), h: f.height.to_u32(), pixels: f.bytes.clone() }
+        out = finished(if has_full_color { try image.jpeg_encode(picture, level) } else { try image.jpeg_encode_420(picture, level) })?
+    }
+    // The first segment has the resolution.
+    if out.len() > 18 && std.bytes.eq(out.view_of()[6..11], b"JFIF\0") {
+        out[13] = 1
+        for at in [14u64, 16] { out.put_u16_be(at, std.num.clamp(std.f64.round(resolution), 1.0, 65535.0).to_u16()) }
+    }
+    out
+}
+
+fn write_webp(f: Flat, quality: u64, is_lossless: bool) -> Vec<u8> needs { Native } fails { Error } {
+    if f.width > 16383 || f.height > 16383 { fail .TooLarge }
+    let out = take_blob(Native.webp_encode(f.bytes, f.width.to_u32(), f.height.to_u32(), std.num.min(quality, 100).to_u32(), if is_lossless { 1 } else { 0 }))
+    if out.is_empty() { finished(try image.webp_encode(f.image()))? } else { out }
+}
+
+priv fn Flat.image(f: Flat) -> image.Image { image.Image { w: f.width.to_u32(), h: f.height.to_u32(), pixels: f.bytes.clone() } }
+
+priv fn finished(move result: Result<Vec<u8>, image.Error>) -> Vec<u8> fails { Error } {
+    match move result {
+        .Ok(bytes) => move bytes
+        .Err(e) => { if e is .PixelLimit { .. } { fail .TooLarge }; fail unsupported("writing this picture") }
+    }
+}
+
+fn write_qoi(f: Flat) -> Vec<u8> fails { Error } { finished(try image.qoi_encode(f.image()))? }
+
+fn write_tga(f: Flat) -> Vec<u8> fails { Error } {
+    finished(try image.tga_encode(f.image(), image.TgaEncodeOptions { color: if f.is_opaque { .Rgb } else { .Rgba }, compression: .Rle }))?
+}
+
+/// With 24 bits, which everything reads, unless there is transparency.
+fn write_bmp(f: Flat, resolution: f64) -> Vec<u8> fails { Error } {
+    let density = std.f64.round(resolution / 0.0254).to_u32()
+    if !f.is_opaque {
+        let out = finished(try image.bmp_encode(f.image()))?
+        for at in [38u64, 42] { out.put_u32_le(at, density) }
+        return out
+    }
+    let stride = (f.width * 3 + 3) / 4 * 4
+    let size = 54 + stride * f.height
+    if size > std.u32.MAX.to_u64() { fail .TooLarge }
+    let out: Vec<u8> = b"BM".to_vec()
+    for number in [size, 0, 54, 40, f.width, f.height] { out.push_u32_le(number.to_u32()) }
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    for number in [0u64, stride * f.height] { out.push_u32_le(number.to_u32()) }
+    for number in [density, density, 0, 0] { out.push_u32_le(number) }
+    out.resize_u8(size, 0)
+    let from = f.bytes.view_of()
+    for y in 0..f.height {
+        // The last row comes first.
+        let (to, row) = (54 + (f.height - 1 - y) * stride, y * f.width * 4)
+        for x in 0..f.width { for k in 0..3u64 { out[to + x * 3 + k] = from[row + x * 4 + 2 - k] } }
+    }
+    out
+}
+
+/// A tag with values that fit in 32 bits, or fractions of them.
+struct NewTag { id: u16, kind: u16, values: Vec<u32> }
+
+fn push_tag_list(mut out: Vec<u8>, tags: [NewTag]) {
+    // Values that don't fit in the list come after it.
+    let extra = out.len() + 2 + tags.len() * 12 + 4
+    let later: Vec<u8> = []
+    out.push_u16_le(tags.len().to_u16())
+    for tag in tags {
+        let count = tag.values.len() / if tag.kind == 5 { 2 } else { 1 }
+        out.push_u16_le(tag.id)
+        out.push_u16_le(tag.kind)
+        out.push_u32_le(count.to_u32())
+        let is_short = tag.kind == 3
+        let bytes: Vec<u8> = []
+        for value in tag.values { if is_short { bytes.push_u16_le(value.to_u16()) } else { bytes.push_u32_le(value) } }
+        if bytes.len() <= 4 { bytes.resize_u8(4, 0); out.push_bytes(bytes) } else {
+            out.push_u32_le((extra + later.len()).to_u32())
+            later.push_bytes(bytes)
+            if later.len() % 2 == 1 { later.push(0) }
+        }
+    }
+    out.push_u32_le(0)
+    out.push_bytes(later)
+}
+
+priv const STRIP_ROWS: u64 = 64
+
+fn write_tiff(f: Flat, resolution: f64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let step = f.step()
+    let stride = f.width * step
+    if stride * f.height > 4_000_000_000 { fail .TooLarge }
+    let places: Vec<u64> = [i for i in 0..(f.height + STRIP_ROWS - 1) / STRIP_ROWS]
+    let strips = std.tasks.par_map(places) { index =>
+        let rows = std.num.min(STRIP_ROWS, f.height - index * STRIP_ROWS)
+        let bytes: Vec<u8> = Vec.with_capacity(rows * stride)
+        let row: Vec<u8> = Vec.filled(stride, 0)
+        for y in 0..rows {
+            f.row_bytes(index * STRIP_ROWS + y, mut row.view_of_mut())
+            if f.is_deep() {
+                for i in 0..stride / 2 {
+                    let left = if i * 2 >= step { std.bytes.load_u16_be(row, i * 2 - step) } else { 0 }
+                    bytes.push_u16_le(std.bytes.load_u16_be(row, i * 2).wrapping_sub(left))
+                }
+            } else { for i in 0..stride { bytes.push(row[i].wrapping_sub(if i >= step { row[i - step] } else { 0 })) } }
+        }
+        std.compress.deflate.deflate_zlib(bytes)
+    }
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let (offsets, lengths): (Vec<u32>, Vec<u32>) = ([], [])
+    for strip in strips {
+        if out.len() % 2 == 1 { out.push(0) }
+        offsets.push(out.len().to_u32())
+        lengths.push(strip.len().to_u32())
+        out.push_bytes(strip)
+        if out.len() > 4_000_000_000 { fail .TooLarge }
+    }
+    if out.len() % 2 == 1 { out.push(0) }
+    let channels: u64 = if f.is_opaque { 3 } else { 4 }
+    let density = [(resolution * 100.0 + 0.5).to_u32(), 100]
+    let tags: Vec<NewTag> = [
+        NewTag { id: 256, kind: 4, values: [f.width.to_u32()] }, NewTag { id: 257, kind: 4, values: [f.height.to_u32()] }
+        NewTag { id: 258, kind: 3, values: Vec.filled(channels, if f.is_deep() { 16 } else { 8 }) }, NewTag { id: 259, kind: 3, values: [8] }, NewTag { id: 262, kind: 3, values: [2] }
+        NewTag { id: 273, kind: 4, values: move offsets }, NewTag { id: 277, kind: 3, values: [channels.to_u32()] }, NewTag { id: 278, kind: 4, values: [STRIP_ROWS.to_u32()] }
+        NewTag { id: 279, kind: 4, values: move lengths }, NewTag { id: 282, kind: 5, values: density.to_vec() }, NewTag { id: 283, kind: 5, values: density.to_vec() }
+        NewTag { id: 284, kind: 3, values: [1] }, NewTag { id: 296, kind: 3, values: [2] }, NewTag { id: 317, kind: 3, values: [2] }
+    ]
+    // The last channel is an alpha that the colors aren't multiplied by.
+    if !f.is_opaque { tags.push(NewTag { id: 338, kind: 3, values: [2] }) }
+    let first = out.len().to_u32()
+    out.put_u32_le(4, first)
+    push_tag_list(mut out, tags)
+    out
+}

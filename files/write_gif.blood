@@ -1,0 +1,85 @@
+/// Writes GIF files, also with moving pictures.
+namespace files
+
+/// Some hundredths of a second are the shortest time that GIF knows.
+struct GifFrame { picture: Indexed, x: u64 = 0, y: u64 = 0, hundredths: u64 = 0, clears: bool = false }
+
+/// Codes for rows of bytes that came up before, with the lowest bits first.
+priv fn pack_gif(pixels: [u8], depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (held, held_bits): (u64, u64) = (0, 0)
+    let clear = 1u64 << depth
+    let (next, bits) = (clear + 2, depth + 1)
+    // The code that follows after a code and a byte, or 0.
+    let table: Vec<u16> = Vec.filled(4096 * 256, 0)
+    held = clear
+    held_bits = bits
+    if !pixels.is_empty() {
+        let code = pixels[0].to_u64()
+        for i in 1..pixels.len() {
+            let place = code * 256 + pixels[i].to_u64()
+            if table[place] != 0 { code = table[place].to_u64(); continue }
+            held = held | code << held_bits
+            held_bits += bits
+            table[place] = next.to_u16()
+            next += 1
+            if next == 4096 {
+                while held_bits >= 8 { out.push((held & 255).to_u8()); held = held >> 8; held_bits -= 8 }
+                held = held | clear << held_bits
+                held_bits += bits
+                for value in mut table { value = 0 }
+                next = clear + 2
+                bits = depth + 1
+            } else if next > 1 << bits { bits += 1 }
+            while held_bits >= 8 { out.push((held & 255).to_u8()); held = held >> 8; held_bits -= 8 }
+            code = pixels[i].to_u64()
+        }
+        held = held | code << held_bits
+        held_bits += bits
+        while held_bits >= 8 { out.push((held & 255).to_u8()); held = held >> 8; held_bits -= 8 }
+        // The reader has added one more code by now.
+        if next + 1 > 1 << bits && bits < 12 { bits += 1 }
+    }
+    held = held | (clear + 1) << held_bits
+    held_bits += bits
+    while held_bits > 0 { out.push((held & 255).to_u8()); held = held >> 8; held_bits = if held_bits > 8 { held_bits - 8 } else { 0 } }
+    out
+}
+
+/// `loops` is how often a moving picture plays, or 0 for ever.
+fn write_gif(width: u64, height: u64, frames: [GifFrame], loops: u64) -> Vec<u8> {
+    let out: Vec<u8> = b"GIF89a".to_vec()
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    out.push_bytes([0x70, 0, 0])
+    if frames.len() > 1 && loops != 1 {
+        out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+        out.push_u16_le((if loops == 0 { 0 } else { loops - 1 }).to_u16())
+        out.push(0)
+    }
+    for frame in frames {
+        let picture = frame.picture
+        let clear = picture.palette.find_index { color => color[3] == 0 }
+        out.push_bytes([0x21, 0xf9, 4, (if frame.clears { 8 } else { 4 }) | if clear is .Some(_) { 1 } else { 0 }])
+        out.push_u16_le(std.num.min(frame.hundredths, 65535).to_u16())
+        out.push_bytes([(clear ?? 0).to_u8(), 0, 0x2c])
+        for number in [frame.x, frame.y, picture.width, picture.height] { out.push_u16_le(number.to_u16()) }
+        let bits: u64 = 1
+        while 1 << bits < picture.palette.len() { bits += 1 }
+        out.push(0x80 | (bits - 1).to_u8())
+        for i in 0..1u64 << bits { for k in 0..3u64 { out.push(if i < picture.palette.len() { picture.palette[i][k] } else { 0 }) } }
+        let depth = std.num.max(bits, 2)
+        out.push(depth.to_u8())
+        let data = pack_gif(picture.pixels, depth)
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + 255, data.len())
+            out.push((end - at).to_u8())
+            out.push_bytes(data.view_of()[at..end])
+            at = end
+        }
+        out.push(0)
+    }
+    out.push(0x3b)
+    out
+}

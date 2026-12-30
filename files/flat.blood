@@ -1,0 +1,104 @@
+/// Pictures on their way into a file.
+namespace files
+
+/// Red, green, blue and alpha of each pixel, not multiplied. They are either in `bytes` or, with 16
+/// bits, in `words`.
+struct Flat { width: u64, height: u64, bytes: Vec<u8> = [], words: Vec<u16> = [], is_opaque: bool = true }
+
+fn Flat.is_deep(f: Flat) -> bool { !f.words.is_empty() }
+
+/// Where the background shows through, it makes the picture opaque.
+fn flatten(p: paint.Picture, is_deep: bool, background: Option<paint.Color>) -> Flat needs { std.tasks.Tasks } {
+    let (width, height) = (p.area.width, p.area.height)
+    let row = width * 4
+    let back: [f32; 3] = if background is .Some(color) { [color.r, color.g, color.b] } else { [0.0; 3] }
+    let has_back = background is .Some(_)
+    let bytes: Vec<u8> = Vec.filled(if is_deep { 0 } else { row * height }, 0)
+    let words: Vec<u16> = Vec.filled(if is_deep { row * height } else { 0 }, 0)
+    if row > 0 && !is_deep {
+        std.tasks.par_for_chunks_mut<u8>(mut bytes.view_of_mut(), row) { y, mut out =>
+            let from = p.pixels.view_of()[y * row..(y + 1) * row]
+            for x in 0..width {
+                let c = plain_pixel(from, x * 4, back, has_back)
+                for k in 0..4u64 { out[x * 4 + k] = (c[k] * 255.0 + 0.5).to_u8() }
+            }
+        }
+    }
+    if row > 0 && is_deep {
+        std.tasks.par_for_chunks_mut<u16>(mut words.view_of_mut(), row) { y, mut out =>
+            let from = p.pixels.view_of()[y * row..(y + 1) * row]
+            for x in 0..width {
+                let c = plain_pixel(from, x * 4, back, has_back)
+                for k in 0..4u64 { out[x * 4 + k] = (c[k] * 65535.0 + 0.5).to_u16() }
+            }
+        }
+    }
+    let f = Flat { width, height, bytes: move bytes, words: move words }
+    f.look_for_alpha()
+    f
+}
+
+@inline(always)
+priv fn plain_pixel(p: [f32], at: u64, back: [f32; 3], has_back: bool) -> [f32; 4] {
+    let a = std.num.clamp(p[at + 3], 0.0, 1.0)
+    let out: [f32; 4] = [0.0, 0.0, 0.0, a]
+    for k in 0..3u64 {
+        let value = if has_back { p[at + k] + back[k] * (1.0 - a) } else if a > 0.0 { p[at + k] / a } else { 0.0 }
+        out[k] = std.num.clamp(value, 0.0, 1.0)
+    }
+    if has_back { out[3] = 1.0 }
+    out
+}
+
+/// Sets `is_opaque`.
+fn Flat.look_for_alpha(mut f: Flat) {
+    f.is_opaque = true
+    for i in 0..f.bytes.len() / 4 { if f.bytes[i * 4 + 3] != 255 { f.is_opaque = false; return } }
+    for i in 0..f.words.len() / 4 { if f.words[i * 4 + 3] != 65535 { f.is_opaque = false; return } }
+}
+
+/// Adds the rows of another picture with the same width and depth.
+fn Flat.append(mut f: Flat, move other: Flat) {
+    let Flat { height, bytes, words, is_opaque, .. } = move other
+    f.height += height
+    f.is_opaque = f.is_opaque && is_opaque
+    f.bytes.append_move(move bytes)
+    f.words.append_move(move words)
+}
+
+/// Copies a row with the highest byte of each number first, and with alpha only if there is any.
+fn Flat.row_bytes(f: Flat, y: u64, mut out: [u8]) {
+    let channels: u64 = if f.is_opaque { 3 } else { 4 }
+    if !f.is_deep() {
+        let row = f.bytes.view_of()[y * f.width * 4..(y + 1) * f.width * 4]
+        for x in 0..f.width { for k in 0..channels { out[x * channels + k] = row[x * 4 + k] } }
+        return
+    }
+    let row = f.words.view_of()[y * f.width * 4..(y + 1) * f.width * 4]
+    for x in 0..f.width {
+        for k in 0..channels {
+            out[(x * channels + k) * 2] = (row[x * 4 + k] >> 8).to_u8()
+            out[(x * channels + k) * 2 + 1] = (row[x * 4 + k] & 255).to_u8()
+        }
+    }
+}
+
+/// The bytes of one pixel in `row_bytes`.
+fn Flat.step(f: Flat) -> u64 { (if f.is_opaque { 3u64 } else { 4 }) * if f.is_deep() { 2 } else { 1 } }
+
+/// One stream of zlib that all threads work on.
+fn pack_zlib(d: [u8]) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+    let count = std.num.max((d.len() + PACK_BLOCK - 1) / PACK_BLOCK, 1)
+    let blocks: Vec<u64> = [i for i in 0..count]
+    let pieces = std.tasks.par_map(blocks) { i => take_blob(Native.pack(d[i * PACK_BLOCK..std.num.min((i + 1) * PACK_BLOCK, d.len())], 6, if i + 1 == count { 1 } else { 0 })) }
+    let out: Vec<u8> = [0x78, 0x9c]
+    for piece in pieces {
+        // Without the library, one thread has to do it.
+        if piece.is_empty() { return std.compress.deflate.deflate_zlib(d) }
+        out.push_bytes(piece)
+    }
+    out.push_u32_be(std.compress.deflate.adler32(d))
+    out
+}
+
+priv const PACK_BLOCK: u64 = 524_288

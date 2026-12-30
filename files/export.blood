@@ -1,0 +1,251 @@
+/// Turns documents, and parts of them, into picture files.
+namespace files
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Format { Png, Jpeg, Webp, Gif, Bmp, Tiff, Qoi, Tga }
+
+pub const FORMATS: [Format; 8] = [.Png, .Jpeg, .Webp, .Gif, .Bmp, .Tiff, .Qoi, .Tga]
+
+pub fn Format.title(f: Format) -> str { match f { .Png => "PNG", .Jpeg => "JPEG", .Webp => "WebP", .Gif => "GIF", .Bmp => "BMP", .Tiff => "TIFF", .Qoi => "QOI", .Tga => "TGA" } }
+
+/// The ending of file names, without the dot.
+pub fn Format.ending(f: Format) -> str { match f { .Png => "png", .Jpeg => "jpg", .Webp => "webp", .Gif => "gif", .Bmp => "bmp", .Tiff => "tif", .Qoi => "qoi", .Tga => "tga" } }
+
+pub fn Format.has_alpha(f: Format) -> bool { f != .Jpeg }
+
+/// How to write a picture. Formats leave out what they don't have.
+@derive(Eq, Show, std.Json)
+pub struct Export {
+    pub format: Format = .Png
+    /// The size of the picture, where 1 is the size of the document.
+    pub scale: f64 = 1.0
+    /// What is behind transparent parts. JPEG has white without one.
+    pub background: Option<paint.Color> = .None
+    /// From 1 to 100, for JPEG and WebP.
+    pub quality: u64 = 85
+    /// For WebP.
+    pub is_lossless: bool = false
+    /// Whether a JPEG shows all of itself early while it loads.
+    pub is_progressive: bool = false
+    /// Whether a JPEG keeps the colors as sharp as the brightness.
+    pub has_full_color: bool = false
+    /// 8 or 16, for PNG and TIFF.
+    pub bits: u64 = 8
+    /// The most colors in a PNG or GIF, from 2 to 256. 0 for all in a PNG.
+    pub colors: u64 = 0
+    /// How much noise hides that colors are missing, from 0 to 1.
+    pub dither: f32 = 1.0
+    /// Pixels per inch, or 0 for that of the document times the scale.
+    pub resolution: f64 = 0.0
+    /// Added to the names of files, such as `@2x`.
+    pub suffix: str = ""
+}
+
+/// A file that was made, with its name.
+pub struct Exported { pub name: str, pub bytes: Vec<u8> }
+
+/// What to export as one file each.
+pub enum Pieces {
+    Whole
+    /// All artboards, or the whole document if it has none.
+    Artboards
+    /// Nodes by themselves, as large as they are with their effects.
+    Nodes(Vec<u64>)
+    /// Parts of the document with names.
+    Slices(Vec<document.Artboard>)
+}
+
+/// Rows are drawn in parts of about this many pixels, so that huge documents need less memory.
+priv const BAND_PIXELS: u64 = 33_554_432
+
+/// Draws a part of the document at the size and with the depth of the file.
+priv fn draw_flat(d: document.Document, bounds: shape.Bounds, e: Export) -> Flat needs { lettering.Native, std.tasks.Tasks } fails { Error } {
+    let scale = if e.scale > 0.0 { e.scale } else { 1.0 }
+    let area = scaled_area(bounds, scale)
+    check_size(area.width, area.height)?
+    let background: Option<paint.Color> = if e.format == .Jpeg { .Some(e.background ?? paint.WHITE) } else { e.background }
+    let is_deep = e.bits > 8 && e.colors == 0 && (e.format == .Png || e.format == .Tiff)
+    let rows = std.num.max(BAND_PIXELS / area.width, 256)
+    let out = Flat { width: area.width, height: 0 }
+    let y: u64 = 0
+    while y < area.height {
+        let band = paint.Area { x: area.x, y: area.y + y.to_i64(), width: area.width, height: std.num.min(rows, area.height - y) }
+        out.append(flatten(document.render_part(d, band, scale), is_deep, background))
+        y += band.height
+    }
+    out
+}
+
+/// Edges go to the nearest pixel, so that parts that touch don't overlap.
+priv fn scaled_area(b: shape.Bounds, scale: f64) -> paint.Area {
+    let (left, top) = (std.f64.round(b.left * scale), std.f64.round(b.top * scale))
+    let (right, bottom) = (std.f64.round(b.right * scale), std.f64.round(b.bottom * scale))
+    paint.Area.between(left.to_i64(), top.to_i64(), std.num.max(right, left + 1.0).to_i64(), std.num.max(bottom, top + 1.0).to_i64())
+}
+
+priv fn Export.density(e: Export, d: document.Document) -> f64 { if e.resolution > 0.0 { e.resolution } else { d.resolution * if e.scale > 0.0 { e.scale } else { 1.0 } } }
+
+priv fn encode(f: Flat, e: Export, resolution: f64) -> Vec<u8> needs { Native, std.tasks.Tasks } fails { Error } {
+    match e.format {
+        .Png => if e.colors > 0 { write_png_indexed(f.indexed(e.colors, e.dither, false), resolution) } else { write_png(f, resolution) }
+        .Jpeg => write_jpeg(f, e.quality, e.is_progressive, e.has_full_color, resolution)?
+        .Webp => write_webp(f, e.quality, e.is_lossless)?
+        .Gif => {
+            if f.width > 65535 || f.height > 65535 { fail .TooLarge }
+            write_gif(f.width, f.height, [GifFrame { picture: f.indexed(if e.colors == 0 { 256 } else { e.colors }, e.dither, true) }], 1)
+        }
+        .Bmp => write_bmp(f, resolution)?
+        .Tiff => write_tiff(f, resolution)?
+        .Qoi => write_qoi(f)?
+        .Tga => write_tga(f)?
+    }
+}
+
+/// The document as a picture file.
+pub fn export(d: document.Document, e: Export) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } { export_part(d, d.bounds(), e)? }
+
+/// A part of the document as a picture file.
+pub fn export_part(d: document.Document, bounds: shape.Bounds, e: Export) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    encode(draw_flat(d, bounds, e)?, e, e.density(d))?
+}
+
+/// A picture that isn't in a document, such as a selection for the clipboard.
+pub fn export_picture(p: paint.Picture, e: Export) -> Vec<u8> needs { Native, std.tasks.Tasks } fails { Error } {
+    check_size(p.area.width, p.area.height)?
+    let background: Option<paint.Color> = if e.format == .Jpeg { .Some(e.background ?? paint.WHITE) } else { e.background }
+    encode(flatten(p, e.bits > 8 && e.colors == 0 && (e.format == .Png || e.format == .Tiff), background), e, if e.resolution > 0.0 { e.resolution } else { 72.0 })?
+}
+
+/// Several parts of the document, each as a file with a name of its own.
+pub fn export_pieces(d: document.Document, pieces: Pieces, e: Export) -> Vec<Exported> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let out: Vec<Exported> = []
+    match pieces {
+        .Whole => add_piece(mut out, d.name, e, export(d, e)?)
+        .Artboards => {
+            for board in d.setup.artboards { add_piece(mut out, board.name, e, export_part(d, board.bounds, e)?) }
+            if d.setup.artboards.is_empty() { add_piece(mut out, d.name, e, export(d, e)?) }
+        }
+        .Slices(slices) => { for slice in slices { add_piece(mut out, slice.name, e, export_part(d, slice.bounds, e)?) } }
+        .Nodes(ids) => {
+            for id in ids {
+                let .Some(alone) = only_node(d, id) else { continue }
+                let bounds = (alone.nodes[0].reach() ?? d.bounds()).common(d.bounds())
+                // Tiles and strokes reach farther than what can be seen.
+                let area = draw_preview_of(alone, bounds)
+                if area.is_empty() { continue }
+                add_piece(mut out, alone.nodes[0].props.name, e, export_part(alone, area.bounds(), e)?)
+            }
+        }
+    }
+    out
+}
+
+/// A document with one node, as it looks without those around it.
+priv fn only_node(d: document.Document, id: u64) -> Option<document.Document> {
+    let node = d.find(id)?.to_owned()
+    node.props.is_visible = true
+    node.props.is_clipped = false
+    if node.props.blend != .PassThrough { node.props.blend = .Normal }
+    let out = document.Document { name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, setup: d.setup.clone(), patterns: d.patterns.clone() }
+    out.nodes.push(move node)
+    .Some(move out)
+}
+
+/// The pixels in `bounds` that show anything.
+priv fn draw_preview_of(d: document.Document, bounds: shape.Bounds) -> paint.Area needs { lettering.Native, std.tasks.Tasks } {
+    if bounds.is_nothing() { return paint.Area {} }
+    paint.Tiles.of(document.render_part(d, paint.Area.of_bounds(bounds), 1.0)).used_area()
+}
+
+/// Names become safe for files, and get a number if there already is one like it.
+priv fn add_piece(mut out: Vec<Exported>, title: str, e: Export, move bytes: Vec<u8>) {
+    let clean = ""
+    for c in title.chars() { clean.push_scalar(if c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { '-' } else { c }) }
+    clean = clean.trim().trim_matches(".")
+    if clean.is_empty() { clean = "Untitled" }
+    let ending = "${e.suffix}.${e.format.ending()}"
+    let name = "$clean$ending"
+    let count: u64 = 2
+    while (out.any { other => std.text.eq_fold(other.name, name) }) { name = "$clean $count$ending"; count += 1 }
+    out.push(Exported { name: move name, bytes: move bytes })
+}
+
+/// How to play frames.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Animation {
+    pub milliseconds: u64 = 100
+    /// How often it plays, or 0 for ever.
+    pub loops: u64 = 0
+}
+
+/// A GIF where each of these nodes shows for a while, on top of nothing else.
+pub fn export_animation(d: document.Document, ids: [u64], a: Animation, e: Export) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let flats: Vec<Flat> = []
+    for id in ids { if only_node(d, id) is .Some(alone) { flats.push(draw_flat(alone, d.bounds(), Export { format: .Gif, bits: 8, ..e.clone() })?) } }
+    if flats.is_empty() { fail unsupported("an animation without frames") }
+    let (width, height) = (flats[0].width, flats[0].height)
+    if width > 65535 || height > 65535 { fail .TooLarge }
+    let is_opaque = flats.all { flat => flat.is_opaque }
+    let colors = if e.colors == 0 { 256 } else { e.colors }
+    let places: Vec<u64> = [i for i in 0..flats.len()]
+    let frames = std.tasks.par_map_dynamic(places, 1) { i =>
+        // Frames without holes only need what changed since the one before.
+        let area = if is_opaque && i > 0 { changed_area(flats[i - 1], flats[i]) } else { paint.Area { width, height } }
+        let part = if area.width == width && area.height == height { flats[i].indexed(colors, e.dither, true) } else { flats[i].part(area).indexed(colors, e.dither, true) }
+        GifFrame { picture: move part, x: area.x.to_u64(), y: area.y.to_u64(), hundredths: std.num.max((a.milliseconds + 5) / 10, 1), clears: !is_opaque }
+    }
+    write_gif(width, height, frames, a.loops)
+}
+
+/// The smallest area with all differences, and at least one pixel.
+priv fn changed_area(a: Flat, b: Flat) -> paint.Area {
+    let (one, other) = (a.bytes.view_of(), b.bytes.view_of())
+    let (left, top, right, bottom): (u64, u64, u64, u64) = (a.width, a.height, 0, 0)
+    for y in 0..a.height {
+        let row = y * a.width * 4
+        for x in 0..a.width {
+            if std.bytes.load_u32_le(one, row + x * 4) == std.bytes.load_u32_le(other, row + x * 4) { continue }
+            left = std.num.min(left, x)
+            right = std.num.max(right, x + 1)
+            top = std.num.min(top, y)
+            bottom = y + 1
+        }
+    }
+    if right == 0 { return paint.Area { width: 1, height: 1 } }
+    paint.Area { x: left.to_i64(), y: top.to_i64(), width: right - left, height: bottom - top }
+}
+
+priv fn Flat.part(f: Flat, area: paint.Area) -> Flat {
+    let out: Vec<u8> = Vec.with_capacity(area.pixels() * 4)
+    for y in area.y..area.bottom() {
+        let from = (y.to_u64() * f.width + area.x.to_u64()) * 4
+        out.push_bytes(f.bytes.view_of()[from..from + area.width * 4])
+    }
+    Flat { width: area.width, height: area.height, bytes: move out, is_opaque: f.is_opaque }
+}
+
+/// Pictures up to this size are written for an estimate, and larger ones only in parts.
+priv const SAMPLE_PIXELS: f64 = 1_048_576.0
+priv const SAMPLE_SIDE: f64 = 256.0
+
+/// About how many bytes `export_part` would write, without doing all of it.
+pub fn estimate(d: document.Document, bounds: shape.Bounds, e: Export) -> u64 needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let scale = if e.scale > 0.0 { e.scale } else { 1.0 }
+    let (width, height) = (bounds.width() * scale, bounds.height() * scale)
+    if width * height <= SAMPLE_PIXELS * 1.5 { return export_part(d, bounds, e)?.len() }
+    // Squares from all over the picture, one below the other.
+    let across = std.num.clamp(std.f64.round(4.0 * std.f64.sqrt(width / height)), 1.0, 16.0)
+    let down = std.f64.ceil(16.0 / across)
+    let sample = Flat { width: 0, height: 0 }
+    for i in 0..(across * down).to_u64() {
+        let (column, row) = ((i % across.to_u64()).to_f64(), (i / across.to_u64()).to_f64())
+        let left = (width - std.num.min(SAMPLE_SIDE, width)) * (column + 0.5) / across
+        let top = (height - std.num.min(SAMPLE_SIDE, height)) * (row + 0.5) / down
+        let side = shape.Bounds.of(bounds.left + left / scale, bounds.top + top / scale, std.num.min(SAMPLE_SIDE, width) / scale, std.num.min(SAMPLE_SIDE, height) / scale)
+        let part = draw_flat(d, side, e)?
+        if i == 0 { sample = Flat { width: part.width, height: 0 } }
+        if part.width == sample.width { sample.append(move part) }
+    }
+    let share = width * height / (sample.width * sample.height).to_f64()
+    (encode(sample, e, 72.0)?.len().to_f64() * share).to_u64()
+}

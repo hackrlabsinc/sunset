@@ -21,7 +21,7 @@
     # What a build or shell needs to compile Blood's `ui` package, `lettering` and `files`.
     toolchain = system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      fileLibraries = with pkgs; [lcms2 libheif libjpeg libwebp];
+      fileLibraries = with pkgs; [lcms2 libheif libjpeg libwebp zlib];
       uiLibraries = with pkgs; [
         fontconfig
         freetype
