@@ -140,15 +140,16 @@ priv fn Scene.links(s: Scene) -> Vec<f32> {
 
 /// Learns the colors of both sides, cuts between them, and goes on with the sides that this gives.
 /// `trust` is how much `likely` counts next to colors.
-priv fn Scene.split(s: Scene, trust: f32, rounds: u64) -> Vec<bool> {
+priv fn Scene.split(s: Scene, trust: f32, rounds: u64) -> Vec<bool> needs { std.tasks.Tasks } {
     let count = s.colors.len()
-    let links = s.links()
+    let grid = GridCut.new(s.width, s.height, s.links())
     let inside = [if s.fixed[i] != 0 { s.fixed[i] > 0 } else { s.likely[i] > 0.5 } for i in 0..count]
     for round in 0..rounds {
         let is_first = round == 0
         let inner = [if !inside[i] { 0.0f32 } else if is_first && s.fixed[i] == 0 { s.likely[i] } else { 1.0f32 } for i in 0..count]
         let outer = [if inside[i] { 0.0f32 } else if is_first && s.fixed[i] == 0 { 1.0 - s.likely[i] } else { 1.0f32 } for i in 0..count]
-        let (inner_kinds, outer_kinds) = (color_kinds(s.colors, inner), color_kinds(s.colors, outer))
+        let kinds = std.tasks.par_map_dynamic([move inner, move outer], 1) { weights => color_kinds(s.colors, weights) }
+        let (inner_kinds, outer_kinds) = (kinds[0].view_of(), kinds[1].view_of())
         if inner_kinds.is_empty() || outer_kinds.is_empty() { return inside }
         let pull = Vec.from_fn(count) { i =>
             if s.fixed[i] != 0 { return s.fixed[i].to_f32() * 1000.0 }
@@ -156,7 +157,7 @@ priv fn Scene.split(s: Scene, trust: f32, rounds: u64) -> Vec<bool> {
             let likely = std.num.clamp(s.likely[i], 0.02, 0.98)
             evidence + trust * std.f32.ln(likely / (1.0 - likely))
         }
-        let next = cut_grid(s.width, s.height, pull, links)
+        let next = grid.cut(pull)
         let changed: u64 = 0
         for i in 0..count { if next[i] != inside[i] { changed += 1 } }
         inside = move next

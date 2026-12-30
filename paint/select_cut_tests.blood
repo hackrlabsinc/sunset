@@ -17,15 +17,18 @@ priv fn cut_cost(width: u64, height: u64, pull: [f32], links: [f32], inside: (u6
     cost
 }
 
-test "a cut costs as little as the best of all splits" {
-    for round in 0..40u64 {
-        let pull = Vec.from_fn(12) { i => std.f32.round(swing_of(round * 1000 + i) * 40.0) / 8.0 }
+test "a cut costs as little as the best of all splits, also after others on the same grid" {
+    for round in 0..20u64 {
         let links = Vec.from_fn(12 * 8) { i => std.f32.round(std.f32.abs(swing_of(round * 1000 + 100 + i)) * 24.0) / 8.0 }
-        let split = cut_grid(4, 3, pull, links)
-        let found = cut_cost(4, 3, pull, links) { i => split[i] }
-        let least = std.f32.MAX
-        for bits in 0..4096u64 { least = std.num.min(least, cut_cost(4, 3, pull, links) { i => (bits >> i) & 1 == 1 }) }
-        assert std.f32.abs(found - least) < 0.001
+        let grid = GridCut.new(4, 3, links)
+        for time in 0..4u64 {
+            let pull = Vec.from_fn(12) { i => std.f32.round(swing_of(round * 1000 + time * 200 + i) * 40.0) / 8.0 }
+            let split = grid.cut(pull)
+            let found = cut_cost(4, 3, pull, links) { i => split[i] }
+            let least = std.f32.MAX
+            for bits in 0..4096u64 { least = std.num.min(least, cut_cost(4, 3, pull, links) { i => (bits >> i) & 1 == 1 }) }
+            assert std.f32.abs(found - least) < 0.001
+        }
     }
 }
 
@@ -39,6 +42,7 @@ test "a cut follows weak links on a larger grid" {
         let to = x.to_i64() + CUT_X[i % 8]
         if (x == 19 && to == 20) || (x == 20 && to == 19) { 0.01f32 } else { 5.0f32 }
     }
-    let split = cut_grid(40, 30, pull, links)
+    let grid = GridCut.new(40, 30, links)
+    let split = grid.cut(pull)
     for i in 0..40u64 * 30 { assert split[i] == (i % 40 < 20) }
 }
