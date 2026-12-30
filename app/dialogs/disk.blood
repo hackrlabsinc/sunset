@@ -26,7 +26,7 @@ pub fn find_places(home: str, user: str) -> Vec<bloodyui.FilePlace> needs { std.
 
 priv fn drive_place(path: str) -> bloodyui.FilePlace { bloodyui.FilePlace { label: file_name(path), path: path.clone(), icon: .HardDrive } }
 
-priv fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return [] }
     [std.path.join(path, entry.name) for entry in entries if entry.kind == .Dir && !entry.name.starts_with(".")]
 }

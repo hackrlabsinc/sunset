@@ -1,0 +1,37 @@
+/// Tests of the copies that are kept of unsaved documents.
+namespace sunset
+
+test "unsaved documents come back at the next start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let base = "/tmp/sunset-recovery-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let first = App {}
+        let .Some(kept) = first.recover(base, "a") else { assert(false); return }
+        first.open_document(document.Document.new(30, 20), "/tmp/there.sunset")
+        first.open_document(document.Document.new(5, 5), "")
+        // Only the first one has changes.
+        first.tabs[0].document.make("Guides", [.Setup(document.Setup { guides: [document.Guide { is_vertical: true, at: 4.0 }] })])
+        assert(first.keep_work(mut kept))
+
+        // While the first run goes on, its copies are its own.
+        let second = App {}
+        let .Some(other) = second.recover(base, "b") else { assert(false); return }
+        assert(second.tabs.is_empty())
+        other.finish()
+
+        kept.finish()
+        let third = App {}
+        let .Some(last) = third.recover(base, "c") else { assert(false); return }
+        assert(third.tabs.len() == 1)
+        assert(third.tabs[0].has_changes())
+        assert(third.tabs[0].path == "/tmp/there.sunset")
+        assert(third.tabs[0].document.width == 30)
+        assert(third.tabs[0].document.setup.guides.len() == 1)
+
+        // Closing it leaves nothing behind.
+        third.close_now(0)
+        assert(third.keep_work(mut last))
+        last.finish()
+        assert(folders_in(base).is_empty())
+    }
+}

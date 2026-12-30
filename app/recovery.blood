@@ -1,0 +1,124 @@
+/// Keeps copies of documents with changes, for when the window closes or the app stops before they
+/// are saved. The next start opens them again.
+namespace sunset
+
+/// Where this run keeps its copies. Each run has a folder of its own, which it holds a lock on.
+pub struct Recovery {
+    folder: str
+    lock: std.os.Fd
+    /// What the copies are of: each tab and the position of its history.
+    kept: Vec<(u64, u64)> = []
+    /// When to keep copies again, in nanoseconds.
+    next: u64 = 0
+}
+
+priv const EVERY: u64 = 60_000_000_000
+priv const LOCK: str = "lock"
+
+/// The folder for all runs. Without a home folder, there is none.
+pub fn recovery_base() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(state) && !state.is_empty() { return .Some(std.path.join(state, "sunset/unsaved")) }
+    let home = std.sys.Env.var("HOME")?
+    .Some(std.path.join(home, if std.os.target_os() == 1 { "Library/Application Support/Sunset/Unsaved" } else { ".local/state/sunset/unsaved" }))
+}
+
+/// Starts a folder for this run, and opens what earlier ones left behind.
+pub fn App.recover(mut app: App, base: str, run: str) -> Option<Recovery> needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let own = std.path.join(base, run)
+    let started = try start_run(own)
+    let .Ok(recovery) = move started else { return .None }
+    for path in folders_in(base) {
+        if path == own { continue }
+        // Another window still works on those that are locked.
+        let taken = try take_lock(path)
+        let .Ok(lock) = move taken else { continue }
+        app.open_copies(path)
+        // The old copies only go once there are new ones.
+        if app.keep_work(mut recovery) { let _ = try std.sys.Fs.remove_tree(path) }
+        let _ = try std.sys.Fs.close(move lock)
+    }
+    .Some(move recovery)
+}
+
+priv fn start_run(folder: str) -> Recovery needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let lock = take_lock(folder)?
+    Recovery { folder: folder.clone(), lock: move lock }
+}
+
+/// Fails if another run has the lock.
+priv fn take_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(std.path.join(folder, LOCK), .Truncate)?
+    let locked = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+    if locked is .Err(e) {
+        let _ = try std.sys.Fs.close(move lock)
+        fail e.clone()
+    }
+    move lock
+}
+
+/// Opens the copies in a folder as documents with changes.
+priv fn App.open_copies(mut app: App, folder: str) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let listed = try std.sys.Fs.list(folder)
+    let .Ok(entries) = move listed else { return }
+    let names = [entry.name.clone() for entry in entries if entry.name.ends_with(".sunset")]
+    names.sort()
+    for name in names {
+        let path = std.path.join(folder, name)
+        let read = try std.sys.Fs.read(path)
+        let .Ok(bytes) = move read else { continue }
+        let opened = try files.open(name, bytes)
+        let .Ok(d) = move opened else { continue }
+        let from: Option<str> = try std.sys.Fs.read_text("$path.from")
+        app.open_document(move d, if from is .Some(place) { place } else { "" })
+        // It is never the same as what is on the disk.
+        app.tabs[app.current].saved_at = NEVER
+    }
+}
+
+/// Stands for a position that no history gets to.
+priv const NEVER: u64 = 0xffffffffffffffff
+
+/// Writes copies of all documents with changes, and removes those of others. Returns whether all of
+/// them are on the disk.
+pub fn App.keep_work(mut app: App, mut r: Recovery) -> bool needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let is_done = true
+    let kept: Vec<(u64, u64)> = []
+    for i in 0..app.tabs.len() {
+        if !app.tabs[i].has_changes() { continue }
+        let state = (app.tabs[i].key, app.tabs[i].document.history.position)
+        if r.kept.contains(state) { kept.push(state); continue }
+        let wrote: Option<()> = try r.write_copy(app.tabs[i])
+        if wrote is .Some(_) { kept.push(state) } else { is_done = false }
+    }
+    for (key, _) in r.kept {
+        let is_gone = for (other, _) in kept { if other == key { break false } } else { true }
+        if is_gone { for ending in [".sunset", ".sunset.from"] { let _ = try std.sys.Fs.remove(std.path.join(r.folder, "$key$ending")) } }
+    }
+    r.kept = move kept
+    is_done
+}
+
+priv fn Recovery.write_copy(r: Recovery, tab: Tab) needs { lettering.Native, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, files.Error } {
+    let path = std.path.join(r.folder, "${tab.key}.sunset")
+    write_whole("$path.from", std.bytes.of_str(tab.path))?
+    write_whole(path, files.save(tab.document)?)?
+}
+
+/// Keeps copies from time to time, while nobody is in the middle of something.
+pub fn App.keep_sometimes(mut app: App, mut r: Recovery) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    if r.next == 0 { r.next = now + EVERY }
+    if now < r.next || !(app.tools.drag is .None) || app.operation is .Some(_) { return }
+    let _ = app.keep_work(mut r)
+    // Large documents take a while, so they are kept less often.
+    let after = std.perf.now_ns()
+    r.next = after + std.num.max(EVERY, (after - now) * 100)
+}
+
+/// Lets go of the folder of this run, and removes it if nothing in it is needed.
+pub fn Recovery.finish(move r: Recovery) needs { std.sys.Fs } {
+    let Recovery { folder, lock, kept, .. } = move r
+    if kept.is_empty() { let _ = try std.sys.Fs.remove_tree(folder) }
+    let _ = try std.sys.Fs.close(move lock)
+}

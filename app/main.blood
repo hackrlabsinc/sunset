@@ -40,9 +40,24 @@ pub fn main() -> u8 {
         app.dialogs.folder = home
         app.panels.families = lettering.families()
         let cmds = ui.Cmds.new<Msg>()
+        if is_scripted { app.open_paths(options.paths, mut cmds); run_script(mut window, mut scene, mut app, options.script); return 0 }
+        let base = recovery_base()
+        let recovery: Option<Recovery> = if base is .Some(folder) { app.recover(folder, "${std.sys.Process.pid()}-${std.perf.now_ns()}") } else { .None }
         app.open_paths(options.paths, mut cmds)
-        if is_scripted { run_script(mut window, mut scene, mut app, options.script); return 0 }
-        bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window => before_frame(mut app, mut window) }
+        let .Some(kept) = move recovery else {
+            // Without a place to keep copies, it still works.
+            bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window => before_frame(mut app, mut window) }
+            return 0
+        }
+        bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window =>
+            app.keep_sometimes(mut kept)
+            before_frame(mut app, mut window)
+        }
+        // A window can close without asking about changes, so they are kept for the next start.
+        app.cancel_drag()
+        app.finish_typing()
+        let _ = app.keep_work(mut kept)
+        kept.finish()
         0
     }
 }
