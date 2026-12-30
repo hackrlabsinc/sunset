@@ -1,0 +1,91 @@
+/// Changes a document in random ways, and compares what the window has with a new picture of it.
+namespace sunset
+
+priv struct ViewDice { state: u64 }
+
+priv fn ViewDice.below(mut d: ViewDice, count: u64) -> u64 {
+    d.state = d.state.wrapping_add(0x9E3779B97F4A7C15)
+    (std.hash.mix64(d.state) >> 8) % count
+}
+priv fn ViewDice.place(mut d: ViewDice) -> f64 { d.below(900).to_f64() - 100.0 }
+priv fn ViewDice.color(mut d: ViewDice) -> paint.Color { paint.Color { r: d.below(5).to_f32() * 0.25, g: d.below(5).to_f32() * 0.25, b: 0.3, a: 0.5 + d.below(2).to_f32() * 0.5 } }
+
+priv fn ViewDice.box(mut d: ViewDice) -> shape.Bounds { shape.Bounds.of(d.place(), d.place(), 5.0 + d.below(400).to_f64(), 5.0 + d.below(400).to_f64()) }
+
+priv fn ViewDice.node(mut d: ViewDice, id: u64) -> document.Node {
+    let content: document.Content = if d.below(2) == 0 {
+        .Shape(document.Drawing { path: shape.ellipse(d.box()), marks: [document.Mark { ink: .Solid(d.color()) }] })
+    } else { .Pixels(document.Pixels { tiles: paint.Tiles.of(paint.Picture.filled(paint.Area.of_bounds(d.box()), d.color())) }) }
+    let props = document.Props { opacity: if d.below(3) == 0 { 0.6 } else { 1.0 } }
+    if d.below(5) == 0 { props.effects = document.Effects { drop_shadows: [document.Shadow { size: 12.0, distance: 20.0 }] } }
+    if d.below(6) == 0 { props.filters = [document.LiveFilter { filter: .GaussianBlur { radius: 9.0 } }] }
+    document.Node { id, props: move props, content: move content }
+}
+
+priv fn ViewDice.selection(mut d: ViewDice, d_area: paint.Area) -> Option<paint.Tiles> {
+    if d.below(4) == 0 { return .None }
+    let tiles = paint.Tiles.mask(d.below(2).to_f32())
+    let journal: Vec<paint.TileChange> = []
+    tiles.write_mask(paint.Mask.filled(paint.Area.of_bounds(d.box()).common(d_area), d.below(3).to_f32() * 0.5), mut journal)
+    .Some(move tiles)
+}
+
+priv fn ViewDice.change(mut d: ViewDice, mut on: document.Document) needs { lettering.Native, std.tasks.Tasks } {
+    if !on.is_open() { on.begin("Step") }
+    let flat = on.flat()
+    let id = if flat.is_empty() { 0 } else { flat[d.below(flat.len())].0 }
+    match d.below(13) {
+        0 | 1 => { let new = on.take_id(); on.change(.Insert { parent: 0, index: d.below(5), node: d.node(new) }) }
+        2 => on.change(.Remove { id })
+        3 | 4 | 5 => {
+            let (area, color) = (paint.Area.of_bounds(d.box()), d.color())
+            on.edit_tiles(id, .Content, area) { mut tiles, x, y, mut journal => if tiles.channels == 4 { tiles.write(paint.Picture.filled(area.moved(-x, -y), color), mut journal) } }
+        }
+        6 => on.change(.Shift { id, x: d.below(90).to_i64() - 45, y: d.below(90).to_i64() - 45 })
+        7 | 8 => { let next = d.selection(on.area()); on.change(.Selection(move next)) }
+        9 => {
+            let setup = on.setup.clone()
+            if d.below(2) == 0 { setup.artboards = [] } else { setup.artboards.push(document.Artboard { name: "One", bounds: d.box() }) }
+            on.change(.Setup(move setup))
+        }
+        10 => on.change(.Size { width: 300 + d.below(600), height: 300 + d.below(500) })
+        11 => { for _ in 0..1 + d.below(3) { let _ = on.undo() } }
+        _ => { let _ = on.redo() }
+    }
+    if d.below(2) == 0 { on.commit() }
+}
+
+/// A color counts as much as its pixel shows.
+priv fn shown_byte(pixels: [u8], i: u64) -> i64 { if i % 4 == 3 { pixels[i].to_i64() } else { pixels[i].to_i64() * pixels[i / 4 * 4 + 3].to_i64() / 255 } }
+
+priv const RATIOS: [f64; 6] = [0.3, 0.5, 1.0, 1.37, 2.0, 6.0]
+
+test "the window shows the document as it is after any change" (seed: u64) {
+    let window = ui.Window.headless(.Dark)
+    provide { ui.WindowHost, lettering.Native, std.tasks.PoolTasks } {
+        let dice = ViewDice { state: seed.wrapping_mul(0x632BE59BD9B4E019) }
+        let tab = Tab { key: 1, document: document.Document.new(700, 600) }
+        for _ in 0..4 { dice.change(mut tab.document) }
+        let ratio = RATIOS[dice.below(6)]
+        let part = ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 260.0 }
+        for step in 0..12 {
+            for _ in 0..dice.below(3) { dice.change(mut tab.document) }
+            if dice.below(6) == 0 { ratio = RATIOS[dice.below(6)] }
+            if dice.below(4) == 0 { part.x = dice.below(400).to_f32(); part.y = dice.below(300).to_f32() }
+            // The rest of a frame can wait while the document changes again.
+            if dice.below(4) == 0 { let _ = tab.prepare_part(ratio, part, mut window); continue }
+            while tab.prepare_part(ratio, part, mut window) {}
+            let fresh = Tab { key: 2, document: tab.document.copied() }
+            fresh.document.selection = tab.document.selection.clone()
+            while fresh.prepare_part(ratio, part, mut window) {}
+            for key in wanted_tiles(ratio, part) {
+                let most: i64 = 0
+                assert(tab.tiles.shown.get_view(key) is .Some(kept) && fresh.tiles.shown.get_view(key) is .Some(new) && kept.stale.is_empty() && kept.pixels.len() == new.pixels.len())
+                if tab.tiles.shown.get_view(key) is .Some(kept) && fresh.tiles.shown.get_view(key) is .Some(new) {
+                    for i in 0..kept.pixels.len() { most = std.num.max(most, std.i64.abs(shown_byte(kept.pixels, i) - shown_byte(new.pixels, i))) }
+                }
+                assert most <= 2
+            }
+        }
+    }
+}

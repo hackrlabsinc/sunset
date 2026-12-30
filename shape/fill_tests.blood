@@ -105,3 +105,60 @@ test "edges from broken points are still drawn somehow" {
     let edges = edges_at(200) { n => if n % 50 == 0 { std.f64.NAN } else { (n % 1000).to_f64() } }
     assert sorted_by_top(edges.clone()).len() == edges.len()
 }
+
+priv fn dice(mut state: u64, count: u64) -> u64 {
+    state = state.wrapping_add(0x9E3779B97F4A7C15)
+    (std.hash.mix64(state) >> 8) % count
+}
+
+/// Looks at every line for each row of samples, and adds up how much of each pixel is inside.
+priv fn simple_cover(lines: [Polyline], rule: FillRule, x: i64, y: i64, width: u64, height: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(width * height, 0.0)
+    for row in 0..height * SAMPLES {
+        let at = y.to_f64() + (row.to_f64() + 0.5) / SAMPLES.to_f64()
+        let crossings: Vec<(f64, i32)> = []
+        for line in lines {
+            for i in 0..line.points.len() {
+                let (a, b) = (line.points[i], line.points[(i + 1) % line.points.len()])
+                if (a.y <= at) == (b.y <= at) { continue }
+                crossings.push((a.x + (at - a.y) / (b.y - a.y) * (b.x - a.x), if a.y < b.y { 1 } else { -1 }))
+            }
+        }
+        crossings.sort_by { (a: (f64, i32), b: (f64, i32)) -> std.Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let winding: i32 = 0
+        for k in 0..crossings.len() {
+            winding += crossings[k].1
+            if !is_inside(winding, rule) || k + 1 == crossings.len() { continue }
+            for i in 0..width {
+                let left = (x + i.to_i64()).to_f64()
+                let share = std.num.min(crossings[k + 1].0, left + 1.0) - std.num.max(crossings[k].0, left)
+                if share > 0.0 { out[row / SAMPLES * width + i] += share / SAMPLES.to_f64() }
+            }
+        }
+    }
+    out
+}
+
+test "any lines cover what a look at each of them gives" (seed: u64) {
+    let state = seed.wrapping_mul(0x632BE59BD9B4E019)
+    for _ in 0..40 {
+        let lines: Vec<Polyline> = []
+        for _ in 0..1 + dice(mut state, 5) {
+            let count = dice(mut state, if dice(mut state, 5) == 0 { 90 } else { 9 })
+            // Far away, and often at whole and half pixels, where edges meet the samples.
+            let (range, parts) = ([30u64, 60, 4000][dice(mut state, 3)], [1u64, 2, 16, 1000][dice(mut state, 4)])
+            let points = [at(dice(mut state, range * parts).to_f64() / parts.to_f64() - range.to_f64() * 0.4, dice(mut state, range * parts).to_f64() / parts.to_f64() - range.to_f64() * 0.4) for _ in 0..count]
+            lines.push(Polyline { points: move points, is_closed: dice(mut state, 2) == 0 })
+        }
+        let edges = Edges.of(lines)
+        for rule in [FillRule.NonZero, .EvenOdd] {
+            let (x, y) = (dice(mut state, 60).to_i64() - 30, dice(mut state, 60).to_i64() - 30)
+            let (width, height) = (dice(mut state, 40), dice(mut state, 40))
+            // What was there before must go.
+            let out: Vec<f32> = Vec.filled(width * height, 0.7)
+            edges.cover(rule, x, y, width, mut out.view_of_mut())
+            let wanted = simple_cover(lines, rule, x, y, width, height)
+            for i in 0..out.len() { assert(std.f64.abs(out[i].to_f64() - wanted[i]) < 0.001) }
+        }
+    }
+}

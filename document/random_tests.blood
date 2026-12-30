@@ -1,0 +1,268 @@
+/// Changes random documents in random ways, and checks that a cache in use shows the same as a new one.
+namespace document
+
+/// Random numbers that are the same for each seed.
+priv struct Dice { state: u64 }
+
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9E3779B97F4A7C15)
+    std.hash.mix64(d.state)
+}
+priv fn Dice.below(mut d: Dice, count: u64) -> u64 { (d.next() >> 8) % count }
+priv fn Dice.between(mut d: Dice, from: i64, to: i64) -> i64 { from + d.below((to - from).to_u64()).to_i64() }
+priv fn Dice.share(mut d: Dice) -> f64 { d.below(1000).to_f64() / 1000.0 }
+/// Whether something with this chance in percent happens.
+priv fn Dice.hits(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+priv const WIDTH: u64 = 150
+priv const HEIGHT: u64 = 110
+
+priv fn Dice.color(mut d: Dice) -> paint.Color { paint.Color { r: d.share().to_f32(), g: d.share().to_f32(), b: d.share().to_f32(), a: if d.hits(80) { 1.0 } else { 0.5 } } }
+
+priv fn Dice.box(mut d: Dice) -> shape.Bounds { shape.Bounds.of(d.between(-30, 130).to_f64() + d.below(4).to_f64() * 0.25, d.between(-30, 90).to_f64(), 4.0 + d.share() * 90.0, 4.0 + d.share() * 70.0) }
+
+priv fn Dice.path(mut d: Dice) -> shape.Path {
+    let b = d.box()
+    if d.hits(50) { shape.ellipse(b) } else { shape.rectangle(b) }
+}
+
+priv fn Dice.ink(mut d: Dice) -> Ink {
+    if d.hits(65) { return .Solid(d.color()) }
+    .Gradient(paint.Gradient { kind: paint.GRADIENT_KINDS[d.below(5)], ..paint.Gradient.between(d.color(), d.color()) })
+}
+
+priv fn Dice.marks(mut d: Dice) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if d.hits(85) { out.push(Mark { ink: d.ink() }) }
+    if d.hits(40) { out.push(Mark { kind: .Stroke(shape.Stroke { width: 1.0 + d.share() * 12.0, side: [shape.StrokeSide.Center, shape.StrokeSide.Inside, shape.StrokeSide.Outside][d.below(3)] }), ink: d.ink(), is_visible: d.hits(90) }) }
+    out
+}
+
+priv fn Dice.pixels(mut d: Dice) -> Pixels {
+    let side = if d.hits(10) { 0 } else { 5 + d.below(if d.hits(20) { 330 } else { 80 }) }
+    let picture = if d.hits(60) { spots(paint.Area { x: d.between(-20, 250), y: d.between(-20, 250), width: side, height: side }) } else { paint.Picture.filled(paint.Area { width: side, height: side }, d.color()) }
+    Pixels { x: d.between(-20, 100) - picture.area.x, y: d.between(-20, 70) - picture.area.y, tiles: paint.Tiles.of(picture) }
+}
+
+priv fn Dice.mask(mut d: Dice) -> LayerMask {
+    let tiles = if d.hits(30) { paint.Tiles.mask(if d.hits(50) { 1.0 } else { 0.4 }) } else { paint.Tiles.of_mask(spots(paint.Area { width: 20 + d.below(70), height: 20 + d.below(70) }).alpha()) }
+    LayerMask { tiles: move tiles, x: d.between(-20, 80), y: d.between(-20, 80), is_on: d.hits(90), is_linked: d.hits(75), density: if d.hits(80) { 1.0 } else { 0.5 }, feather: if d.hits(60) { 0.0 } else { d.share().to_f32() * 12.0 } }
+}
+
+priv fn Dice.effects(mut d: Dice) -> Effects {
+    let out = Effects { is_on: d.hits(90) }
+    if d.hits(35) { out.drop_shadows.push(Shadow { angle: d.below(360).to_f32(), size: d.below(20).to_f32(), distance: d.below(20).to_f32(), spread: d.share().to_f32() }) }
+    if d.hits(15) { out.inner_shadows.push(Shadow { angle: d.below(360).to_f32(), size: d.below(12).to_f32() }) }
+    if d.hits(15) { out.outer_glow = .Some(Glow { ink: d.ink() }) }
+    if d.hits(15) { out.inner_glow = .Some(Glow { ink: d.ink(), is_from_center: d.hits(50) }) }
+    if d.hits(15) { out.bevel = .Some(Bevel { style: [BevelStyle.Inner, .Outer, .Emboss, .Pillow][d.below(4)] }) }
+    if d.hits(15) { out.satin = .Some(Satin {}) }
+    if d.hits(25) { out.overlays.push(Overlay { ink: d.ink(), opacity: 0.6 }) }
+    if d.hits(30) { out.outlines.push(Outline { ink: d.ink(), size: 1.0 + d.below(6).to_f32(), side: [shape.StrokeSide.Center, .Inside, .Outside][d.below(3)] }) }
+    out
+}
+
+priv fn Dice.filter(mut d: Dice, masks: [FilterMask]) -> LiveFilter {
+    let filter: paint.Filter = if d.hits(35) { .GaussianBlur { radius: 1.0 + d.share().to_f32() * 40.0 } } else if d.hits(15) { .Offset { x: d.below(60).to_f32(), y: d.below(60).to_f32(), outside: .Wrap } } else {
+        let groups = paint.filter_groups()
+        let at = d.below(groups.len())
+        groups[at].filters[d.below(groups[at].filters.len())].clone()
+    }
+    LiveFilter { filter: move filter, is_on: d.hits(90), opacity: if d.hits(75) { 1.0 } else { 0.5 }, blend: if d.hits(85) { .Normal } else { .Multiply }, mask: if !masks.is_empty() && d.hits(60) { masks[0].id } else { 0 } }
+}
+
+/// Modes that turn a tiny difference into a large one are left out.
+priv const MODES: [paint.Blend; 9] = [.Multiply, .Screen, .Overlay, .Darken, .LinearDodge, .Difference, .HardLight, .Luminosity, .PassThrough]
+
+priv fn Dice.props(mut d: Dice, masks: [FilterMask]) -> Props {
+    let out = Props { is_visible: d.hits(88), opacity: if d.hits(70) { 1.0 } else { d.share().to_f32() }, fill: if d.hits(88) { 1.0 } else { 0.4 }, blend: if d.hits(75) { .Normal } else { MODES[d.below(9)] }, is_clipped: d.hits(18) }
+    if d.hits(12) { out.vector_mask = .Some(VectorMask { path: d.path(), is_inverted: d.hits(30), feather: if d.hits(60) { 0.0 } else { 6.0 } }) }
+    if d.hits(25) { out.effects = d.effects() }
+    if d.hits(30) { for _ in 0..1 + d.below(2) { out.filters.push(d.filter(masks)) } }
+    out
+}
+
+priv fn Dice.matrix(mut d: Dice) -> shape.Matrix {
+    let size = 0.3 + d.share() * 1.6
+    shape.Matrix.scaling(size, 0.3 + d.share() * 1.6).then(shape.Matrix.turning(if d.hits(40) { 0.0 } else { d.share() * 6.0 })).then(shape.Matrix.moving(shape.at(d.between(-20, 90).to_f64(), d.between(-20, 60).to_f64())))
+}
+
+priv fn Dice.content(mut d: Dice, mut in_doc: Document, depth: u64) -> Content needs { lettering.Native } {
+    match d.below(20) {
+        k if k < 8 => .Pixels(d.pixels())
+        k if k < 13 => .Shape(Drawing { path: d.path(), marks: d.marks() })
+        13 => {
+            let text = Text { text: "Ab c", runs: [TextRun { length: 4, style: TextStyle { font: lettering.Type { size: 12.0 + d.share() * 40.0 }, color: d.color() } }], matrix: d.matrix(), marks: if d.hits(30) { d.marks() } else { [] } }
+            .Text(text.measured())
+        }
+        14 => .Fill(d.ink())
+        15 => .Adjustment(if d.hits(50) { .Invert } else { .BrightnessContrast { brightness: 40.0, contrast: 20.0, is_legacy: false } })
+        16 => {
+            let source = Document.new(60, 50)
+            for _ in 0..2 { d.insert(mut source, 2) }
+            let version = in_doc.take_id()
+            .Placed(Placed { source: Box.new(move source), version, matrix: d.matrix() })
+        }
+        _ => if depth < 2 { .Group } else { .Pixels(d.pixels()) }
+    }
+}
+
+/// Adds a random node, and more in it if it is a group.
+priv fn Dice.insert(mut d: Dice, mut to: Document, depth: u64) needs { lettering.Native } {
+    let parent = d.group(to)
+    let id = to.take_id()
+    let content = d.content(mut to, depth)
+    let node = Node { id, props: d.props([]), content: move content }
+    if d.hits(15) { node.mask = .Some(d.mask()) }
+    if d.hits(10) { node.filter_masks.push(FilterMask { id: 1000 + id, mask: d.mask() }); node.props.filters.push(d.filter(node.filter_masks)) }
+    if node.is_group() {
+        for _ in 0..d.below(4) {
+            let child = Node { id: to.take_id(), content: .Group }
+            child.content = d.content(mut to, depth + 1)
+            child.props = d.props([])
+            node.children.push(move child)
+        }
+    }
+    to.change(.Insert { parent, index: d.below(6), node: move node })
+}
+
+/// A group, or 0.
+priv fn Dice.group(mut d: Dice, of: Document) -> u64 {
+    if d.hits(50) { return 0 }
+    let groups = [id for (id, _) in of.flat() if of.find(id) is .Some(node) && node.is_group()]
+    if groups.is_empty() { 0 } else { groups[d.below(groups.len())] }
+}
+
+priv fn Dice.node(mut d: Dice, of: Document) -> u64 {
+    let flat = of.flat()
+    if flat.is_empty() { 0 } else { flat[d.below(flat.len())].0 }
+}
+
+/// Paints on a node or its mask, as the brush does.
+priv fn Dice.paint(mut d: Dice, mut on: Document, id: u64) {
+    let layer = if d.hits(30) { Layer.Mask } else { Layer.Content }
+    let area = paint.Area { x: d.between(-40, 150), y: d.between(-40, 110), width: 1 + d.below(60), height: 1 + d.below(60) }
+    let (color, erases) = (d.color(), d.hits(30))
+    on.edit_tiles(id, layer, area) { mut tiles, x, y, mut journal =>
+        let part = area.moved(-x, -y)
+        if tiles.channels == 1 { tiles.write_mask(paint.Mask.filled(part, color.r), mut journal) } else { tiles.write(if erases { paint.Picture.clear(part) } else { paint.Picture.filled(part, color) }, mut journal) }
+        if erases && layer == .Content { tiles.drop_empty(mut journal) }
+    }
+}
+
+/// Makes one or more changes, and returns what they are called.
+priv fn Dice.change(mut d: Dice, mut on: Document) -> str needs { lettering.Native, std.tasks.Tasks } {
+    let id = d.node(on)
+    let kind = d.below(26)
+    // Some changes are parts of a step that stays open, and may be taken back.
+    let is_whole = !on.is_open() || d.hits(30)
+    if is_whole { on.begin("Step") }
+    let name = match kind {
+        0 | 1 | 2 => { d.insert(mut on, 0); "insert" }
+        3 => { on.change(.Remove { id }); "remove" }
+        4 => { on.change(.Move { id, parent: d.group(on), index: d.below(6) }); "move" }
+        5 | 6 => {
+            if on.find(id) is .Some(node) { let next = d.props(node.filter_masks); on.change(.Props { id, props: move next }) }
+            "props"
+        }
+        7 => {
+            // Only small things, so that caches stay in use.
+            if on.find(id) is .Some(node) { on.change(.Props { id, props: Props { opacity: d.share().to_f32(), is_visible: d.hits(70), is_clipped: d.hits(15), ..node.props.clone() } }) }
+            "fade"
+        }
+        8 => { if on.find(id) is .Some(node) && !node.is_group() { let next = d.content(mut on, 2); on.change(.Content { id, content: move next }) }; "content" }
+        9 => { on.change(.Mask { id, mask: if d.hits(70) { .Some(d.mask()) } else { .None } }); "mask" }
+        10 => {
+            let old = if on.find(id) is .Some(node) && !node.filter_masks.is_empty() { node.filter_masks[0].id } else { 1000 + id }
+            on.change(.FilterMask { id, mask_id: old, mask: if d.hits(80) { .Some(d.mask()) } else { .None } })
+            "filter mask"
+        }
+        11 | 12 | 13 => { d.paint(mut on, id); "paint" }
+        14 => { on.change(.Shift { id, x: d.between(-40, 40), y: d.between(-40, 40) }); "shift" }
+        15 => { on.transform([id], shape.Matrix.moving(shape.at(d.between(-30, 30).to_f64(), d.between(-30, 30).to_f64())), true, d.hits(50)); "drag" }
+        16 => { on.transform([id], d.matrix(), true, d.hits(50)); "transform" }
+        17 => { on.change(.Lift { id, lift: if d.hits(60) { .Some(d.matrix()) } else { .None } }); "lift" }
+        18 => { if d.hits(50) { on.rewind() } else { on.cancel() }; "rewind" }
+        19 => { for _ in 0..1 + d.below(4) { let _ = on.undo() }; "undo" }
+        20 => { for _ in 0..1 + d.below(4) { let _ = on.redo() }; "redo" }
+        21 => { let _ = on.copy_in_place([id]); "copy" }
+        22 => { let _ = if d.hits(50) { on.group([id, d.node(on)], "Group") } else { on.make_smart([id]) }; "group" }
+        23 => { let _ = on.ungroup([id]); "ungroup" }
+        24 => { on.change(.Size { width: WIDTH + d.below(60), height: HEIGHT - d.below(40) }); "size" }
+        _ => { let m = d.matrix(); on.change(.Matrix { id, matrix: m }); "matrix" }
+    }
+    if on.is_open() && d.hits(60) { on.commit() }
+    name
+}
+
+priv fn screen_of(d: Document, scale: f64) -> paint.Area { paint.Area { width: (d.width.to_f64() * scale).to_u64(), height: (d.height.to_f64() * scale).to_u64() } }
+
+/// Whether effects grow the edges of something.
+priv fn Document.has_edges(d: Document) -> bool {
+    for (id, _) in d.flat() { if d.find(id) is .Some(node) && !node.props.effects.is_empty() { return true } }
+    false
+}
+
+/// The nodes of a document, to see what is wrong.
+priv fn outline(d: Document) -> str {
+    let lines = [if d.find(id) is .Some(node) { "$depth ${node.kind_title()} $id ${node.props} mask ${node.mask is .Some(_)} at ${node.bounds()}" } else { "" } for (id, depth) in d.flat()]
+    std.text.join(lines, "\n")
+}
+
+/// The first pixel that differs, outside of `except`.
+priv fn difference(a: paint.Picture, b: paint.Picture, except: paint.Area, most: f32) -> Option<str> {
+    for y in a.area.y..a.area.bottom() {
+        for x in a.area.x..a.area.right() {
+            if except.contains(x, y) { continue }
+            let (one, two) = (a.at(x, y), b.at(x, y))
+            for k in 0..4u64 { if !(std.f32.abs(one[k] - two[k]) <= most) { return .Some("at $x, $y: ${one[k]} and ${two[k]}") } }
+        }
+    }
+    .None
+}
+
+test "a cache in use shows the same as a new one after any change" (seed: u64) {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let dice = Dice { state: seed.wrapping_mul(0x632BE59BD9B4E019) }
+        let d = Document.new(WIDTH, HEIGHT)
+        for _ in 0..3 + dice.below(4) { dice.insert(mut d, 0) }
+        let scales = [0.21f64, 0.5, 1.0, 1.3]
+        let scale = scales[dice.below(4)]
+        let cache = Cache {}
+        cache.prepare(mut d, scale)
+        let _ = d.take_damage()
+        let shown = cache.render(d, screen_of(d, scale), scale)
+        for step in 0..STEPS {
+            let names: Vec<str> = []
+            // Several changes can come between two frames.
+            for _ in 0..1 + dice.below(2) * dice.below(3) { names.push(dice.change(mut d)) }
+            let is_zoomed = dice.hits(10)
+            let wrong = ""
+            if is_zoomed { scale = scales[dice.below(4)] }
+            let damage = d.take_damage()
+            cache.prepare(mut d, scale)
+            let area = screen_of(d, scale)
+            let now = cache.render(d, area, scale)
+            let what = std.text.join(names, ", ")
+            let (copy, fresh) = (d.copied(), Cache {})
+            fresh.prepare(mut copy, scale)
+            // Rounding in a blur decides where the outermost edge of a layer is, by a pixel at most.
+            let has_edges = d.has_edges()
+            if difference(now, fresh.render(copy, area, scale), paint.Area {}, if has_edges { 0.3 } else { 0.004 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: old pixels $where_at\n${outline(d)}" }
+            if difference(now, render_part(d, area, scale), paint.Area {}, if has_edges { 0.3 } else { 0.02 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: other pixels in parts $where_at\n${outline(d)}" }
+            if !is_zoomed && !damage.is_all && now.area == shown.area {
+                let marked = paint.Area.of_bounds(scaled_bounds(damage.area.bounds(), scale)).grown(3)
+                if difference(now, shown, marked, if has_edges { 0.3 } else { 0.004 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: outside of the damage $where_at\n${outline(d)}" }
+            }
+            for _ in 0..3 {
+                let part = paint.Area { x: dice.below(area.width).to_i64(), y: dice.below(area.height).to_i64(), width: 1 + dice.below(40), height: 1 + dice.below(40) }.common(area)
+                if difference(cache.render(d, part, scale), now.part(part), paint.Area {}, if has_edges { 0.3 } else { 0.02 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: other pixels in $part $where_at\n${outline(d)}" }
+            }
+            assert wrong == ""
+            shown = move now
+        }
+    }
+}
+
+/// More of them and more seeds find more.
+priv const STEPS: u64 = 12

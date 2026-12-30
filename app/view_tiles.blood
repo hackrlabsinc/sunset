@@ -48,12 +48,16 @@ pub fn shows_outside(d: document.Document) -> bool { !d.setup.artboards.is_empty
 /// Draws what is missing or changed in the part that shows. Returns whether the window needs another
 /// frame, to show what is new or to draw the rest, which waits so that the window stays quick.
 pub fn Tab.prepare_tiles(mut tab: Tab, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
-    let ratio = tab.viewer.ratio().to_f64()
+    tab.prepare_part(tab.viewer.ratio().to_f64(), tab.viewer.visible_part(), mut window)
+}
+
+/// The same for a part in pixels of the document.
+fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
     if ratio <= 0.0 { return true }
     let damage = tab.document.take_damage()
     if ratio != tab.tiles.ratio { tab.tiles.start_zoom(ratio, mut window) } else { tab.tiles.mark(damage, ratio) }
     tab.cache.prepare(mut tab.document, ratio)
-    let wanted = tab.wanted_tiles(ratio)
+    let wanted = wanted_tiles(ratio, part)
     tab.tiles.drop_far(wanted, mut window)
     let missing: Vec<StalePart> = []
     for key in wanted {
@@ -130,8 +134,7 @@ fn scaled_area(a: paint.Area, ratio: f64) -> paint.Area {
 fn tile_area(key: paint.TileKey) -> paint.Area { paint.Area { x: key.column * TILE, y: key.row * TILE, width: TILE.to_u64(), height: TILE.to_u64() } }
 
 /// The tiles that show, those in the middle first.
-priv fn Tab.wanted_tiles(tab: Tab, ratio: f64) -> Vec<paint.TileKey> {
-    let part = tab.viewer.visible_part()
+fn wanted_tiles(ratio: f64, part: ui.Rect) -> Vec<paint.TileKey> {
     let shown = paint.Area.around(part.x.to_f64() * ratio, part.y.to_f64() * ratio, (part.x + part.w).to_f64() * ratio, (part.y + part.h).to_f64() * ratio)
     if shown.is_empty() { return [] }
     let out: Vec<paint.TileKey> = []

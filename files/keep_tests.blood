@@ -1,10 +1,10 @@
 namespace files
 
 /// Files as the app would write them.
-priv struct Folder { files: Map<str, Vec<u8>> = Map.new(), index: Vec<u8> = [], written: u64 = 0, turn: u64 = 0 }
+struct Folder { files: Map<str, Vec<u8>> = Map.new(), index: Vec<u8> = [], written: u64 = 0, turn: u64 = 0 }
 
 /// Takes one step, and returns whether it replaced the index.
-priv fn Folder.step(mut f: Folder, mut kept: KeptDocument, d: document.Document) -> bool needs { std.tasks.Tasks } fails { Error } {
+fn Folder.step(mut f: Folder, mut kept: KeptDocument, d: document.Document) -> bool needs { std.tasks.Tasks } fails { Error } {
     match kept.step(d, 0)? {
         .None => false
         .File { name, bytes } => {
@@ -22,9 +22,9 @@ priv fn Folder.step(mut f: Folder, mut kept: KeptDocument, d: document.Document)
     }
 }
 
-priv fn Folder.finish(mut f: Folder, mut kept: KeptDocument, d: document.Document) needs { std.tasks.Tasks } fails { Error } { while !f.step(mut kept, d)? {} }
+fn Folder.finish(mut f: Folder, mut kept: KeptDocument, d: document.Document) needs { std.tasks.Tasks } fails { Error } { while !f.step(mut kept, d)? {} }
 
-priv fn Folder.open(f: Folder) -> (document.Document, KeptDocument) needs { std.tasks.Tasks } fails { Error } {
+fn Folder.open(f: Folder) -> (document.Document, KeptDocument) needs { std.tasks.Tasks } fails { Error } {
     let index = read_kept_index(f.index)?
     let bytes: Vec<Vec<u8>> = []
     for name in index.names() { if f.files.get_view(name) is .Some(found) { bytes.push(found.to_owned()) } }
