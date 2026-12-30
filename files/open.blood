@@ -1,0 +1,73 @@
+/// Finds out what a file is and opens it.
+namespace files
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Sunset, Png, Jpeg, Webp, Gif, Bmp, Tiff, Tga, Qoi, Pnm, Heif }
+
+/// What a file is, by its content. The name only counts for TGA, which has no mark of its own.
+pub fn kind_of(name: str, d: [u8]) -> Option<Kind> {
+    if is_sunset(d) { return .Some(.Sunset) }
+    if starts_with(d, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if starts_with(d, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if starts_with(d, b"RIFF") && d.len() >= 12 && std.bytes.eq(d[8..12], b"WEBP") { return .Some(.Webp) }
+    if starts_with(d, b"GIF8") { return .Some(.Gif) }
+    if starts_with(d, b"BM") && d.len() > 26 { return .Some(.Bmp) }
+    if starts_with(d, b"II*\0") || starts_with(d, b"MM\0*") || starts_with(d, b"II+\0") || starts_with(d, b"MM\0+") { return .Some(.Tiff) }
+    if starts_with(d, b"qoif") { return .Some(.Qoi) }
+    if d.len() > 7 && d[0] == 'P' && d[1] >= '1' && d[1] <= '7' && (std.text.is_ascii_space(d[2]) || d[2] == '#') { return .Some(.Pnm) }
+    if d.len() >= 12 && std.bytes.eq(d[4..8], b"ftyp") { return .Some(.Heif) }
+    if std.text.ascii_lower_str(name).ends_with(".tga") { return .Some(.Tga) }
+    .None
+}
+
+/// The name of a file without folders and the ending.
+fn title_of(name: str) -> str {
+    let start = std.num.max((name.rfind("/") ?? std.u64.MAX).wrapping_add(1), (name.rfind("\\") ?? std.u64.MAX).wrapping_add(1))
+    let dot = name.rfind(".") ?? name.len()
+    name[start..if dot > start { dot } else { name.len() }].clone()
+}
+
+/// Opens a file of any known kind as a document.
+pub fn open(name: str, d: [u8]) -> document.Document needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let .Some(kind) = kind_of(name, d) else { fail .Unknown }
+    match kind {
+        .Sunset => load(d)?
+        _ => read_raster(kind, d)?.to_document(title_of(name))
+    }
+}
+
+priv fn read_raster(kind: Kind, d: [u8]) -> Raster needs { Native, std.tasks.Tasks } fails { Error } {
+    match kind {
+        .Png => read_png(d)?
+        .Jpeg => read_jpeg(d)?
+        .Webp => read_webp(d)?
+        .Bmp => read_bmp(d)?
+        .Tiff => read_tiff(d)?
+        .Tga => read_tga(d)?
+        .Pnm => read_pnm(d)?
+        .Heif => read_heif(d)?
+        _ => read_simple(d)?
+    }
+}
+
+/// Opens a file as a smart object for `d`, in the middle, and smaller if it doesn't fit. The app
+/// adds the node.
+pub fn place(mut d: document.Document, name: str, bytes: [u8]) -> document.Node needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let source = open(name, bytes)?
+    let (width, height) = (source.width.to_f64(), source.height.to_f64())
+    let scale = std.num.min(std.num.min(d.width.to_f64() / width, d.height.to_f64() / height), 1.0)
+    let matrix = shape.Matrix { a: scale, d: scale, e: (d.width.to_f64() - width * scale) * 0.5, f: (d.height.to_f64() - height * scale) * 0.5 }
+    let props = document.Props { name: title_of(name) }
+    document.Node { id: d.take_id(), props: move props, content: .Placed(document.Placed { source: Box.new(move source), version: d.take_id(), matrix }) }
+}
+
+/// Opens a picture as a layer of pixels for `d`, in the middle at its own size. Documents with
+/// layers become one.
+pub fn place_pixels(mut d: document.Document, name: str, bytes: [u8]) -> document.Node needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let source = open(name, bytes)?
+    let (x, y) = ((d.width.to_i64() - source.width.to_i64()) / 2, (d.height.to_i64() - source.height.to_i64()) / 2)
+    let tiles = if source.nodes.len() == 1 && source.nodes[0].props == (document.Props { name: source.name.clone() }) && source.nodes[0].content is .Pixels(only) && only.x == 0 && only.y == 0 {
+        only.tiles.clone()
+    } else { paint.Tiles.of(document.render_all(source)) }
+    document.Node { id: d.take_id(), props: document.Props { name: title_of(name) }, content: .Pixels(document.Pixels { tiles: move tiles, x, y }) }
+}

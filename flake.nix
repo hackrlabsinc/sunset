@@ -18,10 +18,11 @@
     version = lib.head (builtins.match ".*\n    version: \"([^\"]+)\".*" (builtins.readFile ./app/package.blood));
     forAllSystems = lib.genAttrs (builtins.attrNames blood-nix.packages);
 
-    # What a build or shell needs to compile Blood's `ui` package and `lettering`.
+    # What a build or shell needs to compile Blood's `ui` package, `lettering` and `files`.
     toolchain = system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      nativeLibraries = with pkgs; [
+      fileLibraries = with pkgs; [lcms2 libheif libjpeg libwebp];
+      uiLibraries = with pkgs; [
         fontconfig
         freetype
         harfbuzz
@@ -30,6 +31,7 @@
         wayland
         blood-nix.packages.${system}.blood-ui
       ];
+      nativeLibraries = uiLibraries ++ fileLibraries;
       headers = map (library: "${lib.getDev library}/include") nativeLibraries;
 
       # Blood only lets a fetched package read system headers that sit beside the
@@ -45,11 +47,13 @@
           '';
       });
     in
-      lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      if pkgs.stdenv.hostPlatform.isLinux
+      then {
         # Library outputs only: the `dev` outputs would add refused header paths.
         buildInputs = map lib.getLib nativeLibraries;
         BLOOD_CC = "${clang}/bin/clang";
-      };
+      }
+      else {buildInputs = fileLibraries;};
 
     # Draws `sans-serif` as Inter and `monospace` as Geist Mono on Linux.
     fontsConf = pkgs:

@@ -1,0 +1,89 @@
+/// The lists of tags that TIFF files are made of, and EXIF too.
+namespace files
+
+@derive(Copy)
+struct Tags { is_little: bool, is_big: bool = false, first: u64 }
+
+/// `at` is where its values are.
+@derive(Copy)
+struct Tag { id: u64, kind: u64, count: u64, at: u64 }
+
+fn read_tags(d: [u8]) -> Option<Tags> {
+    if d.len() < 8 { return .None }
+    let t = Tags { is_little: d[0] == 'I', first: 0 }
+    if d[0] != d[1] || (d[0] != 'I' && d[0] != 'M') { return .None }
+    let version = t.number(d, 2, 2)
+    if version != 42 && version != 43 { return .None }
+    t.is_big = version == 43
+    t.first = if t.is_big { t.number(d, 8, 8) } else { t.number(d, 4, 4) }
+    .Some(t)
+}
+
+/// A whole number of 1 to 8 bytes. What is past the end is 0.
+fn Tags.number(t: Tags, d: [u8], at: u64, size: u64) -> u64 {
+    if at > d.len() || d.len() - at < size { return 0 }
+    let out: u64 = 0
+    for i in 0..size { out = out << 8 | d[at + if t.is_little { size - 1 - i } else { i }].to_u64() }
+    out
+}
+
+/// The tags in the list at `at`.
+fn Tags.list(t: Tags, d: [u8], at: u64) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    let (head, each, wide): (u64, u64, u64) = if t.is_big { (8, 20, 8) } else { (2, 12, 4) }
+    let count = std.num.min(t.number(d, at, head), 4096)
+    for i in 0..count {
+        let from = at + head + i * each
+        if from + each > d.len() { break }
+        let tag = Tag { id: t.number(d, from, 2), kind: t.number(d, from + 2, 2), count: t.number(d, from + 4, wide), at: from + 4 + wide }
+        if tag.size() == 0 || tag.count > d.len() { continue }
+        if tag.size() * tag.count > wide { tag.at = t.number(d, tag.at, wide) }
+        out.push(tag)
+    }
+    out
+}
+
+/// The bytes of each value, or 0 if the kind isn't known.
+priv fn Tag.size(tag: Tag) -> u64 { match tag.kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 | 16 | 17 | 18 => 8, _ => 0 } }
+
+/// The value at `index`, as whole as it is.
+fn Tags.value(t: Tags, d: [u8], tag: Tag, index: u64) -> f64 {
+    if index >= tag.count { return 0.0 }
+    let at = tag.at + index * tag.size()
+    match tag.kind {
+        5 => t.number(d, at, 4).to_f64() / std.num.max(t.number(d, at + 4, 4), 1).to_f64()
+        10 => t.number(d, at, 4).to_u32().to_i32().to_f64() / std.num.max(t.number(d, at + 4, 4), 1).to_u32().to_i32().to_f64()
+        11 => std.f32.from_bits(t.number(d, at, 4).to_u32()).to_f64()
+        12 => std.f64.from_bits(t.number(d, at, 8))
+        _ => t.number(d, at, tag.size()).to_f64()
+    }
+}
+
+fn Tags.whole(t: Tags, d: [u8], tag: Tag, index: u64) -> u64 { t.value(d, tag, index).to_u64() }
+
+fn Tags.wholes(t: Tags, d: [u8], tag: Tag) -> Vec<u64> { [t.whole(d, tag, i) for i in 0..tag.count] }
+
+/// What a picture's metadata says about how to show it.
+@derive(Copy, Eq, Show)
+struct Exif { orientation: u64 = 1, resolution: Option<f64> = .None }
+
+fn read_exif(d: [u8]) -> Exif {
+    let .Some(t) = read_tags(d) else { return Exif {} }
+    exif_of(t, d, t.list(d, t.first))
+}
+
+fn exif_of(t: Tags, d: [u8], tags: [Tag]) -> Exif {
+    let out = Exif {}
+    let unit: u64 = 2
+    let density: f64 = 0.0
+    for tag in tags {
+        match tag.id {
+            274 => { let turn = t.whole(d, tag, 0); if turn >= 1 && turn <= 8 { out.orientation = turn } }
+            282 => density = t.value(d, tag, 0)
+            296 => unit = t.whole(d, tag, 0)
+            _ => {}
+        }
+    }
+    if density >= 1.0 && density < 100000.0 && unit > 1 { out.resolution = .Some(if unit == 3 { tidy_resolution(density * 2.54) } else { density }) }
+    out
+}

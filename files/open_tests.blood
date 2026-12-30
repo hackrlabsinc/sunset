@@ -1,0 +1,149 @@
+namespace files
+
+/// The files in `fixtures` come from other programs. Most of them have this picture of 7 by 5.
+fn sample_color(x: i64, y: i64) -> [i64; 4] { [x * 40, y * 60, (x + y) * 20, 55 + x * 20 + y * 20] }
+
+fn open_fixture(name: str) -> document.Document needs { Native, lettering.Native, std.tasks.Tasks, std.sys.Fs } fails { Error, std.sys.IoError } {
+    open(name, std.sys.Fs.read("files/fixtures/$name")?)?
+}
+
+fn tiles_of(d: document.Document) -> paint.Tiles { if d.nodes[0].content is .Pixels(pixels) { pixels.tiles.clone() } else { paint.Tiles.colors() } }
+
+/// The largest difference in any channel, in steps of 8 bits.
+fn distance(c: paint.Color, to: [i64; 4]) -> f32 {
+    let out: f32 = 0.0
+    let have = [c.r, c.g, c.b, c.a]
+    for k in 0..4u64 { out = std.num.max(out, std.f32.abs(have[k] * 255.0 - to[k].to_f32())) }
+    out
+}
+
+fn sample_distance(d: document.Document, has_alpha: bool) -> f32 {
+    if d.width != 7 || d.height != 5 { return 1000.0 }
+    let out: f32 = 0.0
+    let tiles = tiles_of(d)
+    for y in 0..5i64 {
+        for x in 0..7i64 {
+            let want = sample_color(x, y)
+            if !has_alpha { want[3] = 255 }
+            out = std.num.max(out, distance(tiles.color_at(x, y), want))
+        }
+    }
+    out
+}
+
+test "pictures without loss open with their exact colors" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        for (name, has_alpha) in [("rgba.png", true), ("interlaced.png", false), ("rgb.bmp", false), ("lzw.tif", false), ("tiled.tif", true), ("rgba.webp", true), ("rgba.tga", true), ("rgba.qoi", true)] {
+            let away = sample_distance(open_fixture(name)?, has_alpha)
+            if away > 0.01 { std.r#test.fail_msg("$name is off by $away") }
+        }
+        assert open_fixture("rgba.png")?.resolution == 300.0
+        assert open_fixture("lzw.tif")?.resolution == 200.0
+        assert open_fixture("rgba.png")?.name == "rgba"
+    }
+}
+
+test "16 bits stay 16 bits" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        for name in ["deep.png", "deep.tif"] {
+            let tiles = tiles_of(open_fixture(name)?)
+            let .Some(words) = tiles.get(paint.TileKey { column: 0, row: 0 }) else { assert false; return }
+            for y in 0..5u64 {
+                for x in 0..7u64 {
+                    let i = (y * paint.SIDE + x) * 4
+                    assert words[i].to_u64() == x * 9001 + y && words[i + 1].to_u64() == y * 12000 + x && words[i + 2].to_u64() == 1000 * (x + y) + 7
+                }
+            }
+        }
+    }
+}
+
+test "palettes, floats and inks become colors" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let palette = tiles_of(open_fixture("palette.png")?)
+        assert distance(palette.color_at(0, 0), [20, 30, 20, 255]) < 0.01 && distance(palette.color_at(2, 0), [93, 20, 53, 255]) < 0.01
+        // Floats without a profile are linear light.
+        let light = tiles_of(open_fixture("float.tif")?).color_at(3, 2)
+        assert std.f32.abs(light.r - encode_light(120.0 / 255.0)) < 0.0001 && std.f32.abs(light.g - encode_light(120.0 / 255.0)) < 0.0001
+        assert sample_distance(open_fixture("cmyk.tif")?, false) < 1.1
+        assert open_fixture("a.gif")?.width == 7
+    }
+}
+
+/// How far the picture of 48 by 32 is from its formula.
+fn smooth_distance(tiles: paint.Tiles, is_turned: bool) -> f32 {
+    let out: f32 = 0.0
+    for y in 0..32i64 {
+        for x in 0..48i64 {
+            let c = if is_turned { tiles.color_at(31 - y, x) } else { tiles.color_at(x, y) }
+            out = std.num.max(out, distance(c, [40 + x * 4, 30 + y * 6, 200 - x * 2, 255]))
+        }
+    }
+    out
+}
+
+test "JPEG, HEIC and AVIF are upright and close" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let turned = open_fixture("turned.jpg")?
+        assert turned.width == 32 && turned.height == 48 && turned.resolution == 240.0
+        assert smooth_distance(tiles_of(turned), true) < 14.0
+        assert smooth_distance(tiles_of(open_fixture("cmyk.jpg")?), false) < 14.0
+        assert smooth_distance(tiles_of(open_fixture("smooth.avif")?), false) < 4.0
+        assert smooth_distance(tiles_of(open_fixture("smooth.heic")?), false) < 14.0
+    }
+}
+
+test "color profiles become sRGB" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let tiles = tiles_of(open_fixture("wide.png")?)
+        let wants: [[i64; 4]; 4] = [[134, 99, 99, 255], [220, 0, 51, 255], [255, 255, 255, 255], [255, 0, 0, 255]]
+        for i in 0..4u64 { assert distance(tiles.color_at(i.to_i64(), 0), wants[i]) < 1.2 }
+    }
+}
+
+test "Lab has the colors of sRGB" {
+    let red = lab_to_rgb(54.29, 80.81, 69.89)
+    assert std.f32.abs(red[0] - 1.0) < 0.003 && red[1] < 0.02 && red[2] < 0.02
+    let gray = lab_to_rgb(53.585, 0.0, 0.0)
+    for k in 0..3u64 { assert std.f32.abs(gray[k] - 0.50196) < 0.002 }
+}
+
+test "text formats of pixels open" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let gray = tiles_of(open("a.pgm", b"P2 # a comment\n2 2\n10\n0 5\n10 2")?)
+        assert distance(gray.color_at(1, 0), [128, 128, 128, 255]) < 0.6 && distance(gray.color_at(0, 1), [255, 255, 255, 255]) == 0.0
+        let bits = tiles_of(open("a.pbm", b"P4 9 1\n\x80\x80")?)
+        assert bits.color_at(0, 0).r == 0.0 && bits.color_at(1, 0).r == 1.0 && bits.color_at(8, 0).r == 0.0
+        let pam = tiles_of(open("a.pam", b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nENDHDR\n\x40\x80")?)
+        assert distance(pam.color_at(0, 0), [64, 64, 64, 128]) < 0.01
+    }
+}
+
+test "broken pictures fail with a reason and never trap" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        assert (try open("a.txt", b"hello there")) is .Err(.Unknown)
+        for name in ["rgba.png", "interlaced.png", "palette.png", "lzw.tif", "tiled.tif", "float.tif", "deep.tif", "turned.jpg", "rgba.webp", "rgb.bmp", "a.gif", "rgba.qoi"] {
+            let bytes = std.sys.Fs.read("files/fixtures/$name")?
+            for at in 0..bytes.len() {
+                let broken = bytes.view_of().to_vec()
+                broken[at] = broken[at] ^ 0x55
+                // Sizes in the header can ask for a lot of memory, which is fine but slow.
+                let _ = if at % 3 == 0 && (at < 14 || at > 30) { try open(name, broken) } else { try open(name, broken.view_of()[0..at]) }
+            }
+        }
+    }
+}
+
+test "placed files are smart objects or layers in the middle" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("files/fixtures/smooth.avif")?
+        let d = document.Document.new(24, 32)
+        let node = place(mut d, "some/smooth.avif", bytes.view_of())?
+        assert node.props.name == "smooth" && node.id != 0
+        let .Placed(placed) = node.content else { assert false; return }
+        assert placed.matrix == (shape.Matrix { a: 0.5, d: 0.5, e: 0.0, f: 8.0 }) && placed.version != node.id
+        let layer = place_pixels(mut d, "smooth.avif", bytes.view_of())?
+        let .Pixels(pixels) = layer.content else { assert false; return }
+        assert pixels.x == -12 && pixels.y == 0 && smooth_distance(pixels.tiles, false) < 4.0
+    }
+}

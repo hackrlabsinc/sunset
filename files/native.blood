@@ -1,0 +1,46 @@
+/// The C code of this package, which calls the libraries for some formats.
+namespace files
+
+/// Handles are pointers, which only this package makes and frees.
+pub shareable extern service Native {
+    priv fn blob_length(blob: u64) -> u64 = "sunset_files_blob_length"
+    priv fn blob_take(blob: u64, mut out: [u8]) = "sunset_files_blob_take"
+
+    priv fn jpeg_inspect(data: [u8], mut width: u32, mut height: u32, mut colors: u32) -> i32 = "sunset_files_jpeg_inspect"
+    priv fn jpeg_decode(data: [u8], mut out: [u8]) -> i32 = "sunset_files_jpeg_decode"
+    priv fn jpeg_encode(pixels: [u8], width: u32, height: u32, quality: u32, is_progressive: u32, full_color: u32) -> u64 = "sunset_files_jpeg_encode"
+
+    priv fn webp_inspect(data: [u8], mut width: u32, mut height: u32) -> i32 = "sunset_files_webp_inspect"
+    priv fn webp_decode(data: [u8], mut out: [u8], width: u32) -> i32 = "sunset_files_webp_decode"
+    priv fn webp_encode(pixels: [u8], width: u32, height: u32, quality: u32, is_lossless: u32) -> u64 = "sunset_files_webp_encode"
+
+    priv fn icc_open(profile: [u8], channels: u32, is_inverted: u32) -> u64 = "sunset_files_icc_open"
+    priv fn icc_open_video(primaries: u32, transfer: u32) -> u64 = "sunset_files_icc_open_video"
+    priv fn icc_apply(handle: u64, from: [u16], mut out: [u16]) = "sunset_files_icc_apply"
+    priv fn icc_close(handle: u64) = "sunset_files_icc_close"
+
+    priv fn heif_open(data: [u8]) -> u64 = "sunset_files_heif_open"
+    priv fn heif_close(handle: u64) = "sunset_files_heif_close"
+    priv fn heif_info(handle: u64, mut out: HeifInfo) = "sunset_files_heif_info"
+    priv fn heif_decode(handle: u64, mut out: [u16], width: u32, height: u32) -> i32 = "sunset_files_heif_decode"
+    priv fn heif_profile(handle: u64) -> u64 = "sunset_files_heif_profile"
+}
+
+/// `sunset_files_heif_info_t` in `native/heif.c`.
+@repr(C)
+@derive(Copy)
+priv struct HeifInfo {
+    width: u32 = 0
+    height: u32 = 0
+    bits: u32 = 0
+    has_alpha: u32 = 0
+    primaries: u32 = 0
+    transfer: u32 = 0
+}
+
+/// Copies the bytes that a library made, and frees them there. Nothing for 0.
+priv fn take_blob(blob: u64) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(Native.blob_length(blob), 0)
+    if blob != 0 { Native.blob_take(blob, mut out.view_of_mut()) }
+    out
+}

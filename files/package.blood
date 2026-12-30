@@ -3,7 +3,7 @@ Package {
     name: "files"
     version: "0.1.0"
     caps: []
-    test_caps: [.Scheduler]
+    test_caps: [.Scheduler, .Fs]
     deps: [
         Dep { name: "shape" }
         Dep { name: "paint" }
@@ -13,6 +13,10 @@ Package {
         Dep { name: "xml", source: .Blood }
         Dep { name: "zip", source: .Blood }
     ]
-    // The tests set text.
-    ffi: .Some { value: Ffi { symbols: ["sunset_files_*"] } }
+    ffi: .Some { value: Ffi {
+        symbols: ["sunset_files_*"]
+        common: Link { c_sources: ["native/blob.c", "native/heif.c", "native/icc.c", "native/jpeg.c", "native/webp.c"], c_flags: ["-std=c23"] }
+        linux: Link { libs: ["optional=turbojpeg", "optional=webp", "optional=heif", "optional=lcms2"] }
+        macos: Link { libs: ["turbojpeg", "webp", "heif", "lcms2"] }
+    } }
 }

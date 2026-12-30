@@ -1,0 +1,221 @@
+/// Pictures as their files have them, and how they become tiles.
+namespace files
+
+@derive(Copy, Eq, Show)
+enum Inks { Gray, Rgb, Cmyk, Lab }
+
+/// Numbers with 8 or 16 bits.
+enum Samples { Bytes(Vec<u8>), Words(Vec<u16>) }
+
+/// A picture without gaps between its rows.
+struct Raster {
+    width: u64
+    height: u64
+    inks: Inks = .Rgb
+    /// Whether an alpha follows the colors of each pixel.
+    has_alpha: bool = true
+    /// Whether the colors are multiplied by the alpha.
+    is_multiplied: bool = false
+    /// Whether 0 is full ink, as in most JPEG files with CMYK.
+    is_inverted: bool = false
+    samples: Samples
+    /// What each number of 16 bits becomes, or nothing to keep them.
+    table: Vec<u16> = []
+    /// A color profile.
+    profile: Vec<u8> = []
+    /// The colors and the curve of video, as ITU-T H.273 numbers them.
+    video: Option<(u32, u32)> = .None
+    /// How to turn it, as in EXIF, where 1 is upright.
+    orientation: u64 = 1
+    /// Pixels per inch.
+    resolution: f64 = 72.0
+}
+
+/// Larger pictures than this would need more memory than most computers have.
+priv const MOST_PIXELS: u64 = 1_000_000_000
+
+fn check_size(width: u64, height: u64) fails { Error } {
+    if width == 0 || height == 0 { fail damaged("the picture has no size") }
+    if width > MAX_SIDE || height > MAX_SIDE || width * height > MOST_PIXELS { fail .TooLarge }
+}
+
+fn Inks.count(inks: Inks) -> u64 { match inks { .Gray => 1, .Rgb | .Lab => 3, .Cmyk => 4 } }
+
+fn Raster.channels(r: Raster) -> u64 { r.inks.count() + if r.has_alpha { 1 } else { 0 } }
+
+/// Whether turning it upright swaps the sides.
+priv fn Raster.is_on_side(r: Raster) -> bool { r.orientation >= 5 && r.orientation <= 8 }
+
+/// The size when it is upright.
+fn Raster.size(r: Raster) -> (u64, u64) { if r.is_on_side() { (r.height, r.width) } else { (r.width, r.height) } }
+
+/// Where the pixel at `(x, y)` of the upright picture is in the file's.
+priv fn Raster.place(r: Raster, x: i64, y: i64) -> i64 {
+    let (right, bottom) = (r.width.to_i64() - 1, r.height.to_i64() - 1)
+    let (from_x, from_y) = match r.orientation {
+        2 => (right - x, y), 3 => (right - x, bottom - y), 4 => (x, bottom - y), 5 => (y, x)
+        6 => (y, bottom - x), 7 => (right - y, bottom - x), 8 => (right - y, x), _ => (x, y)
+    }
+    from_y * (right + 1) + from_x
+}
+
+/// Copies pixels of an upright row, from `x` on, with 16 bits.
+priv fn Raster.read_row(r: Raster, x: u64, y: u64, count: u64, mut out: [u16]) {
+    let channels = r.channels()
+    let start = r.place(x.to_i64(), y.to_i64())
+    let step = (r.place(x.to_i64() + 1, y.to_i64()) - start) * channels.to_i64()
+    let from = start * channels.to_i64()
+    match r.samples {
+        .Bytes(bytes) => {
+            let all = bytes.view_of()
+            for i in 0..count {
+                let at = (from + step * i.to_i64()).to_u64()
+                for k in 0..channels { out[i * channels + k] = all[at + k].to_u16() * 257 }
+            }
+        }
+        .Words(words) => {
+            let all = words.view_of()
+            for i in 0..count {
+                let at = (from + step * i.to_i64()).to_u64()
+                for k in 0..channels { out[i * channels + k] = all[at + k] }
+            }
+        }
+    }
+}
+
+/// The handle of a transform to sRGB, or 0 if the colors are sRGB already.
+priv fn Raster.open_transform(r: Raster) -> u64 needs { Native } {
+    if r.inks == .Lab { return 0 }
+    let handle: u64 = if !r.profile.is_empty() {
+        Native.icc_open(r.profile, r.inks.count().to_u32(), if r.is_inverted { 1 } else { 0 })
+    } else if r.video is .Some((primaries, transfer)) && r.inks == .Rgb { Native.icc_open_video(primaries, transfer) } else { 0 }
+    if handle != 0 && r.inks != .Cmyk && is_plain_transform(handle, r.inks.count()) {
+        Native.icc_close(handle)
+        return 0
+    }
+    handle
+}
+
+/// Whether a transform changes nothing that anyone could see, so that sRGB files keep their numbers.
+priv fn is_plain_transform(handle: u64, count: u64) -> bool needs { Native } {
+    let steps: u64 = 9
+    let from: Vec<u16> = []
+    let want: Vec<u16> = []
+    for i in 0..if count == 3 { steps * steps * steps } else { steps } {
+        let color = [(i % steps * 8191).to_u16(), (i / steps % steps * 8191).to_u16(), (i / steps / steps * 8191).to_u16()]
+        for k in 0..count { from.push(color[k]) }
+        for k in 0..3u64 { want.push(if count == 3 { color[k] } else { color[0] }) }
+    }
+    let out: Vec<u16> = Vec.filled(want.len(), 0)
+    Native.icc_apply(handle, from, mut out.view_of_mut())
+    for i in 0..out.len() { if std.num.max(out[i], want[i]) - std.num.min(out[i], want[i]) > 260 { return false } }
+    true
+}
+
+/// The pixels as tiles of sRGB, upright and with the top left corner at the origin.
+fn Raster.to_tiles(r: Raster) -> paint.Tiles needs { Native, std.tasks.Tasks } {
+    let (width, height) = r.size()
+    let transform = r.open_transform()
+    let keys = paint.keys_in(paint.Area { width, height })
+    let made = std.tasks.par_map(keys) { key => r.tile(key, width, height, transform) }
+    if transform != 0 { Native.icc_close(transform) }
+    let out = paint.Tiles.colors()
+    let i: u64 = 0
+    for tile in move made {
+        if move tile is .Some(words) { let _ = out.swap(paint.TileChange { key: keys[i], tile: .Some(move words) }) }
+        i += 1
+    }
+    out
+}
+
+/// Nothing if all of the tile is transparent.
+priv fn Raster.tile(r: Raster, key: paint.TileKey, width: u64, height: u64, transform: u64) -> Option<Vec<u16>> needs { Native } {
+    let (left, top) = (key.area().x.to_u64(), key.area().y.to_u64())
+    let (across, down) = (std.num.min(paint.SIDE, width - left), std.num.min(paint.SIDE, height - top))
+    let (channels, inks) = (r.channels(), r.inks.count())
+    let out: Vec<u16> = Vec.filled(paint.SIDE * paint.SIDE * 4, 0)
+    let words = out.view_of_mut()
+    let line: Vec<u16> = Vec.filled(across * channels, 0)
+    let packed: Vec<u16> = Vec.filled(across * inks, 0)
+    let colors: Vec<u16> = Vec.filled(across * 3, 0)
+    let is_clear = true
+    for y in 0..down {
+        r.read_row(left, top + y, across, mut line.view_of_mut())
+        for i in 0..across { for k in 0..inks { packed[i * inks + k] = line[i * channels + k] } }
+        if r.has_alpha && r.is_multiplied { divide_by_alpha(mut packed, line, inks, channels) }
+        if transform != 0 { Native.icc_apply(transform, packed, mut colors.view_of_mut()) } else { r.plain_colors(packed, mut colors) }
+        let to = y * paint.SIDE * 4
+        for i in 0..across {
+            let a: u16 = if r.has_alpha { line[i * channels + inks] } else { 65535 }
+            if a != 0 { is_clear = false }
+            for k in 0..3u64 { words[to + i * 4 + k] = colors[i * 3 + k] }
+            words[to + i * 4 + 3] = a
+        }
+    }
+    if is_clear { .None } else { .Some(move out) }
+}
+
+priv fn divide_by_alpha(mut packed: Vec<u16>, line: [u16], inks: u64, channels: u64) {
+    for i in 0..packed.len() / inks {
+        let a = line[i * channels + inks].to_u64()
+        if a == 0 || a == 65535 { continue }
+        for k in 0..inks { packed[i * inks + k] = std.num.min((packed[i * inks + k].to_u64() * 65535 + a / 2) / a, 65535).to_u16() }
+    }
+}
+
+/// Colors without a profile.
+priv fn Raster.plain_colors(r: Raster, from: [u16], mut out: Vec<u16>) {
+    let count = out.len() / 3
+    let to = out.view_of_mut()
+    match r.inks {
+        .Gray => { for i in 0..count { for k in 0..3u64 { to[i * 3 + k] = from[i] } } }
+        .Rgb => { for i in 0..count * 3 { to[i] = from[i] } }
+        .Cmyk => {
+            // Each ink takes away its part of the light.
+            let flip: u64 = if r.is_inverted { 0 } else { 65535 }
+            for i in 0..count {
+                let black = (from[i * 4 + 3].to_u64() ^ flip)
+                for k in 0..3u64 { to[i * 3 + k] = (((from[i * 4 + k].to_u64() ^ flip) * black + 32767) / 65535).to_u16() }
+            }
+        }
+        .Lab => {
+            for i in 0..count {
+                let rgb = lab_to_rgb(from[i * 3].to_f32() / 655.35, from[i * 3 + 1].to_f32() / 257.0 - 128.0, from[i * 3 + 2].to_f32() / 257.0 - 128.0)
+                for k in 0..3u64 { to[i * 3 + k] = paint.to_word(rgb[k]) }
+            }
+        }
+    }
+    if r.table.is_empty() { return }
+    for i in 0..count * 3 { to[i] = r.table[to[i].to_u64()] }
+}
+
+/// From Lab with the white of print, where `l` goes to 100, to sRGB.
+fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let y = (l + 16.0) / 116.0
+    let (x, y, z) = (lab_share(y + a / 500.0) * 0.9642, lab_share(y), lab_share(y - b / 200.0) * 0.8249)
+    [
+        encode_light(3.1338561 * x - 1.6168667 * y - 0.4906146 * z)
+        encode_light(-0.9787684 * x + 1.9161415 * y + 0.0334540 * z)
+        encode_light(0.0719453 * x - 0.2289914 * y + 1.4052427 * z)
+    ]
+}
+
+priv fn lab_share(t: f32) -> f32 { if t > 6.0 / 29.0 { t * t * t } else { (t - 4.0 / 29.0) * 108.0 / 841.0 } }
+
+/// The number that sRGB has for linear light.
+fn encode_light(x: f32) -> f32 {
+    let light = std.num.clamp(x, 0.0, 1.0)
+    if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f32.pow(light, 1.0 / 2.4) - 0.055 }
+}
+
+/// Changes numbers that are `power` of the light to those of sRGB.
+fn gamma_table(power: f64) -> Vec<u16> { [paint.to_word(encode_light(std.f64.pow(i.to_f64() / 65535.0, power).to_f32())) for i in 0..65536u64] }
+
+/// A document with the picture as its only layer.
+fn Raster.to_document(r: Raster, name: str) -> document.Document needs { Native, std.tasks.Tasks } {
+    let (width, height) = r.size()
+    let d = document.Document { name: name.clone(), width, height, resolution: r.resolution }
+    d.nodes.push(document.Node { id: 1, props: document.Props { name: name.clone() }, content: .Pixels(document.Pixels { tiles: r.to_tiles() }) })
+    d.reserve_ids()
+    d
+}

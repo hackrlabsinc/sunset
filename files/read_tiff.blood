@@ -1,0 +1,287 @@
+/// TIFF files. Strips count as tiles that are as wide as the picture.
+namespace files
+
+priv struct Tiff {
+    tags: Tags
+    width: u64 = 0
+    height: u64 = 0
+    /// Of each number.
+    bits: u64 = 1
+    channels: u64 = 1
+    packing: u64 = 1
+    colors: u64 = 0
+    predictor: u64 = 1
+    tile_width: u64 = 0
+    tile_height: u64 = 0
+    offsets: Vec<u64> = []
+    lengths: Vec<u64> = []
+    palette: Vec<u64> = []
+    is_planar: bool = false
+    is_float: bool = false
+    alpha: u64 = 0
+}
+
+priv const PACK_NONE: u64 = 1
+priv const PACK_LZW: u64 = 5
+priv const PACK_DEFLATE: u64 = 8
+priv const PACK_BITS: u64 = 32773
+priv const PACK_OLD_DEFLATE: u64 = 32946
+
+fn read_tiff(d: [u8]) -> Raster needs { std.tasks.Tasks } fails { Error } {
+    let .Some(tags) = read_tags(d) else { fail damaged("the header makes no sense") }
+    let list = tags.list(d, tags.first)
+    let t = Tiff { tags }
+    let profile: Vec<u8> = []
+    for tag in list {
+        let first = tags.whole(d, tag, 0)
+        match tag.id {
+            256 => t.width = first
+            257 => t.height = first
+            258 => {
+                t.bits = first
+                for bits in tags.wholes(d, tag) { if bits != first { fail unsupported("opening a TIFF whose channels have different sizes") } }
+            }
+            259 => t.packing = first
+            262 => t.colors = first
+            266 => { if first != 1 { fail unsupported("opening a TIFF with its bits in the other order") } }
+            273 | 324 => t.offsets = tags.wholes(d, tag)
+            277 => t.channels = first
+            278 | 323 => t.tile_height = first
+            279 | 325 => t.lengths = tags.wholes(d, tag)
+            284 => t.is_planar = first == 2
+            317 => t.predictor = first
+            320 => t.palette = tags.wholes(d, tag)
+            322 => t.tile_width = first
+            338 => t.alpha = first
+            339 => {
+                if first == 2 { fail unsupported("opening a TIFF with signed numbers") }
+                t.is_float = first == 3
+            }
+            34675 => profile = tag_bytes(d, tag)
+            _ => {}
+        }
+    }
+    t.check()?
+    let exif = exif_of(tags, d, list)
+    let inks: Inks = match t.colors { 2 | 3 => .Rgb, 5 => .Cmyk, 8 => .Lab, _ => .Gray }
+    let has_alpha = t.colors != 3 && t.channels > inks.count() && (t.alpha == 1 || t.alpha == 2)
+    // Floats are linear light unless a profile says something else.
+    let is_light = t.is_float && profile.is_empty()
+    let kept = if t.colors == 3 { 1 } else { inks.count() + if has_alpha { 1 } else { 0 } }
+    let numbers = t.width * kept
+    let words: Vec<u16> = Vec.filled(numbers * t.height, 0)
+    let across = (t.width + t.tile_width - 1) / t.tile_width
+    let per_plane = across * ((t.height + t.tile_height - 1) / t.tile_height)
+    std.tasks.par_for_chunks_mut<u16>(mut words.view_of_mut(), numbers * t.tile_height) { down, mut part =>
+        let height = part.len() / numbers
+        for column in 0..across {
+            for plane in 0..if t.is_planar { kept } else { 1 } {
+                let tile = t.unpack(d, plane * per_plane + down * across + column)
+                let (together, step): (u64, u64) = if t.is_planar { (1, 1) } else { (kept, t.channels) }
+                let width = std.num.min(t.tile_width, t.width - column * t.tile_width)
+                t.copy_tile(tile, width, height, step, together, is_light, inks.count(), mut part, column * t.tile_width * kept + plane, kept, numbers)
+            }
+        }
+    }
+    let r = Raster { width: t.width, height: t.height, inks, has_alpha, is_multiplied: t.alpha == 1, samples: .Words([]), profile: move profile, orientation: exif.orientation, resolution: exif.resolution ?? 72.0 }
+    if t.colors == 3 { words = t.look_up(words) }
+    if t.colors == 0 { for word in mut words { word = 65535 - word } }
+    if t.colors == 8 { center_lab(mut words, kept) }
+    r.samples = .Words(move words)
+    r
+}
+
+priv fn tag_bytes(d: [u8], tag: Tag) -> Vec<u8> {
+    let from = std.num.min(tag.at, d.len())
+    d[from..std.num.min(from + tag.count, d.len())].to_vec()
+}
+
+priv fn Tiff.check(mut t: Tiff) fails { Error } {
+    check_size(t.width, t.height)?
+    if t.tile_width == 0 { t.tile_width = t.width }
+    if t.tile_height == 0 || (t.tile_height > t.height && t.tile_width == t.width) { t.tile_height = t.height }
+    check_size(t.tile_width, t.tile_height)?
+    let has_size = if t.is_float { t.bits == 16 || t.bits == 32 } else { t.bits == 8 || t.bits == 16 || t.bits == 32 || (t.channels == 1 && (t.bits == 1 || t.bits == 2 || t.bits == 4)) }
+    if !has_size { fail unsupported("opening a TIFF with ${t.bits} bits for each color") }
+    let has_packing = match t.packing { PACK_NONE | PACK_LZW | PACK_DEFLATE | PACK_BITS | PACK_OLD_DEFLATE => true, _ => false }
+    if !has_packing { fail unsupported("opening a TIFF with compression ${t.packing}") }
+    let has_predictor = t.predictor == 1 || (t.predictor == 2 && t.bits >= 8) || (t.predictor == 3 && t.is_float)
+    if !has_predictor || t.colors > 8 || t.colors == 4 || t.colors == 6 || t.colors == 7 { fail unsupported("opening this kind of TIFF") }
+    let least: u64 = match t.colors { 2 | 8 => 3, 5 => 4, _ => 1 }
+    if t.channels < least || t.channels > 64 { fail damaged("some colors are missing") }
+    if t.colors == 3 && (t.bits > 8 || t.palette.len() < 3 << t.bits.to_u32()) { fail damaged("the palette is missing") }
+    let count = (t.width + t.tile_width - 1) / t.tile_width * ((t.height + t.tile_height - 1) / t.tile_height) * if t.is_planar { t.channels } else { 1 }
+    if t.offsets.len() < count || t.lengths.len() < count { fail damaged("some pixels are missing") }
+}
+
+/// One tile with its lowest bytes first. What is missing becomes zeros.
+priv fn Tiff.unpack(t: Tiff, d: [u8], index: u64) -> Vec<u8> {
+    let channels = if t.is_planar { 1 } else { t.channels }
+    let row = (t.tile_width * channels * t.bits + 7) / 8
+    let size = row * t.tile_height
+    let start = std.num.min(t.offsets[index], d.len())
+    let packed = d[start..std.num.min(start + t.lengths[index], d.len())]
+    let out: Vec<u8> = match t.packing {
+        PACK_LZW => unpack_lzw(packed, size)
+        PACK_BITS => unpack_bits(packed, size)
+        PACK_DEFLATE | PACK_OLD_DEFLATE => {
+            let bytes: Vec<u8> = []
+            let _ = try std.compress.deflate.inflate_zlib_prefix_into(packed, std.compress.deflate.Options { max_out: size, size_hint: size, max_blocks: std.u64.MAX }, mut bytes)
+            bytes
+        }
+        _ => packed[0..std.num.min(packed.len(), size)].to_vec()
+    }
+    out.resize_u8(size, 0)
+    let each = std.num.max(t.bits / 8, 1)
+    if t.predictor == 3 {
+        undo_float_predictor(mut out, row, channels, each)
+        return out
+    }
+    if !t.tags.is_little && each > 1 { swap_bytes(mut out, each) }
+    if t.predictor == 2 { undo_predictor(mut out, row, channels, each) }
+    out
+}
+
+fn undo_predictor(mut d: Vec<u8>, row: u64, channels: u64, each: u64) {
+    for y in 0..d.len() / row {
+        for i in y * row / each + channels..(y + 1) * row / each {
+            match each {
+                1 => d[i] = d[i].wrapping_add(d[i - channels])
+                2 => { let sum = std.bytes.load_u16_le(d, i * 2).wrapping_add(std.bytes.load_u16_le(d, (i - channels) * 2)); d.put_u16_le(i * 2, sum) }
+                _ => { let sum = std.bytes.load_u32_le(d, i * 4).wrapping_add(std.bytes.load_u32_le(d, (i - channels) * 4)); d.put_u32_le(i * 4, sum) }
+            }
+        }
+    }
+}
+
+fn swap_bytes(mut d: Vec<u8>, size: u64) {
+    for i in 0..d.len() / size {
+        for j in 0..size / 2 {
+            let (a, b) = (d[i * size + j], d[i * size + size - 1 - j])
+            d[i * size + j] = b
+            d[i * size + size - 1 - j] = a
+        }
+    }
+}
+
+/// Rows have the highest bytes of all numbers, then their next ones, each as differences.
+fn undo_float_predictor(mut d: Vec<u8>, row: u64, channels: u64, each: u64) {
+    let line: Vec<u8> = Vec.filled(row, 0)
+    let count = row / each
+    for y in 0..d.len() / row {
+        for x in 0..row { line[x] = if x < channels { d[y * row + x] } else { d[y * row + x].wrapping_add(line[x - channels]) } }
+        for x in 0..count { for j in 0..each { d[y * row + x * each + each - 1 - j] = line[j * count + x] } }
+    }
+}
+
+/// Copies the first `together` of every `step` numbers in a tile to `out` from `to` on, as 16 bits.
+priv fn Tiff.copy_tile(t: Tiff, tile: [u8], width: u64, height: u64, step: u64, together: u64, is_light: bool, colors: u64, mut out: [u16], to: u64, kept: u64, stride: u64) {
+    let channels = if t.is_planar { 1 } else { t.channels }
+    let row = (t.tile_width * channels * t.bits + 7) / 8
+    for y in 0..height {
+        for x in 0..width {
+            for k in 0..together {
+                let i = x * step + k
+                let at = y * row + i * t.bits / 8
+                let plane = to % kept + k
+                out[y * stride + to + x * kept + k] = if t.is_float {
+                    let value = if t.bits == 16 { half_at(tile, at) } else { std.f32.from_bits(std.bytes.load_u32_le(tile, at)) }
+                    paint.to_word(if is_light && plane < colors { encode_light(value) } else { value })
+                } else {
+                    match t.bits {
+                        8 => tile[at].to_u16() * 257
+                        16 => std.bytes.load_u16_le(tile, at)
+                        32 => std.bytes.load_u16_le(tile, at + 2)
+                        _ => {
+                            let value = tile[at].to_u32() >> (8 - t.bits - i * t.bits % 8).to_u32() & ((1u32 << t.bits.to_u32()) - 1)
+                            // Colors of a palette stay as they are, times 257.
+                            if t.colors == 3 { (value * 257).to_u16() } else { (value * 65535 / ((1u32 << t.bits.to_u32()) - 1)).to_u16() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Tiff.look_up(t: Tiff, words: [u16]) -> Vec<u16> {
+    let count = 1u64 << t.bits.to_u32()
+    let out: Vec<u16> = Vec.with_capacity(words.len() * 3)
+    for word in words { for k in 0..3u64 { out.push(std.num.min(t.palette[k * count + word.to_u64() / 257], 65535).to_u16()) } }
+    out
+}
+
+/// TIFF has the two colors of Lab as signed numbers.
+priv fn center_lab(mut words: Vec<u16>, channels: u64) {
+    for i in 0..words.len() / channels { for k in 1..3u64 { words[i * channels + k] = words[i * channels + k] ^ 0x8000 } }
+}
+
+/// Bytes that repeat are packed together. Also for PSD.
+fn unpack_bits(d: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let at: u64 = 0
+    while at < d.len() && out.len() < size {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 {
+            let end = std.num.min(at + std.num.min(n + 1, size - out.len()), d.len())
+            out.push_bytes(d[at..end])
+            at += n + 1
+        } else if n > 128 && at < d.len() {
+            for _ in 0..std.num.min(257 - n, size - out.len()) { out.push(d[at]) }
+            at += 1
+        }
+    }
+    out
+}
+
+/// Each code stands for bytes that already are in the result, so a table of places is enough.
+priv fn unpack_lzw(d: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size + 4096)
+    let starts: [u32; 4097] = [0; 4097]
+    let lengths: [u32; 4097] = [0; 4097]
+    let (next, bits): (u64, u64) = (258, 9)
+    let last: Option<(u64, u64)> = .None
+    let (held, held_bits): (u32, u64) = (0, 0)
+    let at: u64 = 0
+    while out.len() < size {
+        while held_bits < bits && at < d.len() {
+            held = held << 8 | d[at].to_u32()
+            held_bits += 8
+            at += 1
+        }
+        if held_bits < bits { break }
+        let code = (held >> (held_bits - bits).to_u32() & ((1u32 << bits.to_u32()) - 1)).to_u64()
+        held_bits -= bits
+        if code == 257 { break }
+        if code == 256 { next = 258; bits = 9; last = .None; continue }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) } else {
+            // A code that isn't in the table yet is the last bytes and their first one again.
+            let (from, length) = if code < next { (starts[code].to_u64(), lengths[code].to_u64()) } else {
+                let .Some((from, length)) = last else { break }
+                (from, length + 1)
+            }
+            if code > next { break }
+            for i in 0..length { out.push(out[from + i]) }
+        }
+        if last is .Some((from, length)) && next < 4096 {
+            starts[next] = from.to_u32()
+            lengths[next] = (length + 1).to_u32()
+            next += 1
+        }
+        last = .Some((start, out.len() - start))
+        // Codes grow one step early.
+        bits = if next + 1 >= 2048 { 12 } else if next + 1 >= 1024 { 11 } else if next + 1 >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+/// A float with 16 bits.
+fn half_at(d: [u8], at: u64) -> f32 {
+    let half = std.bytes.load_u16_le(d, at).to_u32()
+    let (sign, exponent, fraction) = ((half & 0x8000) << 16, half >> 10 & 31, half & 1023)
+    if exponent == 0 { return (if sign != 0 { -1.0 } else { 1.0 }) * fraction.to_f32() / 16777216.0 }
+    if exponent == 31 { return 0.0 }
+    std.f32.from_bits(sign | (exponent + 112) << 23 | fraction << 13)
+}
