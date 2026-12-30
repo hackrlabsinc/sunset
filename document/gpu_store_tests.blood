@@ -1,0 +1,81 @@
+/// The memory for tiles on the graphics card. Without one, these tests have nothing to do.
+namespace document
+
+priv fn mask_key(id: u64) -> GpuKey { GpuKey { id, kind: .Mask, level: 0, key: paint.TileKey { column: 0, row: 0 } } }
+
+priv fn color_key(id: u64) -> GpuKey { GpuKey { kind: .Content, ..mask_key(id) } }
+
+priv fn check_masks() needs { graphics.Native } {
+    let .Some(gpu) = graphics.Gpu.open_own() else { return }
+    defer gpu.close()
+    let .Some(store) = GpuStore.new(gpu, 4 * 4 * UNIT) else { assert false; return }
+    let mask: Vec<u16> = Vec.filled(paint.SIDE * paint.SIDE, 9)
+    let color: Vec<u16> = Vec.filled(paint.SIDE * paint.SIDE * 4, 9)
+    for id in 0..16u64 { assert store.place(mask_key(id), mask) is .Some(_) }
+    // All of them are for the same picture.
+    assert store.place(mask_key(16), mask) is .None
+    assert store.place(color_key(1), color) is .None
+    // The next picture has only colors. Masks that were drawn before have to leave.
+    store.frame += 1
+    let places: Vec<u64> = []
+    for id in 0..4u64 {
+        let .Some(place) = store.place(color_key(id), color) else { assert false; return }
+        assert place % 4 == 0 && !places.contains(place)
+        places.push(place)
+    }
+    assert store.place(color_key(4), color) is .None
+    // And the other way around, with one tile that is still in use.
+    store.frame += 1
+    assert store.place(color_key(2), color) is .Some(_)
+    let quarters: Vec<u64> = []
+    for id in 0..12u64 {
+        let .Some(place) = store.place(mask_key(id), mask) else { assert false; return }
+        assert !quarters.contains(place) && place / 4 != places[2] / 4
+        quarters.push(place)
+    }
+    assert store.place(mask_key(12), mask) is .None
+    // One old mask in each room is still in use, so only masks fit.
+    store.frame += 1
+    assert store.place(color_key(2), color) is .Some(_)
+    let kept: Vec<u64> = []
+    for id in 0..12u64 {
+        if kept.contains(quarters[id] / 4) { continue }
+        kept.push(quarters[id] / 4)
+        assert store.place(mask_key(id), mask) is .Some(_)
+    }
+    assert store.place(color_key(9), color) is .None
+    for id in 20..29u64 { assert store.place(mask_key(id), mask) is .Some(_) }
+    assert store.place(mask_key(29), mask) is .None
+    store.memory.release()
+}
+
+test "old masks leave for other tiles on the graphics card" {
+    provide { graphics.Native } { check_masks() }
+}
+
+priv fn check_full() needs { graphics.Native } {
+    let .Some(gpu) = graphics.Gpu.open_own() else { return }
+    defer gpu.close()
+    let .Some(store) = GpuStore.new(gpu, 1024 * 4 * UNIT) else { assert false; return }
+    let color: Vec<u16> = Vec.filled(paint.SIDE * paint.SIDE * 4, 9)
+    let count = store.memory.size / (4 * UNIT)
+    for id in 0..count { assert store.place(color_key(id), color) is .Some(_) }
+    store.frame += 1
+    gpu.fill()
+    assert store.place(color_key(count), color) is .Some(_)
+    assert !gpu.is_lost()
+    assert store.budget == count * 4 * UNIT && store.memory.size == store.budget
+    // Another document can try again.
+    store.reset()
+    for id in 0..count + 1 { assert store.place(color_key(id), color) is .Some(_) }
+    assert store.memory.size > count * 4 * UNIT
+    gpu.fill()
+    assert gpu.texture(8, 8) is .None
+    assert gpu.texture(8, 8) is .Some(_)
+    assert !gpu.is_lost()
+    store.memory.release()
+}
+
+test "no memory left on the graphics card is harmless" {
+    provide { graphics.Native } { check_full() }
+}

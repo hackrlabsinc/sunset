@@ -160,7 +160,8 @@ priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [Gp
 priv fn GpuView.send_words(mut g: GpuView) -> bool needs { graphics.Native } {
     let size = g.words.len() * 4
     if size > g.word_memory.size {
-        let .Some(larger) = g.gpu.buffer(size * 2) else { return false }
+        let roomy = g.gpu.buffer(size * 2)
+        let .Some(larger) = (if roomy is .Some(_) { roomy } else { g.gpu.buffer(size) }) else { return false }
         g.word_memory.release()
         g.word_memory = larger
     }

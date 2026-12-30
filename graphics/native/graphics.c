@@ -2,7 +2,8 @@
 //
 // wgpu-native returns an object even when it couldn't make it, and using that ends the program. So
 // everything here happens inside of error scopes. After the first error the device counts as lost:
-// every call does nothing from then on, and the app goes on without it.
+// every call does nothing from then on, and the app goes on without it. Only a new buffer or texture
+// that finds no memory is harmless, which wgpu goes on after as well.
 #include <stdint.h>
 #include <string.h>
 
@@ -39,6 +40,7 @@ typedef struct Gpu {
     WGPUComputePassEncoder pass;
     WGPUComputePipeline pipeline; // the one that is set in `pass`
     bool is_lost;
+    bool is_full; // the next buffer or texture finds no memory, for tests
     // Only for a device of its own.
     WGPUInstance instance;
     WGPUAdapter adapter;
@@ -51,9 +53,25 @@ typedef struct Texture {
     uint32_t width, height;
 } Texture;
 
-static void on_error(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *gpu, void *unused) {
-    (void)unused;
+// wgpu-native 29 calls it a validation error when a new buffer or texture finds no memory. Only the
+// text tells.
+static bool is_out_of_memory(WGPUErrorType type, WGPUStringView message) {
+    static const char text[] = "Not enough memory left";
+    if (type == WGPUErrorType_OutOfMemory) return true;
+    if (!message.data || message.length == WGPU_STRLEN) return false;
+    for (size_t i = 0; i + sizeof text - 1 <= message.length; i++) {
+        if (memcmp(message.data + i, text, sizeof text - 1) == 0) return true;
+    }
+    return false;
+}
+
+// `is_full` is only there where having no memory is harmless.
+static void on_error(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *gpu, void *is_full) {
     if (status == WGPUPopErrorScopeStatus_Success && type == WGPUErrorType_NoError) return;
+    if (status == WGPUPopErrorScopeStatus_Success && is_full && is_out_of_memory(type, message)) {
+        *(bool *)is_full = true;
+        return;
+    }
     ((Gpu *)gpu)->is_lost = true;
     fprintf(stderr, "sunset: the graphics card isn't used any more: %.*s\n", (int)message.length, message.data ? message.data : "");
 }
@@ -64,14 +82,25 @@ static void push_scopes(Gpu *gpu) {
 }
 
 // wgpu-native answers before it returns.
-static void pop_scopes(Gpu *gpu) {
+static void pop_scopes_of_memory(Gpu *gpu, bool *is_full) {
     WGPUPopErrorScopeCallbackInfo pop = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
     pop.mode = WGPUCallbackMode_AllowSpontaneous;
     pop.callback = on_error;
     pop.userdata1 = gpu;
+    pop.userdata2 = is_full;
     wgpuDevicePopErrorScope(gpu->device, pop);
     wgpuDevicePopErrorScope(gpu->device, pop);
 }
+
+static void pop_scopes(Gpu *gpu) { pop_scopes_of_memory(gpu, NULL); }
+
+static bool take_full(Gpu *gpu) {
+    bool is_full = gpu->is_full;
+    gpu->is_full = false;
+    return is_full;
+}
+
+void sunset_graphics_fill(uint64_t handle) { ((Gpu *)(uintptr_t)handle)->is_full = true; }
 
 uint64_t sunset_graphics_open(uint64_t device) {
     Gpu *gpu = device ? calloc(1, sizeof *gpu) : NULL;
@@ -162,14 +191,15 @@ uint64_t sunset_graphics_largest_buffer(uint64_t handle) {
 
 uint64_t sunset_graphics_buffer(uint64_t handle, uint64_t size, uint32_t is_uniform) {
     Gpu *gpu = (Gpu *)(uintptr_t)handle;
-    if (gpu->is_lost) return 0;
+    if (gpu->is_lost || take_full(gpu)) return 0;
     WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
     desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc | (is_uniform ? WGPUBufferUsage_Uniform : WGPUBufferUsage_Storage);
     desc.size = size;
     push_scopes(gpu);
     WGPUBuffer buffer = wgpuDeviceCreateBuffer(gpu->device, &desc);
-    pop_scopes(gpu);
-    if (!gpu->is_lost) return (uint64_t)(uintptr_t)buffer;
+    bool is_full = false;
+    pop_scopes_of_memory(gpu, &is_full);
+    if (!gpu->is_lost && !is_full) return (uint64_t)(uintptr_t)buffer;
     if (buffer) wgpuBufferRelease(buffer);
     return 0;
 }
@@ -189,7 +219,7 @@ void sunset_graphics_write32(uint64_t gpu, uint64_t buffer, uint64_t offset, con
 
 uint64_t sunset_graphics_texture(uint64_t handle, uint32_t width, uint32_t height) {
     Gpu *gpu = (Gpu *)(uintptr_t)handle;
-    Texture *out = gpu->is_lost ? NULL : calloc(1, sizeof *out);
+    Texture *out = gpu->is_lost || take_full(gpu) ? NULL : calloc(1, sizeof *out);
     if (!out) return 0;
     WGPUTextureFormat shown = WGPUTextureFormat_RGBA8UnormSrgb;
     WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -198,11 +228,15 @@ uint64_t sunset_graphics_texture(uint64_t handle, uint32_t width, uint32_t heigh
     desc.format = WGPUTextureFormat_RGBA8Unorm;
     desc.viewFormatCount = 1;
     desc.viewFormats = &shown;
-    push_scopes(gpu);
     out->width = width;
     out->height = height;
+    bool is_full = false;
+    push_scopes(gpu);
     out->texture = wgpuDeviceCreateTexture(gpu->device, &desc);
-    if (out->texture) {
+    pop_scopes_of_memory(gpu, &is_full);
+    // A view of a texture that has no memory would be another error.
+    push_scopes(gpu);
+    if (out->texture && !is_full && !gpu->is_lost) {
         WGPUTextureViewDescriptor view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
         view.format = WGPUTextureFormat_RGBA8Unorm;
         view.dimension = WGPUTextureViewDimension_2D;
@@ -394,6 +428,7 @@ uint64_t sunset_graphics_open(uint64_t device) { (void)device; return 0; }
 uint64_t sunset_graphics_open_own(void) { return 0; }
 void sunset_graphics_close(uint64_t gpu) { (void)gpu; }
 uint32_t sunset_graphics_is_lost(uint64_t gpu) { (void)gpu; return 1; }
+void sunset_graphics_fill(uint64_t gpu) { (void)gpu; }
 uint64_t sunset_graphics_largest_buffer(uint64_t gpu) { (void)gpu; return 0; }
 uint64_t sunset_graphics_buffer(uint64_t gpu, uint64_t size, uint32_t is_uniform) { (void)gpu; (void)size; (void)is_uniform; return 0; }
 void sunset_graphics_free_buffer(uint64_t buffer) { (void)buffer; }

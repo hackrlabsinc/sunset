@@ -1,7 +1,8 @@
 /// Compute shaders on the graphics card, and the memory they work on.
 ///
-/// Nothing here fails loudly. After an error, such as a lost device or no memory left, `is_lost` is
-/// true and all other calls do nothing. Whoever draws then goes on without the graphics card.
+/// Nothing here fails loudly. After an error, such as a lost device, `is_lost` is true and all other
+/// calls do nothing. Whoever draws then goes on without the graphics card. A buffer or texture that
+/// finds no memory is none, but everything else goes on.
 namespace graphics
 
 /// Handles are pointers, which only this package makes and frees.
@@ -10,6 +11,7 @@ pub extern service Native {
     priv fn open_own() -> u64 = "sunset_graphics_open_own"
     priv fn close(gpu: u64) = "sunset_graphics_close"
     priv fn is_lost(gpu: u64) -> u32 = "sunset_graphics_is_lost"
+    priv fn fill(gpu: u64) = "sunset_graphics_fill"
     priv fn largest_buffer(gpu: u64) -> u64 = "sunset_graphics_largest_buffer"
     priv fn buffer(gpu: u64, size: u64, is_uniform: u32) -> u64 = "sunset_graphics_buffer"
     priv fn free_buffer(buffer: u64) = "sunset_graphics_free_buffer"
@@ -70,6 +72,9 @@ priv fn opened(raw: u64) -> Option<Gpu> { if raw == 0 { .None } else { .Some(Gpu
 pub fn Gpu.close(gpu: Gpu) needs { Native } { Native.close(gpu.raw) }
 
 pub fn Gpu.is_lost(gpu: Gpu) -> bool needs { Native } { Native.is_lost(gpu.raw) != 0 }
+
+/// Lets the next buffer or texture find no memory, for tests.
+pub fn Gpu.fill(gpu: Gpu) needs { Native } { Native.fill(gpu.raw) }
 
 /// The most bytes that a buffer can have.
 pub fn Gpu.largest_buffer(gpu: Gpu) -> u64 needs { Native } { Native.largest_buffer(gpu.raw) }

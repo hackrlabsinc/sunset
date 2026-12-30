@@ -26,19 +26,21 @@ struct GpuSlot {
 }
 
 /// The bytes of a mask tile. A tile with colors takes four of these in a row.
-priv const UNIT: u64 = 131072
+const UNIT: u64 = 131072
 priv const FIRST_SIZE: u64 = 64 * 1024 * 1024
 
 struct GpuStore {
     gpu: graphics.Gpu
     memory: graphics.Buffer
-    /// The most bytes that it may take.
+    /// The most bytes that it may take, which is less while the graphics card has no more.
     budget: u64
+    full_budget: u64
     slots: Map<GpuKey, GpuSlot> = Map.new()
     /// The first unit after all that were ever used.
     end: u64 = 0
     free_colors: Vec<u64> = []
-    free_masks: Vec<u64> = []
+    /// The rooms for colors that have masks in them, and which of their quarters are free, as bits.
+    free_masks: Map<u64, u64> = Map.new()
     frame: u64 = 1
     /// The bytes that went to the graphics card, for measuring.
     sent: u64 = 0
@@ -47,7 +49,7 @@ struct GpuStore {
 fn GpuStore.new(gpu: graphics.Gpu, budget: u64) -> Option<GpuStore> needs { graphics.Native } {
     let most = std.num.min(budget, gpu.largest_buffer() / (UNIT * 4) * (UNIT * 4))
     let memory = gpu.buffer(std.num.min(FIRST_SIZE, most))?
-    .Some(GpuStore { gpu, memory, budget: most })
+    .Some(GpuStore { gpu, memory, budget: most, full_budget: most })
 }
 
 /// Forgets everything, and gives most of the memory back.
@@ -56,14 +58,21 @@ fn GpuStore.reset(mut s: GpuStore) needs { graphics.Native } {
     s.free_colors.clear()
     s.free_masks.clear()
     s.end = 0
+    s.budget = s.full_budget
     if s.memory.size <= FIRST_SIZE { return }
     if s.gpu.buffer(FIRST_SIZE) is .Some(smaller) { s.memory.release(); s.memory = smaller }
 }
 
 fn GpuStore.forget(mut s: GpuStore, key: GpuKey) {
     let .Some(slot) = s.slots.remove(key) else { return }
-    if slot.is_mask { s.free_masks.push(slot.place) } else { s.free_colors.push(slot.place) }
+    if !slot.is_mask { s.free_colors.push(slot.place); return }
+    let quarter = slot.place % 4
+    let first = slot.place - quarter
+    let free = (s.free_masks.get_cloned(first) ?? 0) | (1 << quarter)
+    if free == ALL_QUARTERS { let _ = s.free_masks.remove(first); s.free_colors.push(first) } else { let _ = s.free_masks.put(first, free) }
 }
+
+priv const ALL_QUARTERS: u64 = 15
 
 fn GpuStore.forget_all(mut s: GpuStore, of: GpuKey -> bool) {
     for key in s.slots.keys_view().to_vec() { if of(key) { s.forget(key) } }
@@ -86,10 +95,25 @@ fn GpuStore.place(mut s: GpuStore, key: GpuKey, tile: [u16]) -> Option<u64> need
 }
 
 priv fn GpuStore.room(mut s: GpuStore, is_mask: bool) -> Option<u64> needs { graphics.Native } {
-    if is_mask && s.free_masks.try_pop() is .Some(place) { return .Some(place) }
-    let place = s.color_room()?
-    if is_mask { for i in 1..4u64 { s.free_masks.push(place + i) } }
-    .Some(place)
+    if !is_mask { return s.color_room() }
+    if s.mask_room() is .Some(place) { return .Some(place) }
+    // Making room can also give back a single quarter.
+    let .Some(first) = s.color_room() else { return s.mask_room() }
+    let _ = s.free_masks.put(first, ALL_QUARTERS - 1)
+    .Some(first)
+}
+
+/// A free quarter of a room that other masks are in.
+priv fn GpuStore.mask_room(mut s: GpuStore) -> Option<u64> {
+    let found: Option<u64> = .None
+    for first in s.free_masks.keys_view() { found = .Some(first); break }
+    let first = found?
+    let free = s.free_masks.remove(first)?
+    let quarter: u64 = 0
+    while free & (1 << quarter) == 0 { quarter += 1 }
+    let rest = free - (1 << quarter)
+    if rest != 0 { let _ = s.free_masks.put(first, rest) }
+    .Some(first + quarter)
 }
 
 priv fn GpuStore.color_room(mut s: GpuStore) -> Option<u64> needs { graphics.Native } {
@@ -106,7 +130,11 @@ priv fn GpuStore.color_room(mut s: GpuStore) -> Option<u64> needs { graphics.Nat
 priv fn GpuStore.grow(mut s: GpuStore) -> bool needs { graphics.Native } {
     let size = std.num.min(s.memory.size * 2, s.budget)
     if size <= s.memory.size { return false }
-    let .Some(larger) = s.gpu.buffer(size) else { return false }
+    let .Some(larger) = s.gpu.buffer(size) else {
+        // The tiles that are there have to do.
+        s.budget = s.memory.size
+        return false
+    }
     s.gpu.move_bytes(s.memory, larger, s.memory.size)
     // What was written to the old memory has to be there before the copy, and what comes next after it.
     if !s.gpu.submit() { return false }
@@ -120,8 +148,13 @@ priv fn GpuStore.drop_oldest(mut s: GpuStore) {
     let old: Vec<(u64, GpuKey)> = []
     for key in s.slots.keys_view() {
         let .Some(slot) = s.slots.get_view(key) else { continue }
-        if slot.used < s.frame && !slot.is_mask { old.push((slot.used, key)) }
+        if slot.used < s.frame { old.push((slot.used, key)) }
     }
     old.sort_by_key { pair => pair.0 }
-    for i in 0..std.num.min(old.len(), s.slots.len() / 4 + 1) { s.forget(old[i].1) }
+    let enough = s.slots.len() / 4 + 1
+    for i in 0..old.len() {
+        // The room of a mask is only free for colors without the other three.
+        if i >= enough && !s.free_colors.is_empty() { break }
+        s.forget(old[i].1)
+    }
 }
