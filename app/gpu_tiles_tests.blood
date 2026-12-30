@@ -34,8 +34,6 @@ fn count_different(d: document.Document, ratio: f64) -> u64 needs { graphics.Nat
         texture.release()
         let wanted = draw_part(cache, changed, tile_area(key), ratio, paper)
         for i in 0..wanted.len() {
-            // Colors that don't show only have to be close to their neighbors.
-            if i % 4 < 3 && wanted[i / 4 * 4 + 3] == 0 && shown[i / 4 * 4 + 3] == 0 { continue }
             let (a, b) = (wanted[i].to_i64(), shown[i].to_i64())
             if a - b > 1 || b - a > 1 { count += 1 }
         }
@@ -60,5 +58,26 @@ test "the outline of a selection is the same on the graphics card" {
         tiles.write_mask(paint.Mask.filled(paint.Area { x: 40, y: 50, width: 300, height: 211 }, 1.0), mut journal)
         d.selection = .Some(move tiles)
         for ratio in [1.0f64, 0.73, 1.13] { assert count_different(d, ratio) == 0 }
+    }
+}
+
+/// Zooms at which almost nothing of the last column and row is in the canvas.
+test "pixels that end just after the canvas have the colors next to them" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let red = document.Node { id: 1, content: .Fill(.Solid(paint.Color { r: 1.0 })) }
+        for (width, height, ratio) in [(900u64, 600u64, 1.2033333778381348f64), (512, 512, 0.500001), (300, 200, 1.0 + 0.000001)] {
+            let d = document.Document.new(width, height)
+            let _ = d.apply(.Insert { parent: 0, index: 0, node: red.clone() })
+            let paper = document.Paper { canvas: scaled_area(d.area(), ratio), right: width.to_f64() * ratio, bottom: height.to_f64() * ratio, has_boards: false }
+            let cache = document.Cache {}
+            cache.prepare(mut d, ratio)
+            let whole = paper.canvas
+            // Also when the last ones are drawn by themselves.
+            for area in [whole, paint.Area { x: whole.right() - 1, width: 1, ..whole }, paint.Area { y: whole.bottom() - 1, height: 1, ..whole }] {
+                let drawn = draw_part(cache, d, area, ratio, paper)
+                for i in 0..area.pixels() { assert drawn[i * 4..i * 4 + 3].to_vec() == [255, 0, 0] }
+                assert drawn[drawn.len() - 1] == 0
+            }
+        }
     }
 }

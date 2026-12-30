@@ -569,7 +569,7 @@ fn covers(at: u32, p: vec2<i32>) -> bool {
         let paper = select(0.87, 1.0, (cell.x + cell.y) % 2 == 0);
         out = vec4<f32>((below.rgb + max(whole - below.a, 0.0) * paper) / whole, cover);
     }
-    if (job.outline != 0u && covers(job.outline, p)) {
+    if (job.outline != 0u && all(p == spot) && covers(job.outline, p)) {
         let is_inside = covers(job.outline, p - vec2<i32>(1, 0)) && covers(job.outline, p + vec2<i32>(1, 0)) && covers(job.outline, p - vec2<i32>(0, 1)) && covers(job.outline, p + vec2<i32>(0, 1));
         let along = (place.x + place.y) % 12;
         if (!is_inside) { out = vec4<f32>(vec3<f32>(select(1.0, 0.0, select(along, along + 12, along < 0) < 6)), 1.0); }

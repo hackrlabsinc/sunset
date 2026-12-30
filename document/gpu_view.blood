@@ -348,11 +348,14 @@ priv fn corners(part: paint.Area, area: paint.Area) -> [i64; 4] {
     if part.is_empty() { [0; 4] } else { [part.x - area.x, part.y - area.y, part.right() - area.x, part.bottom() - area.y] }
 }
 
-/// The bits of where the canvas ends. A last pixel that is too little in it to show isn't.
-fn end_of(at: f64, from: i64) -> u32 {
+/// Where the canvas ends on the screen. A last pixel that is too little in it to show isn't.
+pub fn canvas_end(at: f64) -> f64 {
     let whole = std.f64.floor(at)
-    ((if at - whole < 1.0 / 512.0 { whole } else { at }) - from.to_f64()).to_f32().to_bits()
+    if at - whole < 1.0 / 512.0 { whole } else { at }
 }
+
+/// The bits of that from the start of a tile.
+fn end_of(at: f64, from: i64) -> u32 { (canvas_end(at) - from.to_f64()).to_f32().to_bits() }
 
 /// The bits of a whole number that can be below 0.
 fn whole(x: i64) -> u32 { x.to_u32() }

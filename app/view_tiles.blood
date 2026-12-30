@@ -276,17 +276,43 @@ fn draw_part(cache: document.Cache, d: document.Document, area: paint.Area, rati
         for board in d.setup.artboards { lay_board(mut picture, scaled_area(paint.Area.of_bounds(board.bounds), ratio)) }
     }
     // How much of each column is in the canvas, whose last pixels can be cut.
-    let shares: Vec<f32> = [paint.unit((paper.right - x.to_f64()).to_f32()) for x in shown.x..shown.right()]
+    let (right, bottom) = (document.canvas_end(paper.right), document.canvas_end(paper.bottom))
+    let shares: Vec<f32> = [paint.unit((right - x.to_f64()).to_f32()) for x in shown.x..shown.right()]
     let bytes = out.view_of_mut()
     for y in shown.y..shown.bottom() {
         let from = shown.index(shown.x, y) * 4
         let to = area.index(shown.x, y) * 4
         let line = picture.pixels.view_of()[from..from + shown.width * 4]
-        let row = Row { x: shown.x, y, share: paint.unit((paper.bottom - y.to_f64()).to_f32()), has_boards: paper.has_boards }
+        let row = Row { x: shown.x, y, share: paint.unit((bottom - y.to_f64()).to_f32()), has_boards: paper.has_boards }
         row.write(line, shares, mut bytes[to..to + shown.width * 4])
+    }
+    if !paper.has_boards {
+        // The window mixes the colors of neighbors, also with those that are transparent.
+        if (shown.right() - 1).to_f64() >= right {
+            let last = paint.Area { x: shown.right() - 1, width: 1, ..shown }
+            take_colors(cache, d, last, last.moved(-1, 0), area, ratio, paper, mut out)
+        }
+        if (shown.bottom() - 1).to_f64() >= bottom {
+            let last = paint.Area { y: shown.bottom() - 1, height: 1, ..shown }
+            take_colors(cache, d, last, last.moved(0, -1), area, ratio, paper, mut out)
+        }
     }
     if d.selection is .Some(selection) { outline_selection(selection, area, shown, ratio, mut out) }
     out
+}
+
+/// Gives transparent pixels the colors of those at `from`, which are next to them.
+priv fn take_colors(cache: document.Cache, d: document.Document, to: paint.Area, from: paint.Area, area: paint.Area, ratio: f64, paper: document.Paper, mut out: Vec<u8>) {
+    // Another tile can have them.
+    let is_here = area.common(from) == from
+    let others: Vec<u8> = if is_here { [] } else { draw_part(cache, d, from, ratio, paper) }
+    for y in 0..to.height.to_i64() {
+        for x in 0..to.width.to_i64() {
+            let at = area.index(to.x + x, to.y + y) * 4
+            let source = if is_here { area.index(from.x + x, from.y + y) * 4 } else { from.index(from.x + x, from.y + y) * 4 }
+            for k in 0..3u64 { out[at + k] = if is_here { out[source + k] } else { others[source + k] } }
+        }
+    }
 }
 
 /// A row of pixels to show, and how much of it is in the canvas.
