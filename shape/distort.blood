@@ -1,0 +1,153 @@
+/// Bends and roughens paths. Curves are split only as often as it takes to follow the change.
+namespace shape
+
+/// Moves every place of a path. Straight lines bend too, and no curve is further than `tolerance`
+/// from where it should be.
+pub fn Path.mapped(p: Path, tolerance: f64, place: Point -> Point) -> Path {
+    let out = Path {}
+    for contour in p.contours {
+        if contour.anchors.len() == 1 { out.move_to(place(contour.anchors[0].point)); continue }
+        let curves: Vec<Cubic> = []
+        for q in contour.solid_curves() { map_curve(q, tolerance, mut curves) { p => place(p) } }
+        if !curves.is_empty() { out.contours.push(Contour.from_curves(curves, contour.is_closed)) }
+    }
+    out
+}
+
+/// Adds the curves for one curve whose places move.
+priv fn map_curve(q: Cubic, tolerance: f64, mut out: Vec<Cubic>, place: Point -> Point) {
+    let is_straight = q.is_straight()
+    let reach = std.num.max(std.num.max(q.a.distance(q.d), q.a.distance(q.b)), q.c.distance(q.d)) * 0.0001
+    fit_line(0.0, 1.0, tolerance, mut out) { t =>
+        let p = if is_straight { q.a.mix(q.d, t) } else { q.at(t) }
+        let ahead = (if is_straight { q.d.minus(q.a) } else { q.slope(t) }).unit().times(reach)
+        (place(p), place(p.plus(ahead)).minus(place(p.minus(ahead))))
+    }
+}
+
+/// Adds teeth, with `ridges` more points in each curve. All of them are `size` from the line, on
+/// one side and the other in turn.
+pub fn Path.zigzag(p: Path, size: f64, ridges: u64, is_smooth: bool) -> Path {
+    p.respaced(is_smooth) { c =>
+        let parts = ridges + 1
+        let count = c.len() * parts
+        let out: Vec<Spot> = []
+        for i in 0..if c.is_closed { count } else { count + 1 } {
+            let (curve, step) = if i == count { (c.len() - 1, parts) } else { (i / parts, i % parts) }
+            let q = c.curve(curve)
+            let t = if step == 0 { 0.0 } else if step == parts { 1.0 } else { q.go_on(0.0, 1.0, q.length() * step.to_f64() / parts.to_f64(), q.length()) }
+            let ahead = q.slope(t).unit()
+            // At a corner, the point goes between the directions of both sides.
+            if step == 0 && (i > 0 || c.is_closed) { ahead = ahead.plus(c.curve((curve + c.len() - 1) % c.len()).slope(1.0).unit()).unit() }
+            out.push(Spot { point: q.at(t).plus(ahead.turned().times(if i % 2 == 0 { size } else { -size })), ahead })
+        }
+        out
+    }
+}
+
+/// Moves points at random by up to `size`. `detail` is how many there are in 100 pixels. The same
+/// `seed` always gives the same path.
+pub fn Path.roughened(p: Path, size: f64, detail: f64, is_smooth: bool, seed: u64) -> Path {
+    let r = std.rand.seeded(seed)
+    p.respaced(is_smooth) { c =>
+        let ruler = Ruler.of(c)
+        let count = std.num.clamp(std.f64.ceil(ruler.length * detail / 100.0), 1.0, 100000.0).to_u64()
+        let out: Vec<Spot> = []
+        for i in 0..if c.is_closed { count } else { count + 1 } {
+            let .Some(place) = ruler.place_at(ruler.length * i.to_f64() / count.to_f64()) else { continue }
+            let by = at(r.range_f64(-1.0, 1.0), r.range_f64(-1.0, 1.0)).times(size * std.f64.sqrt(0.5))
+            out.push(Spot { point: place.point.plus(by), ahead: place.ahead })
+        }
+        out
+    }
+}
+
+/// A new anchor, and where the line goes there.
+@derive(Copy)
+priv struct Spot { point: Point, ahead: Point }
+
+/// Replaces the anchors of every contour by others.
+priv fn Path.respaced(p: Path, is_smooth: bool, spots_of: Contour -> Vec<Spot>) -> Path {
+    let out = Path {}
+    for contour in p.contours {
+        if contour.len() == 0 || contour.length() <= 0.0 { out.contours.push(contour.clone()); continue }
+        let spots = spots_of(contour)
+        let count = spots.len()
+        let anchors: Vec<Anchor> = []
+        for i in 0..count {
+            let spot = spots[i]
+            if !is_smooth { anchors.push(Anchor.corner(spot.point)); continue }
+            let before = if i > 0 || contour.is_closed { spots[(i + count - 1) % count].point.distance(spot.point) * 0.4 } else { 0.0 }
+            let after = if i + 1 < count || contour.is_closed { spots[(i + 1) % count].point.distance(spot.point) * 0.4 } else { 0.0 }
+            anchors.push(Anchor { point: spot.point, before: spot.point.minus(spot.ahead.times(before)), after: spot.point.plus(spot.ahead.times(after)), is_smooth: before > 0.0 && after > 0.0 })
+        }
+        out.contours.push(Contour { anchors: move anchors, is_closed: contour.is_closed })
+    }
+    out
+}
+
+/// Above 0, anchors go to the middle and the lines between them swell. Below 0, anchors become
+/// tips and the lines between them go in. 1 is all the way.
+pub fn Path.bloated(p: Path, amount: f64) -> Path {
+    let middle = p.bounds().center()
+    let out = Path {}
+    for contour in p.contours {
+        let curves: Vec<Cubic> = []
+        for q in contour.curves() {
+            let (b, c) = if q.is_straight() { (q.a.mix(q.d, 1.0 / 3.0), q.a.mix(q.d, 2.0 / 3.0)) } else { (q.b, q.c) }
+            curves.push(Cubic { a: middle.mix(q.a, 1.0 - amount), b: middle.mix(b, 1.0 + amount), c: middle.mix(c, 1.0 + amount), d: middle.mix(q.d, 1.0 - amount) })
+        }
+        out.contours.push(if curves.is_empty() { contour.clone() } else { Contour.from_curves(curves, contour.is_closed) })
+    }
+    out
+}
+
+/// Turns the middle by `angle` and what is farther away by less, down to nothing at the farthest
+/// corner of the bounds.
+pub fn Path.twisted(p: Path, angle: f64, tolerance: f64) -> Path {
+    let bounds = p.bounds()
+    let middle = bounds.center()
+    let reach = middle.distance(at(bounds.left, bounds.top))
+    if reach <= 0.0 { return p.clone() }
+    p.mapped(tolerance) { q => Matrix.turning(angle * std.num.max(1.0 - q.distance(middle) / reach, 0.0)).around(middle).apply(q) }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Tweak {
+    /// The farthest that anything moves.
+    pub x: f64 = 10.0
+    pub y: f64 = 10.0
+    pub has_anchors: bool = true
+    pub has_handles_before: bool = true
+    pub has_handles_after: bool = true
+    pub seed: u64 = 0
+}
+
+/// Moves anchors and handles at random.
+pub fn Path.tweaked(p: Path, by: Tweak) -> Path {
+    let r = std.rand.seeded(by.seed)
+    let out = p.clone()
+    for contour in mut out.contours {
+        let count = contour.anchors.len()
+        // Straight lines get handles, so that they can bend.
+        for i in 0..contour.len() {
+            let q = contour.curve(i)
+            if !q.is_straight() { continue }
+            contour.anchors[i].after = q.a.mix(q.d, 1.0 / 3.0)
+            contour.anchors[(i + 1) % count].before = q.a.mix(q.d, 2.0 / 3.0)
+        }
+        for anchor in mut contour.anchors {
+            let (first, second, third) = (random_step(mut r, by), random_step(mut r, by), random_step(mut r, by))
+            if by.has_handles_before && anchor.has_before() { anchor.before = anchor.before.plus(first) }
+            if by.has_handles_after && anchor.has_after() { anchor.after = anchor.after.plus(second) }
+            if by.has_anchors { anchor.point = anchor.point.plus(third) }
+            anchor.is_smooth = false
+        }
+        if contour.is_closed || count == 0 { continue }
+        contour.anchors[0].before = contour.anchors[0].point
+        contour.anchors[count - 1].after = contour.anchors[count - 1].point
+    }
+    out
+}
+
+priv fn random_step(mut r: std.rand.Rng, by: Tweak) -> Point { at(r.range_f64(-1.0, 1.0) * by.x, r.range_f64(-1.0, 1.0) * by.y) }

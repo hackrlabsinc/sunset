@@ -227,7 +227,9 @@ priv fn is_same_line(a: Strand, s: Snippet, b: Strand, t: Snippet, near: f64) ->
 }
 
 /// The same curve between slightly other places.
-fn Cubic.with_ends(q: Cubic, a: Point, d: Point) -> Cubic { Cubic { a, b: q.b.plus(a.minus(q.a)), c: q.c.plus(d.minus(q.d)), d } }
+fn Cubic.with_ends(q: Cubic, a: Point, d: Point) -> Cubic {
+    if q.is_straight() { Cubic.line(a, d) } else { Cubic { a, b: q.b.plus(a.minus(q.a)), c: q.c.plus(d.minus(q.d)), d } }
+}
 
 /// Takes out lines that end somewhere without dividing anything.
 priv fn Arrangement.drop_loose_ends(mut a: Arrangement) {

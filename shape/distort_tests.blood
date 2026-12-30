@@ -1,0 +1,113 @@
+namespace shape
+
+fn waved(p: Point) -> Point { at(p.x, p.y + 8.0 * std.f64.sin(p.x * 0.1)) }
+
+test "a mapped path follows the change everywhere" {
+    let path = box(0.0, 0.0, 100.0, 40.0)
+    let out = path.mapped(0.01) { p => waved(p) }
+    assert is_close(out.area(), 4000.0, 0.2) && out.anchor_count() < 40
+    for curve in out.contours[0].curves() {
+        for t in [0.25f64, 0.5, 0.75] {
+            let p = curve.at(t)
+            let (top, bottom) = (waved(at(p.x, 0.0)).y, waved(at(p.x, 40.0)).y)
+            assert is_close(p.y, top, 0.03) || is_close(p.y, bottom, 0.03) || is_close(p.x, 0.0, 0.001) || is_close(p.x, 100.0, 0.001)
+        }
+    }
+    // What stays straight stays one line.
+    assert path.mapped(0.01) { p => p.plus(at(5.0, 6.0)) } == path.transformed(Matrix.moving(at(5.0, 6.0)))
+}
+
+test "zigzags have teeth of the right size" {
+    let out = line(at(0.0, 0.0), at(100.0, 0.0)).zigzag(5.0, 4, false)
+    assert out.anchor_count() == 6
+    for i in 0..6 {
+        let p = out.contours[0].anchors[i].point
+        assert is_close(p.x, i.to_f64() * 20.0, 0.0001) && is_near(p.y, if i % 2 == 0 { 5.0 } else { -5.0 })
+    }
+    let soft = disc(50.0, 50.0, 40.0).zigzag(3.0, 3, true)
+    assert soft.anchor_count() == 16 && soft.contours[0].anchors[3].is_smooth
+}
+
+test "roughening stays within its size and repeats" {
+    let circle = disc(100.0, 100.0, 80.0)
+    let out = circle.roughened(4.0, 20.0, true, 7)
+    assert out == circle.roughened(4.0, 20.0, true, 7) && out != circle.roughened(4.0, 20.0, true, 8)
+    assert out.anchor_count() == 101
+    for anchor in out.contours[0].anchors { assert is_close(anchor.point.distance(at(100.0, 100.0)), 80.0, 4.03) }
+}
+
+test "bloating swells and puckering makes tips" {
+    let square = box(0.0, 0.0, 100.0, 100.0)
+    assert square.bloated(0.0).area() - 10000.0 < 0.000001
+    let (swollen, pointed) = (square.bloated(0.5), square.bloated(-0.5))
+    assert swollen.contours[0].anchors[0].point == at(25.0, 25.0) && pointed.contours[0].anchors[0].point == at(-25.0, -25.0)
+    assert pointed.contours[0].curve(0).at(0.5).y > pointed.contours[0].anchors[0].point.y + 20.0
+    assert swollen.contours[0].curve(0).at(0.5).y < swollen.contours[0].anchors[0].point.y
+}
+
+test "twisting turns the middle most and keeps the corners" {
+    let cross = box(0.0, 0.0, 100.0, 100.0)
+    cross.append(line(at(40.0, 50.0), at(60.0, 50.0)))
+    let out = cross.twisted(1.0, 0.01)
+    assert out.contours[0].anchors[0].point.distance(at(0.0, 0.0)) < 0.0001
+    let end = out.contours[1].anchors[out.contours[1].anchors.len() - 1].point
+    let share = 1.0 - 10.0 / at(50.0, 50.0).length()
+    assert end.distance(at(50.0 + 10.0 * std.f64.cos(share), 50.0 + 10.0 * std.f64.sin(share))) < 0.0001
+}
+
+test "tweaks move no farther than wanted" {
+    let square = box(0.0, 0.0, 100.0, 100.0)
+    let out = square.tweaked(Tweak { x: 5.0, y: 0.0, seed: 3 })
+    for i in 0..4 {
+        let (a, b) = (square.contours[0].anchors[i].point, out.contours[0].anchors[i].point)
+        assert std.f64.abs(a.x - b.x) <= 5.0 && a.y == b.y
+    }
+    assert out != square && square.tweaked(Tweak { has_anchors: false }).contours[0].anchors[2].point == at(100.0, 100.0)
+}
+
+test "every warp leaves things alone at 0 and bends them otherwise" {
+    let bounds = Bounds.of(0.0, 0.0, 200.0, 100.0)
+    for kind in [WarpKind.Arc, WarpKind.ArcLower, WarpKind.ArcUpper, WarpKind.Arch, WarpKind.Bulge, WarpKind.ShellLower, WarpKind.ShellUpper, WarpKind.Flag, WarpKind.Wave, WarpKind.Fish, WarpKind.Rise, WarpKind.Fisheye, WarpKind.Inflate, WarpKind.Squeeze, WarpKind.Twist] {
+        for is_upright in [false, true] {
+            let none = Warp { kind, bend: 0.0, is_upright }
+            // Small bends are small, so nothing jumps while dragging a slider.
+            let small = Warp { kind, bend: 0.0001, is_upright }
+            let large = Warp { kind, bend: 0.5, is_upright }
+            let most: f64 = 0.0
+            for i in 0..81u64 {
+                let p = at((i % 9).to_f64() * 25.0, (i / 9).to_f64() * 12.5)
+                assert none.place(bounds, p).distance(p) < 0.000001
+                assert small.place(bounds, p).distance(p) < 0.1
+                most = std.f64.max(most, large.place(bounds, p).distance(p))
+            }
+            assert most > 5.0 && most < 200.0
+        }
+    }
+}
+
+test "a full arc is a half ring" {
+    let bounds = Bounds.of(0.0, 0.0, 314.15926535, 20.0)
+    let out = rectangle(bounds).warped(Warp { kind: .Arc, bend: 1.0 }, bounds, 0.01)
+    // The middle line keeps its length, so its radius is 100.
+    assert is_close(out.area(), std.f64.PI * 0.5 * (110.0 * 110.0 - 90.0 * 90.0), 1.0)
+    assert is_close(out.bounds().width(), 220.0, 0.05) && is_close(out.bounds().height(), 110.0, 0.05)
+}
+
+test "warps can make one side larger" {
+    let bounds = Bounds.of(0.0, 0.0, 100.0, 100.0)
+    let out = rectangle(bounds).warped(Warp { bend: 0.0, horizontal: 0.5 }, bounds, 0.01)
+    assert is_close(out.area(), 10000.0, 0.01) && is_near(out.contours[0].curve(1).length(), 150.0) && is_near(out.contours[0].curve(3).length(), 50.0)
+}
+
+test "an envelope takes the shape of its path" {
+    let bounds = Bounds.of(0.0, 0.0, 50.0, 30.0)
+    let circle = disc(200.0, 200.0, 60.0)
+    let .Some(round) = Envelope.of(circle) else { assert false; return }
+    let out = rectangle(bounds).enveloped(round, bounds, 0.02)
+    assert is_close(out.area(), circle.area(), 5.0)
+    let middle = round.place(0.5, 0.5)
+    assert middle.distance(at(200.0, 200.0)) < 0.01
+    let .Some(same) = Envelope.of(rectangle(bounds)) else { assert false; return }
+    assert disc(20.0, 10.0, 5.0).enveloped(same, bounds, 0.01).bounds().center().distance(at(20.0, 10.0)) < 0.01
+    assert Envelope.of(line(at(0.0, 0.0), at(5.0, 5.0))) is .None
+}

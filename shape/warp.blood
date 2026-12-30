@@ -1,0 +1,130 @@
+/// Envelopes: bends everything in a rectangle the way the rectangle is bent.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WarpKind { Arc, ArcLower, ArcUpper, Arch, Bulge, ShellLower, ShellUpper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Warp {
+    pub kind: WarpKind = .Arc
+    /// From -1 to 1. 0 changes nothing.
+    pub bend: f64 = 0.5
+    /// Makes one side larger than the other, from -1 to 1. Above 0, that is the right side.
+    pub horizontal: f64 = 0.0
+    /// Above 0, the lower side gets larger.
+    pub vertical: f64 = 0.0
+    /// Bends from top to bottom instead of from left to right.
+    pub is_upright: bool = false
+}
+
+/// Where a place in `bounds` goes.
+pub fn Warp.place(w: Warp, bounds: Bounds, p: Point) -> Point {
+    let (middle, half_width, half_height) = (bounds.center(), bounds.width() * 0.5, bounds.height() * 0.5)
+    if half_width <= 0.0 || half_height <= 0.0 { return p }
+    // From -1 at the left and top to 1 at the right and bottom.
+    let (x, y) = ((p.x - middle.x) / half_width, (p.y - middle.y) / half_height)
+    let bent = if w.is_upright {
+        let turned = w.bent(y, x, half_width / half_height)
+        at(turned.y, turned.x)
+    } else { w.bent(x, y, half_height / half_width) }
+    let (wide, high) = (1.0 + w.vertical * bent.y, 1.0 + w.horizontal * bent.x)
+    at(middle.x + bent.x * wide * half_width, middle.y + bent.y * high * half_height)
+}
+
+/// The bend of a square from -1 to 1. `aspect` is its real height divided by its width.
+priv fn Warp.bent(w: Warp, x: f64, y: f64, aspect: f64) -> Point {
+    let bend = std.num.clamp(w.bend, -1.0, 1.0)
+    if bend == 0.0 { return at(x, y) }
+    // 0 at both ends and 1 in the middle.
+    let (hump, side_hump) = (1.0 - x * x, 1.0 - y * y)
+    let (up, down) = ((1.0 - y) * 0.5, (1.0 + y) * 0.5)
+    match w.kind {
+        .Arc => {
+            // The line in the middle keeps its length, and becomes a half circle at 1.
+            let half = bend * std.f64.PI * 0.5
+            let radius = 1.0 / half
+            let angle = x * half
+            let away = radius - y * aspect
+            at(away * std.f64.sin(angle), (radius - away * std.f64.cos(angle)) / aspect)
+        }
+        .ArcLower => at(x, y + bend * hump * down)
+        .ArcUpper => at(x, y - bend * hump * up)
+        .Arch => at(x, y - bend * hump)
+        .Bulge => at(x, y * (1.0 + bend * hump))
+        .ShellLower => at(x * (1.0 + bend * 0.5 * down), y + bend * 0.5 * hump * down)
+        .ShellUpper => at(x * (1.0 + bend * 0.5 * up), y - bend * 0.5 * hump * up)
+        .Flag => at(x, y - bend * std.f64.sin(std.f64.PI * x))
+        .Wave => at(x, y - bend * std.f64.sin(std.f64.PI * x) * side_hump)
+        .Fish => at(x, y * (1.0 - bend * std.f64.sin(std.f64.PI * x)))
+        .Rise => at(x, y - bend * std.f64.sin(std.f64.HALF_PI * x))
+        .Fisheye => {
+            let away = std.f64.sqrt(x * x + y * y)
+            if away >= 1.0 { return at(x, y) }
+            let strength = 2.0 * std.f64.abs(bend)
+            let by = if bend > 0.0 { (1.0 + strength) / (1.0 + strength * away) } else { 1.0 / (1.0 + strength * (1.0 - away)) }
+            at(x * by, y * by)
+        }
+        .Inflate => at(x * (1.0 + bend * 0.5 * side_hump), y * (1.0 + bend * 0.5 * hump))
+        .Squeeze => at(x * (1.0 - bend * 0.5 * side_hump), y * (1.0 + bend * 0.5 * hump))
+        .Twist => {
+            let away = std.f64.sqrt(x * x + y * y * aspect * aspect) / std.f64.sqrt(1.0 + aspect * aspect)
+            let turned = Matrix.turning(bend * std.f64.PI * std.num.max(1.0 - away, 0.0)).apply(at(x, y * aspect))
+            at(turned.x, turned.y / aspect)
+        }
+    }
+}
+
+/// `bounds` is what the warp is made for, such as the bounds of a whole group.
+pub fn Path.warped(p: Path, w: Warp, bounds: Bounds, tolerance: f64) -> Path { p.mapped(tolerance) { q => w.place(bounds, q) } }
+
+/// A shape that others are bent into, seen as something with four sides.
+pub struct Envelope {
+    /// Top, right, bottom and left, from left to right and from top to bottom.
+    sides: Vec<Ruler>
+    corners: [Point; 4]
+}
+
+/// The first closed contour of a path as an envelope. Its corners are the places closest to those
+/// of its bounds. None if there is no such contour.
+pub fn Envelope.of(path: Path) -> Option<Envelope> {
+    for contour in path.contours {
+        if !contour.is_closed || contour.length() <= 0.0 || contour.area() == 0.0 { continue }
+        let round = if contour.area() < 0.0 { contour.reversed() } else { contour.clone() }
+        let ruler = Ruler.of(round)
+        let whole = Path.of(round.clone())
+        let places: Vec<f64> = []
+        for corner in round.bounds().corners() {
+            let .Some(near) = whole.nearest(corner) else { return .None }
+            places.push(round.distance_to(near.curve, near.t))
+        }
+        let sides: Vec<Ruler> = []
+        for i in 0..4u64 {
+            let (from, to) = (places[i], places[(i + 1) % 4])
+            let side = Contour.from_curves(ruler.between(from, if to > from { to } else { to + ruler.length }), false)
+            if side.anchors.len() < 2 { return .None }
+            // The bottom and the left side go backwards.
+            sides.push(Ruler.of(if i >= 2 { side.reversed() } else { move side }))
+        }
+        let (top, bottom) = (sides[0].ends(), sides[2].ends())
+        return .Some(Envelope { sides: move sides, corners: [top.0, top.1, bottom.1, bottom.0] })
+    }
+    .None
+}
+
+priv fn Ruler.ends(r: Ruler) -> (Point, Point) { (r.curves[0].a, r.curves[r.curves.len() - 1].d) }
+
+priv fn Ruler.share_at(r: Ruler, share: f64) -> Point { if r.place_at(r.length * std.num.clamp(share, 0.0, 1.0)) is .Some(place) { place.point } else { Point {} } }
+
+/// Where a place goes, given by its shares of the width and height.
+pub fn Envelope.place(e: Envelope, x: f64, y: f64) -> Point {
+    let across = e.sides[0].share_at(x).mix(e.sides[2].share_at(x), y)
+    let along = e.sides[3].share_at(y).mix(e.sides[1].share_at(y), x)
+    let flat = e.corners[0].mix(e.corners[1], x).mix(e.corners[3].mix(e.corners[2], x), y)
+    across.plus(along).minus(flat)
+}
+
+/// Bends a path from `bounds` into an envelope.
+pub fn Path.enveloped(p: Path, e: Envelope, bounds: Bounds, tolerance: f64) -> Path {
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return p.clone() }
+    p.mapped(tolerance) { q => e.place((q.x - bounds.left) / bounds.width(), (q.y - bounds.top) / bounds.height()) }
+}
