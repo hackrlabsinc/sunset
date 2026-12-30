@@ -103,6 +103,8 @@ pub enum Drag {
     Paint
     Gradient
     Letters { node: u64 }
+    /// Something of the open operation.
+    Operate { held: Held, last: shape.Point }
 }
 
 /// How a new selection combines with the one before.
@@ -178,7 +180,7 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
             app.tools.drag = app.press(Touch { from: touch.at, ..touch }, mut cmds)
         }
         .Move => {
-            if !app.tools.has_moved && !(app.tools.drag is .Paint) && touch.at.distance(touch.from) < 3.0 * touch.reach { return }
+            if !app.tools.has_moved && !(app.tools.drag is .Paint | .Operate { .. }) && touch.at.distance(touch.from) < 3.0 * touch.reach { return }
             app.tools.has_moved = true
             app.drag_to(touch)
         }
@@ -195,12 +197,14 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
 /// Ends a drag as if it never started.
 pub fn App.cancel_drag(mut app: App) {
     if app.has_tab() { app.tabs[app.current].document.cancel() }
+    app.operation = .None
     app.tools.drag = .None
     app.tools.stroke = .None
     app.tools.snaps.clear()
 }
 
 priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native, std.tasks.Tasks } {
+    if app.operation is .Some(_) { return app.press_operation(touch) }
     let i = app.current
     let tool = app.tools.tool
     if tool != .Text { app.finish_typing() }
@@ -245,11 +249,13 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.ta
         .Crop { handle, frame } => app.tools.crop = .Some(dragged_frame(handle, frame, touch))
         .Letters { node } => app.select_letters(node, touch)
         .Paint => app.drag_brush(touch)
+        .Operate { held, last } => app.drag_operation(held, last, touch)
         .Idle => if app.tools.tool == .Eyedropper || app.tools.tool.has_brush() { app.pick_color(touch) }
         _ => ()
     }
     app.tools.drag = match move drag {
         .Freehand { points, how } => { if points.is_empty() || points[points.len() - 1].distance(touch.at) >= touch.reach { points.push(touch.at) }; .Freehand { points: move points, how } }
+        .Operate { held, .. } => .Operate { held, last: touch.at }
         other => move other
     }
 }
@@ -258,7 +264,7 @@ priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cm
     let i = app.current
     let has_moved = app.tools.has_moved
     match move drag {
-        .None | .Idle | .Crop { .. } | .Letters { .. } => ()
+        .None | .Idle | .Crop { .. } | .Letters { .. } | .Operate { .. } => ()
         .Move { .. } | .Points { .. } | .Handle { .. } | .Bend { .. } | .PenHandle { .. } => app.tabs[i].document.commit()
         .Transform { handle, ids, frame } => {
             app.tabs[i].document.rewind()

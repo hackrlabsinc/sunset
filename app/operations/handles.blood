@@ -1,0 +1,135 @@
+/// The places of an operation that can be dragged in the document.
+namespace sunset
+
+/// What the pointer holds: one of the places, or a place in the middle of the net.
+@derive(Copy)
+pub enum Held {
+    Point(u64)
+    /// Shares of the width and height of a mesh.
+    Inside { u: f64, v: f64 }
+    Brush
+}
+
+fn App.press_operation(mut app: App, touch: Touch) -> Drag needs { lettering.Native, std.tasks.Tasks } {
+    let .Some(op) = std.mem.take(mut app.operation) else { return .None }
+    let (held, has_changed) = op.press(touch)
+    app.operation = .Some(move op)
+    if has_changed { app.preview_operation() }
+    if held is .Some(some) { .Operate { held: some, last: touch.at } } else { .None }
+}
+
+/// Finds what is held at a press, and says whether the press changed something already.
+priv fn Operation.press(mut op: Operation, touch: Touch) -> (Option<Held>, bool) {
+    let reach = GRAB * 1.5 * touch.reach
+    let places = op.places()
+    let near: Option<u64> = .None
+    for k in 0..places.len() { if places[k].distance(touch.at) <= reach { near = .Some(k) } }
+    let held: Option<Held> = if near is .Some(k) { .Some(.Point(k)) } else { .None }
+    match op.kind {
+        .Liquify => (.Some(.Brush), false)
+        .SelectColor => { op.pick_color(touch); (.None, true) }
+        .Mesh => if held is .None && op.mesh is .Some(mesh) && mesh.place_of(touch.at) is .Some((u, v)) { (.Some(.Inside { u, v }), false) } else { (held, false) }
+        .Puppet => {
+            let .Some(net) = std.mem.take(mut op.puppet) else { return (.None, false) }
+            let out: (Option<Held>, bool) = (held, false)
+            if touch.mods.opt {
+                if near is .Some(k) { let _ = net.pins.try_remove(k); net.solve(8) }
+                out = (.None, near is .Some(_))
+            } else if near is .None && net.add_pin(net.source_of(touch.at)) is .Some(k) { out = (.Some(.Point(k)), false) }
+            op.puppet = .Some(move net)
+            out
+        }
+        _ => (held, false)
+    }
+}
+
+/// Selects the color at a place too. With Shift it adds to the others, and with Alt it is left out.
+priv fn Operation.pick_color(mut op: Operation, touch: Touch) {
+    let (x, y) = (std.f64.floor(touch.at.x).to_i64(), std.f64.floor(touch.at.y).to_i64())
+    let color = if op.source is .Some(picture) && picture.area.contains(x, y) { paint.Color.from_pixel(picture.at(x, y)) } else { return }
+    op.controls[0].value = 0.0
+    if touch.mods.opt { op.without.push(color) } else if touch.mods.shift { op.colors.push(color) } else { op.colors = [color]; op.without.clear() }
+}
+
+/// The places that can be dragged. In a mesh, these are its points and their handles.
+pub fn Operation.places(op: Operation) -> Vec<shape.Point> {
+    match op.kind {
+        .Mesh => if op.mesh is .Some(mesh) { mesh.points.clone() } else { [] }
+        .Puppet => if op.puppet is .Some(net) { [pin.to for pin in net.pins] } else { [] }
+        _ => op.points.clone()
+    }
+}
+
+/// Moves what is held.
+fn App.drag_operation(mut app: App, held: Held, last: shape.Point, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
+    let .Some(op) = std.mem.take(mut app.operation) else { return }
+    op.drag(held, last, touch.at)
+    app.operation = .Some(move op)
+    app.preview_operation()
+}
+
+priv fn Operation.drag(mut op: Operation, held: Held, last: shape.Point, at: shape.Point) {
+    let by = at.minus(last)
+    match op.kind {
+        .Mesh => {
+            let .Some(mesh) = std.mem.take(mut op.mesh) else { return }
+            match held { .Point(k) => mesh.move_point(k, by), .Inside { u, v } => mesh.drag(u, v, by), .Brush => () }
+            op.mesh = .Some(move mesh)
+        }
+        .Puppet => {
+            let .Some(net) = std.mem.take(mut op.puppet) else { return }
+            if held is .Point(k) && k < net.pins.len() { net.pins[k].to = net.pins[k].to.plus(by); net.solve(8) }
+            op.puppet = .Some(move net)
+        }
+        .Liquify => {
+            let brush = op.liquify_brush()
+            let .Some(field) = std.mem.take(mut op.liquify) else { return }
+            let _ = field.stroke(brush, last, at)
+            op.liquify = .Some(move field)
+        }
+        _ => if held is .Point(k) && k < op.points.len() { op.points[k] = op.points[k].plus(by) }
+    }
+}
+
+pub fn Operation.liquify_brush(op: Operation) -> paint.LiquifyBrush {
+    paint.LiquifyBrush { tool: paint.pick(paint.LIQUIFY_TOOLS, op.controls[0].value), size: op.controls[1].value.to_f64(), pressure: op.controls[2].value.to_f64() / 100.0, density: op.controls[3].value.to_f64() / 100.0 }
+}
+
+/// Draws the handles, nets and brushes of an operation.
+fn Marks.operation(mut m: Marks, space: bloodyui.ViewerSpace, app: App, op: Operation) {
+    let line = thin(ACCENT)
+    match op.kind {
+        .Distort | .PerspectiveCrop => m.box([place(space, p) for p in op.points], line)
+        .Mirror => m.line(place(space, op.points[0]), place(space, op.points[1]), line)
+        .Mesh => if op.mesh is .Some(mesh) { m.mesh(space, mesh) }
+        .Puppet => if op.puppet is .Some(net) && op.controls[1].value > 0.5 { m.net(space, net) }
+        .Liquify => if app.tools.is_over {
+            let ring = shape.ellipse(around(app.tools.at, op.controls[1].value.to_f64() * 0.5))
+            m.path(space, ring, ui.canvas.StrokeStyle { width: 2.5, ink: DARK })
+            m.path(space, ring, thin(LIGHT))
+        }
+        _ => ()
+    }
+    for p in op.places() { m.knob(place(space, p), 8.0, LIGHT) }
+}
+
+fn around(p: shape.Point, radius: f64) -> shape.Bounds { shape.Bounds { left: p.x - radius, top: p.y - radius, right: p.x + radius, bottom: p.y + radius } }
+
+priv fn Marks.mesh(mut m: Marks, space: bloodyui.ViewerSpace, mesh: paint.WarpMesh) {
+    let line = thin(ACCENT)
+    let steps = 12u64
+    for k in 0..=mesh.columns {
+        let u = k.to_f64() / mesh.columns.to_f64()
+        for i in 0..mesh.rows * steps { m.line(place(space, mesh.at(u, i.to_f64() / (mesh.rows * steps).to_f64())), place(space, mesh.at(u, (i + 1).to_f64() / (mesh.rows * steps).to_f64())), line) }
+    }
+    for k in 0..=mesh.rows {
+        let v = k.to_f64() / mesh.rows.to_f64()
+        for i in 0..mesh.columns * steps { m.line(place(space, mesh.at(i.to_f64() / (mesh.columns * steps).to_f64(), v)), place(space, mesh.at((i + 1).to_f64() / (mesh.columns * steps).to_f64(), v)), line) }
+    }
+}
+
+/// The squares of a puppet. Each line is only drawn by the square to its right or below it.
+priv fn Marks.net(mut m: Marks, space: bloodyui.ViewerSpace, net: paint.Puppet) {
+    let line = thin(ACCENT.with_alpha(0.45))
+    for corners in net.net() { m.line(place(space, corners[0]), place(space, corners[1]), line); m.line(place(space, corners[3]), place(space, corners[0]), line) }
+}

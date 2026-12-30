@@ -1,0 +1,84 @@
+/// Turning text into shapes, anything into pixels, and bending all of them.
+namespace document
+
+/// The letters as shapes, one for each color, from the back to the front.
+pub fn Text.drawings(t: Text) -> Vec<Drawing> needs { lettering.Native } {
+    let laid = t.layout()
+    let out: Vec<Drawing> = []
+    let colors: Vec<paint.Color> = []
+    for glyph in laid.glyphs {
+        let color = t.runs[glyph.run].style.color
+        let place = for k in 0..colors.len() { if colors[k] == color { break k } } else { colors.len() }
+        if place == colors.len() {
+            colors.push(color)
+            let marks: Vec<Mark> = [Mark { ink: .Solid(color) }]
+            for mark in t.marks { marks.push(mark.clone()) }
+            out.push(Drawing { path: shape.Path {}, marks: move marks })
+        }
+        out[place].path.append(glyph.path.transformed(t.matrix))
+    }
+    out
+}
+
+/// Makes shapes of all text in some nodes, in the open step. Text with several colors becomes a group.
+pub fn Document.outline_text(mut d: Document, ids: [u64]) needs { lettering.Native } {
+    for id in d.with_children(ids) {
+        let found: Option<Text> = if d.find(id) is .Some(node) && node.content is .Text(text) { .Some(text.clone()) } else { .None }
+        let .Some(text) = move found else { continue }
+        let drawings = text.drawings()
+        if drawings.len() == 1 { d.change(.Content { id, content: .Shape(drawings[0].clone()) }); continue }
+        d.change(.Content { id, content: .Group })
+        for k in 0..drawings.len() {
+            let child = d.take_id()
+            d.change(.Insert { parent: id, index: k, node: Node { id: child, props: Props { name: "Letters" }, content: .Shape(drawings[k].clone()) } })
+        }
+    }
+}
+
+/// Makes a node a pixel layer that looks the same, with its effects and masks, in the open step.
+pub fn Document.rasterize(mut d: Document, id: u64) needs { lettering.Native, std.tasks.Tasks } {
+    let area = d.reach_area(id)
+    let picture = render_node(d, id, area)
+    let .Some(node) = d.find(id) else { return }
+    let old = node.props.clone()
+    let children = [child.id for child in node.children]
+    for child in children { d.change(.Remove { id: child }) }
+    d.change(.Mask { id, mask: .None })
+    d.change(.Props { id, props: Props { name: old.name.clone(), is_visible: old.is_visible, opacity: old.opacity, blend: if old.blend == .PassThrough { .Normal } else { old.blend }, is_clipped: old.is_clipped, label: old.label } })
+    d.change(.Content { id, content: .Pixels(Pixels.of(picture)) })
+}
+
+/// The pixels of a layer where they are in the document. None for other nodes.
+pub fn Document.pixels_of(d: Document, id: u64) -> Option<paint.Picture> {
+    let node = d.find(id)?
+    let .Pixels(pixels) = node.content else { return .None }
+    let out = pixels.tiles.read(pixels.tiles.used_area())
+    out.area = out.area.moved(pixels.x, pixels.y)
+    .Some(move out)
+}
+
+/// Moves every place of some nodes by a smooth function, in the open step.
+pub fn Document.bend(mut d: Document, ids: [u64], place: (shape.Point) -> shape.Point) needs { lettering.Native, std.tasks.Tasks } {
+    d.outline_text(ids)
+    for id in d.with_children(ids) {
+        if d.find(id) is .Some(node) && node.content is .Placed(_) { d.rasterize(id) }
+        let next: Option<Drawing> = if d.find(id) is .Some(node) && node.content is .Shape(old) { .Some(old.bent(place)) } else { .None }
+        let .Some(drawing) = move next else {
+            d.bend_pixels(id, place)
+            continue
+        }
+        d.change(.Content { id, content: .Shape(move drawing) })
+    }
+}
+
+priv fn Drawing.bent(drawing: Drawing, place: (shape.Point) -> shape.Point) -> Drawing { Drawing { path: paint.bend_path(drawing.path, place), live: .None, rule: drawing.rule, marks: drawing.marks.clone() } }
+
+priv fn Document.bend_pixels(mut d: Document, id: u64, place: (shape.Point) -> shape.Point) needs { std.tasks.Tasks } {
+    let .Some(picture) = d.pixels_of(id) else { return }
+    if picture.area.is_empty() { return }
+    let box = picture.area.bounds()
+    let grid = paint.BentGrid.of(box, paint.grid_steps(box.width()), paint.grid_steps(box.height())) { u, v => place(shape.at(box.left + u * box.width(), box.top + v * box.height())) }
+    // What bends far out of the picture would only cost memory.
+    let area = grid.area().common(d.area().with(picture.area).grown(std.num.max(d.width, d.height)))
+    d.change(.Content { id, content: .Pixels(Pixels.of(picture.warped(grid.place_map(area), .Bicubic))) })
+}

@@ -7,6 +7,10 @@ pub enum Msg {
     Do(Command)
     Panel(PanelMsg)
     Dialog(DialogMsg)
+    /// Starts a change that is set up in the document.
+    Operate(OperationKind)
+    /// Ends it, and keeps the change or not.
+    EndOperation { applies: bool }
     Tools(bloodyui.ToolStripEvent)
     Tabs(bloodyui.DocumentTabsEvent)
     AddFilter(paint.Filter)
@@ -57,6 +61,7 @@ pub struct App {
     /// Physical pixels per point of the window.
     pub scale: f32 = 1.0
     pub tools: ToolState = ToolState {}
+    pub operation: Option<Operation> = .None
     pub dialogs: DialogState = DialogState {}
     /// What was copied, from the back to the front.
     pub clipboard: Vec<document.Node> = []

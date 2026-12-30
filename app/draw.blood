@@ -80,12 +80,13 @@ pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
     let (width, height): (u64, u64) = if app.has_tab() { (app.tabs[app.current].document.width, app.tabs[app.current].document.height) } else { (1, 1) }
     bloodyui.ViewerOptions {
         label: "Document", picture: ui.Size { w: width.to_f32(), h: height.to_f32() }, device_scale: app.scale, pad: 32.0, max_ratio: 64.0
-        has_tool: app.tools.tool != .Hand, wheel_pans: true, is_free: true, cursor: .Some(app.cursor())
+        has_tool: app.tools.tool != .Hand || app.operation is .Some(_), wheel_pans: true, is_free: true, cursor: .Some(app.cursor())
     }
 }
 
 /// How the pointer looks over the document.
 priv fn App.cursor(app: App) -> bloodyui.Cursor {
+    if app.operation is .Some(op) { return if op.kind == .Liquify { .Hidden } else if op.kind is .Puppet | .SelectColor { .Crosshair } else { .Default } }
     if app.tools.tool.has_brush() { return .Hidden }
     match app.tools.tool { .Text => .Text, .Move | .Points => .Default, _ => .Crosshair }
 }

@@ -42,7 +42,25 @@ fn CanvasTurn.matrix(turn: CanvasTurn) -> shape.Matrix {
     }
 }
 
+/// Whether something can happen while an operation is set up. Anything else applies it first.
+priv fn Msg.keeps_operation(msg: Msg) -> bool {
+    match msg {
+        .Viewer(_) | .Zoom(_) | .ZoomBy(_) | .Shell(_) | .Toasts(_) | .MenuBar(_) | .Command(_) | .EndOperation { .. } | .Do(.ToggleTheme) => true
+        .Panel(change) => match change {
+            .Slide { field, .. } | .Number { field, .. } | .Set { field, .. } => field is .Operation(_)
+            .OpenMenu { .. } | .Menu(_) | .ToggleSection(_) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
 pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    if app.operation is .Some(_) && !msg.keeps_operation() {
+        let ends_it = msg is .Do(.Escape) | .Do(.Undo)
+        app.close_operation(!ends_it)
+        if ends_it || msg is .Do(.Finish) { return move cmds }
+    }
     match move msg {
         .Viewer(event) => if app.has_tab() {
             let options = app.viewer_options()
@@ -76,6 +94,8 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 if index < actions.len() && actions[index].msg is .Some(does) { cmds.send(does.clone()) }
             }
         }
+        .Operate(kind) => app.start_operation(kind, mut cmds)
+        .EndOperation { applies } => app.close_operation(applies)
         .Dialog(change) => app.update_dialog(move change, mut cmds)
         .Quit => app.quit(mut cmds)
     }

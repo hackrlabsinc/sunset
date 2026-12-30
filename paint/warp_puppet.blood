@@ -109,11 +109,31 @@ priv fn Puppet.square_of(p: Puppet, place: shape.Point) -> Option<([u32; 4], [f6
     .Some((corners, [(1.0 - s) * (1.0 - t), s * (1.0 - t), s * t, (1.0 - s) * t]))
 }
 
+/// The corners of each square now, from the top left clockwise.
+pub fn Puppet.net(p: Puppet) -> Vec<[shape.Point; 4]> { [[p.points[square[0].to_u64()], p.points[square[1].to_u64()], p.points[square[2].to_u64()], p.points[square[3].to_u64()]] for square in p.squares] }
+
 /// Holds a place of the picture where it is. Nothing if the picture is transparent there.
 pub fn Puppet.add_pin(mut p: Puppet, place: shape.Point) -> Option<u64> {
     let _ = p.square_of(place)?
     p.pins.push(Pin { from: place, to: p.moved(place) })
     .Some(p.pins.len() - 1)
+}
+
+/// Which place of the picture is at `p` now, or `p` itself outside of the net.
+pub fn Puppet.source_of(p: Puppet, at: shape.Point) -> shape.Point {
+    let found = at
+    for square in p.squares {
+        for (i, j, k) in [(0u64, 1u64, 2u64), (0, 2, 3)] {
+            let (a, b, c) = (square[i].to_u64(), square[j].to_u64(), square[k].to_u64())
+            let (ab, ac, to) = (p.points[b].minus(p.points[a]), p.points[c].minus(p.points[a]), at.minus(p.points[a]))
+            let size = ab.cross(ac)
+            if std.f64.abs(size) < 1.0e-9 { continue }
+            let (s, t) = (to.cross(ac) / size, ab.cross(to) / size)
+            // Where the net overlaps, the last square is on top.
+            if s >= 0.0 && t >= 0.0 && s + t <= 1.0 { found = p.rest[a].plus(p.rest[b].minus(p.rest[a]).times(s)).plus(p.rest[c].minus(p.rest[a]).times(t)) }
+        }
+    }
+    found
 }
 
 /// Where a place of the picture is now.

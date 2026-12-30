@@ -53,6 +53,9 @@ fn dialog(label: str, kind: DialogKind, keys: Option<Keys>, is_on: bool) -> Acti
     Action { label: label.clone(), msg: .Some(.Dialog(.Open(kind))), keys, is_disabled: !is_on }
 }
 
+/// A command that is set up in the document.
+fn operation(kind: OperationKind, is_on: bool) -> Action { Action { label: "${kind.title()}…", msg: .Some(.Operate(kind)), is_disabled: !is_on } }
+
 fn grouped(move action: Action) -> Action { Action { starts_group: true, ..action } }
 
 pub fn App.menus(app: App) -> Vec<ActionMenu> {
@@ -93,6 +96,7 @@ priv fn image_actions(has: bool) -> Vec<Action> {
         command("Rotate canvas 180°", .Turn(.Half), .None, has)
         grouped(command("Flip canvas horizontally", .Turn(.Across), .None, has))
         command("Flip canvas vertically", .Turn(.Down), .None, has)
+        operation(.PerspectiveCrop, has)
         grouped(command("Flatten image", .Flatten, .None, has))
     ]
 }
@@ -137,6 +141,8 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
             command("Across", .Distribute { is_across: true }, .None, has_nodes)
             command("Down", .Distribute { is_across: false }, .None, has_nodes)
         ] }
+        grouped(Action { label: "Transform", actions: [operation(kind, has_nodes) for kind in [OperationKind.Bend, OperationKind.Distort, OperationKind.Mesh, OperationKind.Puppet, OperationKind.Liquify, OperationKind.CarveResize]] })
+        Action { label: "Repeat", actions: [operation(kind, has_nodes) for kind in [OperationKind.RepeatAround, OperationKind.RepeatGrid, OperationKind.Steps, OperationKind.Mirror]] }
         grouped(Action { label: "Add effect", actions: [Action { label: kind.title(), msg: .Some(.Panel(.AddEffect(kind))), is_disabled: !has_nodes } for kind in document.EFFECT_KINDS] })
         Action { label: "Color layer", msg: .Some(.AddFill { is_gradient: false }), is_disabled: !has }
         Action { label: "Gradient layer", msg: .Some(.AddFill { is_gradient: true }), is_disabled: !has }
@@ -153,7 +159,10 @@ priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         command("Invert selection", .Select(.Inverse), letter('i', CTRL_SHIFT), has)
         grouped(command("Subject", .Select(.Subject), .None, has))
         command("Layer pixels", .Select(.Pixels), .None, has_nodes)
-        grouped(by_amount("Expand", { by => .Expand(by) }, has_selection))
+        operation(.SelectColor, has)
+        operation(.SelectSharp, has)
+        grouped(operation(.RefineEdge, has_selection))
+        by_amount("Expand", { by => .Expand(by) }, has_selection)
         by_amount("Contract", { by => .Contract(by) }, has_selection)
         by_amount("Feather", { by => .Feather(by) }, has_selection)
         by_amount("Smooth", { by => .Smooth(by) }, has_selection)

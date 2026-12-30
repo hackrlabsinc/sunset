@@ -6,10 +6,6 @@ pub enum PathCommand {
     Combine(shape.Combine)
     Divide
     OutlineStroke
-    Offset(f64)
-    Simplify
-    Round(f64)
-    Zigzag, Roughen, Bloat, Pucker, Twist
     /// Draws a pixel layer again with this many colors.
     Trace(u64)
 }
@@ -17,14 +13,12 @@ pub enum PathCommand {
 pub fn PathCommand.title(c: PathCommand) -> str {
     match c {
         .Combine(.Unite) => "Unite", .Combine(.MinusFront) => "Minus front", .Combine(.MinusBack) => "Minus back", .Combine(.Intersect) => "Intersect", .Combine(.Exclude) => "Exclude"
-        .Divide => "Divide", .OutlineStroke => "Outline stroke", .Offset(by) => "Offset by ${by.to_i64()} px", .Simplify => "Simplify", .Round(by) => "Round by ${by.to_i64()} px"
-        .Zigzag => "Zigzag", .Roughen => "Roughen", .Bloat => "Bloat", .Pucker => "Pucker", .Twist => "Twist", .Trace(count) => "Trace in $count colors"
+        .Divide => "Divide", .OutlineStroke => "Outline stroke"
+       , .Trace(count) => "Trace in $count colors"
     }
 }
 
 fn path_actions(has: bool) -> Vec<Action> {
-    let offsets: [f64; 6] = [-10.0, -5.0, -2.0, 2.0, 5.0, 10.0]
-    let rounds: [f64; 5] = [2.0, 5.0, 10.0, 20.0, 50.0]
     let counts: [u64; 5] = [2, 4, 8, 16, 32]
     [
         path_action(.Combine(.Unite), has)
@@ -34,10 +28,11 @@ fn path_actions(has: bool) -> Vec<Action> {
         path_action(.Combine(.Exclude), has)
         path_action(.Divide, has)
         grouped(path_action(.OutlineStroke, has))
-        path_action(.Simplify, has)
-        Action { label: "Offset", actions: [path_action(.Offset(by), has) for by in offsets] }
-        Action { label: "Round corners", actions: [path_action(.Round(by), has) for by in rounds] }
-        Action { label: "Distort", actions: [path_action(what, has) for what in [PathCommand.Zigzag, PathCommand.Roughen, PathCommand.Bloat, PathCommand.Pucker, PathCommand.Twist]] }
+        operation(.Offset, has)
+        operation(.Simplify, has)
+        operation(.Corners, has)
+        Action { label: "Distort", actions: [operation(kind, has) for kind in [OperationKind.Zigzag, OperationKind.Roughen, OperationKind.Bloat, OperationKind.Twist]] }
+        operation(.Blend, has)
         grouped(Action { label: "Trace image", actions: [path_action(.Trace(count), has) for count in counts] })
     ]
 }
@@ -55,13 +50,13 @@ fn App.run_path(mut app: App, command: PathCommand, mut cmds: ui.Cmds<Msg>) need
     }
     app.tabs[i].document.begin(command.title())
     for (id, drawing) in shapes {
-        if changed_drawing(command, drawing, id) is .Some(next) { app.tabs[i].document.change(.Content { id, content: .Shape(move next) }) }
+        if changed_drawing(command, drawing) is .Some(next) { app.tabs[i].document.change(.Content { id, content: .Shape(move next) }) }
     }
     app.tabs[i].document.commit()
 }
 
 /// The shapes that are selected, also in groups, from the back to the front.
-priv fn Tab.picked_shapes(tab: Tab) -> Vec<(u64, document.Drawing)> {
+fn Tab.picked_shapes(tab: Tab) -> Vec<(u64, document.Drawing)> {
     let out: Vec<(u64, document.Drawing)> = []
     add_shapes(tab.document.nodes, tab.picked, false, mut out)
     out
@@ -100,9 +95,8 @@ priv fn Tab.combine_shapes(mut tab: Tab, command: PathCommand, shapes: [(u64, do
     tab.pick(ids)
 }
 
-priv fn changed_drawing(command: PathCommand, drawing: document.Drawing, seed: u64) -> Option<document.Drawing> {
+priv fn changed_drawing(command: PathCommand, drawing: document.Drawing) -> Option<document.Drawing> {
     let next = drawing.clone()
-    let size = std.num.max(drawing.path.bounds().width(), drawing.path.bounds().height())
     next.live = .None
     match command {
         .OutlineStroke => {
@@ -114,14 +108,6 @@ priv fn changed_drawing(command: PathCommand, drawing: document.Drawing, seed: u
             mark.kind = .Fill
             next.marks = [move mark]
         }
-        .Offset(by) => { next.path = drawing.path.offset(by, .Miter, 4.0, drawing.rule); next.rule = .NonZero }
-        .Simplify => next.path = drawing.path.simplified(std.num.max(size * 0.002, 0.25))
-        .Round(by) => next.path = drawing.path.rounded(by, .Round)
-        .Zigzag => next.path = drawing.path.zigzag(size * 0.03, 4, false)
-        .Roughen => next.path = drawing.path.roughened(size * 0.03, 10.0, false, seed)
-        .Bloat => next.path = drawing.path.bloated(0.4)
-        .Pucker => next.path = drawing.path.bloated(-0.4)
-        .Twist => next.path = drawing.path.twisted(0.8, 0.1)
         _ => return .None
     }
     .Some(move next)

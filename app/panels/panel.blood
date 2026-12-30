@@ -19,6 +19,7 @@ pub enum Field {
     /// The settings of the current tool.
     Tool(u64)
     Dialog(DialogField)
+    Operation(u64)
 }
 
 /// Something with a color, a gradient or nothing.
@@ -92,7 +93,7 @@ pub struct PanelState {
 
 priv fn closed_at_first() -> Vec<str> { ["Brush details", "Stroke details"] }
 
-fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
+fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
     match move msg {
         .Slide { field, event } => if app.panels.sliders.update(move event, mut cmds) is .Some(change) { app.set_field(field, change.value.to_f64(), change.is_final) }
         .Number { field, event } => match app.panels.numbers.update(move event, mut cmds) {
@@ -179,7 +180,7 @@ fn App.field_value(app: App, field: Field) -> Option<f64> {
 /// The place of a field among its controls.
 fn Field.index(field: Field) -> u64 {
     match field {
-        .Adjustment(index) | .Stroke(index) | .Text(index) | .Live(index) | .Brush(index) | .Tool(index) => index
+        .Adjustment(index) | .Stroke(index) | .Text(index) | .Live(index) | .Brush(index) | .Tool(index) | .Operation(index) => index
         .Filter { control, .. } | .Effect { control, .. } | .Gradient { control, .. } => control
         _ => 0
     }
@@ -195,6 +196,7 @@ fn App.controls_of(app: App, field: Field) -> Vec<paint.Control> {
     match field {
         .Brush(_) => return app.tools.brush.controls()
         .Tool(_) => return app.tools.options.controls(app.tools.tool)
+        .Operation(_) => return if app.operation is .Some(op) { op.controls.clone() } else { [] }
         .Gradient { slot, .. } => return if app.ink_in(slot) is .Some(.Gradient(gradient)) { gradient_controls(gradient) } else { [] }
         _ => ()
     }
@@ -221,12 +223,13 @@ fn stroke_of(drawing: document.Drawing) -> Option<shape.Stroke> {
 priv fn App.text_span(app: App) -> (u64, u64) { if app.tools.typing is .Some(typing) && app.tabs[app.current].active() == typing.node { typing.span() } else { (0, 0) } }
 
 /// Changes what a field stands for. The steps of a drag join into one.
-fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs { lettering.Native } {
+fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs { lettering.Native, std.tasks.Tasks } {
     let small = value.to_f32()
     match field {
         .Brush(index) => { app.tools.brush = app.tools.brush.with_control(index, small); return }
         .Tool(index) => { app.tools.options.set(app.tools.tool, index, small); return }
         .Dialog(number) => { app.dialogs.set(number, value); return }
+        .Operation(index) => return app.set_operation(index, small, is_final)
         .Gradient { slot, control } => {
             if app.ink_in(slot) is .Some(.Gradient(gradient)) { let next = with_gradient_control(gradient, control, small); app.set_ink(slot, .Gradient(move next), is_final) }
             return
@@ -350,7 +353,7 @@ fn App.ink_in(app: App, slot: InkSlot) -> Option<document.Ink> {
     }
 }
 
-fn App.set_color(mut app: App, slot: ColorSlot, color: paint.Color, is_final: bool) needs { lettering.Native } {
+fn App.set_color(mut app: App, slot: ColorSlot, color: paint.Color, is_final: bool) needs { lettering.Native, std.tasks.Tasks } {
     match slot {
         .Front => app.colors.front = color
         .Back => app.colors.back = color

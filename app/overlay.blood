@@ -1,10 +1,10 @@
 /// What is drawn over the document: frames, handles, paths and guides.
 namespace sunset
 
-priv const ACCENT: ui.Color = ui.Color.from_rgb(0x2F8FFF, 1.0)
+const ACCENT: ui.Color = ui.Color.from_rgb(0x2F8FFF, 1.0)
 priv const SNAP: ui.Color = ui.Color.from_rgb(0xFF3D8B, 1.0)
-priv const DARK: ui.Color = ui.Color.from_rgb(0x000000, 0.55)
-priv const LIGHT: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
+const DARK: ui.Color = ui.Color.from_rgb(0x000000, 0.55)
+const LIGHT: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
 
 /// Lines and marks of an overlay, in points of the viewer. A canvas only holds some of them, so they
 /// are collected first.
@@ -13,12 +13,12 @@ struct Marks {
     size: ui.Size
 }
 
-priv fn Marks.line(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) {
+fn Marks.line(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) {
     let is_out = (a.x < -20.0 && b.x < -20.0) || (a.y < -20.0 && b.y < -20.0) || (a.x > m.size.w + 20.0 && b.x > m.size.w + 20.0) || (a.y > m.size.h + 20.0 && b.y > m.size.h + 20.0)
     if !is_out { m.lines.push((a, b, style)) }
 }
 
-priv fn thin(ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.0, ink } }
+fn thin(ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.0, ink } }
 
 /// A line that shows on any color.
 priv fn Marks.outlined(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt) {
@@ -26,12 +26,12 @@ priv fn Marks.outlined(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt) {
     m.line(a, b, thin(LIGHT))
 }
 
-priv fn Marks.box(mut m: Marks, corners: [ui.canvas.Pt], style: ui.canvas.StrokeStyle) {
+fn Marks.box(mut m: Marks, corners: [ui.canvas.Pt], style: ui.canvas.StrokeStyle) {
     for i in 0..corners.len() { m.line(corners[i], corners[(i + 1) % corners.len()], style) }
 }
 
 /// A small square around a place, filled with `fill`.
-priv fn Marks.knob(mut m: Marks, p: ui.canvas.Pt, side: f32, fill: ui.Color) {
+fn Marks.knob(mut m: Marks, p: ui.canvas.Pt, side: f32, fill: ui.Color) {
     m.line(ui.canvas.Pt { x: p.x - side * 0.5, y: p.y }, ui.canvas.Pt { x: p.x + side * 0.5, y: p.y }, ui.canvas.StrokeStyle { width: side, ink: ACCENT })
     m.line(ui.canvas.Pt { x: p.x - side * 0.5 + 1.0, y: p.y }, ui.canvas.Pt { x: p.x + side * 0.5 - 1.0, y: p.y }, ui.canvas.StrokeStyle { width: side - 2.0, ink: fill })
 }
@@ -51,7 +51,7 @@ fn Marks.draw(m: Marks, mut v: ui.View<Msg>) {
 }
 
 /// Where something in the document is in the viewer.
-priv fn place(space: bloodyui.ViewerSpace, p: shape.Point) -> ui.canvas.Pt { space.to_view(p.x.to_f32(), p.y.to_f32()) }
+fn place(space: bloodyui.ViewerSpace, p: shape.Point) -> ui.canvas.Pt { space.to_view(p.x.to_f32(), p.y.to_f32()) }
 
 priv fn corners_of(space: bloodyui.ViewerSpace, b: shape.Bounds) -> Vec<ui.canvas.Pt> { [place(space, p) for p in b.corners()] }
 
@@ -61,6 +61,7 @@ fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs
     if space.scale <= 0.0 { return move m }
     for guide in tab.document.setup.guides { m.guide(space, guide, ACCENT) }
     for guide in app.tools.snaps { m.guide(space, guide, SNAP) }
+    if app.operation is .Some(op) { m.operation(space, app, op); return move m }
     let edits_points = app.tools.tool == .Points || app.tools.tool == .Pen
     for id in tab.picked { if tab.path_of(id) is .Some(path) && (edits_points || tab.picked.len() < 20) { m.path(space, path, thin(ACCENT)); if edits_points { m.points(space, tab, id, path) } } }
     if app.tools.tool == .Move && app.tools.typing is .None { m.frame(space, app, tab) }
@@ -78,7 +79,7 @@ priv fn Marks.guide(mut m: Marks, space: bloodyui.ViewerSpace, guide: document.G
 }
 
 /// The line of a path. It is flattened as finely as the zoom shows.
-priv fn Marks.path(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, style: ui.canvas.StrokeStyle) {
+fn Marks.path(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, style: ui.canvas.StrokeStyle) {
     let scale = space.scale.to_f64()
     for line in path.flatten(shape.Matrix { a: scale, d: scale, e: space.rect.x.to_f64(), f: space.rect.y.to_f64() }, 0.3) {
         for i in 1..line.points.len() + if line.is_closed { 1 } else { 0 } {

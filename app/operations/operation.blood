@@ -1,0 +1,371 @@
+/// Changes with numbers and handles that show in the document before they are applied.
+namespace sunset
+
+@derive(Copy, Eq, Show)
+pub enum OperationKind {
+    Offset, Simplify, Corners, Zigzag, Roughen, Bloat, Twist, Blend
+    RepeatAround, RepeatGrid, Mirror, Steps
+    Bend, Distort, Mesh, Puppet, Liquify
+    CarveResize, PerspectiveCrop
+    SelectColor, SelectSharp, RefineEdge
+}
+
+pub fn OperationKind.title(kind: OperationKind) -> str {
+    match kind {
+        .Offset => "Offset path", .Simplify => "Simplify", .Corners => "Round corners", .Zigzag => "Zigzag", .Roughen => "Roughen", .Bloat => "Pucker and bloat", .Twist => "Twist", .Blend => "Blend shapes"
+        .RepeatAround => "Repeat around a point", .RepeatGrid => "Repeat in a grid", .Mirror => "Mirror", .Steps => "Repeat in steps"
+        .Bend => "Warp", .Distort => "Distort", .Mesh => "Mesh warp", .Puppet => "Puppet warp", .Liquify => "Liquify"
+        .CarveResize => "Content-aware resize", .PerspectiveCrop => "Perspective crop"
+        .SelectColor => "Select color range", .SelectSharp => "Select sharp parts", .RefineEdge => "Refine edge"
+    }
+}
+
+/// What to do in the document, where nothing shows it.
+fn OperationKind.hint(kind: OperationKind) -> Option<str> {
+    match kind {
+        .Puppet => .Some("Click to add pins, drag them to bend. Alt-click removes a pin.")
+        .SelectColor => .Some("Click the picture to pick a color. Shift adds one, Alt leaves one out.")
+        _ => .None
+    }
+}
+
+/// An operation that someone is setting up. Its changes are in the open step of the document.
+pub struct Operation {
+    pub kind: OperationKind
+    pub controls: Vec<paint.Control>
+    /// The nodes that it changes, and those that it made.
+    ids: Vec<u64>
+    made: Vec<u64> = []
+    /// What is around the nodes at first.
+    bounds: shape.Bounds
+    /// Places that can be dragged, such as corners.
+    pub points: Vec<shape.Point> = []
+    pub mesh: Option<paint.WarpMesh> = .None
+    pub puppet: Option<paint.Puppet> = .None
+    liquify: Option<paint.Liquify> = .None
+    /// The pixels at first, for what changes pixels.
+    source: Option<paint.Picture> = .None
+    /// The selection at first.
+    mask: Option<paint.Mask> = .None
+    /// Colors to select, and those to leave out.
+    colors: Vec<paint.Color> = []
+    without: Vec<paint.Color> = []
+    /// How many changes of the open step stay when a number changes.
+    kept: u64 = 0
+}
+
+/// Whether it is too slow to follow every step of a drag.
+priv fn OperationKind.is_slow(kind: OperationKind) -> bool { kind is .CarveResize | .RefineEdge | .SelectColor | .SelectSharp }
+
+fn OperationKind.is_for_path(kind: OperationKind) -> bool { kind is .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist | .Blend }
+
+/// Whether it only changes the pixels of one layer.
+fn OperationKind.is_for_pixels(kind: OperationKind) -> bool { kind is .Puppet | .Liquify | .CarveResize }
+
+fn OperationKind.is_for_document(kind: OperationKind) -> bool { kind is .PerspectiveCrop | .SelectColor | .SelectSharp | .RefineEdge }
+
+priv fn pixels(title: str, value: f64, min: f32, max: f32) -> paint.Control { paint.slider(title, std.f64.round(value * 10.0).to_f32() / 10.0, min, max, 0.1, "px") }
+
+priv const COLOR_NAMES: [str; 11] = ["Picked colors", "Shadows", "Midtones", "Highlights", "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Skin tones"]
+
+/// The numbers to start with, for something of this size.
+priv fn OperationKind.controls(kind: OperationKind, b: shape.Bounds) -> Vec<paint.Control> {
+    let size = std.num.max(std.num.max(b.width(), b.height()), 1.0)
+    match kind {
+        .Offset => [pixels("Distance", 10.0, -500.0, 500.0), paint.choice("Corners", 0.0, ["Pointed", "Round", "Cut"])]
+        .Simplify => [pixels("Tolerance", std.num.max(size * 0.002, 0.3), 0.1, 100.0)]
+        .Corners => [pixels("Radius", std.num.min(size * 0.05, 20.0), 0.0, 1000.0), paint.choice("Style", 0.0, ["Round", "Notch", "Cut"])]
+        .Zigzag => [pixels("Size", size * 0.03, 0.0, 500.0), paint.number("Ridges", 4.0, 1.0, 100.0), paint.toggle("Smooth", false)]
+        .Roughen => [pixels("Size", size * 0.02, 0.0, 500.0), pixels("Detail", 10.0, 1.0, 200.0), paint.toggle("Smooth", false), paint.number("Variation", 1.0, 1.0, 100.0)]
+        .Bloat => [paint.percent("Amount", 30.0, -200.0, 200.0)]
+        .Twist => [paint.degrees("Angle", 45.0, -720.0, 720.0)]
+        .Blend => [paint.number("Steps", 5.0, 1.0, 200.0)]
+        .RepeatAround => [paint.number("Copies", 8.0, 2.0, 200.0), paint.degrees("Angle", 360.0, 1.0, 360.0), paint.toggle("Turn copies", true)]
+        .RepeatGrid => [
+            paint.number("Columns", 3.0, 1.0, 50.0), paint.number("Rows", 3.0, 1.0, 50.0), pixels("Gap across", size * 0.1, -2000.0, 2000.0), pixels("Gap down", size * 0.1, -2000.0, 2000.0)
+            paint.percent("Shift rows", 0.0, -100.0, 100.0), paint.percent("Shift columns", 0.0, -100.0, 100.0), paint.toggle("Flip rows", false), paint.toggle("Flip columns", false)
+        ]
+        .Steps => [
+            paint.number("Copies", 5.0, 1.0, 200.0), pixels("Move across", b.width() * 0.25, -5000.0, 5000.0), pixels("Move down", 0.0, -5000.0, 5000.0)
+            paint.percent("Size", 100.0, 1.0, 300.0), paint.degrees("Turn", 0.0, -360.0, 360.0)
+        ]
+        .Bend => [
+            paint.choice("Style", 0.0, [style.title() for style in paint.WARP_STYLES]), paint.percent("Bend", 50.0, -100.0, 100.0), paint.percent("Across", 0.0, -100.0, 100.0)
+            paint.percent("Down", 0.0, -100.0, 100.0), paint.toggle("Sideways", false)
+        ]
+        .Distort => [paint.toggle("Perspective", true)]
+        .Mesh => [paint.number("Columns", 1.0, 1.0, 8.0), paint.number("Rows", 1.0, 1.0, 8.0)]
+        .Puppet => [pixels("Net size", std.num.clamp(size / 25.0, 6.0, 80.0), 4.0, 100.0), paint.toggle("Show net", true)]
+        .Liquify => [
+            paint.choice("Tool", 0.0, [tool.title() for tool in paint.LIQUIFY_TOOLS]), pixels("Size", size * 0.2, 5.0, 2000.0), paint.percent("Pressure", 50.0, 1.0, 100.0), paint.percent("Density", 50.0, 1.0, 100.0)
+        ]
+        .CarveResize => [
+            paint.number("Width", b.width().to_f32(), 1.0, std.num.max(b.width().to_f32() * 3.0, 100.0)), paint.number("Height", b.height().to_f32(), 1.0, std.num.max(b.height().to_f32() * 3.0, 100.0))
+            paint.percent("Amount", 100.0, 0.0, 100.0), paint.toggle("Protect selection", true)
+        ]
+        .Mirror | .PerspectiveCrop => []
+        .SelectColor => [paint.choice("Colors", 0.0, COLOR_NAMES.to_vec()), paint.percent("Fuzziness", 20.0, 1.0, 100.0), paint.toggle("Invert", false)]
+        .SelectSharp => [pixels("Range", 10.0, 1.0, 100.0), paint.toggle("Invert", false)]
+        .RefineEdge => [
+            pixels("Radius", 3.0, 0.0, 250.0), pixels("Smooth", 0.0, 0.0, 100.0), pixels("Feather", 0.0, 0.0, 250.0), paint.percent("Contrast", 0.0, 0.0, 100.0), paint.percent("Shift edge", 0.0, -100.0, 100.0)
+            paint.toggle("Make a mask", false)
+        ]
+    }
+}
+
+/// Starts an operation on what is selected.
+fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    if !app.has_tab() { return }
+    app.finish_typing()
+    app.cancel_drag()
+    let i = app.current
+    let picked = app.tabs[i].picked.clone()
+    let ids = app.tabs[i].document.outermost(picked)
+    if !kind.is_for_document() && ids.is_empty() { return app.tell(.Neutral, "Select something first", mut cmds) }
+    if kind == .RefineEdge && app.tabs[i].document.selection is .None { return app.tell(.Neutral, "Select a part of the picture first", mut cmds) }
+    app.tabs[i].document.begin(kind.title())
+    if kind.is_for_path() { app.tabs[i].document.outline_text(ids) }
+    if kind.is_for_path() && app.tabs[i].picked_shapes().len() < (if kind == .Blend { 2 } else { 1 }) {
+        app.tabs[i].document.cancel()
+        return app.tell(.Neutral, if kind == .Blend { "Select two shapes first" } else { "Select a shape first" }, mut cmds)
+    }
+    if kind.is_for_pixels() {
+        let active = app.tabs[i].active()
+        ids = [active]
+        let has_pixels = if app.active_node() is .Some(node) { node.content is .Pixels(_) } else { false }
+        // Everything else becomes pixels, which undo takes back.
+        if !has_pixels { app.tabs[i].document.rasterize(active) }
+    }
+    let kept = app.tabs[i].document.open_changes()
+    let bounds = if kind.is_for_document() { app.tabs[i].document.bounds() } else { app.tabs[i].document.bounds_of(ids) }
+    if bounds.is_nothing() || bounds.width() + bounds.height() <= 0.0 {
+        app.tabs[i].document.cancel()
+        return app.tell(.Neutral, "There is nothing to change here", mut cmds)
+    }
+    let op = Operation { kind, controls: kind.controls(bounds), ids: move ids, bounds, kept, colors: [app.colors.front] }
+    if kind.is_for_pixels() { op.source = app.tabs[i].document.pixels_of(op.ids[0]) }
+    if kind is .SelectColor | .SelectSharp | .RefineEdge { op.source = .Some(document.render_all(app.tabs[i].document)) }
+    if app.tabs[i].document.selection is .Some(tiles) { op.mask = .Some(tiles.read_mask(app.tabs[i].document.area())) }
+    match kind {
+        .Distort | .PerspectiveCrop => op.points = bounds.corners().to_vec()
+        .RepeatAround => op.points = [shape.at(bounds.center().x, bounds.bottom + bounds.height() * 0.5)]
+        .Mirror => { let x = bounds.right + bounds.width() * 0.1; op.points = [shape.at(x, bounds.top), shape.at(x, bounds.bottom)] }
+        .Mesh => op.mesh = .Some(paint.WarpMesh.of(bounds, 1, 1))
+        .Puppet => op.start_puppet()
+        .Liquify => if op.source is .Some(picture) {
+            let field = paint.Liquify.of(picture.area.grown(picture.area.width / 8))
+            if op.mask is .Some(mask) { let outside = mask.clone(); outside.invert(); field.freeze(outside) }
+            op.liquify = .Some(move field)
+        }
+        _ => ()
+    }
+    op.apply(mut app.tabs[i], false)
+    app.operation = .Some(move op)
+}
+
+/// Shows the operation again after something about it changed.
+fn App.preview_operation(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+    let .Some(op) = std.mem.take(mut app.operation) else { return }
+    if app.has_tab() {
+        let i = app.current
+        app.tabs[i].document.rewind_to(op.kept)
+        op.apply(mut app.tabs[i], false)
+    }
+    app.operation = .Some(move op)
+}
+
+fn App.set_operation(mut app: App, index: u64, value: f32, is_final: bool) needs { lettering.Native, std.tasks.Tasks } {
+    let .Some(op) = std.mem.take(mut app.operation) else { return }
+    let v = paint.values_with(op.controls, index, value)
+    for k in 0..v.len() { op.controls[k].value = v[k] }
+    if op.kind == .Mesh { op.divide_mesh() }
+    if op.kind == .Puppet && index == 0 { op.start_puppet() }
+    // The settings of a brush don't change what it did already.
+    let has_preview = op.kind != .Liquify && (is_final || !op.kind.is_slow())
+    app.operation = .Some(move op)
+    if has_preview { app.preview_operation() }
+}
+
+/// Ends the operation, and keeps what it did if `applies`.
+pub fn App.close_operation(mut app: App, applies: bool) needs { lettering.Native, std.tasks.Tasks } {
+    let .Some(op) = std.mem.take(mut app.operation) else { return }
+    if !app.has_tab() { return }
+    let i = app.current
+    app.tools.drag = .None
+    if !applies { return app.tabs[i].document.cancel() }
+    if op.kind == .PerspectiveCrop { op.apply(mut app.tabs[i], true) }
+    app.tabs[i].document.commit()
+    if !op.made.is_empty() {
+        let ids = op.ids.clone()
+        for id in op.made { ids.push(id) }
+        app.tabs[i].pick(ids)
+    }
+    app.tabs[i].tidy()
+}
+
+priv fn Operation.value(op: Operation, index: u64) -> f64 { op.controls[index].value.to_f64() }
+priv fn Operation.is_on(op: Operation, index: u64) -> bool { op.controls[index].value > 0.5 }
+
+priv fn Operation.divide_mesh(mut op: Operation) {
+    let (columns, rows) = (op.value(0).to_u64(), op.value(1).to_u64())
+    if op.mesh is .Some(mesh) && (mesh.columns != columns || mesh.rows != rows) { op.mesh = .Some(mesh.divided(columns, rows)) }
+}
+
+/// Makes the net again, with the same pins.
+priv fn Operation.start_puppet(mut op: Operation) {
+    let pins: Vec<paint.Pin> = if op.puppet is .Some(old) { old.pins.clone() } else { [] }
+    let .Some(picture) = op.source else { return }
+    let net = paint.Puppet.of(picture.alpha(), op.value(0))
+    for pin in pins { if net.add_pin(pin.from) is .Some(k) { net.pins[k].to = pin.to } }
+    if !net.pins.is_empty() { net.solve(8) }
+    op.puppet = .Some(move net)
+}
+
+/// Makes the changes in the open step of the document.
+priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs { lettering.Native, std.tasks.Tasks } {
+    op.made.clear()
+    match op.kind {
+        .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist => {
+            for (id, drawing) in tab.picked_shapes() {
+                let next = document.Drawing { live: .None, ..drawing.clone() }
+                next.path = op.changed_path(drawing, id)
+                if op.kind == .Offset { next.rule = .NonZero }
+                tab.document.change(.Content { id, content: .Shape(move next) })
+            }
+        }
+        .Blend => op.apply_blend(mut tab)
+        .RepeatAround => op.add_copies(mut tab, shape.repeat_radial(op.points[0], op.bounds.center(), op.value(0).to_u64(), op.value(1) * std.f64.PI / 180.0, op.is_on(2)).slice(1, op.value(0).to_u64()))
+        .RepeatGrid => {
+            let grid = shape.GridRepeat {
+                columns: op.value(0).to_u64(), rows: op.value(1).to_u64(), step: shape.at(op.bounds.width() + op.value(2), op.bounds.height() + op.value(3))
+                row_shift: op.value(4) / 100.0, column_shift: op.value(5) / 100.0, has_flipped_rows: op.is_on(6), has_flipped_columns: op.is_on(7)
+            }
+            let places = grid.places(op.bounds)
+            op.add_copies(mut tab, places.slice(1, places.len()))
+        }
+        .Mirror => op.add_copies(mut tab, [shape.mirror_matrix(op.points[0], op.points[1])])
+        .Steps => {
+            let size = op.value(3) / 100.0
+            let step = shape.step_transform(op.bounds.center(), shape.at(op.value(1), op.value(2)), shape.at(size, size), op.value(4) * std.f64.PI / 180.0)
+            op.add_copies(mut tab, shape.repeated(step, op.value(0).to_u64()))
+        }
+        .Bend => {
+            let warp = paint.Warp { style: paint.pick(paint.WARP_STYLES, op.controls[0].value), bend: op.value(1) / 100.0, horizontal: op.value(2) / 100.0, vertical: op.value(3) / 100.0, is_vertical: op.is_on(4) }
+            let bounds = op.bounds
+            tab.document.bend(op.ids) { p => warp.apply(bounds, p) }
+        }
+        .Distort => {
+            let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]
+            let b = op.bounds
+            if corners == b.corners() { return }
+            if op.is_on(0) && shape.Homography.to_corners(b, corners) is .Some(h) { tab.document.bend(op.ids) { p => h.apply(p) } } else {
+                tab.document.bend(op.ids) { p =>
+                    let (x, y) = ((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001))
+                    corners[0].mix(corners[1], x).mix(corners[3].mix(corners[2], x), y)
+                }
+            }
+        }
+        .Mesh => if op.mesh is .Some(mesh) {
+            let b = op.bounds
+            if mesh == paint.WarpMesh.of(b, mesh.columns, mesh.rows) { return }
+            tab.document.bend(op.ids) { p => mesh.at((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001)) }
+        }
+        .Puppet => if op.puppet is .Some(net) && op.source is .Some(picture) && !net.pins.is_empty() {
+            let moved = picture.warped(net.place_map(net.area()), .Bicubic)
+            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels.of(moved)) })
+        }
+        .Liquify => if op.liquify is .Some(field) && op.source is .Some(picture) && field.is_changed() {
+            let moved = picture.warped(field.place_map(field.area), .Bicubic)
+            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels.of(moved)) })
+        }
+        .CarveResize => if op.source is .Some(picture) {
+            let (width, height) = (op.value(0).to_u64(), op.value(1).to_u64())
+            if width == picture.area.width && height == picture.area.height { return }
+            let amount = op.value(2).to_f32() / 100.0
+            let made = if op.is_on(3) && op.mask is .Some(mask) { picture.carved(width, height, .Some(mask), amount) } else { picture.carved(width, height, .None, amount) }
+            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels.of(made)) })
+        }
+        .PerspectiveCrop => if is_final {
+            let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]
+            let (width, height) = paint.cropped_size(corners)
+            let .Some(h) = paint.Homography.between(corners, (paint.Area { width, height }).bounds().corners()) else { return }
+            tab.document.bend([node.id for node in tab.document.nodes]) { p => h.apply(p) ?? p }
+            tab.document.change(.Selection(.None))
+            tab.document.change(.Size { width, height })
+        }
+        .SelectColor => if op.source is .Some(picture) {
+            let ranges: [paint.ColorRange; 10] = [.Shadows, .Midtones, .Highlights, .Reds, .Yellows, .Greens, .Cyans, .Blues, .Magentas, .Skin]
+            let kind = op.value(0).to_u64()
+            let range = if kind == 0 { paint.ColorRange.Picked { colors: op.colors.clone(), without: op.without.clone(), fuzziness: op.value(1).to_f32() / 100.0 } } else { ranges[kind - 1].clone() }
+            op.select(mut tab, range.select(picture), op.is_on(2))
+        }
+        .SelectSharp => if op.source is .Some(picture) { op.select(mut tab, paint.select_sharp(picture, op.value(0).to_f32()), op.is_on(1)) }
+        .RefineEdge => if op.source is .Some(picture) && op.mask is .Some(mask) {
+            let v = [control.value for control in op.controls]
+            let refined = paint.refine_edge(mask, picture, paint.EdgeSettings { radius: v[0], smooth: v[1], feather: v[2], contrast: v[3] / 100.0, shift: v[4] / 100.0 })
+            if op.is_on(5) && tab.active() != 0 { tab.document.change(.Mask { id: tab.active(), mask: .Some(document.LayerMask { tiles: paint.Tiles.of_mask(refined) }) }) }
+            op.select(mut tab, refined, false)
+        }
+    }
+}
+
+priv fn Operation.select(op: Operation, mut tab: Tab, move mask: paint.Mask, is_inverted: bool) {
+    if is_inverted { mask.invert() }
+    // With a selection before, only a part of that is selected.
+    if op.kind != .RefineEdge && op.mask is .Some(before) { mask.combine(before, .Intersect) }
+    tab.document.change(.Selection(.Some(paint.Tiles.of_mask(mask))))
+}
+
+priv fn Operation.changed_path(op: Operation, drawing: document.Drawing, seed: u64) -> shape.Path {
+    let path = drawing.path
+    match op.kind {
+        .Offset => path.offset(op.value(0), paint.pick([shape.Join.Miter, shape.Join.Round, shape.Join.Bevel], op.controls[1].value), 4.0, drawing.rule)
+        .Simplify => path.simplified(op.value(0))
+        .Corners => path.rounded(op.value(0), paint.pick([shape.CornerStyle.Round, shape.CornerStyle.InvertedRound, shape.CornerStyle.Chamfer], op.controls[1].value))
+        .Zigzag => path.zigzag(op.value(0), op.value(1).to_u64(), op.is_on(2))
+        .Roughen => path.roughened(op.value(0), op.value(1), op.is_on(2), seed * 1000 + op.value(3).to_u64())
+        .Bloat => path.bloated(op.value(0) / 100.0)
+        _ => path.twisted(op.value(0) * std.f64.PI / 180.0, 0.1)
+    }
+}
+
+priv fn Operation.add_copies(mut op: Operation, mut tab: Tab, places: [shape.Matrix]) {
+    for m in places {
+        let ids = tab.document.copy_in_place(op.ids)
+        tab.document.transform(ids, m, true, true)
+        for id in ids { op.made.push(id) }
+    }
+}
+
+/// Adds the shapes between the lowest and the topmost of the selected ones.
+priv fn Operation.apply_blend(mut op: Operation, mut tab: Tab) {
+    let shapes = tab.picked_shapes()
+    let ((first, a), (_, b)) = (shapes[0].clone(), shapes[shapes.len() - 1].clone())
+    let count = op.value(0).to_u64()
+    let paths = shape.Blend.of(a.path, b.path).steps(count)
+    let (parent, index) = tab.document.place_above(.Some(first))
+    for k in 0..paths.len() {
+        let share = (k + 1).to_f64() / (count + 1).to_f64()
+        let id = tab.document.take_id()
+        let drawing = document.Drawing { path: paths[k].clone(), rule: a.rule, marks: mixed_marks(a.marks, b.marks, share) }
+        tab.document.change(.Insert { parent, index: index + k, node: document.Node { id, props: document.Props { name: "Step ${k + 1}" }, content: .Shape(move drawing) } })
+        op.made.push(id)
+    }
+}
+
+/// Marks between two others. Those that only one side has look like the first.
+priv fn mixed_marks(a: [document.Mark], b: [document.Mark], share: f64) -> Vec<document.Mark> {
+    let out: Vec<document.Mark> = []
+    for i in 0..a.len() {
+        let mark = a[i].clone()
+        if i < b.len() {
+            if a[i].ink is .Solid(from) && b[i].ink is .Solid(to) {
+                let part = share.to_f32()
+                mark.ink = .Solid(paint.Color { r: from.r + (to.r - from.r) * part, g: from.g + (to.g - from.g) * part, b: from.b + (to.b - from.b) * part, a: from.a + (to.a - from.a) * part })
+            }
+            if a[i].kind is .Stroke(from) && b[i].kind is .Stroke(to) { mark.kind = .Stroke(shape.Stroke { width: from.width + (to.width - from.width) * share, ..from.clone() }) }
+        }
+        out.push(move mark)
+    }
+    out
+}
