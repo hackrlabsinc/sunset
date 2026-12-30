@@ -48,6 +48,8 @@ fn App.redo_operation(mut app: App, kind: OperationKind, values: [f32], points: 
     if op.points.len() == points.len() { op.points = [shape.at(b.left + p.x * b.width(), b.top + p.y * b.height()) for p in points] }
     app.operation = .Some(move op)
     for k in 0..values.len() { app.set_operation(k, values[k], k + 1 == values.len()) }
+    // Some only have points, and no numbers that would show them.
+    app.tools.has_old_preview = true
     app.catch_up()
     app.close_operation(true)
 }

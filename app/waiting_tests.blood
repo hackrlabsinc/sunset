@@ -113,3 +113,23 @@ test "what waits for a frame ends as if it had not waited" (seed: u64) {
 
 /// More of them find more.
 priv const WAITING_STEPS: u64 = 12
+
+test "a mirror is played with the line that it was recorded with" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let app = two_tabs()
+        let picked = [app.tabs[1].document.nodes[0].id]
+        app.tabs[1].pick(picked)
+        let copy = App {}
+        copy.open_document(small_things(12.0), "")
+        copy.tabs[0].pick(picked)
+        let cmds = ui.Cmds.new<Msg>()
+        cmds = on(mut app, .Do(.Record), move cmds)
+        cmds = on(mut app, .Operate(.Mirror), move cmds)
+        for (kind, x) in [(bloodyui.ViewerPointerKind.Down { clicks: 1 }, 36.2f32), (bloodyui.ViewerPointerKind.Move, 60.0), (bloodyui.ViewerPointerKind.Up, 60.0)] { cmds = on(mut app, .Viewer(.Pointer(bloodyui.ViewerPointer { kind, x, y: 12.0, window_x: x, window_y: 12.0, mods: ui.Mods {} })), move cmds) }
+        cmds = on(mut app, .EndOperation { applies: true }, move cmds)
+        assert(app.recording.steps.len() == 1 && app.tabs[1].document.nodes.len() == 5)
+        copy.recording.steps = [step.clone() for step in app.recording.steps]
+        cmds = on(mut copy, .Do(.Play), move cmds)
+        assert(is_like(app.tabs[1], copy.tabs[0]))
+    }
+}
