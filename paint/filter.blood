@@ -58,6 +58,20 @@ pub enum Filter {
     Shear { top: f32, upper: f32, middle: f32, lower: f32, bottom: f32, outside: Outside }
     Displace { across: f32, down: f32, size: f32, seed: f32 }
     LensCorrection { distortion: f32, red: f32, blue: f32, vignette: f32, midpoint: f32 }
+    Watercolor { size: f32, shadows: f32, texture: f32 }
+    Cutout { levels: f32, simplicity: f32 }
+    PosterEdges { thickness: f32, intensity: f32, levels: f32 }
+    DryBrush { size: f32, detail: f32, texture: f32 }
+    HalftonePattern { size: f32, contrast: f32, pattern: HalftoneShape, ink: Color, paper: Color }
+    Photocopy { detail: f32, darkness: f32, ink: Color, paper: Color }
+    Stamp { balance: f32, smoothness: f32, ink: Color, paper: Color }
+    Charcoal { thickness: f32, detail: f32, balance: f32, ink: Color, paper: Color }
+    StainedGlass { size: f32, border: f32, light: f32, lead: Color }
+    MosaicTiles { size: f32, grout: f32, brightness: f32 }
+    NeonGlow { size: f32, brightness: f32, color: Color }
+    PlasticWrap { strength: f32, detail: f32, smoothness: f32 }
+    /// A `size` of 100 is that of real canvas at arm's length.
+    Texturizer { texture: Texture, size: f32, relief: f32, angle: f32 }
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -76,7 +90,11 @@ pub fn Filter.title(f: Filter) -> str {
         .Solarize => "Solarize", .Tiles { .. } => "Tiles", .OilPaint { .. } => "Oil paint", .Twirl { .. } => "Twirl", .Pinch { .. } => "Pinch"
         .Spherize { .. } => "Spherize", .Ripple { .. } => "Ripple", .Wave { .. } => "Wave", .Zigzag { .. } => "Zigzag"
         .PolarCoordinates { .. } => "Polar coordinates", .Shear { .. } => "Shear", .Displace { .. } => "Displace"
-        .LensCorrection { .. } => "Lens correction"
+        .LensCorrection { .. } => "Lens correction", .Watercolor { .. } => "Watercolor", .Cutout { .. } => "Cutout"
+        .PosterEdges { .. } => "Poster edges", .DryBrush { .. } => "Dry brush", .HalftonePattern { .. } => "Halftone pattern"
+        .Photocopy { .. } => "Photocopy", .Stamp { .. } => "Stamp", .Charcoal { .. } => "Charcoal", .StainedGlass { .. } => "Stained glass"
+        .MosaicTiles { .. } => "Mosaic tiles", .NeonGlow { .. } => "Neon glow", .PlasticWrap { .. } => "Plastic wrap"
+        .Texturizer { .. } => "Texturizer"
     }
 }
 
@@ -127,7 +145,17 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
         .Shear { top, upper, middle, lower, bottom, outside } => outside.reach(frame.width() * highest_offset([top, upper, middle, lower, bottom]), frame) + 3
         .Displace { across, down, .. } => in_frame(std.num.max(std.f64.abs(across.to_f64()), std.f64.abs(down.to_f64())), frame) + 3
         .LensCorrection { distortion, red, blue, .. } => in_frame(lens_reach(frame, distortion, red, blue), frame) + 3
-        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } | .Clouds { .. } | .DifferenceClouds { .. } | .Fibers { .. } | .LensFlare { .. } | .Solarize => 0
+        .Watercolor { size, .. } => whole(size) * 2 + 1
+        .Cutout { simplicity, .. } => whole(simplicity) * 4
+        .PosterEdges { thickness, .. } => blur_reach(std.num.max(thickness, 0.3) * 0.5) + 1
+        .DryBrush { size, .. } => whole(size) * 2
+        .Photocopy { detail, .. } => blur_reach(std.num.max(detail, 0.7))
+        .Stamp { smoothness, .. } => blur_reach(smoothness)
+        .Charcoal { thickness, .. } => blur_reach(std.num.max(thickness * 0.4, 0.3)) + 1
+        .StainedGlass { size, .. } => enough(size.to_f64() * 3.0) + 2
+        .NeonGlow { size, .. } => blur_reach(std.num.max(size, 0.3) * 0.5) + 1
+        .PlasticWrap { smoothness, .. } => blur_reach(std.num.max(smoothness, 0.5)) + 1
+        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } | .Clouds { .. } | .DifferenceClouds { .. } | .Fibers { .. } | .LensFlare { .. } | .Solarize | .HalftonePattern { .. } | .MosaicTiles { .. } | .Texturizer { .. } => 0
     }
 }
 
@@ -201,6 +229,19 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Shear { top, upper, middle, lower, bottom, outside } => p.shear(frame, inside, [top, upper, middle, lower, bottom], outside)
         .Displace { across, down, size, seed } => p.displace(frame, inside, across, down, size, seed)
         .LensCorrection { distortion, red, blue, vignette, midpoint } => p.correct_lens(frame, inside, distortion, red, blue, vignette, midpoint)
+        .Watercolor { size, shadows, texture } => p.watercolor(inner, size, shadows, texture)
+        .Cutout { levels, simplicity } => p.cutout(inner, levels, simplicity)
+        .PosterEdges { thickness, intensity, levels } => p.poster_edges(inner, thickness, intensity, levels)
+        .DryBrush { size, detail, texture } => p.dry_brush(inner, size, detail, texture)
+        .HalftonePattern { size, contrast, pattern, ink, paper } => p.halftone_pattern(frame, inner, size, contrast, pattern, ink, paper)
+        .Photocopy { detail, darkness, ink, paper } => p.photocopy(inner, detail, darkness, ink, paper)
+        .Stamp { balance, smoothness, ink, paper } => p.stamp(inner, balance, smoothness, ink, paper)
+        .Charcoal { thickness, detail, balance, ink, paper } => p.charcoal(inner, thickness, detail, balance, ink, paper)
+        .StainedGlass { size, border, light, lead } => p.stained_glass(frame, inner, size, border, light, lead)
+        .MosaicTiles { size, grout, brightness } => p.mosaic_tiles(inner, size, grout, brightness)
+        .NeonGlow { size, brightness, color } => p.neon_glow(inner, size, brightness, color)
+        .PlasticWrap { strength, detail, smoothness } => p.plastic_wrap(inner, strength, detail, smoothness)
+        .Texturizer { texture, size, relief, angle } => p.texturize(inner, texture, size, relief, angle)
     }
 }
 

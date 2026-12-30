@@ -1,0 +1,198 @@
+/// Filters that imitate paint, ink and other materials.
+namespace paint
+
+/// The color with one of `levels` tones, and a soft step from one to the next.
+@inline(always)
+priv fn in_steps(c: [f32; 3], levels: f32) -> [f32; 3] {
+    let steps = std.num.max(levels, 2.0) - 1.0
+    let light = unit(luminance(c))
+    let place = light * steps
+    let low = std.f32.floor(place)
+    let to = (low + std.f32.smoothstep(0.42, 0.58, place - low)) / steps
+    // Strong colors stay strong when they get darker.
+    with_luminance(times_rgb(c, to / std.num.max(light, 0.001)), to)
+}
+
+/// Paper with fine fibers, from about -1 to 1.
+@inline(always)
+priv fn paper_at(x: i64, y: i64) -> f32 {
+    let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+    noise_at(px / 2.3, py / 2.3, 201) * 0.6 + noise_at(px / 6.1, py / 5.3, 202) * 0.4
+}
+
+/// A copy that `Picture.flatten` made into dabs, whose colors aren't multiplied by their alpha.
+priv fn Picture.dabs(p: Picture, half: u64) -> Picture {
+    let out = p.clone()
+    out.flatten(p.area.within(half * 2), half)
+    out.divided()
+}
+
+/// Flat areas of thin paint, with darker edges where it dried. `shadows` and `texture` are in percent.
+fn Picture.watercolor(mut p: Picture, inner: Area, size: f32, shadows: f32, texture: f32) {
+    let dabs = p.dabs(whole(size))
+    let (dark, rough) = (share_of(shadows), share_of(texture))
+    p.repaint(inner) { i, x, y =>
+        let c = rgb_at(dabs.pixels, i)
+        let edge = unit(highest(dabs.edges_at(i, x, y)) * 1.5)
+        let grain = paper_at(x, y) * rough * 0.12
+        let out: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 {
+            let bent = c[k] + (c[k] * c[k] - c[k]) * dark * 0.4
+            out[k] = bent * (1.0 - edge * 0.45) + grain * (1.0 - bent * 0.5)
+        }
+        out
+    }
+}
+
+/// Pieces of colored paper. `simplicity` is the size of the details that go away.
+fn Picture.cutout(mut p: Picture, inner: Area, levels: f32, simplicity: f32) {
+    let half = whole(simplicity)
+    let flat = p.clone()
+    flat.flatten(p.area.within(half * 2), half)
+    let flatter = flat.clone()
+    flatter.flatten(p.area.within(half * 4), half)
+    let from = flatter.divided()
+    p.repaint(inner) { i, _, _ => in_steps(rgb_at(from.pixels, i), levels) }
+}
+
+/// Few tones with dark outlines.
+fn Picture.poster_edges(mut p: Picture, inner: Area, thickness: f32, intensity: f32, levels: f32) {
+    let from = p.divided()
+    let soft = p.soft(std.num.max(thickness, 0.3) * 0.5)
+    let by = share_of(intensity) * (3.0 + thickness)
+    p.repaint(inner) { i, x, y =>
+        let line = unit(luminance(soft.edges_at(i, x, y)) * by - 0.15)
+        times_rgb(in_steps(rgb_at(from.pixels, i), levels), 1.0 - line)
+    }
+}
+
+/// Short dabs of a brush with little paint.
+fn Picture.dry_brush(mut p: Picture, inner: Area, size: f32, detail: f32, texture: f32) {
+    let dabs = p.dabs(whole(size))
+    let from = p.divided()
+    let rough = share_of(texture)
+    p.repaint(inner) { i, x, y =>
+        let c = mix_rgb(rgb_at(dabs.pixels, i), rgb_at(from.pixels, i), share_of(detail) * 0.5)
+        // Hairs of the brush leave thin lines.
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let hair = noise_at((px + py) / 9.0, (px - py) / 1.8, 211) * rough * 0.14
+        [c[0] + hair, c[1] + hair, c[2] + hair]
+    }
+}
+
+/// Dark where the picture is darker than around, as old copiers did.
+fn Picture.photocopy(mut p: Picture, inner: Area, detail: f32, darkness: f32, ink: Color, paper: Color) {
+    let (near, far) = (p.soft(0.6).lights(), p.soft(std.num.max(detail, 0.7)).lights())
+    let by = 2.0 + share_of(darkness) * 18.0
+    p.repaint(inner) { i, _, _ => mix_rgb(paper.parts(), ink.parts(), unit((far[i] - near[i]) * by + unit(0.25 - near[i]) * share_of(darkness))) }
+}
+
+/// Two colors with smooth edges between them. `balance` in percent is the brightness of the edge.
+fn Picture.stamp(mut p: Picture, inner: Area, balance: f32, smoothness: f32, ink: Color, paper: Color) {
+    let lights = p.soft(smoothness).lights()
+    let limit = share_of(balance)
+    p.repaint(inner) { i, _, _ => mix_rgb(ink.parts(), paper.parts(), unit((lights[i] - limit) * 20.0 + 0.5)) }
+}
+
+/// Strokes of coal, denser in the dark and along edges.
+fn Picture.charcoal(mut p: Picture, inner: Area, thickness: f32, detail: f32, balance: f32, ink: Color, paper: Color) {
+    let soft = p.soft(std.num.max(thickness * 0.4, 0.3))
+    let wide = std.num.max(thickness, 0.5).to_f64()
+    p.repaint(inner) { i, x, y =>
+        let light = luminance(rgb_at(soft.pixels, i))
+        let edge = luminance(soft.edges_at(i, x, y)) * share_of(detail) * 6.0
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let stroke = noise_at((px - py) / (wide * 14.0), (px + py) / (wide * 1.6), 221) + paper_at(x, y) * 0.5
+        let dark = share_of(balance) * 1.4 - light + edge
+        mix_rgb(paper.parts(), ink.parts(), unit(dark * 1.6 + stroke * 0.5 * unit(dark * 3.0 + 0.2)))
+    }
+}
+
+/// A dark picture with glowing outlines of one color.
+fn Picture.neon_glow(mut p: Picture, inner: Area, size: f32, brightness: f32, color: Color) {
+    let from = p.divided()
+    let lines = p.clone()
+    lines.repaint(p.area) { i, x, y => [unit(highest(from.edges_at(i, x, y)) * 2.0); 3] }
+    let glow = lines.soft(std.num.max(size, 0.3) * 0.5).lights()
+    let sharp = lines.divided().lights()
+    let by = share_of(brightness)
+    p.repaint(inner) { i, _, _ =>
+        let light = luminance(rgb_at(from.pixels, i))
+        let shine = (glow[i] * (1.0 + size * 0.15) + sharp[i] * 0.5) * by * 2.0
+        let base = times_rgb(color.parts(), light * 0.35)
+        // The brightest parts of a lamp look white.
+        mix_rgb([base[0] + color.r * shine, base[1] + color.g * shine, base[2] + color.b * shine], [1.0; 3], unit(shine - 0.8) * 0.8)
+    }
+}
+
+/// Shiny foil over the picture, with highlights along its shapes.
+fn Picture.plastic_wrap(mut p: Picture, inner: Area, strength: f32, detail: f32, smoothness: f32) {
+    let from = p.divided()
+    let soft = p.soft(std.num.max(smoothness, 0.5))
+    let folds = 2.0 + share_of(detail) * 8.0
+    p.repaint(inner) { i, x, y =>
+        let (across, down) = soft.slopes(i, x, y)
+        let height = luminance(rgb_at(soft.pixels, i))
+        // The foil has a fold for each step of brightness, and light from the upper left.
+        let steep = std.f32.cos(height * folds * 2.0 * std.f32.PI) * folds * (1.0 + smoothness)
+        let (nx, ny) = (luminance(across) * steep, luminance(down) * steep)
+        let long = std.f32.sqrt(1.0 + nx * nx + ny * ny)
+        let facing = std.num.max((0.35 * nx + 0.35 * ny + 0.87) / long, 0.0)
+        let flat: f32 = 0.87
+        let shine = std.f32.pow(facing, 24.0) * (1.0 - std.f32.pow(flat, 24.0) * 0.5) - std.f32.pow(flat, 24.0) * 0.5
+        let shade = std.num.min(facing / flat, 1.0)
+        let c = times_rgb(rgb_at(from.pixels, i), 1.0 - (1.0 - shade) * 0.5 * share_of(strength))
+        mix_rgb(c, [1.0; 3], unit(shine) * share_of(strength))
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Texture { Canvas, Burlap, Brick, Sandstone }
+
+pub const TEXTURES: [Texture; 4] = [.Canvas, .Burlap, .Brick, .Sandstone]
+
+pub fn Texture.title(t: Texture) -> str { match t { .Canvas => "Canvas", .Burlap => "Burlap", .Brick => "Brick", .Sandstone => "Sandstone" } }
+
+/// How high a material is at a place, from about 0 to 1. The places are in pixels at 100%.
+@inline(always)
+priv fn Texture.height(t: Texture, x: f64, y: f64) -> f32 {
+    match t {
+        .Canvas => weave_height(x / 4.0, y / 4.0) + noise_at(x / 3.0, y / 3.0, 231) * 0.15
+        .Burlap => weave_height(x / 9.0 + noise_at(x / 30.0, y / 5.0, 232).to_f64() * 0.3, y / 9.0 + noise_at(x / 5.0, y / 30.0, 233).to_f64() * 0.3) + noise_at(x / 2.0, y / 2.0, 234) * 0.2
+        .Brick => {
+            let row = std.f64.floor(y / 20.0)
+            let column = x / 44.0 + if std.f64.rem_euclid(row, 2.0) >= 1.0 { 0.5 } else { 0.0 }
+            let (u, v) = ((column - std.f64.floor(column)) * 44.0, y - row * 20.0)
+            let inside = std.num.min(std.num.min(u, 44.0 - u), std.num.min(v, 20.0 - v)).to_f32()
+            unit((inside - 1.0) / 2.0) * 0.8 + noise_at(x / 3.0, y / 3.0, 235) * 0.12
+        }
+        .Sandstone => 0.5 + cloud_at(x, y, 12.0, 236) * 0.8
+    }
+}
+
+/// Threads that go over and under each other.
+@inline(always)
+priv fn weave_height(x: f64, y: f64) -> f32 {
+    let (column, row) = (std.f64.floor(x), std.f64.floor(y))
+    let (u, v) = ((x - column).to_f32() - 0.5, (y - row).to_f32() - 0.5)
+    let is_over = std.f64.rem_euclid(column + row, 2.0) >= 1.0
+    let (along, across) = if is_over { (u, v) } else { (v, u) }
+    (1.0 - 3.0 * across * across) * (1.0 - 1.6 * along * along)
+}
+
+/// The surface of a material, with light from `angle`. `scale` and `relief` are in percent.
+fn Picture.texturize(mut p: Picture, inner: Area, texture: Texture, size: f32, relief: f32, angle: f32) {
+    let from = p.divided()
+    // The sizes of materials are for 100 pixels.
+    let scale = std.num.max(size, 1.0).to_f64() / 100.0
+    let (sin, cos) = std.f64.sin_cos(angle.to_f64() * std.f64.PI / 180.0)
+    let step = std.num.max(0.7, 0.5 / scale)
+    // Details smaller than a pixel even out.
+    let by = share_of(relief) * std.num.min(scale * 2.0, 1.0).to_f32() * 0.6
+    p.repaint(inner) { i, x, y =>
+        let (px, py) = ((x.to_f64() + 0.5) / scale, (y.to_f64() + 0.5) / scale)
+        let shade = (texture.height(px - cos * step, py + sin * step) - texture.height(px + cos * step, py - sin * step)) * by
+        let c = rgb_at(from.pixels, i)
+        [c[0] + shade, c[1] + shade, c[2] + shade]
+    }
+}

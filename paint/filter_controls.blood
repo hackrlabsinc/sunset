@@ -72,6 +72,21 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .Displace { across: 20.0, down: 20.0, size: 60.0, seed: 1.0 }
             .LensCorrection { distortion: 0.0, red: 0.0, blue: 0.0, vignette: 25.0, midpoint: 50.0 }
         ] }
+        FilterGroup { title: "Artistic", filters: [
+            .Watercolor { size: 3.0, shadows: 40.0, texture: 50.0 }
+            .Cutout { levels: 4.0, simplicity: 4.0 }
+            .PosterEdges { thickness: 2.0, intensity: 50.0, levels: 6.0 }
+            .DryBrush { size: 3.0, detail: 30.0, texture: 50.0 }
+            .HalftonePattern { size: 8.0, contrast: 50.0, pattern: .Dots, ink: BLACK, paper: WHITE }
+            .Photocopy { detail: 6.0, darkness: 40.0, ink: BLACK, paper: WHITE }
+            .Stamp { balance: 50.0, smoothness: 3.0, ink: BLACK, paper: WHITE }
+            .Charcoal { thickness: 2.0, detail: 50.0, balance: 50.0, ink: BLACK, paper: WHITE }
+            .StainedGlass { size: 20.0, border: 4.0, light: 30.0, lead: BLACK }
+            .MosaicTiles { size: 20.0, grout: 3.0, brightness: 40.0 }
+            .NeonGlow { size: 6.0, brightness: 80.0, color: Color.from_rgb(0x2E5BFF) }
+            .PlasticWrap { strength: 70.0, detail: 50.0, smoothness: 5.0 }
+            .Texturizer { texture: .Canvas, size: 100.0, relief: 40.0, angle: 135.0 }
+        ] }
     ]
 }
 
@@ -334,6 +349,99 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
                 percent("Midpoint", midpoint, 0.0, 100.0)
             ]
         }
+        .Watercolor { size, shadows, texture } => {
+            [
+                pixels("Brush size", size, 1.0, 30.0)
+                percent("Shadow intensity", shadows, 0.0, 100.0)
+                percent("Texture", texture, 0.0, 100.0)
+            ]
+        }
+        .Cutout { levels, simplicity } => [number("Levels", levels, 2.0, 12.0), pixels("Edge simplicity", simplicity, 0.0, 30.0)]
+        .PosterEdges { thickness, intensity, levels } => {
+            [
+                pixels("Edge thickness", thickness, 0.0, 20.0)
+                percent("Edge intensity", intensity, 0.0, 100.0)
+                number("Levels", levels, 2.0, 20.0)
+            ]
+        }
+        .DryBrush { size, detail, texture } => {
+            [
+                pixels("Brush size", size, 1.0, 30.0)
+                percent("Brush detail", detail, 0.0, 100.0)
+                percent("Texture", texture, 0.0, 100.0)
+            ]
+        }
+        .HalftonePattern { size, contrast, pattern, ink, paper } => {
+            [
+                pixels("Size", size, 2.0, 100.0)
+                percent("Contrast", contrast, 0.0, 100.0)
+                choice("Pattern", place_in(HALFTONE_SHAPES, pattern), [x.title() for x in HALFTONE_SHAPES])
+                color_of("Ink", ink)
+                color_of("Paper", paper)
+            ]
+        }
+        .Photocopy { detail, darkness, ink, paper } => {
+            [
+                pixels("Detail", detail, 1.0, 50.0)
+                percent("Darkness", darkness, 0.0, 100.0)
+                color_of("Ink", ink)
+                color_of("Paper", paper)
+            ]
+        }
+        .Stamp { balance, smoothness, ink, paper } => {
+            [
+                percent("Light and dark balance", balance, 0.0, 100.0)
+                pixels("Smoothness", smoothness, 0.0, 50.0)
+                color_of("Ink", ink)
+                color_of("Paper", paper)
+            ]
+        }
+        .Charcoal { thickness, detail, balance, ink, paper } => {
+            [
+                pixels("Thickness", thickness, 1.0, 20.0)
+                percent("Detail", detail, 0.0, 100.0)
+                percent("Light and dark balance", balance, 0.0, 100.0)
+                color_of("Ink", ink)
+                color_of("Paper", paper)
+            ]
+        }
+        .StainedGlass { size, border, light, lead } => {
+            [
+                pixels("Cell size", size, 4.0, 300.0)
+                pixels("Border thickness", border, 1.0, 40.0)
+                percent("Light", light, 0.0, 100.0)
+                color_of("Border color", lead)
+            ]
+        }
+        .MosaicTiles { size, grout, brightness } => {
+            [
+                pixels("Tile size", size, 4.0, 300.0)
+                pixels("Grout width", grout, 1.0, 40.0)
+                percent("Grout brightness", brightness, 0.0, 200.0)
+            ]
+        }
+        .NeonGlow { size, brightness, color } => {
+            [
+                pixels("Glow size", size, 1.0, 50.0)
+                percent("Glow brightness", brightness, 0.0, 200.0)
+                color_of("Glow color", color)
+            ]
+        }
+        .PlasticWrap { strength, detail, smoothness } => {
+            [
+                percent("Highlight strength", strength, 0.0, 100.0)
+                percent("Detail", detail, 0.0, 100.0)
+                pixels("Smoothness", smoothness, 1.0, 50.0)
+            ]
+        }
+        .Texturizer { texture, size, relief, angle } => {
+            [
+                choice("Texture", place_in(TEXTURES, texture), [x.title() for x in TEXTURES])
+                pixels("Size", size, 25.0, 800.0)
+                percent("Relief", relief, 0.0, 100.0)
+                degrees("Light angle", angle, -180.0, 180.0)
+            ]
+        }
         .Despeckle | .FindEdges | .Solarize => []
     }
 }
@@ -393,6 +501,22 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .Shear { .. } => .Shear { top: v[0], upper: v[1], middle: v[2], lower: v[3], bottom: v[4], outside: pick(OUTSIDES, v[5]) }
         .Displace { .. } => .Displace { across: v[0], down: v[1], size: v[2], seed: v[3] }
         .LensCorrection { .. } => .LensCorrection { distortion: v[0], red: v[1], blue: v[2], vignette: v[3], midpoint: v[4] }
+        .Watercolor { .. } => .Watercolor { size: v[0], shadows: v[1], texture: v[2] }
+        .Cutout { .. } => .Cutout { levels: v[0], simplicity: v[1] }
+        .PosterEdges { .. } => .PosterEdges { thickness: v[0], intensity: v[1], levels: v[2] }
+        .DryBrush { .. } => .DryBrush { size: v[0], detail: v[1], texture: v[2] }
+        .HalftonePattern { ink, paper, .. } => .HalftonePattern {
+            size: v[0], contrast: v[1], pattern: pick(HALFTONE_SHAPES, v[2])
+            ink: color_from(ink, v[3]), paper: color_from(paper, v[4])
+        }
+        .Photocopy { ink, paper, .. } => .Photocopy { detail: v[0], darkness: v[1], ink: color_from(ink, v[2]), paper: color_from(paper, v[3]) }
+        .Stamp { ink, paper, .. } => .Stamp { balance: v[0], smoothness: v[1], ink: color_from(ink, v[2]), paper: color_from(paper, v[3]) }
+        .Charcoal { ink, paper, .. } => .Charcoal { thickness: v[0], detail: v[1], balance: v[2], ink: color_from(ink, v[3]), paper: color_from(paper, v[4]) }
+        .StainedGlass { lead, .. } => .StainedGlass { size: v[0], border: v[1], light: v[2], lead: color_from(lead, v[3]) }
+        .MosaicTiles { .. } => .MosaicTiles { size: v[0], grout: v[1], brightness: v[2] }
+        .NeonGlow { color, .. } => .NeonGlow { size: v[0], brightness: v[1], color: color_from(color, v[2]) }
+        .PlasticWrap { .. } => .PlasticWrap { strength: v[0], detail: v[1], smoothness: v[2] }
+        .Texturizer { .. } => .Texturizer { texture: pick(TEXTURES, v[0]), size: v[1], relief: v[2], angle: v[3] }
         .Despeckle | .FindEdges | .Solarize => f.clone()
     }
 }

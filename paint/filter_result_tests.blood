@@ -143,6 +143,16 @@ test "a mosaic has the average of each cell" {
     assert is_close(out.at(20, 20)[0], 0.01, 0.00001) && is_close(out.at(29, 29)[0], 0.01, 0.00001) && out.at(19, 20)[0] == 0.0 && out.at(30, 20)[0] == 0.0
 }
 
+test "patterns of dots and lines keep the average brightness" {
+    let inside = Area { x: 0, y: 0, width: 40, height: 40 }
+    for level in [0.25f32, 0.5, 0.8] {
+        assert is_close(average_red(on(.ColorHalftone { size: 8.0, cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 45.0 }, gray(level)), inside), level, 0.06)
+        for kind in [MezzotintKind.Dots, MezzotintKind.Strokes] { assert is_close(average_red(on(.Mezzotint { kind, size: 1.0 }, gray(level)), inside), level, 0.09) }
+        assert is_close(average_red(on(.HalftonePattern { size: 8.0, contrast: 100.0, pattern: .Lines, ink: BLACK, paper: WHITE }, gray(level)), inside), level, 0.06)
+    }
+    assert average_red(on(.ColorHalftone { size: 8.0, cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 45.0 }, gray(1.0)), inside) == 1.0
+}
+
 test "flat colors stay flat in pieces, dabs and pieces of paper" {
     let p = gray(0.5)
     for f in [Filter.Crystallize { size: 9.0 }, Filter.Facet { size: 2.0 }, Filter.OilPaint { radius: 4.0, levels: 20.0 }, Filter.Fragment { distance: 3.0 }] {
@@ -219,6 +229,48 @@ test "a vignette darkens corners and a fringe moves only its channel" {
     let p = places()
     let fringe = on(.LensCorrection { distortion: 0.0, red: -100.0, blue: 0.0, vignette: 0.0, midpoint: 50.0 }, p)
     assert fringe.at(38, 20)[0] < p.at(38, 20)[0] - 0.003 && is_close(fringe.at(30, 38)[1], p.at(30, 38)[1], 0.0001)
+}
+
+test "two color filters give the ink for dark and the paper for light" {
+    let (ink, paper) = (Color { r: 0.0, g: 0.0, b: 1.0 }, Color { r: 1.0, g: 1.0, b: 0.0 })
+    let stamp = on(.Stamp { balance: 50.0, smoothness: 1.0, ink, paper }, two_halves())
+    assert stamp.at(5, 20)[2] == 1.0 && stamp.at(5, 20)[0] == 0.0 && stamp.at(35, 20)[0] == 1.0 && stamp.at(35, 20)[2] == 0.0
+    let coal = on(.Charcoal { thickness: 2.0, detail: 50.0, balance: 50.0, ink: BLACK, paper: WHITE }, two_halves())
+    assert average_red(coal, Area { x: 2, y: 2, width: 14, height: 36 }) < 0.2 && average_red(coal, Area { x: 26, y: 2, width: 12, height: 36 }) > 0.9
+    let copy = on(.Photocopy { detail: 6.0, darkness: 40.0, ink: BLACK, paper: WHITE }, two_halves())
+    assert copy.at(18, 20)[0] < 0.2 && copy.at(38, 20)[0] > 0.95
+}
+
+test "artistic filters keep flat colors close, and mark edges" {
+    let p = Picture.filled(SQUARE, Color { r: 0.6, g: 0.4, b: 0.3 })
+    let inside = Area { x: 8, y: 8, width: 25, height: 25 }
+    for f in [Filter.DryBrush { size: 3.0, detail: 30.0, texture: 50.0 }, Filter.Texturizer { texture: .Canvas, size: 100.0, relief: 40.0, angle: 135.0 }, Filter.Watercolor { size: 3.0, shadows: 0.0, texture: 50.0 }] {
+        if !is_close(average_red(on(f, p), inside), 0.6, 0.03) { std.test.fail_msg(f.title()) }
+    }
+    let poster = on(.PosterEdges { thickness: 2.0, intensity: 80.0, levels: 6.0 }, two_halves())
+    assert poster.at(20, 20)[0] < 0.4 && poster.at(35, 20)[0] > 0.99
+    let paper = on(.Cutout { levels: 3.0, simplicity: 2.0 }, gray(0.45))
+    assert is_close(paper.at(20, 20)[0], 0.5, 0.001)
+    let neon = on(.NeonGlow { size: 4.0, brightness: 100.0, color: Color { r: 0.0, g: 0.0, b: 1.0 } }, two_halves())
+    assert neon.at(20, 20)[2] > 0.9 && neon.at(5, 20)[2] < 0.05
+    let foil = on(.PlasticWrap { strength: 100.0, detail: 50.0, smoothness: 3.0 }, gray(0.5))
+    assert is_close(foil.at(20, 20)[0], 0.5, 0.01)
+}
+
+test "tiles show the gaps, and glass has lead between its pieces" {
+    let gaps = Color { r: 1.0, g: 0.0, b: 0.0 }
+    let tiles = on(.Tiles { size: 10.0, offset: 40.0, gaps }, gray(0.5))
+    let glass = on(.StainedGlass { size: 12.0, border: 3.0, light: 0.0, lead: gaps }, gray(0.5))
+    let stones = on(.MosaicTiles { size: 12.0, grout: 3.0, brightness: 0.0 }, gray(0.5))
+    let dots = on(.Pointillize { size: 8.0, paper: gaps }, gray(0.5))
+    for p in [tiles, glass, dots] {
+        let (pieces, between): (u64, u64) = (0, 0)
+        for i in 0..SQUARE.pixels() { if is_close(p.pixels[i * 4 + 1], 0.5, 0.001) { pieces += 1 } else if p.pixels[i * 4 + 1] < 0.001 && p.pixels[i * 4] > 0.999 { between += 1 } }
+        assert pieces > 600 && between > 60
+    }
+    let dark: u64 = 0
+    for i in 0..SQUARE.pixels() { if stones.pixels[i * 4] < 0.05 { dark += 1 } }
+    assert dark > 100 && dark < 1000
 }
 
 test "only lengths change with the size of the picture" {
