@@ -80,24 +80,28 @@ pub fn Operation.places(op: Operation) -> Vec<shape.Point> {
 /// Moves what is held.
 fn App.drag_operation(mut app: App, held: Held, last: shape.Point, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
     let .Some(op) = std.mem.take(mut app.operation) else { return }
-    let is_done = op.kind == .Liquify && app.has_tab() && op.drag_liquid(mut app.tabs[app.current].document, last, touch.at)
-    if !is_done { op.drag(held, last, touch.at) }
+    op.drag(held, last, touch.at)
     app.operation = .Some(move op)
-    if !is_done { app.tools.has_old_preview = true }
+    app.tools.has_old_preview = true
 }
 
-/// Pushes pixels, and draws only the tiles again that the brush touched. The first time, it does
-/// nothing and returns false, since the open step has to keep the whole layer once.
-fn Operation.drag_liquid(mut op: Operation, mut d: document.Document, last: shape.Point, at: shape.Point) -> bool needs { std.tasks.Tasks } {
-    if d.open_changes() == op.kept { return false }
-    let .Some(picture) = op.source else { return false }
-    let brush = op.liquify_brush()
-    let .Some(field) = std.mem.take(mut op.liquify) else { return false }
-    let area = field.stroke(brush, last, at)
-    // Without a step, since the one that brings the whole layer back is enough.
-    let _ = d.apply(.Tiles { id: op.ids[0], layer: .Content, tiles: field.changed_tiles(picture, area) })
+/// Pushes pixels along the way of the brush since the last frame, and draws them again.
+fn Operation.show_liquid(mut op: Operation, mut d: document.Document) needs { std.tasks.Tasks } {
+    let way = std.mem.take(mut op.way)
+    let .Some(picture) = op.source else { return }
+    let .Some(field) = std.mem.take(mut op.liquify) else { return }
+    let area = field.stroke_along(op.liquify_brush(), way)
+    let id = op.ids[0]
+    let changes: Vec<paint.TileChange> = if d.find(id) is .Some(node) && node.content is .Pixels(pixels) { field.changed_tiles(picture, area, pixels.tiles, pixels.x, pixels.y) } else { [] }
     op.liquify = .Some(move field)
-    true
+    if changes.is_empty() { return }
+    d.edit_tiles(id, .Content, area) { mut tiles, _, _, mut journal =>
+        for change in move std.mem.take(mut changes) {
+            let old = tiles.swap(move change)
+            let is_kept = for one in journal { if one.key == old.key { break true } } else { false }
+            if !is_kept { journal.push(move old) }
+        }
+    }
 }
 
 priv fn Operation.drag(mut op: Operation, held: Held, last: shape.Point, at: shape.Point) {
@@ -129,12 +133,7 @@ priv fn Operation.drag(mut op: Operation, held: Held, last: shape.Point, at: sha
             if held is .Point(k) && k < net.pins.len() { net.pins[k].to = net.pins[k].to.plus(by); net.solve(8) }
             op.puppet = .Some(move net)
         }
-        .Liquify => {
-            let brush = op.liquify_brush()
-            let .Some(field) = std.mem.take(mut op.liquify) else { return }
-            let _ = field.stroke(brush, last, at)
-            op.liquify = .Some(move field)
-        }
+        .Liquify => { if op.way.is_empty() { op.way.push(last) }; op.way.push(at) }
         _ => if held is .Point(k) && k < op.points.len() { op.points[k] = op.points[k].plus(by) }
     }
 }

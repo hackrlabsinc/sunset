@@ -55,6 +55,13 @@ priv fn warp_row(p: Picture, m: PlaceMap, row: u64, first: u64, how: Sampling, m
     for x in 0..line.len() / 4 {
         let i = row * stride + first + x
         let (a, b, c, d) = (m.places[i], m.places[i + 1], m.places[i + stride], m.places[i + stride + 1])
+        // Most pixels cover about one of the source, and are far enough inside of it.
+        if how == .Bicubic && is_short(a, b) && is_short(c, d) && is_short(a, c) && is_short(b, d) {
+            let (start_x, start_y) = (a[0] + (c[0] - a[0]) * 0.5, a[1] + (c[1] - a[1]) * 0.5)
+            let (end_x, end_y) = (b[0] + (d[0] - b[0]) * 0.5, b[1] + (d[1] - b[1]) * 0.5)
+            let (u, v) = p.near_corner(start_x + (end_x - start_x) * 0.5, start_y + (end_y - start_y) * 0.5)
+            if p.has_around(u, v) { std.simd.f32x4.store_slice(p.bicubic(u, v), mut line, x * 4); continue }
+        }
         if std.num.max(std.num.max(a[0], b[0]), std.num.max(c[0], d[0])) < left || std.num.min(std.num.min(a[0], b[0]), std.num.min(c[0], d[0])) > right { continue }
         if std.num.max(std.num.max(a[1], b[1]), std.num.max(c[1], d[1])) < top || std.num.min(std.num.min(a[1], b[1]), std.num.min(c[1], d[1])) > bottom { continue }
         // A pixel that only a part of the map covers has no clear place.
@@ -64,6 +71,8 @@ priv fn warp_row(p: Picture, m: PlaceMap, row: u64, first: u64, how: Sampling, m
         let down = std.num.max(std.f32.hypot(c[0] - a[0], c[1] - a[1]), std.f32.hypot(d[0] - b[0], d[1] - b[1]))
         let columns = if how == .Nearest { 1u64 } else { std.num.clamp(std.f32.ceil(across - 0.05), 1.0, MOST_SAMPLES).to_u64() }
         let rows = if how == .Nearest { 1u64 } else { std.num.clamp(std.f32.ceil(down - 0.05), 1.0, MOST_SAMPLES).to_u64() }
+        // The mean of many samples is as sharp with simple ones, which are much quicker.
+        let kind = if how == .Bicubic && columns * rows >= 4 { Sampling.Bilinear } else { how }
         let sum = std.simd.f32x4.splat(0.0)
         for sy in 0..rows {
             let v = (sy.to_f32() + 0.5) / rows.to_f32()
@@ -71,40 +80,70 @@ priv fn warp_row(p: Picture, m: PlaceMap, row: u64, first: u64, how: Sampling, m
             let (end_x, end_y) = (b[0] + (d[0] - b[0]) * v, b[1] + (d[1] - b[1]) * v)
             for sx in 0..columns {
                 let u = (sx.to_f32() + 0.5) / columns.to_f32()
-                sum = sum + p.sample_wide(start_x + (end_x - start_x) * u, start_y + (end_y - start_y) * u, how)
+                sum = sum + p.sample_wide(start_x + (end_x - start_x) * u, start_y + (end_y - start_y) * u, kind)
             }
         }
         std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(1.0 / (columns * rows).to_f32()), mut line, x * 4)
     }
 }
 
+/// Whether a side of a pixel is so short that one sample along it is enough.
+@inline(always)
+priv fn is_short(a: [f32; 2], b: [f32; 2]) -> bool {
+    let (x, y) = (b[0] - a[0], b[1] - a[1])
+    x * x + y * y < 1.1
+}
+
+/// A place counted from the middle of the first pixel.
+@inline(always)
+priv fn Picture.near_corner(p: Picture, x: f32, y: f32) -> (f32, f32) { (x - 0.5 - p.area.x.to_f32(), y - 0.5 - p.area.y.to_f32()) }
+
+/// Whether all pixels exist that a sample there needs.
+@inline(always)
+priv fn Picture.has_around(p: Picture, u: f32, v: f32) -> bool { u >= 1.0 && v >= 1.0 && u < p.area.width.to_f32() - 3.0 && v < p.area.height.to_f32() - 3.0 }
+
 /// `Picture.sample`, faster where all pixels exist.
 @inline(always)
 priv fn Picture.sample_wide(p: Picture, x: f32, y: f32, how: Sampling) -> simd<f32, 4> {
-    let (u, v) = (x - 0.5 - p.area.x.to_f32(), y - 0.5 - p.area.y.to_f32())
-    if how == .Nearest || u < 1.0 || v < 1.0 || u >= p.area.width.to_f32() - 3.0 || v >= p.area.height.to_f32() - 3.0 {
+    let (u, v) = p.near_corner(x, y)
+    if how == .Nearest || !p.has_around(u, v) {
         return std.simd.f32x4.from_array(p.sample(x.to_f64(), y.to_f64(), how))
     }
-    let (column, row) = (u.to_u64(), v.to_u64())
-    let (tx, ty) = (u - column.to_f32(), v - row.to_f32())
-    let stride = p.area.width * 4
-    let at = row * stride + column * 4
     if how == .Bilinear {
+        let (column, row) = (u.to_u64(), v.to_u64())
+        let (tx, ty) = (u - column.to_f32(), v - row.to_f32())
+        let stride = p.area.width * 4
+        let at = row * stride + column * 4
         let (a, b) = (std.simd.f32x4.load_slice(p.pixels, at), std.simd.f32x4.load_slice(p.pixels, at + 4))
         let (c, d) = (std.simd.f32x4.load_slice(p.pixels, at + stride), std.simd.f32x4.load_slice(p.pixels, at + stride + 4))
         let (upper, lower) = (a + (b - a) * std.simd.f32x4.splat(tx), c + (d - c) * std.simd.f32x4.splat(tx))
         return upper + (lower - upper) * std.simd.f32x4.splat(ty)
     }
+    p.bicubic(u, v)
+}
+
+@inline(always)
+priv fn Picture.bicubic(p: Picture, u: f32, v: f32) -> simd<f32, 4> {
+    let (column, row) = (u.to_u64(), v.to_u64())
+    let (tx, ty) = (u - column.to_f32(), v - row.to_f32())
+    let stride = p.area.width * 4
+    let at = row * stride + column * 4
+    // A pixel that didn't move.
+    if tx == 0.0 && ty == 0.0 { return std.simd.f32x4.load_slice(p.pixels, at) }
     let (wx, wy) = (bicubic_shares(tx), bicubic_shares(ty))
-    let sum = std.simd.f32x4.splat(0.0)
+    // Two pixels at a time.
+    let near = std.simd.f32x8.from_array([wx[0], wx[0], wx[0], wx[0], wx[1], wx[1], wx[1], wx[1]])
+    let far = std.simd.f32x8.from_array([wx[2], wx[2], wx[2], wx[2], wx[3], wx[3], wx[3], wx[3]])
+    let sum = std.simd.f32x8.splat(0.0)
     for j in 0..4u64 {
         let first = at + j * stride - stride - 4
-        let line = std.simd.f32x4.load_slice(p.pixels, first) * std.simd.f32x4.splat(wx[0]) + std.simd.f32x4.load_slice(p.pixels, first + 4) * std.simd.f32x4.splat(wx[1])
-        let rest = std.simd.f32x4.load_slice(p.pixels, first + 8) * std.simd.f32x4.splat(wx[2]) + std.simd.f32x4.load_slice(p.pixels, first + 12) * std.simd.f32x4.splat(wx[3])
-        sum = sum + (line + rest) * std.simd.f32x4.splat(wy[j])
+        let line = p.pixels.view_of()[first..first + 16]
+        sum = sum + (std.simd.f32x8.load_slice(line, 0) * near + std.simd.f32x8.load_slice(line, 8) * far) * std.simd.f32x8.splat(wy[j])
     }
-    let alpha = unit(std.simd.f32x4.lane(sum, 3))
-    std.simd.f32x4.max(std.simd.f32x4.min(sum, std.simd.f32x4.splat(alpha)), std.simd.f32x4.splat(0.0))
+    let parts = std.simd.f32x8.to_array(sum)
+    let whole = std.simd.f32x4.load_slice(parts, 0) + std.simd.f32x4.load_slice(parts, 4)
+    let alpha = unit(std.simd.f32x4.lane(whole, 3))
+    std.simd.f32x4.max(std.simd.f32x4.min(whole, std.simd.f32x4.splat(alpha)), std.simd.f32x4.splat(0.0))
 }
 
 @inline(always)
@@ -126,18 +165,22 @@ pub fn Picture.warped_tiles(p: Picture, m: PlaceMap, how: Sampling) -> Tiles nee
             for value in mut line { value = 0.0 }
             warp_row(p, m, (y - m.area.y).to_u64(), (shown.x - m.area.x).to_u64(), how, mut line)
             let to = key.area().index(shown.x, y) * 4
-            for i in 0..shown.width {
-                let a = line[i * 4 + 3]
-                words[to + i * 4 + 3] = to_word(a)
-                if words[to + i * 4 + 3] > 0 { has_any = true }
-                if a <= 0.0 { continue }
-                for k in 0..3u64 { words[to + i * 4 + k] = to_word(line[i * 4 + k] / a) }
-            }
+            write_straight(line, mut words.view_of_mut(), to)
+            for i in 0..shown.width { if words[to + i * 4 + 3] > 0 { has_any = true; break } }
         }
         TileChange { key, tile: if has_any { .Some(move words) } else { .None } }
     }
     for part in move parts { if part.tile is .Some(_) { let _ = out.swap(move part) } }
     out
+}
+
+/// Writes a row of pixels to a tile, where colors aren't multiplied by their alpha.
+fn write_straight(line: [f32], mut words: [u16], to: u64) {
+    for i in 0..line.len() / 4 {
+        let a = line[i * 4 + 3]
+        words[to + i * 4 + 3] = to_word(a)
+        for k in 0..3u64 { words[to + i * 4 + k] = if a <= 0.0 { 0 } else { to_word(line[i * 4 + k] / a) } }
+    }
 }
 
 /// Puts a bent triangle into the places of `corners`: `to` is where its corners show, and `from`

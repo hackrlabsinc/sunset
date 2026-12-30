@@ -42,6 +42,8 @@ pub struct Liquify {
     shifts: Vec<[f32; 2]>
     /// From 0 to 1 for what doesn't move.
     frozen: Vec<f32>
+    /// The shifts around the brush before a dab, kept for its memory.
+    old: Vec<[f32; 2]> = []
 }
 
 priv const MOST_COLUMNS: u64 = 2048
@@ -76,14 +78,43 @@ pub fn Liquify.frozen_mask(l: Liquify, area: Area) -> Mask {
 
 /// Uses the brush on the way from one place to another, or once if they are the same. Call it again
 /// while the pointer rests to let twirls and the like go on. Returns what it changed.
-pub fn Liquify.stroke(mut l: Liquify, brush: LiquifyBrush, from: shape.Point, to: shape.Point) -> Area {
-    let way = to.minus(from)
-    let steps = std.num.max(std.f64.ceil(way.length() / std.num.max(brush.size * 0.06, 0.5)), 1.0).to_u64()
-    let part = way.times(1.0 / steps.to_f64())
-    for i in 0..steps { l.dab(brush, from.plus(part.times((i + 1).to_f64())), part) }
+pub fn Liquify.stroke(mut l: Liquify, brush: LiquifyBrush, from: shape.Point, to: shape.Point) -> Area needs { std.tasks.Tasks } { l.stroke_along(brush, [from, to]) }
+
+/// Uses the brush along several places. Moves that are too short to matter on their own are joined,
+/// since a mouse can send many of them for each frame.
+pub fn Liquify.stroke_along(mut l: Liquify, brush: LiquifyBrush, way: [shape.Point]) -> Area needs { std.tasks.Tasks } {
+    if way.is_empty() { return Area {} }
+    let spacing = std.num.max(brush.size * 0.06, 0.5)
+    let shares = brush.shares()
+    let at = way[0]
+    let b = shape.Bounds.between(at, at)
+    for k in 1..way.len() {
+        let part = way[k].minus(at)
+        if part.length() < spacing && k + 1 < way.len() { continue }
+        let steps = std.num.max(std.f64.ceil(part.length() / spacing), 1.0).to_u64()
+        let step = part.times(1.0 / steps.to_f64())
+        for i in 0..steps { l.dab(brush, shares, at.plus(step.times((i + 1).to_f64())), step) }
+        at = way[k]
+        b = b.with_point(at)
+    }
     let reach = brush.size * 0.5 + l.step.to_f64() + 1.0
-    let b = shape.Bounds.between(from, to)
     Area.around(b.left - reach, b.top - reach, b.right + reach, b.bottom + reach).common(l.area)
+}
+
+priv const SHARES: u64 = 1024
+
+/// How strong the brush is from its edge to its middle, since a power for each pixel is slow.
+priv fn LiquifyBrush.shares(brush: LiquifyBrush) -> Vec<f64> {
+    let power = 4.0 - 3.0 * std.num.clamp(brush.density, 0.0, 1.0)
+    let pressure = std.num.clamp(brush.pressure, 0.0, 1.0)
+    [std.f64.pow(std.num.min(i.to_f64() / SHARES.to_f64(), 1.0), power) * pressure for i in 0..SHARES + 2]
+}
+
+@inline(always)
+priv fn share_at(shares: [f64], share: f64) -> f64 {
+    let place = share * SHARES.to_f64()
+    let i = std.num.min(place.to_u64(), SHARES)
+    shares[i] + (shares[i + 1] - shares[i]) * (place - i.to_f64())
 }
 
 /// The nodes from a place minus a reach to it plus the reach.
@@ -92,67 +123,80 @@ priv fn node_range(at: f64, reach: f64, step: u64, count: u64) -> (u64, u64) {
     (std.num.clamp(low, 0.0, count.to_f64()).to_u64(), std.num.clamp(high, 0.0, count.to_f64()).to_u64())
 }
 
-priv fn Liquify.dab(mut l: Liquify, brush: LiquifyBrush, at: shape.Point, way: shape.Point) {
+/// Rows that a thread changes at once.
+priv const DAB_ROWS: u64 = 16
+
+priv fn Liquify.dab(mut l: Liquify, brush: LiquifyBrush, shares: [f64], at: shape.Point, way: shape.Point) needs { std.tasks.Tasks } {
     let radius = std.num.max(brush.size * 0.5, 1.0)
     let (x, y) = (at.x - l.area.x.to_f64(), at.y - l.area.y.to_f64())
     let ((left, right), (top, bottom)) = (node_range(x, radius, l.step, l.columns), node_range(y, radius, l.step, l.rows))
     if left >= right || top >= bottom { return }
+    let (stride, step) = (l.columns, l.step)
+    if brush.tool == .Freeze || brush.tool == .Thaw {
+        let goal: f32 = if brush.tool == .Freeze { 1.0 } else { 0.0 }
+        for row in top..bottom {
+            for column in left..right {
+                let away = shape.at((column * step).to_f64() - x, (row * step).to_f64() - y)
+                let share = 1.0 - away.dot(away) / (radius * radius)
+                if share > 0.0 { let i = row * stride + column; l.frozen[i] += (goal - l.frozen[i]) * share_at(shares, share).to_f32() }
+            }
+        }
+        return
+    }
     // Shifts come from their old places, a little outside of the brush at most.
-    let pad = (radius * 0.3 / l.step.to_f64()).to_u64() + 2
+    let pad = (radius * 0.3 / step.to_f64()).to_u64() + 2
     let (first_column, first_row) = (left.saturating_sub(pad), top.saturating_sub(pad))
     let (columns, rows) = (std.num.min(right + pad, l.columns) - first_column, std.num.min(bottom + pad, l.rows) - first_row)
-    let old: Vec<[f32; 2]> = Vec.with_capacity(columns * rows)
-    for row in first_row..first_row + rows { for column in first_column..first_column + columns { old.push(l.shifts[row * l.columns + column]) } }
-    let power = 4.0 - 3.0 * std.num.clamp(brush.density, 0.0, 1.0)
-    let pressure = std.num.clamp(brush.pressure, 0.0, 1.0)
-    for row in top..bottom {
-        for column in left..right {
-            let away = shape.at((column * l.step).to_f64() - x, (row * l.step).to_f64() - y)
-            let share = 1.0 - away.dot(away) / (radius * radius)
-            if share <= 0.0 { continue }
-            let i = row * l.columns + column
-            let strength = std.f64.pow(share, power) * pressure
-            if brush.tool == .Freeze || brush.tool == .Thaw {
-                let goal: f32 = if brush.tool == .Freeze { 1.0 } else { 0.0 }
-                l.frozen[i] += (goal - l.frozen[i]) * strength.to_f32()
-                continue
-            }
-            strength *= 1.0 - l.frozen[i].to_f64()
-            if strength <= 0.0 { continue }
-            let here = (row - first_row) * columns + column - first_column
-            if brush.tool == .Smooth || brush.tool == .Reconstruct {
-                let goal: [f32; 2] = [0.0; 2]
-                if brush.tool == .Smooth {
-                    let (up, down) = (if row > first_row { here - columns } else { here }, if row + 1 < first_row + rows { here + columns } else { here })
-                    let (before, after) = (if column > first_column { here - 1 } else { here }, if column + 1 < first_column + columns { here + 1 } else { here })
-                    for k in 0..2u64 { goal[k] = (old[up][k] + old[down][k] + old[before][k] + old[after][k]) * 0.25 }
+    let old = std.mem.take(mut l.old)
+    old.clear()
+    for row in first_row..first_row + rows { for shift in l.shifts.view_of()[row * stride + first_column..row * stride + first_column + columns] { old.push(shift) } }
+    let frozen = l.frozen.view_of()
+    std.tasks.par_for_chunks_mut<[f32; 2]>(mut l.shifts.slice_mut(top * stride, bottom * stride), stride * DAB_ROWS) { part, mut shifts =>
+        for line in 0..shifts.len() / stride {
+            let row = top + part * DAB_ROWS + line
+            for column in left..right {
+                let away = shape.at((column * step).to_f64() - x, (row * step).to_f64() - y)
+                let share = 1.0 - away.dot(away) / (radius * radius)
+                if share <= 0.0 { continue }
+                let i = line * stride + column
+                let strength = share_at(shares, share) * (1.0 - frozen[row * stride + column].to_f64())
+                if strength <= 0.0 { continue }
+                let here = (row - first_row) * columns + column - first_column
+                if brush.tool == .Smooth || brush.tool == .Reconstruct {
+                    let goal: [f32; 2] = [0.0; 2]
+                    if brush.tool == .Smooth {
+                        let (up, down) = (if row > first_row { here - columns } else { here }, if row + 1 < first_row + rows { here + columns } else { here })
+                        let (before, after) = (if column > first_column { here - 1 } else { here }, if column + 1 < first_column + columns { here + 1 } else { here })
+                        for k in 0..2u64 { goal[k] = (old[up][k] + old[down][k] + old[before][k] + old[after][k]) * 0.25 }
+                    }
+                    let part = if brush.tool == .Smooth { strength } else { strength * 0.3 }
+                    for k in 0..2u64 { shifts[i][k] += (goal[k] - shifts[i][k]) * part.to_f32() }
+                    continue
                 }
-                let share = if brush.tool == .Smooth { strength } else { strength * 0.3 }
-                for k in 0..2u64 { l.shifts[i][k] += (goal[k] - l.shifts[i][k]) * share.to_f32() }
-                continue
+                // Where the pixel that shows here now was before this dab.
+                let shift = match brush.tool {
+                    .Push => way.times(-strength)
+                    .PushLeft => shape.at(way.y, -way.x).times(-strength)
+                    .TwirlRight => shape.Matrix.turning(-0.12 * strength).apply(away).minus(away)
+                    .TwirlLeft => shape.Matrix.turning(0.12 * strength).apply(away).minus(away)
+                    .Pucker => away.times(0.08 * strength)
+                    .Bloat => away.times(-0.08 * strength)
+                    _ => shape.Point {}
+                }
+                let before = read_shift(old, columns, rows, (column - first_column).to_f32() + (shift.x / step.to_f64()).to_f32(), (row - first_row).to_f32() + (shift.y / step.to_f64()).to_f32())
+                shifts[i] = [before[0] + shift.x.to_f32(), before[1] + shift.y.to_f32()]
             }
-            // Where the pixel that shows here now was before this dab.
-            let shift = match brush.tool {
-                .Push => way.times(-strength)
-                .PushLeft => shape.at(way.y, -way.x).times(-strength)
-                .TwirlRight => shape.Matrix.turning(-0.12 * strength).apply(away).minus(away)
-                .TwirlLeft => shape.Matrix.turning(0.12 * strength).apply(away).minus(away)
-                .Pucker => away.times(0.08 * strength)
-                .Bloat => away.times(-0.08 * strength)
-                _ => shape.Point {}
-            }
-            let before = read_shift(old, columns, rows, (column - first_column).to_f64() + shift.x / l.step.to_f64(), (row - first_row).to_f64() + shift.y / l.step.to_f64())
-            l.shifts[i] = [before[0] + shift.x.to_f32(), before[1] + shift.y.to_f32()]
         }
     }
+    l.old = move old
 }
 
 @inline(always)
-priv fn read_shift(shifts: [[f32; 2]], columns: u64, rows: u64, x: f64, y: f64) -> [f32; 2] {
-    let (u, v) = (std.num.clamp(x, 0.0, (columns - 1).to_f64()), std.num.clamp(y, 0.0, (rows - 1).to_f64()))
+priv fn read_shift(shifts: [[f32; 2]], columns: u64, rows: u64, x: f32, y: f32) -> [f32; 2] {
+    let (u, v) = (std.f32.min(std.f32.max(x, 0.0), (columns - 1).to_f32()), std.f32.min(std.f32.max(y, 0.0), (rows - 1).to_f32()))
     let (column, row) = (u.to_u64(), v.to_u64())
-    let (s, t) = ((u - column.to_f64()).to_f32(), (v - row.to_f64()).to_f32())
-    let (right, below) = (std.num.min(column + 1, columns - 1) - column, std.num.min(row + 1, rows - 1) - row)
+    let (s, t) = (u - column.to_f32(), v - row.to_f32())
+    let (right, below) = (if column + 1 < columns { 1u64 } else { 0 }, if row + 1 < rows { 1u64 } else { 0 })
     let i = row * columns + column
     let (a, b, c, d) = (shifts[i], shifts[i + right], shifts[i + below * columns], shifts[i + below * columns + right])
     let out: [f32; 2] = [0.0; 2]
@@ -163,14 +207,33 @@ priv fn read_shift(shifts: [[f32; 2]], columns: u64, rows: u64, x: f64, y: f64) 
     out
 }
 
-/// Draws the tiles again that an area touches, after the brush changed it. A tile without anything
-/// in it is none.
-pub fn Liquify.changed_tiles(l: Liquify, p: Picture, area: Area) -> Vec<TileChange> needs { std.tasks.Tasks } {
-    let keys = keys_in(area)
-    let whole = Area {}
-    for key in keys { whole = whole.with(key.area()) }
-    let drawn = p.warped_tiles(l.place_map(whole.common(l.area)), .Bicubic)
-    [drawn.swap(TileChange { key, tile: .None }) for key in keys]
+/// Rows of a tile that a thread draws at once.
+priv const BAND_ROWS: u64 = 32
+
+/// Draws an area of a layer again after the brush changed it, and returns the tiles that it touches.
+/// The pixel at 0, 0 of the layer is at `x`, `y`. A tile without anything in it is none.
+pub fn Liquify.changed_tiles(l: Liquify, p: Picture, area: Area, layer: Tiles, x: i64, y: i64) -> Vec<TileChange> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(keys_in(area.common(l.area).moved(-x, -y)), 1) { key =>
+        let whole = key.area().moved(x, y)
+        let shown = whole.common(area).common(l.area)
+        let words: Vec<u16> = if layer.get(key) is .Some(tile) { tile.view_of().to_vec() } else { Vec.filled(SIDE * SIDE * 4, 0) }
+        // There are often about as many tiles as threads, so whole ones would leave many threads waiting.
+        std.tasks.par_for_chunks_mut<u16>(mut words.view_of_mut(), SIDE * 4 * BAND_ROWS) { i, mut words =>
+            let band = Area { x: whole.x, y: whole.y + (i * BAND_ROWS).to_i64(), width: SIDE, height: BAND_ROWS }
+            let shown = band.common(shown)
+            if shown.is_empty() { return }
+            let map = PlaceMap.unfilled(shown)
+            l.fill_places(Area { width: shown.width + 1, height: shown.height + 1, ..shown }, mut map.places.view_of_mut())
+            let line: Vec<f32> = Vec.filled(shown.width * 4, 0.0)
+            for row in 0..shown.height {
+                for value in mut line { value = 0.0 }
+                warp_row(p, map, row, 0, .Bicubic, mut line)
+                write_straight(line, mut words, band.index(shown.x, shown.y + row.to_i64()) * 4)
+            }
+        }
+        let has_any = for i in 0..SIDE * SIDE { if words[i * 4 + 3] > 0 { break true } } else { false }
+        TileChange { key, tile: if has_any { .Some(move words) } else { .None } }
+    }
 }
 
 /// The map to draw a part of the result. The sides of the area stay full: they show the pixels next
@@ -178,21 +241,26 @@ pub fn Liquify.changed_tiles(l: Liquify, p: Picture, area: Area) -> Vec<TileChan
 pub fn Liquify.place_map(l: Liquify, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
     let out = PlaceMap.unfilled(area)
     std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places =>
-        let corners = corners_in(area, k, places.len())
-        for i in 0..places.len() {
-            let place = l.place_at(shape.at((corners.x + (i % corners.width).to_i64()).to_f64(), (corners.y + (i / corners.width).to_i64()).to_f64()))
-            places[i] = [place.x.to_f32(), place.y.to_f32()]
-        }
+        l.fill_places(corners_in(area, k, places.len()), mut places)
     }
     out
 }
 
-/// Where the pixel that shows at a place comes from.
-@inline(always)
-priv fn Liquify.place_at(l: Liquify, p: shape.Point) -> shape.Point {
-    let size = l.step.to_f64()
-    let b = l.area.bounds()
-    if !b.contains(p) { return p }
-    let shift = read_shift(l.shifts, l.columns, l.rows, (p.x - b.left) / size, (p.y - b.top) / size)
-    shape.at(std.num.clamp(p.x + shift[0].to_f64(), b.left, b.right), std.num.clamp(p.y + shift[1].to_f64(), b.top, b.bottom))
+/// Finds where the pixels come from that show at corners, which are given as an area with one pixel
+/// for each of them.
+priv fn Liquify.fill_places(l: Liquify, corners: Area, mut places: [[f32; 2]]) {
+    let size = l.step.to_f32()
+    let (left, top, right, bottom) = (l.area.x.to_f32(), l.area.y.to_f32(), l.area.right().to_f32(), l.area.bottom().to_f32())
+    for i in 0..places.len() / corners.width {
+        let line = i * corners.width
+        let y = (corners.y + i.to_i64()).to_f32()
+        let v = (y - top) / size
+        let is_row_inside = y >= top && y <= bottom
+        for k in 0..corners.width {
+            let x = (corners.x + k.to_i64()).to_f32()
+            if !is_row_inside || x < left || x > right { places[line + k] = [x, y]; continue }
+            let shift = read_shift(l.shifts, l.columns, l.rows, (x - left) / size, v)
+            places[line + k] = [std.f32.min(std.f32.max(x + shift[0], left), right), std.f32.min(std.f32.max(y + shift[1], top), bottom)]
+        }
+    }
 }

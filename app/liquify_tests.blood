@@ -1,0 +1,88 @@
+/// Tests of pushing pixels in a document.
+namespace sunset
+
+/// A layer with stripes that was moved, so that its tiles don't fit those of the document.
+priv fn striped() -> document.Document {
+    let p = paint.Picture.filled(paint.Area { width: 600, height: 400 }, paint.BLACK)
+    for i in 0..p.area.pixels() { p.pixels[i * 4] = (i % 83).to_f32() / 82.0 }
+    let d = document.Document.new(700, 500)
+    let pixels = document.Pixels.of(p)
+    pixels.x = 37
+    pixels.y = 21
+    let id = d.take_id()
+    let _ = d.add("Stripes", document.Node { id, content: .Pixels(move pixels) }, .None)
+    d
+}
+
+priv fn layer_of(app: App) -> paint.Picture {
+    let id = app.tabs[0].document.nodes[0].id
+    app.tabs[0].document.pixels_of(id) ?? paint.Picture.clear(paint.Area {})
+}
+
+priv fn layer_of_new() -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
+    let app = App {}
+    app.open_document(striped(), "")
+    layer_of(app)
+}
+
+priv fn push(mut app: App, places: [shape.Point], has_frames: bool) needs { lettering.Native, std.tasks.Tasks } {
+    for k in 0..places.len() {
+        let cmds = ui.Cmds.new<Msg>()
+        let kind: bloodyui.ViewerPointerKind = if k == 0 { .Down { clicks: 1 } } else if k + 1 == places.len() { .Up } else { .Move }
+        let (x, y) = (places[k].x.to_f32(), places[k].y.to_f32())
+        app.use_tool(bloodyui.ViewerPointer { kind, x, y, window_x: x, window_y: y, mods: PLAIN }, mut cmds)
+        if has_frames { app.catch_up() }
+    }
+}
+
+test "liquify draws the same as all at once, and undo and cancel bring everything back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let app = App {}
+        app.open_document(striped(), "")
+        let first = layer_of(app)
+        let cmds = ui.Cmds.new<Msg>()
+        app.start_operation(.Liquify, mut cmds)
+        push(mut app, [shape.at(300.0, 200.0), shape.at(330.0, 220.0), shape.at(400.0, 300.0), shape.at(400.0, 300.0)], true)
+        // A second stroke, out over the side of the layer.
+        push(mut app, [shape.at(600.0, 60.0), shape.at(640.0, 30.0), shape.at(690.0, 10.0), shape.at(690.0, 10.0)], true)
+        let pushed = layer_of(app)
+        assert(pushed.pixels != first.pixels)
+        let whole = if app.operation is .Some(op) && op.liquify is .Some(field) && op.source is .Some(picture) { picture.warped_tiles(field.place_map(field.area), .Bicubic) } else { paint.Tiles.colors() }
+        let wanted = whole.read(pushed.area)
+        assert(whole.used_area() == pushed.area)
+        for i in 0..wanted.pixels.len() { assert(std.f32.abs(wanted.pixels[i] - pushed.pixels[i]) < 0.0001) }
+        app.close_operation(true)
+        assert(app.tabs[0].document.undo() && layer_of(app).pixels == first.pixels && layer_of(app).area == first.area)
+        assert(app.tabs[0].document.redo() && layer_of(app).pixels == pushed.pixels)
+        assert(app.tabs[0].document.undo())
+        app.start_operation(.Liquify, mut cmds)
+        push(mut app, [shape.at(300.0, 200.0), shape.at(360.0, 220.0), shape.at(360.0, 220.0)], true)
+        assert(layer_of(app).pixels != first.pixels)
+        app.close_operation(false)
+        assert(layer_of(app).pixels == first.pixels)
+    }
+}
+
+test "many short moves in a frame push as far as one long one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let pictures: Vec<paint.Picture> = []
+        for count in [1u64, 200] {
+            let app = App {}
+            app.open_document(striped(), "")
+            let cmds = ui.Cmds.new<Msg>()
+            app.start_operation(.Liquify, mut cmds)
+            let places: Vec<shape.Point> = [shape.at(300.0, 200.0)]
+            for i in 0..count { places.push(shape.at(300.0 + 80.0 * (i + 1).to_f64() / count.to_f64(), 200.0)) }
+            places.push(shape.at(380.0, 200.0))
+            push(mut app, places, false)
+            pictures.push(layer_of(app))
+        }
+        assert(pictures[0].area == pictures[1].area)
+        // The stripes have sharp sides, so a tiny shift is a lot for a few pixels.
+        let (sum, still): (f64, f64) = (0.0, 0.0)
+        for i in 0..pictures[0].pixels.len() { sum += std.f32.abs(pictures[0].pixels[i] - pictures[1].pixels[i]).to_f64() }
+        let first = layer_of_new()
+        for i in 0..first.pixels.len() { still += std.f32.abs(pictures[0].pixels[i] - first.pixels[i]).to_f64() }
+        assert(sum < still * 0.1)
+    }
+}

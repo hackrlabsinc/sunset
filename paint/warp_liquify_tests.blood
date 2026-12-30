@@ -88,7 +88,7 @@ test "drawing only what the brush touched is the same as drawing everything" {
         // Over the corner of the layer, along tiles, and out on the other side.
         for next in [shape.at(-60.0, 20.0), shape.at(256.0, 256.0), shape.at(300.0, 500.0), shape.at(700.0, 640.0)] {
             let area = l.stroke(LiquifyBrush { tool: if next.x < 280.0 { .Push } else { .Bloat }, ..brush }, at, next)
-            for change in move l.changed_tiles(p, area) { let _ = tiles.swap(move change) }
+            for change in move l.changed_tiles(p, area, tiles, 0, 0) { let _ = tiles.swap(move change) }
             at = next
         }
         let whole = p.warped_tiles(l.place_map(l.area), .Bicubic)

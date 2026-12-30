@@ -53,6 +53,8 @@ pub struct Operation {
     /// Whether the net has another size by now. A new one takes long, so it waits for the preview.
     has_old_net: bool = false
     liquify: Option<paint.Liquify> = .None
+    /// Where the liquify brush went since the last frame.
+    way: Vec<shape.Point> = []
     /// The pixels at first, for what changes pixels.
     source: Option<paint.Picture> = .None
     /// The selection at first.
@@ -212,7 +214,8 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
 fn App.preview_operation(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
     let .Some(op) = std.mem.take(mut app.operation) else { return }
     if std.mem.take(mut op.has_old_net) { op.start_puppet() }
-    if app.has_tab() {
+    if app.has_tab() && op.kind == .Liquify { op.show_liquid(mut app.tabs[app.current].document) }
+    else if app.has_tab() {
         let i = app.current
         app.tabs[i].document.rewind_to(op.kept)
         op.apply(mut app.tabs[i], false)
@@ -389,10 +392,6 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             let moved = picture.warped_tiles(net.place_map(net.area()), .Bicubic)
             tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels { tiles: move moved }) })
         }
-        .Liquify => if op.liquify is .Some(field) && op.source is .Some(picture) && field.is_changed() {
-            let moved = picture.warped_tiles(field.place_map(field.area), .Bicubic)
-            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels { tiles: move moved }) })
-        }
         .CarveResize => if op.source is .Some(picture) {
             let (width, height) = (op.value(0).to_u64(), op.value(1).to_u64())
             if width == picture.area.width && height == picture.area.height { return }
@@ -440,6 +439,8 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             }
             op.select(mut tab, refined, false)
         }
+        // `show_liquid` only draws what the brush touched.
+        .Liquify => ()
     }
 }
 
