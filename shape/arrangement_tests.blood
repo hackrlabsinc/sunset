@@ -66,9 +66,16 @@ test "windings are what a ray across all links counts" (seed: u64) {
     let raw = Stroke { width: 8.0, join: .Round }.raw_outline(clean)
     let all = [path.clone(), random_path(6, 60.0, seed ^ 5), move clean, raw.path.clone(), raw.patches.clone(), Path {}]
     let a = Arrangement.of(all, false)
-    assert a.loop_count > 10 && a.windings == plain_windings(a)
+    assert a.loop_count > 10
+    for has_many in [false, true] {
+        a.count_windings(has_many)
+        assert a.windings == plain_windings(a)
+    }
     let divided = Arrangement.of([path.clone(), Path { contours: [Contour { is_closed: false, ..random_path(4, 100.0, seed ^ 9).contours[0].clone() }] }], true)
-    assert divided.windings == plain_windings(divided)
+    for has_many in [false, true] {
+        divided.count_windings(has_many)
+        assert divided.windings == plain_windings(divided)
+    }
 }
 
 test "strands are cut at all places that they pass" (seed: u64) {

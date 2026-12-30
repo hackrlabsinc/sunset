@@ -79,7 +79,7 @@ fn Arrangement.of(paths: [Path], keeps_lines: bool) -> Arrangement {
     out.add_links(pieces, strands, keeps_lines)
     if keeps_lines { out.drop_loose_ends() }
     out.connect()
-    out.count_windings()
+    out.count_windings(out.links.len() >= MANY_LINKS)
     out
 }
 
@@ -469,9 +469,53 @@ priv fn Bounds.along(b: Bounds, is_down: bool) -> (f64, f64, f64, f64) { if is_d
 @inline
 priv fn Link.turn(l: Link, is_down: bool) -> i32 { if if is_down { l.curve.d.x < l.curve.a.x } else { l.curve.d.y > l.curve.a.y } { 1 } else { -1 } }
 
+/// Links by where they are along one axis, to find those that a ray across it can meet.
+priv struct Lanes {
+    start: f64
+    /// Lanes for each unit of length.
+    share: f64
+    /// Where the links of each lane start in `links`, with the end of the last one.
+    first: Vec<u64>
+    links: Vec<u32>
+}
+
+priv const MOST_LANES: u64 = 1024
+
+/// Lanes along x, or along y. Every link is in all lanes that it touches.
+priv fn Lanes.of(links: [Link], is_x: bool) -> Lanes {
+    let (start, end): (f64, f64) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for link in links {
+        let (low, high) = if is_x { (link.bounds.left, link.bounds.right) } else { (link.bounds.top, link.bounds.bottom) }
+        start = std.num.min(start, low)
+        end = std.num.max(end, high)
+    }
+    let count = std.num.clamp(links.len() / 8, 1, MOST_LANES)
+    let out = Lanes { start, share: if end > start { count.to_f64() / (end - start) } else { 0.0 }, first: Vec.filled(count + 1, 0), links: [] }
+    let spans = [if is_x { (out.lane(link.bounds.left), out.lane(link.bounds.right)) } else { (out.lane(link.bounds.top), out.lane(link.bounds.bottom)) } for link in links]
+    for (low, high) in spans { for lane in low..=high { out.first[lane + 1] += 1 } }
+    for lane in 0..count { out.first[lane + 1] += out.first[lane] }
+    let filled = out.first.clone()
+    out.links = Vec.filled(out.first[count], 0)
+    for i in 0..links.len() {
+        for lane in spans[i].0..=spans[i].1 {
+            out.links[filled[lane]] = i.to_u32()
+            filled[lane] += 1
+        }
+    }
+    out
+}
+
+/// The lane of a place. Places outside are in the first or the last one.
+priv fn Lanes.lane(l: Lanes, at: f64) -> u64 { std.num.clamp((at - l.start) * l.share, 0.0, (l.first.len() - 2).to_f64()).to_u64() }
+
+priv fn Lanes.around(l: Lanes, at: f64) -> [u32] {
+    let lane = l.lane(at)
+    l.links.view_of()[l.first[lane]..l.first[lane + 1]]
+}
+
 /// Counts how many times each path goes around each loop, by what a ray from the longest link of the
 /// loop crosses.
-priv fn Arrangement.count_windings(mut a: Arrangement) {
+fn Arrangement.count_windings(mut a: Arrangement, has_many: bool) {
     let longest: Vec<u64> = Vec.filled(a.loop_count, NO_NODE)
     let lengths: Vec<f64> = Vec.filled(a.loop_count, -1.0)
     for side in 0..a.loops.len() {
@@ -481,15 +525,33 @@ priv fn Arrangement.count_windings(mut a: Arrangement) {
     }
     a.windings = Vec.filled(a.loop_count * a.paths, 0)
     let rays = [a.ray_of(side) for side in longest]
-    let grid = BoxGrid.of([link.bounds for link in a.links])
     for i in 0..rays.len() {
-        a.cross_near(rays[i], i * a.paths, grid)
-        // Rounding can put the start of the ray just before its own link, which `cross_far` then counts.
-        let (low, high, start, _) = a.links[rays[i].link].bounds.along(rays[i].is_down)
-        if start > rays[i].ahead && rays[i].here >= low && rays[i].here < high { a.add_windings(rays[i].link, i * a.paths, -a.links[rays[i].link].turn(rays[i].is_down)) }
         // The ray starts on one side of its own link. The other side is across it.
         let turn = a.links[rays[i].link].turn(rays[i].is_down)
         if (turn == 1) == (longest[i] % 2 == 0) { a.add_windings(rays[i].link, i * a.paths, turn) }
+    }
+    if has_many { a.cross_sorted(rays) } else { a.cross_lanes(rays) }
+}
+
+/// Below this, a look at all links in the lane of each ray takes less time than sorting all of them.
+priv const MANY_LINKS: u64 = 30_000
+
+priv fn Arrangement.cross_lanes(mut a: Arrangement, rays: [Ray]) {
+    let (columns, rows) = (Lanes.of(a.links, true), Lanes.of(a.links, false))
+    for i in 0..rays.len() {
+        let near = if rays[i].is_down { columns.around(rays[i].here) } else { rows.around(rays[i].here) }
+        for link in near { a.cross(rays[i], link.to_u64(), i * a.paths, true) }
+    }
+}
+
+/// Lets all rays cross the links, with a look only at those nearby.
+priv fn Arrangement.cross_sorted(mut a: Arrangement, rays: [Ray]) {
+    let grid = BoxGrid.of([link.bounds for link in a.links])
+    for i in 0..rays.len() {
+        for near in grid.around(rays[i].from) { a.cross(rays[i], near.to_u64(), i * a.paths, false) }
+        // Rounding can put the start of the ray just before its own link, which `cross_far` then counts.
+        let (low, high, start, _) = a.links[rays[i].link].bounds.along(rays[i].is_down)
+        if start > rays[i].ahead && rays[i].here >= low && rays[i].here < high { a.add_windings(rays[i].link, i * a.paths, -a.links[rays[i].link].turn(rays[i].is_down)) }
     }
     let by_path: Vec<Vec<(u64, i32)>> = [[] for _ in 0..a.paths]
     for i in 0..a.links.len() {
@@ -503,19 +565,22 @@ priv fn Arrangement.count_windings(mut a: Arrangement) {
     }
 }
 
-/// Adds the links that a ray crosses among those that start before it does.
-priv fn Arrangement.cross_near(mut a: Arrangement, ray: Ray, out: u64, grid: BoxGrid) {
+/// Adds a link if a ray crosses it. Those that begin beyond the start of the ray only count with
+/// `has_far`, as `cross_far` does many of them at once.
+@inline
+priv fn Arrangement.cross(mut a: Arrangement, ray: Ray, i: u64, out: u64, has_far: bool) {
     let here = ray.here
-    for near in grid.around(ray.from) {
-        let i = near.to_u64()
-        let (low, high, start, end) = a.links[i].bounds.along(ray.is_down)
-        if here < low || here >= high || end < ray.ahead || start > ray.ahead || i == ray.link { continue }
-        let q = a.links[i].curve
-        let place = if a.links[i].is_line {
-            if ray.is_down { q.a.y + (here - q.a.x) / (q.d.x - q.a.x) * (q.d.y - q.a.y) } else { q.a.x + (here - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) }
-        } else if ray.is_down { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, here, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, here, 0.0, 1.0)).x }
-        if place > ray.ahead { a.add_windings(i, out, a.links[i].turn(ray.is_down)) }
+    let (low, high, start, end) = a.links[i].bounds.along(ray.is_down)
+    if here < low || here >= high || end < ray.ahead || i == ray.link { return }
+    if start > ray.ahead {
+        if has_far { a.add_windings(i, out, a.links[i].turn(ray.is_down)) }
+        return
     }
+    let q = a.links[i].curve
+    let place = if a.links[i].is_line {
+        if ray.is_down { q.a.y + (here - q.a.x) / (q.d.x - q.a.x) * (q.d.y - q.a.y) } else { q.a.x + (here - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) }
+    } else if ray.is_down { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, here, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, here, 0.0, 1.0)).x }
+    if place > ray.ahead { a.add_windings(i, out, a.links[i].turn(ray.is_down)) }
 }
 
 /// Adds the links of a path that are beyond the start of each ray, where only their place across the
