@@ -1,0 +1,176 @@
+/// Drives the window without showing it, for tests and pictures of the app.
+///
+/// A script has one step per line:
+/// - `click KEYS` and `double KEYS` click the middle of a node, from its keys: `root/top/develop`
+/// - `press LABEL` clicks the front node with that label
+/// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
+/// - `right X Y` clicks there with the right button
+/// - `scroll X Y DY` turns the wheel there
+/// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
+/// - `type TEXT` types into the focused field
+/// - `wait` lets the background tasks finish, and `wait MS` waits that long
+/// - `shot PATH` saves a PNG, at two pixels per point
+/// - `do NAME` runs the enabled command with that name
+/// - `nodes TEXT` prints the keys of nodes with that text, to find out what to click
+namespace sunset
+
+fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, path: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return } }
+    let turns = bloodyui.Loop.new()
+    settle(mut turns, mut window, mut scene, mut app, 400)
+    for line in text.lines() {
+        let words = line.trim().split(" ")
+        let rest: str = if words.len() > 1 { std.text.join(words.slice(1, words.len()), " ") } else { "" }
+        match words[0] {
+            "" | "#" => continue
+            "wait" => settle(mut turns, mut window, mut scene, mut app, if rest.is_empty() { 1500 } else { std.num.parse_u64(rest) ?? 0 })
+            "shot" => if !window.screenshot(rest) { std.sys.Stdio.eprintln("Can't save $rest") }
+            "do" => {
+                let found = for action in app.enabled_actions() { if action.label == rest { break action.msg.clone() } } else { Option<Msg>.None }
+                if found is .Some(msg) { tell(mut scene, mut app, msg.clone()) } else { std.sys.Stdio.eprintln("Can't run $rest") }
+            }
+            "nodes" => print_nodes(scene, rest)
+            "right" => if !right_click(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
+            _ => if !act(mut scene, mut app, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
+        }
+        settle(mut turns, mut window, mut scene, mut app, 60)
+    }
+}
+
+/// Draws frames for `ms` milliseconds.
+priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, ms: u64) needs {
+    std.sys.Clock, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    loop {
+        if before_frame(mut app, mut window) { scene.invalidate() }
+        send(mut scene, mut app, .Tick { now_ns: std.perf.now_ns() })
+        turns.draw_frame(mut window, mut scene, app, draw)
+        if std.perf.now_ns() >= end { return }
+        if (try std.tasks.sleep(std.time.millis(8))).is_err() { return }
+    }
+}
+
+/// Handles `msg` as if a control had sent it.
+priv fn tell(mut scene: ui.Scene<Msg>, mut app: App, move msg: Msg) needs { std.tasks.Tasks, lettering.Native } {
+    let _ = on(mut app, move msg, ui.Cmds.new<Msg>())
+    scene.invalidate()
+}
+
+priv fn send(mut scene: ui.Scene<Msg>, mut app: App, move input: ui.Input) needs { std.tasks.Tasks, lettering.Native } {
+    pass_on(mut scene, mut app, input, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) })
+}
+
+priv fn pass_on(mut scene: ui.Scene<Msg>, mut app: App, input: ui.Input, on: (mut App, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg>) {
+    scene.input_with(mut app, input, draw, on)
+}
+
+/// The other steps can't say which button they press.
+priv fn right_click(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
+    std.sys.Clock, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    if words.len() != 3 { return false }
+    // Events count in sixteenths of a point.
+    let x = std.f64.round((std.num.parse_f64(words[1]) ?? return false) * 16.0).to_i32()
+    let y = std.f64.round((std.num.parse_f64(words[2]) ?? return false) * 16.0).to_i32()
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let event = ui.engine.HostEvent { kind, mods: 1 << ui.engine.BUTTON_SHIFT, a: x, b: y, t_ns: std.perf.now_ns() }
+        let _ = turns.handle_event(mut window, mut scene, mut app, event, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) })
+    }
+    true
+}
+
+/// Does one step, and returns whether it could.
+priv fn act(mut scene: ui.Scene<Msg>, mut app: App, words: [str], rest: str) -> bool needs { std.tasks.Tasks, lettering.Native } {
+    match words[0] {
+        "click" | "double" => {
+            let .Some((x, y)) = middle_of(scene, rest) else { return false }
+            let times: u64 = if words[0] == "double" { 2 } else { 1 }
+            send(mut scene, mut app, .Move { x, y })
+            for _ in 0..times {
+                send(mut scene, mut app, .Down { x, y })
+                send(mut scene, mut app, .Up { x, y })
+            }
+        }
+        "press" => {
+            let .Some((x, y)) = labeled(scene, rest) else { return false }
+            send(mut scene, mut app, .Move { x, y })
+            send(mut scene, mut app, .Down { x, y })
+            send(mut scene, mut app, .Up { x, y })
+        }
+        "down" | "move" | "up" => {
+            if words.len() != 3 { return false }
+            let x = (std.num.parse_f64(words[1]) ?? return false).to_f32()
+            let y = (std.num.parse_f64(words[2]) ?? return false).to_f32()
+            send(mut scene, mut app, match words[0] { "down" => .Down { x, y }, "up" => .Up { x, y }, _ => .Move { x, y } })
+        }
+        "scroll" => {
+            if words.len() != 4 { return false }
+            let x = (std.num.parse_f64(words[1]) ?? return false).to_f32()
+            let y = (std.num.parse_f64(words[2]) ?? return false).to_f32()
+            let dy = (std.num.parse_f64(words[3]) ?? return false).to_f32()
+            send(mut scene, mut app, .Wheel { x, y, dx: 0.0, dy })
+        }
+        "type" => send(mut scene, mut app, .Commit { text: rest.clone() })
+        "key" => {
+            let .Some((key, mods)) = parse_key(rest) else { return false }
+            send(mut scene, mut app, .Key { key, mods })
+        }
+        _ => return false
+    }
+    true
+}
+
+/// The middle of the last node with this label, which is the one in front.
+priv fn labeled(scene: ui.Scene<Msg>, label: str) -> Option<(f32, f32)> {
+    let decl = scene.slab.v.decl
+    let found: Option<(f32, f32)> = .None
+    for i in 0..decl.id.len() {
+        let .Some(node) = scene.a11y.node(decl.id[i]) else { continue }
+        let .Some(rect) = scene.rect_of(decl.id[i]) else { continue }
+        if label_of(scene, node) == label { found = .Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)) }
+    }
+    found
+}
+
+priv fn label_of(scene: ui.Scene<Msg>, node: ui.engine.Sem) -> str {
+    let from = node.label_at.to_u64()
+    std.text.from_utf8_lossy(scene.a11y.curr.name_bytes()[from..from + node.label_len.to_u64()])
+}
+
+priv fn middle_of(scene: ui.Scene<Msg>, path: str) -> Option<(f32, f32)> {
+    let keys = path.split("/")
+    let id = ui.key(keys[0])
+    for i in 1..keys.len() { id = id.child(keys[i]) }
+    let rect = scene.rect_of(id)?
+    .Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5))
+}
+
+/// Reads a key such as `Right`, `g` or `ctrl+shift+z`.
+fn parse_key(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let parts = name.split("+")
+    for i in 0..parts.len() - 1 {
+        match parts[i] { "ctrl" => mods.cmd = true, "shift" => mods.shift = true, "alt" => mods.opt = true, _ => return .None }
+    }
+    let last = parts[parts.len() - 1]
+    let key: ui.KeyIn = match last {
+        "Left" => .Left, "Right" => .Right, "Up" => .Up, "Down" => .Down, "Enter" => .Enter, "Escape" => .Escape, "Tab" => .Tab
+        "Space" => .Char { ch: 32 }, "Backspace" => .Backspace, "Delete" => .Delete, "Home" => .Home, "End" => .End, "F2" => .F { n: 2 }, "F5" => .F { n: 5 }
+        _ => if last.len() == 1 { .Char { ch: last.byte(0).to_u32() } } else { return .None }
+    }
+    .Some((key, mods))
+}
+
+priv fn print_nodes(scene: ui.Scene<Msg>, wanted: str) needs { std.sys.Stdio } {
+    let decl = scene.slab.v.decl
+    for i in 0..decl.id.len() {
+        let .Some(node) = scene.a11y.node(decl.id[i]) else { continue }
+        let .Some(rect) = scene.rect_of(decl.id[i]) else { continue }
+        let label = label_of(scene, node)
+        if !wanted.is_empty() && !std.text.lower(label).contains(std.text.lower(wanted)) { continue }
+        std.sys.Stdio.eprintln("${node.role} \"$label\" at ${rect.x.to_i64()} ${rect.y.to_i64()} ${rect.w.to_i64()} ${rect.h.to_i64()}")
+    }
+}

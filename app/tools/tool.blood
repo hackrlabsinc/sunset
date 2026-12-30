@@ -1,0 +1,308 @@
+/// The tools, and what the pointer does with each.
+namespace sunset
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Tool {
+    Move, Points
+    RectSelect, EllipseSelect, Lasso, PolygonLasso
+    Crop
+    Eyedropper
+    Pen, FreePen
+    Text
+    Rectangle, Ellipse, Polygon, Star, Line, Spiral
+    Hand, Zoom
+}
+
+/// The tools in the order of the strip. Those of a group share a button.
+pub const TOOL_GROUPS: [[Tool; 6]; 9] = [
+    [.Move, .Points, .Move, .Move, .Move, .Move]
+    [.RectSelect, .EllipseSelect, .RectSelect, .RectSelect, .RectSelect, .RectSelect]
+    [.Lasso, .PolygonLasso, .Lasso, .Lasso, .Lasso, .Lasso]
+    [.Crop, .Crop, .Crop, .Crop, .Crop, .Crop]
+    [.Eyedropper, .Eyedropper, .Eyedropper, .Eyedropper, .Eyedropper, .Eyedropper]
+    [.Pen, .FreePen, .Pen, .Pen, .Pen, .Pen]
+    [.Text, .Text, .Text, .Text, .Text, .Text]
+    [.Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral]
+    [.Hand, .Zoom, .Hand, .Hand, .Hand, .Hand]
+]
+
+pub const TOOLS: [Tool; 18] = [
+    .Move, .Points, .RectSelect, .EllipseSelect, .Lasso, .PolygonLasso, .Crop, .Eyedropper, .Pen, .FreePen, .Text
+    .Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral, .Hand
+]
+
+pub fn Tool.title(tool: Tool) -> str {
+    match tool {
+        .Move => "Move", .Points => "Edit points", .RectSelect => "Select a rectangle", .EllipseSelect => "Select an ellipse", .Lasso => "Lasso"
+        .PolygonLasso => "Polygon lasso", .Crop => "Crop", .Eyedropper => "Eyedropper", .Pen => "Pen", .FreePen => "Free pen", .Text => "Text"
+        .Rectangle => "Rectangle", .Ellipse => "Ellipse", .Polygon => "Polygon", .Star => "Star", .Line => "Line", .Spiral => "Spiral", .Hand => "Hand", .Zoom => "Zoom"
+    }
+}
+
+pub fn Tool.icon(tool: Tool) -> bloodyui.Icon {
+    match tool {
+        .Move => .MousePointer2, .Points => .SplinePointer, .RectSelect => .SquareDashed, .EllipseSelect => .CircleDashed, .Lasso => .Lasso, .PolygonLasso => .LassoSelect
+        .Crop => .Crop, .Eyedropper => .Pipette, .Pen => .PenTool, .FreePen => .Spline, .Text => .Type, .Rectangle => .Square, .Ellipse => .Circle, .Polygon => .Hexagon
+        .Star => .Star, .Line => .Slash, .Spiral => .Shell, .Hand => .Hand, .Zoom => .ZoomIn
+    }
+}
+
+pub fn Tool.shortcut(tool: Tool) -> Option<u32> {
+    match tool {
+        .Move => .Some('v'), .Points => .Some('a'), .RectSelect | .EllipseSelect => .Some('m'), .Lasso | .PolygonLasso => .Some('l'), .Crop => .Some('c')
+        .Eyedropper => .Some('i'), .Pen | .FreePen => .Some('p'), .Text => .Some('t'), .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => .Some('u')
+        .Hand => .Some('h'), .Zoom => .Some('z')
+    }
+}
+
+/// The tool that a key picks: the first with it, or the next one if one of them is in use.
+pub fn App.next_tool(app: App, tool: Tool, key: u32) -> Tool {
+    let same = [other for other in TOOLS if other.shortcut() == .Some(key)]
+    for i in 0..same.len() { if same[i] == app.tools.tool { return same[(i + 1) % same.len()] } }
+    if same.is_empty() { tool } else { same[0] }
+}
+
+/// What the pointer does between a press and its release.
+pub enum Drag {
+    None
+    /// A press that may become a click or a drag.
+    Idle
+    Move { ids: Vec<u64>, copies: u64 }
+    Transform { handle: Handle, ids: Vec<u64>, frame: shape.Bounds }
+    Band { adds: bool }
+    Shape
+    Select(SelectHow)
+    Freehand { points: Vec<shape.Point>, how: SelectHow }
+    Points { node: u64 }
+    Handle { point: PointRef, is_after: bool }
+    Bend { node: u64, contour: u64, curve: u64, t: f64 }
+    PenHandle { point: PointRef }
+    Crop { handle: Handle, frame: shape.Bounds }
+    TextBox
+    Letters { node: u64 }
+}
+
+/// How a new selection combines with the one before.
+@derive(Copy, Eq, Show)
+pub enum SelectHow { New, Add, Subtract, Intersect }
+
+/// A part of the frame around something: the corners and sides clockwise from the top left.
+@derive(Copy, Eq, Show)
+pub enum Handle { Side(u64), Turn, Inside }
+
+/// The pointer over the document.
+@derive(Copy)
+pub struct Touch {
+    pub at: shape.Point
+    /// Where the press was.
+    pub from: shape.Point
+    pub mods: ui.Mods
+    pub clicks: u32
+    /// Pixels of the document in one point of the screen.
+    pub reach: f64
+}
+
+pub struct ToolState {
+    pub tool: Tool = .Move
+    pub drag: Drag = .None
+    pub from: shape.Point = shape.Point {}
+    pub at: shape.Point = shape.Point {}
+    pub mods: ui.Mods = ui.Mods {}
+    /// Whether the pointer moved far enough for a drag.
+    pub has_moved: bool = false
+    /// Whether the pointer is over the document.
+    pub is_over: bool = false
+    /// Lines that something snapped to: whether each is vertical, and where.
+    pub snaps: Vec<document.Guide> = []
+    /// The corners of a polygon lasso so far.
+    pub corners: Vec<shape.Point> = []
+    /// The contour that the pen continues.
+    pub pen: Option<PointRef> = .None
+    pub crop: Option<shape.Bounds> = .None
+    /// The node that a drag is drawing.
+    pub made: Option<u64> = .None
+    pub typing: Option<Typing> = .None
+    pub options: ToolOptions = ToolOptions {}
+}
+
+/// What the bar at the top sets for the tools.
+@derive(Eq, Show, std.Json)
+pub struct ToolOptions {
+    pub feather: f32 = 0.0
+    pub sides: u64 = 6
+    pub tips: u64 = 5
+    pub inner: f32 = 0.5
+    pub radius: f64 = 0.0
+    pub snaps: bool = true
+    pub scales_strokes: bool = true
+    pub text: document.TextStyle = document.TextStyle {}
+}
+
+/// How far a press can be from something small, in points of the screen.
+const GRAB: f64 = 7.0
+
+/// Uses the tool. `ratio` is how many points one pixel of the document takes.
+pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    if !app.has_tab() { return }
+    let i = app.current
+    let scale = app.tabs[i].viewer.ratio() / app.scale
+    let touch = Touch {
+        at: shape.at(pointer.x.to_f64(), pointer.y.to_f64()), from: app.tools.from, mods: pointer.mods
+        clicks: if pointer.kind is .Down { clicks } { clicks } else { 1 }, reach: if scale > 0.0 { 1.0 / scale.to_f64() } else { 1.0 }
+    }
+    app.tools.at = touch.at
+    app.tools.mods = touch.mods
+    app.tools.is_over = pointer.kind != .Leave
+    match pointer.kind {
+        .Down { .. } => {
+            app.tools.from = touch.at
+            app.tools.has_moved = false
+            app.tools.snaps.clear()
+            app.tools.drag = app.press(Touch { from: touch.at, ..touch }, mut cmds)
+        }
+        .Move => {
+            if !app.tools.has_moved && touch.at.distance(touch.from) < 3.0 * touch.reach { return }
+            app.tools.has_moved = true
+            app.drag_to(touch)
+        }
+        .Up => {
+            let drag = std.mem.replace(mut app.tools.drag, .None)
+            app.release(move drag, touch, mut cmds)
+            app.tools.snaps.clear()
+        }
+        .Cancel => app.cancel_drag()
+        _ => ()
+    }
+}
+
+/// Ends a drag as if it never started.
+pub fn App.cancel_drag(mut app: App) {
+    if app.has_tab() { app.tabs[app.current].document.cancel() }
+    app.tools.drag = .None
+    app.tools.snaps.clear()
+}
+
+priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let tool = app.tools.tool
+    if tool != .Text { app.finish_typing() }
+    match tool {
+        .Move => press_move(mut app.tabs[i], touch)
+        .Points => press_points(mut app.tabs[i], touch)
+        .RectSelect | .EllipseSelect => .Select(how_of(touch.mods))
+        .Lasso => .Freehand { points: [touch.at], how: how_of(touch.mods) }
+        .PolygonLasso => { app.add_corner(touch); .None }
+        .Crop => app.press_crop(touch)
+        .Eyedropper => { app.pick_color(touch); .Idle }
+        .Pen => press_pen(mut app.tabs[i], mut app.tools, app.colors, touch)
+        .FreePen => .Freehand { points: [touch.at], how: .New }
+        .Text => app.press_text(touch, mut cmds)
+        .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => { app.tabs[i].document.begin("Add ${std.text.lower(tool.title())}"); .Shape }
+        .Hand => .None
+        .Zoom => { app.zoom_at_pointer(touch); .None }
+    }
+}
+
+priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    // Taken out, because most drags change the rest of the state.
+    let drag = std.mem.replace(mut app.tools.drag, .None)
+    match drag {
+        .Move { ids, copies } => { let snaps = drag_move(mut app.tabs[i], ids, copies, touch, app.tools.options.snaps); app.tools.snaps = move snaps }
+        .Transform { handle, ids, frame } => {
+            app.tabs[i].document.rewind()
+            app.tabs[i].document.transform(ids, transform_of(handle, frame, touch, app.tabs[i].keeps_shape(ids)), app.tools.options.scales_strokes, false)
+        }
+        .Shape => app.drag_shape(touch)
+        .Points { node } => drag_points(mut app.tabs[i], node, touch)
+        .Handle { point, is_after } => drag_handle(mut app.tabs[i], point, is_after, touch)
+        .Bend { node, contour, curve, t } => drag_curve(mut app.tabs[i], node, contour, curve, t, touch)
+        .PenHandle { point } => drag_pen_handle(mut app.tabs[i], point, touch)
+        .Crop { handle, frame } => app.tools.crop = .Some(dragged_frame(handle, frame, touch))
+        .Letters { node } => app.select_letters(node, touch)
+        .Idle => if app.tools.tool == .Eyedropper { app.pick_color(touch) }
+        _ => ()
+    }
+    app.tools.drag = match move drag {
+        .Freehand { points, how } => { if points.is_empty() || points[points.len() - 1].distance(touch.at) >= touch.reach { points.push(touch.at) }; .Freehand { points: move points, how } }
+        other => move other
+    }
+}
+
+priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let has_moved = app.tools.has_moved
+    match move drag {
+        .None | .Idle | .Crop { .. } | .Letters { .. } => ()
+        .Move { .. } | .Points { .. } | .Handle { .. } | .Bend { .. } | .PenHandle { .. } => app.tabs[i].document.commit()
+        .Transform { handle, ids, frame } => {
+            app.tabs[i].document.rewind()
+            if has_moved { app.tabs[i].document.transform(ids, transform_of(handle, frame, touch, app.tabs[i].keeps_shape(ids)), app.tools.options.scales_strokes, true) }
+            app.tabs[i].document.commit()
+        }
+        .Band { adds } => if has_moved { release_band(mut app.tabs[i], app.tools.tool, shape.Bounds.between(touch.from, touch.at), adds) } else if !adds { app.tabs[i].pick([]) }
+        .Shape => {
+            app.tabs[i].document.commit()
+            if std.mem.take(mut app.tools.made) is .Some(id) { app.tabs[i].pick([id]) }
+        }
+        .Select(how) => app.release_select(how, touch)
+        .Freehand { points, how } => app.release_freehand(points, how, touch)
+        .TextBox => app.release_text(touch, mut cmds)
+    }
+}
+
+priv fn how_of(mods: ui.Mods) -> SelectHow { if mods.shift && mods.opt { .Intersect } else if mods.shift { .Add } else if mods.opt { .Subtract } else { .New } }
+
+/// What Escape does: ends whatever goes on, or else drops the selection.
+pub fn App.escape(mut app: App) {
+    if !(app.tools.drag is .None) { return app.cancel_drag() }
+    if app.tools.typing is .Some(_) { return app.finish_typing() }
+    if app.tools.pen is .Some(_) { app.tools.pen = .None; return }
+    if app.tools.crop is .Some(_) { app.tools.crop = .None; return }
+    if !app.tools.corners.is_empty() { app.tools.corners.clear(); return }
+    if app.has_tab() { app.tabs[app.current].pick([]) }
+}
+
+/// What Enter does: finishes what the tool made.
+pub fn App.finish(mut app: App) {
+    app.tools.pen = .None
+    if !app.tools.corners.is_empty() { app.close_polygon() }
+    if app.tools.crop is .Some(_) { app.apply_crop() }
+}
+
+pub fn App.set_tool(mut app: App, tool: Tool) {
+    app.finish_typing()
+    app.tools.pen = .None
+    app.tools.corners.clear()
+    app.tools.crop = .None
+    app.tools.tool = tool
+    if tool == .Crop && app.has_tab() { app.tools.crop = .Some(app.tabs[app.current].document.bounds()) }
+}
+
+/// Keeps a direction to steps of 45 degrees.
+fn constrained(from: shape.Point, to: shape.Point) -> shape.Point {
+    let way = to.minus(from)
+    let turn = std.f64.round(std.f64.atan2(way.y, way.x) / (std.f64.PI * 0.25)) * std.f64.PI * 0.25
+    let ahead = shape.at(std.f64.cos(turn), std.f64.sin(turn))
+    from.plus(ahead.times(way.dot(ahead)))
+}
+
+priv fn App.zoom_at_pointer(mut app: App, touch: Touch) {
+    let i = app.current
+    let options = app.viewer_options()
+    app.tabs[i].viewer.show(touch.at.x.to_f32(), touch.at.y.to_f32())
+    app.tabs[i].viewer.zoom_by(if touch.mods.opt { 0.5 } else { 2.0 }, options)
+}
+
+priv fn App.pick_color(mut app: App, touch: Touch) {
+    let color = app.tabs[app.current].color_at(touch.at)
+    if color.a <= 0.0 { return }
+    if touch.mods.opt { app.colors.back = color.with_alpha(1.0) } else { app.colors.front = color.with_alpha(1.0) }
+}
+
+/// The color that shows at a place.
+pub fn Tab.color_at(tab: Tab, p: shape.Point) -> paint.Color {
+    let ratio = tab.viewer.ratio().to_f64()
+    let area = paint.Area { x: std.f64.floor(p.x * ratio).to_i64(), y: std.f64.floor(p.y * ratio).to_i64(), width: 1, height: 1 }
+    paint.Color.from_pixel(tab.cache.render(tab.document, area, ratio).at(area.x, area.y))
+}

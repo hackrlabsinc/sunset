@@ -1,0 +1,123 @@
+/// The state of the window.
+namespace sunset
+
+pub enum Msg {
+    Viewer(bloodyui.ViewerEvent)
+    Tool(Tool)
+    Do(Command)
+    Zoom(bloodyui.ViewerZoom)
+    ZoomBy(f32)
+    /// Shows another open document.
+    ShowTab(u64)
+    CloseTab(u64)
+    Shell(ShellMsg)
+    Type(TypingMsg)
+    Toasts(bloodyui.ToastEvent)
+    Command(bloodyui.CommandEvent)
+    MenuBar(bloodyui.MenuBarEvent)
+    Quit
+}
+
+/// An open document, and how the window shows it.
+pub struct Tab {
+    pub document: document.Document
+    pub cache: document.Cache = document.Cache {}
+    pub viewer: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    pub tiles: ViewTiles = ViewTiles {}
+    /// The selected nodes. The last one is active.
+    pub picked: Vec<u64> = []
+    /// Whether tools change the mask of the active node instead of its content.
+    pub edits_mask: bool = false
+    /// The selected points of paths.
+    pub points: Vec<PointRef> = []
+    /// Where it is on the disk, or empty.
+    pub path: str = ""
+    /// The position of the history that is on the disk.
+    pub saved_at: u64 = 0
+}
+
+/// A point of a path of a node.
+@derive(Copy, Eq, Show)
+pub struct PointRef { pub node: u64, pub contour: u64, pub anchor: u64 }
+
+pub struct App {
+    pub tabs: Vec<Tab> = []
+    pub current: u64 = 0
+    pub is_dark: bool = true
+    /// Physical pixels per point of the window.
+    pub scale: f32 = 1.0
+    pub tools: ToolState = ToolState {}
+    pub shell: ShellState = ShellState {}
+    /// What new shapes look like, and what brushes paint with.
+    pub colors: Colors = Colors {}
+    pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
+    pub command: bloodyui.CommandState = bloodyui.CommandState {}
+    pub menu_bar: bloodyui.MenuBarState = bloodyui.MenuBarState {}
+    /// Closed documents whose images still have to be released.
+    pub closing: Vec<Tab> = []
+    /// The caret and the selected letters, which need fonts to be placed.
+    pub typed: TypedMarks = TypedMarks {}
+}
+
+pub struct Colors {
+    pub front: paint.Color = paint.BLACK
+    pub back: paint.Color = paint.WHITE
+    pub fill: document.Ink = .Solid(paint.Color { r: 0.85, g: 0.85, b: 0.85 })
+    pub stroke: document.Ink = .None
+    pub line: shape.Stroke = shape.Stroke { width: 2.0 }
+}
+
+pub fn App.has_tab(app: App) -> bool { app.current < app.tabs.len() }
+
+/// Whether a list has something.
+pub fn has<T: std.Eq>(list: [T], one: T) -> bool {
+    for other in list { if other == one { return true } }
+    false
+}
+
+/// The node that panels show, or 0.
+pub fn Tab.active(tab: Tab) -> u64 { if tab.picked.is_empty() { 0 } else { tab.picked[tab.picked.len() - 1] } }
+
+pub fn Tab.has_changes(tab: Tab) -> bool { tab.document.history.position != tab.saved_at }
+
+/// Selects nodes that exist.
+pub fn Tab.pick(mut tab: Tab, ids: [u64]) {
+    tab.picked = [id for id in ids if tab.document.find(id) is .Some(_)]
+    tab.points.clear()
+    tab.edits_mask = false
+}
+
+/// Drops what no longer exists from the selection, such as after an undo.
+pub fn Tab.tidy(mut tab: Tab) {
+    tab.picked = [id for id in tab.picked if tab.document.find(id) is .Some(_)]
+    tab.points = [point for point in tab.points if tab.has_point(point)]
+    if tab.document.find(tab.active()) is .Some(node) && node.mask is .None { tab.edits_mask = false }
+}
+
+fn Tab.has_point(tab: Tab, p: PointRef) -> bool {
+    let .Some(path) = tab.path_of(p.node) else { return false }
+    p.contour < path.contours.len() && p.anchor < path.contours[p.contour].anchors.len()
+}
+
+/// The path of a node that can be edited: that of a shape, or else its vector mask.
+pub fn Tab.path_of(tab: Tab, id: u64) -> Option<shape.Path> {
+    let node = tab.document.find(id)?
+    if node.content is .Shape(drawing) { return .Some(drawing.path.clone()) }
+    if node.props.vector_mask is .Some(mask) { return .Some(mask.path.clone()) }
+    .None
+}
+
+/// Shows a document in a new tab.
+pub fn App.open_document(mut app: App, move d: document.Document, path: str) {
+    d.reserve_ids()
+    let first: Vec<u64> = if d.nodes.is_empty() { [] } else { [d.nodes[d.nodes.len() - 1].id] }
+    let position = d.history.position
+    app.tabs.push(Tab { document: move d, picked: move first, path: path.clone(), saved_at: position })
+    app.current = app.tabs.len() - 1
+    app.tools.drag = .None
+}
+
+/// Shows a short message.
+pub fn App.tell(mut app: App, tone: bloodyui.Tone, title: str, mut cmds: ui.Cmds<Msg>) {
+    app.toasts.update(.Show(bloodyui.Toast { tone, title: title.clone() }), { move event => Msg.Toasts(move event) }, mut cmds)
+}

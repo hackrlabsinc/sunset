@@ -1,23 +1,55 @@
 /// Opens the window.
 namespace sunset
 
-pub enum Msg { Quit }
+/// What the command line asks for.
+pub struct Options {
+    /// Draws without a window, does what `script` says, and saves pictures of it. For tests.
+    pub script: str = ""
+    /// Files to open.
+    pub paths: Vec<str> = []
+    pub width: f32 = 1480.0
+    pub height: f32 = 940.0
+}
 
-pub struct App { pub is_dark: bool = true }
-
-fn draw(app: App, mut v: ui.View<Msg>) {
-    let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
-    bloodyui.text(mut v, t, "name", "Sunset", bloodyui.css("text-sm"))
+pub fn Options.from_args(args: [str]) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--script" && i + 1 < args.len() { o.script = args[i + 1].clone(); i += 2; continue }
+        if args[i].starts_with("-") { return .None }
+        o.paths.push(args[i].clone())
+        i += 1
+    }
+    .Some(move o)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks } {
-        let window = ui.Window.open(1480.0, 940.0, "Sunset", .Dark, ui.SurfaceMode.Standard {})
+    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, lettering.Native } {
+        let .Some(options) = Options.from_args(std.os.args()) else {
+            std.sys.Stdio.eprintln("Usage: sunset [FILE]...")
+            return 2
+        }
+        let is_scripted = !options.script.is_empty()
+        let window = ui.Window.open(options.width, options.height, "Sunset", .Dark, if is_scripted { ui.SurfaceMode.Headless } else { ui.SurfaceMode.Standard {} })
         if !window.is_open() { return 2 }
         defer window.close()
-        let scene = ui.Scene.new<Msg>(1480.0, 940.0)
+        let scene = ui.Scene.new<Msg>(options.width, options.height)
         let app = App {}
-        bloodyui.run(mut window, mut scene, mut app, draw, { mut _app, move msg, move cmds => match msg { .Quit => { cmds.quit(); move cmds } } })
+        if is_scripted { run_script(mut window, mut scene, mut app, options.script); return 0 }
+        bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window => before_frame(mut app, mut window) }
         0
     }
+}
+
+/// What happens between frames. Returns whether the window has to draw again.
+pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
+    app.scale = bloodyui.pixels_per_point(window)
+    while app.closing.try_pop() is .Some(tab) { tab.tiles.release(mut window) }
+    for i in 0..app.tabs.len() { if i != app.current { app.tabs[i].tiles.release(mut window) } }
+    if !app.has_tab() { return false }
+    let i = app.current
+    let has_more = app.tabs[i].prepare_tiles(mut window)
+    let marks = typed_marks(app)
+    app.typed = move marks
+    has_more
 }

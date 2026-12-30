@@ -1,0 +1,276 @@
+/// Editing the points of paths, and drawing them with the pen.
+namespace sunset
+
+/// Replaces the path of a node in the open step. A shape is no longer a live one then.
+pub fn Tab.set_path(mut tab: Tab, id: u64, move path: shape.Path) {
+    let .Some(node) = tab.document.find(id) else { return }
+    let change: document.Change = if node.content is .Shape(drawing) {
+        .Content { id, content: .Shape(document.Drawing { path: move path, live: .None, ..drawing.clone() }) }
+    } else if node.props.vector_mask is .Some(mask) {
+        .Props { id, props: document.Props { vector_mask: .Some(document.VectorMask { path: move path, ..mask.clone() }), ..node.props.clone() } }
+    } else { return }
+    tab.document.change(move change)
+}
+
+/// What of a path is at a place.
+priv enum PathPart { Anchor(PointRef), Handle { point: PointRef, is_after: bool }, Curve { contour: u64, curve: u64, t: f64 } }
+
+priv fn Tab.part_at(tab: Tab, id: u64, p: shape.Point, reach: f64) -> Option<PathPart> {
+    let path = tab.path_of(id)?
+    // Handles only show for selected points, and are on top.
+    for point in tab.points {
+        if point.node != id || !tab.has_point(point) { continue }
+        let anchor = path.contours[point.contour].anchors[point.anchor]
+        if anchor.has_after() && anchor.after.distance(p) <= GRAB * reach { return .Some(.Handle { point, is_after: true }) }
+        if anchor.has_before() && anchor.before.distance(p) <= GRAB * reach { return .Some(.Handle { point, is_after: false }) }
+    }
+    for contour in 0..path.contours.len() {
+        for anchor in 0..path.contours[contour].anchors.len() {
+            if path.contours[contour].anchors[anchor].point.distance(p) <= GRAB * reach { return .Some(.Anchor(PointRef { node: id, contour, anchor })) }
+        }
+    }
+    let near = path.nearest(p)?
+    if near.distance <= GRAB * 0.7 * reach { .Some(.Curve { contour: near.contour, curve: near.curve, t: near.t }) } else { .None }
+}
+
+fn press_points(mut tab: Tab, touch: Touch) -> Drag {
+    for id in tab.picked.clone() {
+        let .Some(part) = tab.part_at(id, touch.at, touch.reach) else { continue }
+        return tab.grab_part(id, part, touch)
+    }
+    let .Some(id) = hit(tab.document.nodes, touch.at, 4.0 * touch.reach, true) else { return .Band { adds: touch.mods.shift } }
+    if tab.path_of(id) is .None { tab.pick([id]); return start_drag(mut tab) }
+    tab.pick([id])
+    if tab.part_at(id, touch.at, touch.reach) is .Some(part) { return tab.grab_part(id, part, touch) }
+    let every = tab.all_points(id)
+    tab.points = move every
+    start_drag(mut tab)
+}
+
+priv fn start_drag(mut tab: Tab) -> Drag {
+    tab.document.begin("Move")
+    .Move { ids: tab.picked.clone(), copies: 0 }
+}
+
+pub fn Tab.all_points(tab: Tab, id: u64) -> Vec<PointRef> {
+    let out: Vec<PointRef> = []
+    let .Some(path) = tab.path_of(id) else { return move out }
+    for contour in 0..path.contours.len() { for anchor in 0..path.contours[contour].anchors.len() { out.push(PointRef { node: id, contour, anchor }) } }
+    out
+}
+
+priv fn Tab.grab_part(mut tab: Tab, id: u64, part: PathPart, touch: Touch) -> Drag {
+    match part {
+        .Anchor(point) => {
+            let is_picked = has(tab.points, point)
+            // A double-click changes between a corner and a smooth point.
+            if touch.clicks == 2 { tab.toggle_smooth(point); return .None }
+            if touch.mods.shift {
+                if is_picked { tab.points = [one for one in tab.points if one != point]; return .None }
+                tab.points.push(point)
+            } else if !is_picked { tab.points = [point] }
+            tab.document.begin("Move points")
+            .Points { node: id }
+        }
+        .Handle { point, is_after } => { tab.document.begin("Move handle"); .Handle { point, is_after } }
+        .Curve { contour, curve, t } => {
+            tab.document.begin("Bend path")
+            let count = if tab.path_of(id) is .Some(path) { path.contours[contour].anchors.len() } else { 1 }
+            tab.points = [PointRef { node: id, contour, anchor: curve }, PointRef { node: id, contour, anchor: (curve + 1) % count }]
+            .Bend { node: id, contour, curve, t }
+        }
+    }
+}
+
+fn drag_points(mut tab: Tab, node: u64, touch: Touch) {
+    tab.document.rewind()
+    let by = (if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }).minus(touch.from)
+    tab.move_points(by)
+    let _ = node
+}
+
+/// Moves the selected points in the open step.
+pub fn Tab.move_points(mut tab: Tab, by: shape.Point) {
+    let nodes: Vec<u64> = []
+    for point in tab.points { if !has(nodes, point.node) { nodes.push(point.node) } }
+    for id in nodes {
+        let .Some(path) = tab.path_of(id) else { continue }
+        for point in tab.points {
+            if point.node != id { continue }
+            path.contours[point.contour].anchors[point.anchor] = path.contours[point.contour].anchors[point.anchor].moved(by)
+        }
+        tab.set_path(id, move path)
+    }
+}
+
+fn drag_handle(mut tab: Tab, point: PointRef, is_after: bool, touch: Touch) {
+    tab.document.rewind()
+    let .Some(path) = tab.path_of(point.node) else { return }
+    let anchor = path.contours[point.contour].anchors[point.anchor]
+    let to = if touch.mods.shift { constrained(anchor.point, touch.at) } else { touch.at }
+    path.contours[point.contour].anchors[point.anchor] = with_handle(anchor, is_after, to, touch.mods.opt)
+    tab.set_path(point.node, move path)
+}
+
+/// Moves one handle. The other one of a smooth point turns with it, unless `breaks` is on.
+fn with_handle(a: shape.Anchor, is_after: bool, to: shape.Point, breaks: bool) -> shape.Anchor {
+    let stays_smooth = a.is_smooth && !breaks
+    if is_after { shape.Anchor { after: to, before: if stays_smooth { opposite(a.point, to, a.before) } else { a.before }, is_smooth: stays_smooth, ..a } }
+    else { shape.Anchor { before: to, after: if stays_smooth { opposite(a.point, to, a.after) } else { a.after }, is_smooth: stays_smooth, ..a } }
+}
+
+/// The place across from `to` that is as far from the middle as `other`.
+priv fn opposite(middle: shape.Point, to: shape.Point, other: shape.Point) -> shape.Point {
+    if to.distance(middle) < 0.0001 { other } else { middle.minus(to.minus(middle).unit().times(other.distance(middle))) }
+}
+
+/// Pulls a curve so that the place that was pressed follows the pointer. A straight line moves whole.
+fn drag_curve(mut tab: Tab, node: u64, contour: u64, curve: u64, t: f64, touch: Touch) {
+    tab.document.rewind()
+    let .Some(path) = tab.path_of(node) else { return }
+    let by = touch.at.minus(touch.from)
+    let q = path.contours[contour].curve(curve)
+    if q.is_straight() { return tab.move_points(by) }
+    let next = (curve + 1) % path.contours[contour].anchors.len()
+    // Shares the move between the handles by how much each one pulls at `t`.
+    let (u, v) = (3.0 * t * (1.0 - t) * (1.0 - t), 3.0 * t * t * (1.0 - t))
+    let sum = std.num.max(u * u + v * v, 0.0001)
+    let (a, b) = (path.contours[contour].anchors[curve], path.contours[contour].anchors[next])
+    path.contours[contour].anchors[curve] = with_handle(a, true, a.after.plus(by.times(u / sum)), touch.mods.opt)
+    let after = path.contours[contour].anchors[next]
+    path.contours[contour].anchors[next] = with_handle(after, false, b.before.plus(by.times(v / sum)), touch.mods.opt)
+    tab.set_path(node, move path)
+}
+
+fn band_points(mut tab: Tab, band: shape.Bounds, adds: bool) {
+    if !adds { tab.points.clear() }
+    if tab.picked.is_empty() {
+        let ids: Vec<u64> = []
+        for (id, _) in tab.document.flat() {
+            if tab.document.find(id) is .Some(node) && !node.is_group() && !node.props.is_locked && node.props.is_visible && tab.path_of(id) is .Some(path) && path.bounds().overlaps(band) { ids.push(id) }
+        }
+        tab.pick(ids)
+    }
+    for id in tab.picked.clone() {
+        let .Some(path) = tab.path_of(id) else { continue }
+        for point in tab.all_points(id) {
+            let is_new = !has(tab.points, point)
+            if is_new && band.contains(path.contours[point.contour].anchors[point.anchor].point) { tab.points.push(point) }
+        }
+    }
+    if tab.points.is_empty() && !adds { tab.pick([]) }
+}
+
+/// Makes a corner smooth, or takes the handles of a smooth point away.
+pub fn Tab.toggle_smooth(mut tab: Tab, point: PointRef) {
+    let .Some(path) = tab.path_of(point.node) else { return }
+    let anchors = path.contours[point.contour].anchors.clone()
+    let (a, count) = (anchors[point.anchor], anchors.len())
+    let (before, after) = (anchors[(point.anchor + count - 1) % count].point, anchors[(point.anchor + 1) % count].point)
+    let ahead = after.minus(before).unit()
+    path.contours[point.contour].anchors[point.anchor] = if a.has_before() || a.has_after() { shape.Anchor.corner(a.point) } else {
+        shape.Anchor { point: a.point, before: a.point.minus(ahead.times(before.distance(a.point) / 3.0)), after: a.point.plus(ahead.times(after.distance(a.point) / 3.0)), is_smooth: true }
+    }
+    tab.document.begin("Convert point")
+    tab.set_path(point.node, move path)
+    tab.document.commit()
+}
+
+/// Deletes the selected points, and paths without any left. Returns whether there were some.
+pub fn Tab.delete_points(mut tab: Tab) -> bool {
+    if tab.points.is_empty() { return false }
+    let points = std.mem.take(mut tab.points)
+    tab.document.begin("Delete points")
+    for id in tab.picked.clone() {
+        let .Some(path) = tab.path_of(id) else { continue }
+        for c in 0..path.contours.len() {
+            let anchors: Vec<shape.Anchor> = []
+            for a in 0..path.contours[c].anchors.len() {
+                if !has(points, (PointRef { node: id, contour: c, anchor: a })) { anchors.push(path.contours[c].anchors[a]) }
+            }
+            path.contours[c].anchors = move anchors
+        }
+        path.contours = [contour.clone() for contour in path.contours if contour.anchors.len() > 1]
+        if path.contours.is_empty() { tab.document.change(.Remove { id }) } else { tab.set_path(id, move path) }
+    }
+    tab.document.commit()
+    tab.tidy()
+    true
+}
+
+fn press_pen(mut tab: Tab, mut tools: ToolState, colors: Colors, touch: Touch) -> Drag {
+    let at = touch.at
+    if tools.pen is .Some(pen) && tab.path_of(pen.node) is .Some(path) && pen.contour < path.contours.len() {
+        let anchors = path.contours[pen.contour].anchors.clone()
+        // A click on the first point closes the path.
+        if anchors.len() > 1 && anchors[0].point.distance(at) <= GRAB * touch.reach {
+            tab.document.begin("Close path")
+            path.contours[pen.contour].is_closed = true
+            tab.set_path(pen.node, move path)
+            tools.pen = .None
+            let first = PointRef { anchor: 0, ..pen }
+            tab.points = [first]
+            return .PenHandle { point: first }
+        }
+        let last = anchors[anchors.len() - 1]
+        let to = if touch.mods.shift { constrained(last.point, at) } else { at }
+        path.contours[pen.contour].anchors.push(shape.Anchor.corner(to))
+        tab.document.begin("Add point")
+        tab.set_path(pen.node, move path)
+        let next = PointRef { anchor: anchors.len(), ..pen }
+        tools.pen = .Some(next)
+        tab.points = [next]
+        return .PenHandle { point: next }
+    }
+    for id in tab.picked.clone() {
+        let .Some(part) = tab.part_at(id, at, touch.reach) else { continue }
+        let .Some(path) = tab.path_of(id) else { continue }
+        match part {
+            .Anchor(point) => {
+                let contour = path.contours[point.contour].clone()
+                let is_end = !contour.is_closed && (point.anchor == 0 || point.anchor + 1 == contour.anchors.len())
+                if is_end {
+                    // An open path goes on from either of its ends.
+                    let last = contour.anchors.len() - 1
+                    if point.anchor == 0 && last > 0 { path.contours[point.contour] = contour.reversed(); tab.document.begin("Reverse path"); tab.set_path(id, move path); tab.document.commit() }
+                    let end = PointRef { anchor: last, ..point }
+                    tools.pen = .Some(end)
+                    tab.points = [end]
+                    return .None
+                }
+                tab.points = [point]
+                let _ = tab.delete_points()
+                return .None
+            }
+            .Curve { contour, curve, t } => {
+                path.contours[contour].insert(curve, t)
+                tab.document.begin("Add point")
+                tab.set_path(id, move path)
+                tab.points = [PointRef { node: id, contour, anchor: curve + 1 }]
+                return .Points { node: id }
+            }
+            .Handle { point, is_after } => { tab.document.begin("Move handle"); return .Handle { point, is_after } }
+        }
+    }
+    tab.document.begin("New path")
+    let id = tab.document.take_id()
+    let (parent, index) = tab.document.place_above(.Some(tab.active()))
+    let drawing = document.Drawing { path: shape.Path.of(shape.Contour { anchors: [shape.Anchor.corner(at)] }), marks: colors.marks(false) }
+    if drawing.marks.is_empty() { drawing.marks = colors.marks(true) }
+    tab.document.change(.Insert { parent, index, node: document.Node { id, props: document.Props { name: "Path" }, content: .Shape(move drawing) } })
+    tab.pick([id])
+    let first = PointRef { node: id, contour: 0, anchor: 0 }
+    tools.pen = .Some(first)
+    tab.points = [first]
+    .PenHandle { point: first }
+}
+
+/// Pulls both handles out of a new point.
+fn drag_pen_handle(mut tab: Tab, point: PointRef, touch: Touch) {
+    let .Some(path) = tab.path_of(point.node) else { return }
+    if point.contour >= path.contours.len() || point.anchor >= path.contours[point.contour].anchors.len() { return }
+    let a = path.contours[point.contour].anchors[point.anchor]
+    let to = if touch.mods.shift { constrained(a.point, touch.at) } else { touch.at }
+    path.contours[point.contour].anchors[point.anchor] = if touch.mods.opt { shape.Anchor { after: to, is_smooth: false, ..a } } else { shape.Anchor.smooth(a.point, to) }
+    tab.set_path(point.node, move path)
+}

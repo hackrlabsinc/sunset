@@ -1,0 +1,124 @@
+/// Selecting pixels, and cropping.
+namespace sunset
+
+/// Selects what a path covers.
+pub fn Tab.select_path(mut tab: Tab, name: str, path: shape.Path, how: SelectHow, feather: f32) {
+    let area = paint.Area.of_bounds(path.bounds()).grown(paint.blur_reach(feather)).common(tab.document.area())
+    let mask = paint.Mask.filled(area, 0.0)
+    shape.Edges.of(path.flatten(shape.Matrix {}, 0.05)).cover(.NonZero, area.x, area.y, area.width, mut mask.values.view_of_mut())
+    if feather > 0.0 { mask.blur(feather) }
+    tab.select_mask(name, mask, how)
+}
+
+/// Combines a mask with the selection. Nothing outside of its area is covered.
+pub fn Tab.select_mask(mut tab: Tab, name: str, mask: paint.Mask, how: SelectHow) {
+    let all = tab.document.area()
+    let next: Option<paint.Mask> = match how {
+        .New => .Some(mask.part(mask.area))
+        .Add => if tab.document.selection is .Some(tiles) {
+            let out = tiles.read_mask(tiles.used_area().with(mask.area))
+            for y in mask.area.y..mask.area.bottom() { for x in mask.area.x..mask.area.right() {
+                let i = out.area.index(x, y)
+                out.values[i] = std.num.max(out.values[i], mask.values[mask.area.index(x, y)])
+            } }
+            .Some(move out)
+        } else { .Some(mask.part(mask.area)) }
+        .Subtract | .Intersect => {
+            // Without a selection, everything is selected.
+            let out = if tab.document.selection is .Some(tiles) { tiles.read_mask(tiles.used_area()) } else { paint.Mask.filled(all, 1.0) }
+            for y in out.area.y..out.area.bottom() { for x in out.area.x..out.area.right() {
+                let i = out.area.index(x, y)
+                let other = mask.at(x, y)
+                out.values[i] = std.num.min(out.values[i], if how == .Subtract { 1.0 - other } else { other })
+            } }
+            .Some(move out)
+        }
+    }
+    let .Some(result) = next else { return }
+    let tiles = paint.Tiles.of_mask(result)
+    let journal: Vec<paint.TileChange> = []
+    tiles.drop_empty(mut journal)
+    tab.document.make(name, [.Selection(if tiles.is_empty() { .None } else { .Some(move tiles) })])
+}
+
+fn App.release_select(mut app: App, how: SelectHow, touch: Touch) {
+    let i = app.current
+    if !app.tools.has_moved {
+        // A click outside of a selection drops it.
+        if how == .New && app.tabs[i].document.selection is .Some(_) { app.tabs[i].document.make("Deselect", [.Selection(.None)]) }
+        return
+    }
+    let b = app.select_box(touch, how)
+    let path = if app.tools.tool == .EllipseSelect { shape.ellipse(b) } else { shape.rectangle(b) }
+    app.tabs[i].select_path(if app.tools.tool == .EllipseSelect { "Select ellipse" } else { "Select rectangle" }, path, how, app.tools.options.feather)
+}
+
+/// Shift and Alt first say how selections combine, and only then what the box looks like.
+fn App.select_box(app: App, touch: Touch, how: SelectHow) -> shape.Bounds {
+    let mods = if how == .New { touch.mods } else { ui.Mods {} }
+    dragged_box(Touch { mods, ..touch })
+}
+
+fn App.release_freehand(mut app: App, points: [shape.Point], how: SelectHow, touch: Touch) {
+    let i = app.current
+    if points.len() < 3 { return }
+    if app.tools.tool == .Lasso { return app.tabs[i].select_path("Lasso", shape.polygon(points), how, app.tools.options.feather) }
+    let is_closed = points[0].distance(points[points.len() - 1]) <= 2.0 * GRAB * touch.reach
+    let path = shape.Path.of(through(points, is_closed, 2.0 * touch.reach))
+    let marks = app.colors.marks(!is_closed)
+    let id = app.tabs[i].document.take_id()
+    let node = document.Node { id, props: document.Props { name: "Path" }, content: .Shape(document.Drawing { path: move path, marks: move marks }) }
+    let above = app.tabs[i].active()
+    let _ = app.tabs[i].document.add("Draw path", move node, .Some(above))
+    app.tabs[i].pick([id])
+}
+
+/// A smooth line close to points. Those within `tolerance` of a line between others are left out.
+fn through(points: [shape.Point], is_closed: bool, tolerance: f64) -> shape.Contour {
+    let kept: Vec<shape.Point> = [points[0]]
+    let start: u64 = 0
+    for i in 2..points.len() {
+        let (a, b) = (points[start], points[i])
+        let ahead = b.minus(a).unit()
+        let is_far = for k in start + 1..i { if std.f64.abs(points[k].minus(a).cross(ahead)) > tolerance { break true } } else { false }
+        if is_far { kept.push(points[i - 1]); start = i - 1 }
+    }
+    if !is_closed { kept.push(points[points.len() - 1]) }
+    let count = kept.len()
+    let anchors: Vec<shape.Anchor> = []
+    for i in 0..count {
+        let (before, after) = (kept[if i > 0 { i - 1 } else if is_closed { count - 1 } else { 0 }], kept[if i + 1 < count { i + 1 } else if is_closed { 0 } else { i }])
+        let ahead = after.minus(before).unit()
+        anchors.push(shape.Anchor { point: kept[i], before: kept[i].minus(ahead.times(before.distance(kept[i]) / 3.0)), after: kept[i].plus(ahead.times(after.distance(kept[i]) / 3.0)), is_smooth: true })
+    }
+    shape.Contour { anchors: move anchors, is_closed }
+}
+
+fn App.add_corner(mut app: App, touch: Touch) {
+    let count = app.tools.corners.len()
+    if count > 2 && (touch.clicks == 2 || app.tools.corners[0].distance(touch.at) <= GRAB * touch.reach) { return app.close_polygon() }
+    app.tools.corners.push(if touch.mods.shift && count > 0 { constrained(app.tools.corners[count - 1], touch.at) } else { touch.at })
+}
+
+fn App.close_polygon(mut app: App) {
+    let corners = std.mem.take(mut app.tools.corners)
+    if corners.len() > 2 && app.has_tab() { app.tabs[app.current].select_path("Polygon lasso", shape.polygon(corners), .New, app.tools.options.feather) }
+}
+
+fn App.press_crop(mut app: App, touch: Touch) -> Drag {
+    let frame = app.tools.crop ?? app.tabs[app.current].document.bounds()
+    if handle_at(frame, touch.at, touch.reach) is .Some(handle) && handle != .Turn { return .Crop { handle, frame } }
+    if frame.contains(touch.at) { return .Crop { handle: .Inside, frame } }
+    // A press outside starts a new frame, held at its bottom right corner.
+    let at = shape.Bounds { left: touch.at.x, top: touch.at.y, right: touch.at.x + 1.0, bottom: touch.at.y + 1.0 }
+    .Crop { handle: .Side(4), frame: at }
+}
+
+fn App.apply_crop(mut app: App) {
+    let .Some(frame) = std.mem.take(mut app.tools.crop) else { return }
+    if !app.has_tab() { return }
+    let i = app.current
+    app.tabs[i].document.crop(paint.Area.of_bounds(frame), shape.Matrix {}, "Crop")
+    app.tabs[i].viewer.set_zoom(.Fit)
+    app.set_tool(.Move)
+}

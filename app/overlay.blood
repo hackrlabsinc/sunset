@@ -1,0 +1,212 @@
+/// What is drawn over the document: frames, handles, paths and guides.
+namespace sunset
+
+priv const ACCENT: ui.Color = ui.Color.from_rgb(0x2F8FFF, 1.0)
+priv const SNAP: ui.Color = ui.Color.from_rgb(0xFF3D8B, 1.0)
+priv const DARK: ui.Color = ui.Color.from_rgb(0x000000, 0.55)
+priv const LIGHT: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
+
+/// Lines and marks of an overlay, in points of the viewer. A canvas only holds some of them, so they
+/// are collected first.
+struct Marks {
+    lines: Vec<(ui.canvas.Pt, ui.canvas.Pt, ui.canvas.StrokeStyle)> = []
+    size: ui.Size
+}
+
+priv fn Marks.line(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) {
+    let is_out = (a.x < -20.0 && b.x < -20.0) || (a.y < -20.0 && b.y < -20.0) || (a.x > m.size.w + 20.0 && b.x > m.size.w + 20.0) || (a.y > m.size.h + 20.0 && b.y > m.size.h + 20.0)
+    if !is_out { m.lines.push((a, b, style)) }
+}
+
+priv fn thin(ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.0, ink } }
+
+/// A line that shows on any color.
+priv fn Marks.outlined(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt) {
+    m.line(a, b, ui.canvas.StrokeStyle { width: 2.5, ink: DARK })
+    m.line(a, b, thin(LIGHT))
+}
+
+priv fn Marks.box(mut m: Marks, corners: [ui.canvas.Pt], style: ui.canvas.StrokeStyle) {
+    for i in 0..corners.len() { m.line(corners[i], corners[(i + 1) % corners.len()], style) }
+}
+
+/// A small square around a place, filled with `fill`.
+priv fn Marks.knob(mut m: Marks, p: ui.canvas.Pt, side: f32, fill: ui.Color) {
+    m.line(ui.canvas.Pt { x: p.x - side * 0.5, y: p.y }, ui.canvas.Pt { x: p.x + side * 0.5, y: p.y }, ui.canvas.StrokeStyle { width: side, ink: ACCENT })
+    m.line(ui.canvas.Pt { x: p.x - side * 0.5 + 1.0, y: p.y }, ui.canvas.Pt { x: p.x + side * 0.5 - 1.0, y: p.y }, ui.canvas.StrokeStyle { width: side - 2.0, ink: fill })
+}
+
+priv const LINES_IN_CANVAS: u64 = 250
+
+fn Marks.draw(m: Marks, mut v: ui.View<Msg>) {
+    let count = (m.lines.len() + LINES_IN_CANVAS - 1) / LINES_IN_CANVAS
+    for part in 0..count {
+        v.canvas("marks-$part", m.size) { mut c, _ =>
+            for i in part * LINES_IN_CANVAS..std.num.min((part + 1) * LINES_IN_CANVAS, m.lines.len()) {
+                let (a, b, style) = m.lines[i]
+                c.line(a, b, style)
+            }
+        }
+    }
+}
+
+/// Where something in the document is in the viewer.
+priv fn place(space: bloodyui.ViewerSpace, p: shape.Point) -> ui.canvas.Pt { space.to_view(p.x.to_f32(), p.y.to_f32()) }
+
+priv fn corners_of(space: bloodyui.ViewerSpace, b: shape.Bounds) -> Vec<ui.canvas.Pt> { [place(space, p) for p in b.corners()] }
+
+/// Everything over the open document.
+fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs {} {
+    let m = Marks { size: space.size }
+    if space.scale <= 0.0 { return move m }
+    for guide in tab.document.setup.guides { m.guide(space, guide, ACCENT) }
+    for guide in app.tools.snaps { m.guide(space, guide, SNAP) }
+    let edits_points = app.tools.tool == .Points || app.tools.tool == .Pen
+    for id in tab.picked { if tab.path_of(id) is .Some(path) && (edits_points || tab.picked.len() < 20) { m.path(space, path, thin(ACCENT)); if edits_points { m.points(space, tab, id, path) } } }
+    if app.tools.tool == .Move && app.tools.typing is .None { m.frame(space, app, tab) }
+    m.drag(space, app)
+    if app.tools.crop is .Some(frame) { m.crop(space, frame) }
+    m.corners(space, app)
+    m.typed(space, app.typed)
+    m
+}
+
+priv fn Marks.guide(mut m: Marks, space: bloodyui.ViewerSpace, guide: document.Guide, ink: ui.Color) {
+    let p = place(space, shape.at(guide.at, guide.at))
+    if guide.is_vertical { m.line(ui.canvas.Pt { x: p.x, y: 0.0 }, ui.canvas.Pt { x: p.x, y: space.size.h }, thin(ink)) } else { m.line(ui.canvas.Pt { x: 0.0, y: p.y }, ui.canvas.Pt { x: space.size.w, y: p.y }, thin(ink)) }
+}
+
+/// The line of a path. It is flattened as finely as the zoom shows.
+priv fn Marks.path(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, style: ui.canvas.StrokeStyle) {
+    let scale = space.scale.to_f64()
+    for line in path.flatten(shape.Matrix { a: scale, d: scale, e: space.rect.x.to_f64(), f: space.rect.y.to_f64() }, 0.3) {
+        for i in 1..line.points.len() + if line.is_closed { 1 } else { 0 } {
+            let (a, b) = (line.points[i - 1], line.points[i % line.points.len()])
+            m.line(ui.canvas.Pt { x: a.x.to_f32(), y: a.y.to_f32() }, ui.canvas.Pt { x: b.x.to_f32(), y: b.y.to_f32() }, style)
+        }
+    }
+}
+
+/// The points of a path, with the handles of those that are selected.
+priv fn Marks.points(mut m: Marks, space: bloodyui.ViewerSpace, tab: Tab, id: u64, path: shape.Path) {
+    for c in 0..path.contours.len() {
+        for a in 0..path.contours[c].anchors.len() {
+            let anchor = path.contours[c].anchors[a]
+            let is_picked = has(tab.points, (PointRef { node: id, contour: c, anchor: a }))
+            let at = place(space, anchor.point)
+            if is_picked {
+                for (has, end) in [(anchor.has_before(), anchor.before), (anchor.has_after(), anchor.after)] {
+                    if !has { continue }
+                    m.line(at, place(space, end), thin(ACCENT))
+                    m.knob(place(space, end), 5.0, ACCENT)
+                }
+            }
+            m.knob(at, 7.0, if is_picked { ACCENT } else { LIGHT })
+        }
+    }
+}
+
+priv fn Marks.frame(mut m: Marks, space: bloodyui.ViewerSpace, app: App, tab: Tab) {
+    if app.tools.drag is .Transform { handle, frame, ids } && app.tools.has_moved {
+        let touch = Touch { at: app.tools.at, from: app.tools.from, mods: app.tools.mods, clicks: 1, reach: 1.0 }
+        let turned = transform_of(handle, frame, touch, tab.keeps_shape(ids))
+        m.box([place(space, turned.apply(p)) for p in frame.corners()], thin(ACCENT))
+        return
+    }
+    let .Some(frame) = tab.frame() else { return }
+    m.box(corners_of(space, frame), thin(ACCENT))
+    if app.tools.drag is .None { for p in handle_places(frame) { m.knob(place(space, p), 8.0, LIGHT) } }
+}
+
+priv fn Marks.drag(mut m: Marks, space: bloodyui.ViewerSpace, app: App) {
+    let touch = Touch { at: app.tools.at, from: app.tools.from, mods: app.tools.mods, clicks: 1, reach: 1.0 }
+    if !app.tools.has_moved { return }
+    match app.tools.drag {
+        .Band { .. } | .TextBox => m.box(corners_of(space, shape.Bounds.between(touch.from, touch.at)), thin(ACCENT))
+        .Select(how) => {
+            let b = app.select_box(touch, how)
+            m.path(space, if app.tools.tool == .EllipseSelect { shape.ellipse(b) } else { shape.rectangle(b) }, ui.canvas.StrokeStyle { width: 2.5, ink: DARK })
+            m.path(space, if app.tools.tool == .EllipseSelect { shape.ellipse(b) } else { shape.rectangle(b) }, thin(LIGHT))
+        }
+        .Freehand { points, .. } => for i in 1..points.len() { m.outlined(place(space, points[i - 1]), place(space, points[i])) }
+        _ => ()
+    }
+}
+
+priv fn Marks.shade(mut m: Marks, left: f32, top: f32, right: f32, bottom: f32) {
+    if right <= left || bottom <= top { return }
+    let y = (top + bottom) * 0.5
+    m.lines.push((ui.canvas.Pt { x: left, y }, ui.canvas.Pt { x: right, y }, ui.canvas.StrokeStyle { width: bottom - top, ink: DARK }))
+}
+
+/// Darkens what a crop takes away, and divides the rest in thirds.
+priv fn Marks.crop(mut m: Marks, space: bloodyui.ViewerSpace, frame: shape.Bounds) {
+    let (a, b) = (place(space, shape.at(frame.left, frame.top)), place(space, shape.at(frame.right, frame.bottom)))
+    let r = space.rect
+    m.shade(r.x, r.y, r.x + r.w, a.y)
+    m.shade(r.x, b.y, r.x + r.w, r.y + r.h)
+    m.shade(r.x, std.num.max(a.y, r.y), a.x, std.num.min(b.y, r.y + r.h))
+    m.shade(b.x, std.num.max(a.y, r.y), r.x + r.w, std.num.min(b.y, r.y + r.h))
+    for i in 1..3 {
+        let share = i.to_f32() / 3.0
+        m.line(ui.canvas.Pt { x: a.x + (b.x - a.x) * share, y: a.y }, ui.canvas.Pt { x: a.x + (b.x - a.x) * share, y: b.y }, thin(LIGHT.with_alpha(0.4)))
+        m.line(ui.canvas.Pt { x: a.x, y: a.y + (b.y - a.y) * share }, ui.canvas.Pt { x: b.x, y: a.y + (b.y - a.y) * share }, thin(LIGHT.with_alpha(0.4)))
+    }
+    m.box(corners_of(space, frame), thin(LIGHT))
+    for p in handle_places(frame) { m.knob(place(space, p), 8.0, LIGHT) }
+}
+
+/// The corners of a polygon lasso so far, with a line to the pointer.
+priv fn Marks.corners(mut m: Marks, space: bloodyui.ViewerSpace, app: App) {
+    let corners = app.tools.corners
+    for i in 1..corners.len() { m.outlined(place(space, corners[i - 1]), place(space, corners[i])) }
+    if !corners.is_empty() && app.tools.is_over { m.outlined(place(space, corners[corners.len() - 1]), place(space, app.tools.at)) }
+    if app.tools.pen is .Some(pen) && app.tools.is_over && app.tools.drag is .None && app.has_tab() && app.tabs[app.current].path_of(pen.node) is .Some(path) && pen.contour < path.contours.len() && pen.anchor < path.contours[pen.contour].anchors.len() {
+        // Shows where the next curve would go.
+        let anchor = path.contours[pen.contour].anchors[pen.anchor]
+        let to = if app.tools.mods.shift { constrained(anchor.point, app.tools.at) } else { app.tools.at }
+        m.path(space, shape.Path.of(shape.Contour { anchors: [shape.Anchor { point: anchor.point, before: anchor.point, after: anchor.after }, shape.Anchor.corner(to)] }), thin(ACCENT))
+    }
+}
+
+/// Where the caret and the selected letters are in the document. Placing them needs fonts, which
+/// drawing can't use.
+pub struct TypedMarks {
+    caret: Option<(shape.Point, shape.Point)> = .None
+    /// The middle line and the height of each selected part of a line.
+    picked: Vec<(shape.Point, shape.Point, f64)> = []
+    /// The corners of the box that wraps the text.
+    frame: Vec<shape.Point> = []
+}
+
+fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
+    let out = TypedMarks {}
+    let .Some(typing) = app.tools.typing else { return move out }
+    let .Some(text) = app.tabs[app.current].text_of(typing.node) else { return move out }
+    let laid = text.layout()
+    let turn = text.matrix
+    let (start, end) = typing.span()
+    let (first, from) = laid.caret(start)
+    let (last, to) = laid.caret(end)
+    if start < end {
+        for i in first..=last {
+            let line = laid.lines[i]
+            let (left, right) = (if i == first { from } else { line.left }, if i == last { to } else { line.right })
+            let middle = line.baseline + (line.descent - line.ascent) * 0.5
+            out.picked.push((turn.apply(shape.at(left, middle)), turn.apply(shape.at(right, middle)), (line.ascent + line.descent) * turn.scale()))
+        }
+    }
+    if text.width is .Some(_) { out.frame = [turn.apply(p) for p in text.extent.corners()] }
+    let (line, x) = laid.caret(typing.caret)
+    if line < laid.lines.len() {
+        let row = laid.lines[line]
+        out.caret = .Some((turn.apply(shape.at(x, row.baseline - row.ascent)), turn.apply(shape.at(x, row.baseline + row.descent))))
+    }
+    out
+}
+
+priv fn Marks.typed(mut m: Marks, space: bloodyui.ViewerSpace, typed: TypedMarks) {
+    for (a, b, height) in typed.picked { m.line(place(space, a), place(space, b), ui.canvas.StrokeStyle { width: height.to_f32() * space.scale, ink: ACCENT.with_alpha(0.35) }) }
+    if !typed.frame.is_empty() { m.box([place(space, p) for p in typed.frame], thin(ACCENT.with_alpha(0.6))) }
+    if typed.caret is .Some((a, b)) { m.line(place(space, a), place(space, b), ui.canvas.StrokeStyle { width: 1.5, ink: ACCENT }) }
+}

@@ -1,0 +1,125 @@
+/// What each message does.
+namespace sunset
+
+/// Commands that need nothing but the open document.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    New, Close
+    Undo, Redo
+    Duplicate, Delete, PickAll
+    Group, Ungroup, Merge, Flatten, MakeSmart
+    Reorder(document.Order)
+    Nudge { x: f64, y: f64 }
+    Escape, Finish
+    ToggleTheme
+}
+
+pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { lettering.Native, std.tasks.Tasks } {
+    match move msg {
+        .Viewer(event) => if app.has_tab() {
+            let options = app.viewer_options()
+            app.tabs[app.current].viewer.update(event, options)
+            if event is .Pointer(pointer) { app.use_tool(pointer, mut cmds) }
+            // A press on the document would take the keyboard away from the text.
+            let is_press = event is .Focus || (event is .Pointer(pointer) && pointer.kind is .Down { .. } | .Up)
+            if is_press && app.tools.typing is .Some(_) { cmds.focus(typing_field()) }
+        }
+        .Tool(tool) => app.set_tool(tool)
+        .Do(command) => app.run(command, mut cmds)
+        .Zoom(zoom) => if app.has_tab() { app.tabs[app.current].viewer.set_zoom(zoom) }
+        .ZoomBy(factor) => if app.has_tab() { let options = app.viewer_options(); app.tabs[app.current].viewer.zoom_by(factor, options) }
+        .ShowTab(index) => if index < app.tabs.len() { app.finish_typing(); app.cancel_drag(); app.current = index }
+        .CloseTab(index) => app.close_tab(index)
+        .Shell(msg) => app.shell.update(msg)
+        .Type(msg) => app.update_typing(move msg)
+        .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
+        .MenuBar(event) => { let menus = app.bar_menus(); app.menu_bar.update(event, move menus, mut cmds) }
+        .Command(event) => {
+            let commands = app.commands()
+            let picked = app.command.update(move event, commands, ui.key("root").child("command"), mut cmds)
+            if picked is .Some(index) {
+                let actions = app.enabled_actions()
+                if index < actions.len() && actions[index].msg is .Some(msg) { cmds.send(msg.clone()) }
+            }
+        }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+pub fn App.close_tab(mut app: App, index: u64) {
+    if index >= app.tabs.len() { return }
+    if index == app.current { app.finish_typing(); app.cancel_drag() }
+    if app.tabs.try_remove(index) is .Some(tab) { app.closing.push(move tab) }
+    if app.current > index || (app.current == app.tabs.len() && app.current > 0) { app.current -= 1 }
+}
+
+fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    match command {
+        .New => { app.open_document(document.Document.new(1200, 800), ""); return }
+        .ToggleTheme => { app.is_dark = !app.is_dark; return }
+        _ => ()
+    }
+    if !app.has_tab() { return }
+    let i = app.current
+    match command {
+        .Escape => return app.escape()
+        .Finish => return app.finish()
+        .Close => return app.close_tab(i)
+        _ => ()
+    }
+    app.finish_typing()
+    app.cancel_drag()
+    let picked = app.tabs[i].picked.clone()
+    match command {
+        .Undo => if app.tabs[i].document.undo() { app.tools.pen = .None }
+        .Redo => { let _ = app.tabs[i].document.redo() }
+        .Duplicate => {
+            app.tabs[i].document.begin("Duplicate")
+            let ids = app.tabs[i].document.copy_in_place(picked)
+            app.tabs[i].document.commit()
+            app.tabs[i].pick(ids)
+        }
+        .Delete => if !app.tabs[i].delete_points() {
+            app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
+        }
+        .PickAll => { let ids = [node.id for node in app.tabs[i].document.nodes]; app.tabs[i].pick(ids) }
+        .Group => if app.tabs[i].document.group(picked, "Group") is .Some(id) { app.tabs[i].pick([id]) }
+        .Ungroup => { let ids = app.tabs[i].document.ungroup(picked); if !ids.is_empty() { app.tabs[i].pick(ids) } }
+        .Merge => app.merge(picked, mut cmds)
+        .Flatten => { let id = app.tabs[i].document.flatten(); app.tabs[i].pick([id]) }
+        .MakeSmart => if app.tabs[i].document.make_smart(picked) is .Some(id) { app.tabs[i].pick([id]) }
+        .Reorder(order) => app.tabs[i].document.reorder(picked, order)
+        .Nudge { x, y } => app.tabs[i].nudge(shape.at(x, y))
+        .New | .Close | .Escape | .Finish | .ToggleTheme => ()
+    }
+    app.tabs[i].tidy()
+}
+
+/// Merges the selected nodes, or one with what is right below it.
+priv fn App.merge(mut app: App, picked: [u64], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let ids = picked.to_vec()
+    if ids.len() == 1 && app.tabs[i].document.find(ids[0]) is .Some(node) && !node.is_group() {
+        let below = app.tabs[i].below(ids[0])
+        let .Some(other) = below else { return app.tell(.Neutral, "There is no layer below to merge with", mut cmds) }
+        ids = [other, ids[0]]
+    }
+    if app.tabs[i].document.merge(ids, "Merge layers") is .Some(id) { app.tabs[i].pick([id]) }
+}
+
+/// The node below another one in the same group.
+pub fn Tab.below(tab: Tab, id: u64) -> Option<u64> {
+    let (parent, index) = tab.document.place_of(id)?
+    if index == 0 { return .None }
+    if parent == 0 { return .Some(tab.document.nodes[index - 1].id) }
+    .Some(tab.document.find(parent)?.children[index - 1].id)
+}
+
+/// Moves the selected points or nodes. Several in a row are one step.
+priv fn Tab.nudge(mut tab: Tab, by: shape.Point) {
+    if tab.picked.is_empty() { return }
+    tab.document.begin(if tab.points.is_empty() { "Move" } else { "Move points" })
+    if tab.points.is_empty() { tab.document.transform(tab.picked, shape.Matrix.moving(by), true, true) } else { tab.move_points(by) }
+    tab.document.commit()
+}

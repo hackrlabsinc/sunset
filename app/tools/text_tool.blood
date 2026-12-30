@@ -1,0 +1,167 @@
+/// Typing text into the document.
+namespace sunset
+
+/// The text that is being typed into.
+@derive(Copy)
+pub struct Typing {
+    pub node: u64
+    /// The byte that the next letter goes before.
+    pub caret: u64
+    /// The other end of the selected letters, or the same place.
+    pub anchor: u64
+}
+
+pub enum TypingMsg {
+    Focus
+    Insert(str)
+    Key { key: ui.KeyIn, mods: ui.Mods }
+}
+
+pub fn Tab.text_of(tab: Tab, id: u64) -> Option<document.Text> { if tab.document.find(id)?.content is .Text(text) { .Some(text.clone()) } else { .None } }
+
+fn App.press_text(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native } {
+    let i = app.current
+    if hit(app.tabs[i].document.nodes, touch.at, touch.reach, true) is .Some(id) && app.tabs[i].text_of(id) is .Some(text) {
+        app.finish_typing()
+        app.tabs[i].pick([id])
+        let byte = byte_at(text, touch.at)
+        app.tools.typing = .Some(Typing { node: id, caret: byte, anchor: byte })
+        if touch.clicks == 2 { app.select_word(text, byte) }
+        cmds.focus(typing_field())
+        return .Letters { node: id }
+    }
+    if app.tools.typing is .Some(_) { app.finish_typing(); return .None }
+    .TextBox
+}
+
+priv fn byte_at(text: document.Text, p: shape.Point) -> u64 needs { lettering.Native } {
+    let .Some(back) = text.matrix.inverse() else { return 0 }
+    text.layout().byte_at(back.apply(p))
+}
+
+priv fn App.select_word(mut app: App, text: document.Text, byte: u64) {
+    let (start, end) = (byte, byte)
+    while start > 0 && !is_gap(text.text.byte(start - 1)) { start -= 1 }
+    while end < text.text.len() && !is_gap(text.text.byte(end)) { end += 1 }
+    if app.tools.typing is .Some(typing) { app.tools.typing = .Some(Typing { caret: end, anchor: start, ..typing }) }
+}
+
+priv fn is_gap(byte: u8) -> bool { byte == ' ' || byte == '\n' }
+
+fn App.select_letters(mut app: App, node: u64, touch: Touch) needs { lettering.Native } {
+    let .Some(text) = app.tabs[app.current].text_of(node) else { return }
+    if app.tools.typing is .Some(typing) { app.tools.typing = .Some(Typing { caret: byte_at(text, touch.at), ..typing }) }
+}
+
+/// A click makes text on a line, and a drag a box that wraps it.
+fn App.release_text(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
+    let i = app.current
+    let style = document.TextStyle { color: app.colors.front, ..app.tools.options.text.clone() }
+    let box = shape.Bounds.between(touch.from, touch.at)
+    let is_box = app.tools.has_moved && box.width() > 4.0
+    let ascent = lettering.measure("", style.font.clone()).ascent
+    let origin = if is_box { shape.at(box.left, box.top + ascent) } else { touch.from }
+    let text = document.Text { runs: [document.TextRun { length: 0, style: move style }], width: if is_box { .Some(box.width()) } else { .None }, matrix: shape.Matrix.moving(origin) }
+    let id = app.tabs[i].document.take_id()
+    let above = app.tabs[i].active()
+    let _ = app.tabs[i].document.add("Add text", document.Node { id, props: document.Props { name: "Text" }, content: .Text(text.measured()) }, .Some(above))
+    app.tabs[i].pick([id])
+    app.tools.typing = .Some(Typing { node: id, caret: 0, anchor: 0 })
+    cmds.focus(typing_field())
+}
+
+/// Stops typing. Text without any letters goes away.
+pub fn App.finish_typing(mut app: App) {
+    let .Some(typing) = std.mem.take(mut app.tools.typing) else { return }
+    if !app.has_tab() { return }
+    let i = app.current
+    app.tabs[i].document.settle()
+    let .Some(text) = app.tabs[i].text_of(typing.node) else { return }
+    if text.text.is_empty() {
+        app.tabs[i].document.make("Delete text", [.Remove { id: typing.node }])
+        app.tabs[i].tidy()
+        return
+    }
+    let .Some(node) = app.tabs[i].document.find(typing.node) else { return }
+    if node.props.name == "Text" {
+        let first = short_title(text.text)
+        app.tabs[i].document.adjust("Edit text", typing.node, .Props { id: typing.node, props: document.Props { name: first, ..node.props.clone() } })
+        app.tabs[i].document.settle()
+    }
+}
+
+/// The first letters of the first line, for the name of the node.
+priv fn short_title(text: str) -> str {
+    let line = text.trim().split("\n")[0]
+    let end: u64 = 0
+    while end < line.len() && end < 32 { end = after(line, end) }
+    line[0..end].clone()
+}
+
+/// The start and end of what is selected.
+pub fn Typing.span(t: Typing) -> (u64, u64) { (std.num.min(t.caret, t.anchor), std.num.max(t.caret, t.anchor)) }
+
+pub fn App.update_typing(mut app: App, move msg: TypingMsg) needs { lettering.Native } {
+    let .Some(typing) = app.tools.typing else { return }
+    if !app.has_tab() { return }
+    let .Some(text) = app.tabs[app.current].text_of(typing.node) else { app.tools.typing = .None; return }
+    let (start, end) = typing.span()
+    match move msg {
+        .Focus => ()
+        .Insert(letters) => app.replace_letters(typing, move text, start, end, letters)
+        .Key { key, mods } => match key {
+            .Enter => if mods.cmd { app.finish_typing() } else { app.replace_letters(typing, move text, start, end, "\n") }
+            .Backspace => { let from = if start < end { start } else { before(text.text, start) }; app.replace_letters(typing, move text, from, end, "") }
+            .Delete => { let to = if start < end { end } else { after(text.text, end) }; app.replace_letters(typing, move text, start, to, "") }
+            .Left => app.move_caret(typing, if start < end && !mods.shift { start } else { before(text.text, typing.caret) }, mods.shift)
+            .Right => app.move_caret(typing, if start < end && !mods.shift { end } else { after(text.text, typing.caret) }, mods.shift)
+            .Up | .Down => {
+                let laid = text.layout()
+                let (line, x) = laid.caret(typing.caret)
+                if key == .Up && line == 0 { return app.move_caret(typing, 0, mods.shift) }
+                if key == .Down && line + 1 >= laid.lines.len() { return app.move_caret(typing, text.text.len(), mods.shift) }
+                let next = laid.lines[if key == .Up { line - 1 } else { line + 1 }]
+                app.move_caret(typing, laid.byte_at(shape.at(x, next.baseline - next.ascent * 0.3)), mods.shift)
+            }
+            .Home | .End => {
+                let laid = text.layout()
+                let (line, _) = laid.caret(typing.caret)
+                app.move_caret(typing, if key == .Home { laid.lines[line].start } else { laid.lines[line].end }, mods.shift)
+            }
+            .Char { ch } => if mods.cmd && ch == 'a' { app.tools.typing = .Some(Typing { caret: text.text.len(), anchor: 0, ..typing }) }
+            _ => ()
+        }
+    }
+}
+
+priv fn App.move_caret(mut app: App, typing: Typing, to: u64, extends: bool) {
+    app.tools.typing = .Some(Typing { caret: to, anchor: if extends { typing.anchor } else { to }, ..typing })
+}
+
+priv fn App.replace_letters(mut app: App, typing: Typing, move text: document.Text, start: u64, end: u64, with: str) needs { lettering.Native } {
+    text.replace(start, end, with)
+    app.tabs[app.current].document.adjust("Edit text", typing.node, .Content { id: typing.node, content: .Text(text.measured()) })
+    let caret = start + with.len()
+    app.tools.typing = .Some(Typing { caret, anchor: caret, ..typing })
+}
+
+/// The start of the letter before a byte, and of the one after it. Letters can have several bytes.
+fn before(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 { i -= 1; if text.byte(i) / 64 != 2 { return i } }
+    0
+}
+
+fn after(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() { i += 1; if i == text.len() || text.byte(i) / 64 != 2 { return i } }
+    text.len()
+}
+
+/// The selected letters, for the clipboard.
+pub fn App.selected_letters(app: App) -> Option<str> {
+    let typing = app.tools.typing?
+    let text = app.tabs[app.current].text_of(typing.node)?
+    let (start, end) = typing.span()
+    if start == end { .None } else { .Some(text.text[start..end].clone()) }
+}

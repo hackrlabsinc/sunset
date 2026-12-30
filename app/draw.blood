@@ -1,0 +1,106 @@
+/// The window: a header, the tools, the document and the panels.
+namespace sunset
+
+priv const PAGE: bloodyui.Class = bloodyui.css("w-full h-full bg-background")
+priv const HEADER: bloodyui.Class = bloodyui.css("w-full h-10 pl-4 pr-2 gap-1 items-center bg-sidebar")
+priv const NAME: bloodyui.Class = bloodyui.css("text-[13px] font-semibold pr-3")
+priv const BODY: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const STRIP: bloodyui.Class = bloodyui.css("w-11 h-full py-2 gap-0.5 items-center bg-sidebar")
+priv const DESK: bloodyui.Class = bloodyui.css("w-full h-full overflow-hidden")
+priv const SIDE: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
+
+/// The part of the page that takes what is typed.
+pub fn typing_field() -> ui.Id { ui.key("root").child("window").child("body").child("typing") }
+
+pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
+    let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
+    let page = PAGE.frame(mut v, t)
+    v.stack("root", page) { mut v =>
+        if !app.command.is_open {
+            bind_shortcuts(app, mut v)
+            bloodyui.command_shortcut(mut v, .Command(.Open))
+        }
+        v.col("window", page) { mut v =>
+            draw_header(app, mut v, t)
+            bloodyui.separator(mut v, t, "line")
+            let body = BODY.frame(mut v, t)
+            v.row("body", body) { mut v =>
+                draw_tools(app, mut v, t)
+                v.rect("tools-line", vertical_line(mut v, t))
+                bloodyui.split(mut v, t, "right", .Right, app.shell.right, { event => .Shell(.Right(event)) }, { mut v => draw_side(mut v, t) }) { mut v => draw_desk(app, mut v, t) }
+                if app.tools.typing is .Some(_) { draw_typing(mut v) }
+            }
+        }
+        bloodyui.menu_bar_menu(mut v, t, "open-menu", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) }
+        if app.command.is_open { bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) }) }
+        bloodyui.toasts(mut v, t, "toasts", app.toasts, { move event => .Toasts(move event) })
+    }
+}
+
+priv fn vertical_line(mut v: ui.View<Msg>, t: bloodyui.Theme) -> ui.Box { ui.Box { style: v.style(ui.Style { bg: .Some(t.border) }), w: .Fixed { pt: 1.0 }, h: .Fill } }
+
+priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.window_drag_area(mut v, t, "header", HEADER) { mut v =>
+        bloodyui.text(mut v, t, "name", "Sunset", NAME)
+        bloodyui.menu_bar(mut v, t, "menus", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) }
+    }
+}
+
+priv fn draw_tools(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let strip = STRIP.frame(mut v, t)
+    v.col("tools", strip) { mut v =>
+        for tool in TOOLS {
+            let options = bloodyui.ToolbarButtonOptions { is_pressed: app.tools.tool == tool, shortcut: if tool.shortcut() is .Some(ch) { std.text.upper(std.text.from_scalar(ch)) } else { "" } }
+            bloodyui.toolbar_button(mut v, t, "$tool", tool.title(), tool.icon(), options, .Tool(tool))
+        }
+    }
+}
+
+priv fn draw_side(mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let side = SIDE.frame(mut v, t)
+    v.col("side", side) { mut _v => () }
+}
+
+pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
+    let (width, height): (u64, u64) = if app.has_tab() { (app.tabs[app.current].document.width, app.tabs[app.current].document.height) } else { (1, 1) }
+    bloodyui.ViewerOptions {
+        label: "Document", picture: ui.Size { w: width.to_f32(), h: height.to_f32() }, device_scale: app.scale, pad: 32.0, max_ratio: 64.0
+        has_tool: app.tools.tool != .Hand, wheel_pans: true
+    }
+}
+
+priv fn draw_desk(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let base = DESK.style(t)
+    let desk = DESK.frame_with(mut v, ui.Style { bg: .Some(ui.Color.from_rgb(if t.is_dark { 0x1B1B1D } else { 0xD9D9DC }, 1.0)), ..base })
+    v.stack("desk", desk) { mut v =>
+        if !app.has_tab() { return }
+        draw_document(app, app.tabs[app.current], mut v, t)
+    }
+}
+
+priv fn draw_document(app: App, tab: Tab, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.image_viewer(mut v, t, "viewer", tab.tiles.images(), app.viewer_options(), tab.viewer, { mut v, move space =>
+        overlay_marks(app, tab, space).draw(mut v)
+    }, { event => .Viewer(event) })
+}
+
+/// Takes the keys while text is typed, before any shortcut gets them.
+priv fn draw_typing(mut v: ui.View<Msg>) {
+    v.rect("typing", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.0 } })
+    v.describe_label("Text")
+    // Makes it focusable.
+    v.on_click(.Type(.Focus))
+    v.on_input_masked(ui.InputMask.of(.Key).with(.Text)) { move event =>
+        match event.kind {
+            .Text { text } => .Send(.Type(.Insert(text.clone())))
+            .Key { key, .. } => {
+                let mods = event.mods
+                let is_edit = key is .Enter | .Backspace | .Delete | .Left | .Right | .Up | .Down | .Home | .End
+                if is_edit || (mods.cmd && key == (ui.KeyIn.Char { ch: 'a' })) { .Send(.Type(.Key { key, mods })) }
+                // Letters also come as text.
+                else if key is .Char { .. } && !mods.cmd && !mods.ctrl { .Take } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+}

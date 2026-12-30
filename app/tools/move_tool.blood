@@ -1,0 +1,199 @@
+/// Moving and transforming whole nodes, and the frame around them.
+namespace sunset
+
+/// Finds the topmost visible node at a place. Without `goes_deep`, a group counts as a whole.
+pub fn hit(nodes: [document.Node], p: shape.Point, reach: f64, goes_deep: bool) -> Option<u64> {
+    for i in 0..nodes.len() {
+        let node = nodes[nodes.len() - 1 - i]
+        if !node.props.is_visible || node.props.is_locked { continue }
+        if node.is_group() {
+            if hit(node.children, p, reach, goes_deep) is .Some(child) { return .Some(if goes_deep { child } else { node.id }) }
+            continue
+        }
+        if node.touches(p, reach) { return .Some(node.id) }
+    }
+    .None
+}
+
+/// Whether something of the node shows at a place.
+priv fn document.Node.touches(node: document.Node, p: shape.Point, reach: f64) -> bool {
+    match node.content {
+        .Pixels(pixels) => pixels.tiles.color_at(std.f64.floor(p.x).to_i64() - pixels.x, std.f64.floor(p.y).to_i64() - pixels.y).a > 0.05
+        .Shape(drawing) => {
+            if !drawing.path.bounds().grown(reach + 2.0).contains(p) && drawing.marks.is_empty() { return false }
+            let near = reach
+            for mark in drawing.marks {
+                if !mark.is_visible || mark.ink == .None { continue }
+                match mark.kind {
+                    .Fill => if drawing.path.contains(p, drawing.rule) { return true }
+                    .Stroke(stroke) => near = std.num.max(near, stroke.width * 0.5)
+                }
+            }
+            drawing.path.nearest(p) is .Some(found) && found.distance <= near
+        }
+        .Text(text) => text.matrix.inverse() is .Some(back) && text.extent.contains(back.apply(p))
+        .Placed(placed) => placed.matrix.inverse() is .Some(back) && placed.source.view().bounds().contains(back.apply(p))
+        _ => false
+    }
+}
+
+/// The frame around the selected nodes, unless there is nothing to transform.
+pub fn Tab.frame(tab: Tab) -> Option<shape.Bounds> {
+    if tab.picked.is_empty() { return .None }
+    let bounds = tab.document.bounds_of(tab.picked)
+    if bounds.is_nothing() { .None } else { .Some(bounds) }
+}
+
+/// The places of the eight handles, clockwise from the top left.
+pub fn handle_places(b: shape.Bounds) -> [shape.Point; 8] {
+    let c = b.center()
+    [shape.at(b.left, b.top), shape.at(c.x, b.top), shape.at(b.right, b.top), shape.at(b.right, c.y), shape.at(b.right, b.bottom), shape.at(c.x, b.bottom), shape.at(b.left, b.bottom), shape.at(b.left, c.y)]
+}
+
+/// The handle of a frame at a place.
+pub fn handle_at(b: shape.Bounds, p: shape.Point, reach: f64) -> Option<Handle> {
+    let places = handle_places(b)
+    // Corners come before the sides, which they can cover on something small.
+    for i in [0u64, 2, 4, 6, 1, 3, 5, 7] { if places[i].distance(p) <= GRAB * reach { return .Some(.Side(i)) } }
+    let is_out = !b.contains(p)
+    for i in [0u64, 2, 4, 6] { if is_out && places[i].distance(p) <= 3.0 * GRAB * reach { return .Some(.Turn) } }
+    .None
+}
+
+/// Pictures keep their shape unless Shift is held, and paths only while it is.
+fn Tab.keeps_shape(tab: Tab, ids: [u64]) -> bool {
+    for id in tab.document.with_children(ids) { if tab.document.find(id) is .Some(node) && !(node.content is .Shape(_) | .Group) { return true } }
+    false
+}
+
+/// The transform for a drag of a handle.
+fn transform_of(handle: Handle, frame: shape.Bounds, touch: Touch, keeps_shape: bool) -> shape.Matrix {
+    let center = frame.center()
+    match handle {
+        .Inside => shape.Matrix.moving(touch.at.minus(touch.from))
+        .Turn => {
+            let (a, b) = (touch.from.minus(center), touch.at.minus(center))
+            let angle = std.f64.atan2(a.cross(b), a.dot(b))
+            let step = std.f64.PI / 12.0
+            shape.Matrix.turning(if touch.mods.shift { std.f64.round(angle / step) * step } else { angle }).around(center)
+        }
+        .Side(i) => {
+            let places = handle_places(frame)
+            let fixed = if touch.mods.opt { center } else { places[(i + 4) % 8] }
+            let (from, to) = (places[i].minus(fixed), places[i].plus(touch.at.minus(touch.from)).minus(fixed))
+            let x = if from.x == 0.0 || i == 1 || i == 5 { 1.0 } else { to.x / from.x }
+            let y = if from.y == 0.0 || i == 3 || i == 7 { 1.0 } else { to.y / from.y }
+            if i % 2 == 0 && keeps_shape != touch.mods.shift { let by = to.dot(from) / from.dot(from); x = by; y = by }
+            shape.Matrix.scaling(not_flat(x), not_flat(y)).around(fixed)
+        }
+    }
+}
+
+/// Something without any size could never get it back.
+fn not_flat(x: f64) -> f64 { if std.f64.abs(x) < 0.001 { 0.001 } else { x } }
+
+/// The frame after a drag of its handle, for tools that only move a rectangle.
+fn dragged_frame(handle: Handle, frame: shape.Bounds, touch: Touch) -> shape.Bounds {
+    if handle == .Turn { return frame }
+    let out = transform_of(handle, frame, touch, false).apply_bounds(frame)
+    shape.Bounds { left: std.f64.round(out.left), top: std.f64.round(out.top), right: std.num.max(std.f64.round(out.right), std.f64.round(out.left) + 1.0), bottom: std.num.max(std.f64.round(out.bottom), std.f64.round(out.top) + 1.0) }
+}
+
+fn press_move(mut tab: Tab, touch: Touch) -> Drag {
+    if tab.frame() is .Some(frame) {
+        if handle_at(frame, touch.at, touch.reach) is .Some(handle) {
+            tab.document.begin(if handle == .Turn { "Rotate" } else { "Scale" })
+            return .Transform { handle, ids: tab.picked.clone(), frame }
+        }
+    }
+    let goes_deep = touch.mods.cmd || touch.clicks >= 2
+    let found = hit(tab.document.nodes, touch.at, 3.0 * touch.reach, goes_deep)
+    let .Some(id) = found else {
+        // A drag inside of the frame still moves what is selected.
+        if tab.frame() is .Some(frame) && frame.contains(touch.at) && !touch.mods.shift { return start_move(mut tab, touch) }
+        return .Band { adds: touch.mods.shift }
+    }
+    let is_picked = for one in tab.picked { if tab.document.is_inside(id, one) { break true } } else { false }
+    if touch.mods.shift {
+        let ids = [one for one in tab.picked if one != id]
+        if ids.len() == tab.picked.len() { ids.push(id) }
+        tab.pick(ids)
+        return .None
+    }
+    if !is_picked || goes_deep { tab.pick([id]) }
+    start_move(mut tab, touch)
+}
+
+/// With Alt, copies move and the nodes stay.
+priv fn start_move(mut tab: Tab, touch: Touch) -> Drag {
+    tab.document.begin(if touch.mods.opt { "Duplicate" } else { "Move" })
+    if !touch.mods.opt { return .Move { ids: tab.picked.clone(), copies: 0 } }
+    let ids = tab.document.copy_in_place(tab.picked)
+    tab.pick(ids)
+    .Move { ids: move ids, copies: tab.document.open_changes() }
+}
+
+/// Moves nodes to follow the pointer, and returns the lines they snapped to. `kept` is how many
+/// changes of the open step came before the move.
+fn drag_move(mut tab: Tab, ids: [u64], kept: u64, touch: Touch, snaps: bool) -> Vec<document.Guide> {
+    tab.document.rewind_to(kept)
+    let to = if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }
+    let by = to.minus(touch.from)
+    let lines: Vec<document.Guide> = []
+    if snaps && !touch.mods.cmd {
+        let (extra, found) = tab.snap(tab.document.bounds_of(ids).moved(by), ids, 5.0 * touch.reach)
+        by = by.plus(extra)
+        lines = move found
+    }
+    for id in ids { by = tab.document.whole_if_pixels(id, by) }
+    tab.document.transform(ids, shape.Matrix.moving(by), true, false)
+    lines
+}
+
+/// How far to move so that an edge or the middle of `b` lines up with something close.
+pub fn Tab.snap(tab: Tab, b: shape.Bounds, ids: [u64], reach: f64) -> (shape.Point, Vec<document.Guide>) {
+    if b.is_nothing() { return (shape.Point {}, []) }
+    let (across, down): (Vec<f64>, Vec<f64>) = ([], [])
+    add_lines(tab.document.bounds(), mut across, mut down)
+    for guide in tab.document.setup.guides { if guide.is_vertical { across.push(guide.at) } else { down.push(guide.at) } }
+    for board in tab.document.setup.artboards { add_lines(board.bounds, mut across, mut down) }
+    for node in tab.document.nodes {
+        if !node.props.is_visible { continue }
+        let is_moving = for id in ids { if tab.document.is_inside(id, node.id) { break true } } else { false }
+        if is_moving { continue }
+        if node.bounds() is .Some(other) && !other.is_nothing() { add_lines(other, mut across, mut down) }
+    }
+    let c = b.center()
+    let (x, line_x) = nearest_line([b.left, c.x, b.right], across, reach)
+    let (y, line_y) = nearest_line([b.top, c.y, b.bottom], down, reach)
+    let lines: Vec<document.Guide> = []
+    if line_x is .Some(at) { lines.push(document.Guide { is_vertical: true, at }) }
+    if line_y is .Some(at) { lines.push(document.Guide { is_vertical: false, at }) }
+    (shape.at(x, y), move lines)
+}
+
+priv fn add_lines(b: shape.Bounds, mut across: Vec<f64>, mut down: Vec<f64>) {
+    let c = b.center()
+    for x in [b.left, c.x, b.right] { across.push(x) }
+    for y in [b.top, c.y, b.bottom] { down.push(y) }
+}
+
+priv fn nearest_line(edges: [f64], lines: [f64], reach: f64) -> (f64, Option<f64>) {
+    let (best, by): (f64, f64) = (reach, 0.0)
+    let found: Option<f64> = .None
+    for edge in edges {
+        for line in lines { if std.f64.abs(line - edge) < best { best = std.f64.abs(line - edge); by = line - edge; found = .Some(line) } }
+    }
+    (by, found)
+}
+
+/// Selects what a rectangle touches: nodes, or points of paths.
+fn release_band(mut tab: Tab, tool: Tool, band: shape.Bounds, adds: bool) {
+    if tool == .Points { return band_points(mut tab, band, adds) }
+    let ids: Vec<u64> = if adds { tab.picked.clone() } else { [] }
+    for node in tab.document.nodes {
+        if !node.props.is_visible || node.props.is_locked { continue }
+        if node.bounds() is .Some(b) && !b.is_nothing() && b.overlaps(band) && !has(ids, node.id) { ids.push(node.id) }
+    }
+    tab.pick(ids)
+}

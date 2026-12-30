@@ -1,0 +1,158 @@
+/// Every command of the app, for the menus, the command menu and the keyboard.
+namespace sunset
+
+pub struct Action {
+    pub label: str
+    pub msg: Option<Msg> = .None
+    /// None for commands without a shortcut.
+    pub keys: Option<Keys> = .None
+    pub is_disabled: bool = false
+    pub is_checked: bool = false
+    pub starts_group: bool = false
+    /// The commands of a menu inside the menu.
+    pub actions: Vec<Action> = []
+}
+
+@derive(Copy, Eq)
+pub struct Keys { pub key: ui.KeyIn, pub mods: ui.Mods = ui.Mods {} }
+
+pub struct ActionMenu { pub title: str, pub actions: Vec<Action> }
+
+const PLAIN: ui.Mods = ui.Mods {}
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+const CTRL: ui.Mods = ui.Mods { cmd: true }
+const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+const CTRL_ALT: ui.Mods = ui.Mods { cmd: true, opt: true }
+const CTRL_ALT_SHIFT: ui.Mods = ui.Mods { cmd: true, opt: true, shift: true }
+const ALT: ui.Mods = ui.Mods { opt: true }
+
+fn letter(ch: u32, mods: ui.Mods) -> Option<Keys> { .Some(Keys { key: .Char { ch }, mods }) }
+fn special(key: ui.KeyIn, mods: ui.Mods) -> Option<Keys> { .Some(Keys { key, mods }) }
+
+/// How a shortcut reads, such as `Ctrl+Shift+Z`.
+pub fn Keys.text(k: Keys) -> str {
+    let on_mac = std.os.target_os() == 1
+    let text: str = ""
+    if k.mods.cmd { text.push(if on_mac { "⌘" } else { "Ctrl+" }) }
+    if k.mods.opt { text.push(if on_mac { "⌥" } else { "Alt+" }) }
+    if k.mods.shift { text.push(if on_mac { "⇧" } else { "Shift+" }) }
+    let name: str = match k.key {
+        .Char { ch } => if ch == 32 { "Space" } else { std.text.upper(std.text.from_scalar(ch)) }
+        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Backspace => "Backspace", .Enter => "Enter", .Escape => "Esc", .Up => "↑", .Down => "↓", .F { n } => "F$n", _ => ""
+    }
+    "$text$name"
+}
+
+/// One command with its shortcut.
+fn command(label: str, does: Command, keys: Option<Keys>, is_on: bool) -> Action {
+    Action { label: label.clone(), msg: .Some(.Do(does)), keys, is_disabled: !is_on }
+}
+
+fn grouped(move action: Action) -> Action { Action { starts_group: true, ..action } }
+
+pub fn App.menus(app: App) -> Vec<ActionMenu> {
+    let has = app.has_tab()
+    let has_nodes = has && !app.tabs[app.current].picked.is_empty()
+    [
+        ActionMenu { title: "File", actions: file_actions(has) }
+        ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
+        ActionMenu { title: "Object", actions: object_actions(has, has_nodes) }
+        ActionMenu { title: "View", actions: view_actions(app, has) }
+    ]
+}
+
+priv fn file_actions(has: bool) -> Vec<Action> {
+    [
+        command("New…", .New, letter('n', CTRL), true)
+        grouped(command("Close", .Close, letter('w', CTRL), has))
+        grouped(Action { label: "Quit", msg: .Some(.Quit), keys: letter('q', CTRL) })
+    ]
+}
+
+priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
+    let (undo, redo) = if has { app.tabs[app.current].document.history.names() } else { (Option<str>.None, Option<str>.None) }
+    [
+        command(if undo is .Some(name) { "Undo ${std.text.lower(name)}" } else { "Undo" }, .Undo, letter('z', CTRL), undo is .Some(_))
+        command(if redo is .Some(name) { "Redo ${std.text.lower(name)}" } else { "Redo" }, .Redo, letter('z', CTRL_SHIFT), redo is .Some(_))
+        grouped(command("Duplicate", .Duplicate, letter('j', CTRL), has_nodes))
+        command("Delete", .Delete, special(.Delete, PLAIN), has_nodes)
+        grouped(command("Select all layers", .PickAll, letter('a', CTRL_ALT), has))
+    ]
+}
+
+priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
+    let _ = has
+    [
+        command("Group", .Group, letter('g', CTRL), has_nodes)
+        command("Ungroup", .Ungroup, letter('g', CTRL_SHIFT), has_nodes)
+        grouped(command("Bring to front", .Reorder(.ToFront), letter(']', CTRL_SHIFT), has_nodes))
+        command("Bring forward", .Reorder(.Forward), letter(']', CTRL), has_nodes)
+        command("Send backward", .Reorder(.Backward), letter('[', CTRL), has_nodes)
+        command("Send to back", .Reorder(.ToBack), letter('[', CTRL_SHIFT), has_nodes)
+        grouped(command("Merge layers", .Merge, letter('e', CTRL), has_nodes))
+        command("Flatten image", .Flatten, .None, has)
+        command("Convert to smart object", .MakeSmart, .None, has_nodes)
+    ]
+}
+
+priv fn view_actions(app: App, has: bool) -> Vec<Action> {
+    [
+        Action { label: "Zoom in", msg: .Some(.ZoomBy(1.5)), keys: letter('=', CTRL), is_disabled: !has }
+        Action { label: "Zoom out", msg: .Some(.ZoomBy(1.0 / 1.5)), keys: letter('-', CTRL), is_disabled: !has }
+        Action { label: "Fit on screen", msg: .Some(.Zoom(.Fit)), keys: letter('0', CTRL), is_disabled: !has }
+        Action { label: "Actual pixels", msg: .Some(.Zoom(.Ratio(1.0))), keys: letter('1', CTRL), is_disabled: !has }
+        grouped(Action { label: "Panels", msg: .Some(.Shell(.TogglePanels)), keys: special(.Tab, PLAIN), is_checked: !app.shell.right.is_collapsed })
+        command(if app.is_dark { "Light theme" } else { "Dark theme" }, .ToggleTheme, .None, true)
+    ]
+}
+
+/// The same commands for the menu bar.
+pub fn App.bar_menus(app: App) -> Vec<bloodyui.Menu<Msg>> {
+    [bloodyui.Menu { title: menu.title.clone(), items: menu_items(menu.actions) } for menu in app.menus()]
+}
+
+pub fn menu_items(actions: [Action]) -> Vec<bloodyui.MenuItem<Msg>> {
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    for action in actions {
+        if action.starts_group && !items.is_empty() { items.push(bloodyui.MenuItem { is_separator: true }) }
+        items.push(bloodyui.MenuItem {
+            label: action.label.clone(), msg: action.msg.clone(), shortcut: if action.keys is .Some(keys) { keys.text() } else { "" }
+            is_checked: action.is_checked, is_disabled: action.is_disabled, items: menu_items(action.actions)
+        })
+    }
+    items
+}
+
+/// Binds the shortcuts of all enabled commands. Call it in the root of the window.
+pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
+    // The first binding of a key wins.
+    for action in app.enabled_actions() { if action.keys is .Some(keys) && action.msg is .Some(msg) { v.key(keys.key, keys.mods, msg.clone()) } }
+    v.key(.Backspace, PLAIN, .Do(.Delete))
+    for tool in TOOLS { if tool.shortcut() is .Some(ch) { v.key(.Char { ch }, PLAIN, .Tool(app.next_tool(tool, ch))) } }
+    v.key(.Escape, PLAIN, .Do(.Escape))
+    v.key(.Enter, PLAIN, .Do(.Finish))
+    for (key, x, y) in [(ui.KeyIn.Left, -1.0f64, 0.0f64), (ui.KeyIn.Right, 1.0, 0.0), (ui.KeyIn.Up, 0.0, -1.0), (ui.KeyIn.Down, 0.0, 1.0)] {
+        v.key(key, PLAIN, .Do(.Nudge { x, y }))
+        v.key(key, SHIFT, .Do(.Nudge { x: x * 10.0, y: y * 10.0 }))
+    }
+}
+
+/// The enabled commands with where each one is, for the command menu.
+pub fn App.commands(app: App) -> Vec<bloodyui.Command> {
+    [bloodyui.Command { label: action.label.clone(), hint: if action.keys is .Some(keys) { keys.text() } else { "" } } for action in app.enabled_actions()]
+}
+
+/// All commands that can run now, also those in menus inside menus.
+pub fn App.enabled_actions(app: App) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for menu in app.menus() { add_enabled(menu.actions, mut out) }
+    out
+}
+
+priv fn add_enabled(actions: [Action], mut out: Vec<Action>) {
+    for action in actions {
+        if action.is_disabled { continue }
+        add_enabled(action.actions, mut out)
+        if action.msg is .Some(_) { out.push(action.clone()) }
+    }
+}

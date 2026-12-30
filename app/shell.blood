@@ -1,0 +1,18 @@
+/// The panels around the document.
+namespace sunset
+
+pub struct ShellState {
+    pub right: bloodyui.PaneState = bloodyui.PaneState { size: 288.0, min_size: 240.0, max_size: 480.0, snap_size: 288.0 }
+}
+
+pub enum ShellMsg {
+    Right(bloodyui.PaneEvent)
+    TogglePanels
+}
+
+pub fn ShellState.update(mut s: ShellState, msg: ShellMsg) {
+    match msg {
+        .Right(event) => s.right.update(event)
+        .TogglePanels => s.right.is_collapsed = !s.right.is_collapsed
+    }
+}

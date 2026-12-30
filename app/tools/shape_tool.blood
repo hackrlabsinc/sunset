@@ -1,0 +1,58 @@
+/// Drawing basic shapes.
+namespace sunset
+
+/// Draws the shape of the tool between the press and the pointer.
+fn App.drag_shape(mut app: App, touch: Touch) {
+    let i = app.current
+    app.tabs[i].document.rewind()
+    let live = app.live_shape(touch)
+    let path = if app.tools.tool == .Line { shape.line(touch.from, if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }) }
+        else if app.tools.tool == .Spiral {
+            let way = touch.at.minus(touch.from)
+            shape.spiral(touch.from, way.length(), 0.8, 14, std.f64.atan2(way.y, way.x))
+        } else { live.path() ?? shape.Path {} }
+    if path.bounds().width() + path.bounds().height() < 0.5 { return }
+    let is_open = app.tools.tool == .Line || app.tools.tool == .Spiral
+    let drawing = document.Drawing { path: move path, marks: app.colors.marks(is_open), live: move live }
+    let id = app.tabs[i].document.take_id()
+    let (parent, index) = app.tabs[i].document.place_above(.Some(app.tabs[i].active()))
+    app.tabs[i].document.change(.Insert { parent, index, node: document.Node { id, props: document.Props { name: app.tools.tool.title() }, content: .Shape(move drawing) } })
+    app.tools.made = .Some(id)
+}
+
+/// What fills and outlines a new shape. A line without a stroke couldn't be seen.
+pub fn Colors.marks(c: Colors, is_open: bool) -> Vec<document.Mark> {
+    let out: Vec<document.Mark> = []
+    if c.fill != .None && !is_open { out.push(document.Mark { ink: c.fill.clone() }) }
+    if c.stroke != .None { out.push(document.Mark { kind: .Stroke(c.line.clone()), ink: c.stroke.clone() }) }
+    else if is_open { out.push(document.Mark { kind: .Stroke(c.line.clone()), ink: .Solid(c.front) }) }
+    out
+}
+
+priv fn App.live_shape(app: App, touch: Touch) -> document.Live {
+    let options = app.tools.options
+    let way = touch.at.minus(touch.from)
+    let radius = way.length()
+    let step = std.f64.PI / 12.0
+    let turn = std.f64.atan2(way.x, -way.y)
+    let angle = if touch.mods.shift { std.f64.round(turn / step) * step } else { turn }
+    match app.tools.tool {
+        .Rectangle => .Rectangle { bounds: dragged_box(touch), radii: Vec.filled(4, options.radius), matrix: shape.Matrix {} }
+        .Ellipse => .Ellipse { bounds: dragged_box(touch), matrix: shape.Matrix {} }
+        .Polygon => .Polygon { center: touch.from, radius, sides: options.sides, angle, matrix: shape.Matrix {} }
+        .Star => .Star { center: touch.from, radius, inner: options.inner.to_f64(), tips: options.tips, angle, matrix: shape.Matrix {} }
+        _ => .None
+    }
+}
+
+/// The rectangle of a drag. Shift makes it a square, and Alt draws it from its middle.
+fn dragged_box(touch: Touch) -> shape.Bounds {
+    let way = touch.at.minus(touch.from)
+    if touch.mods.shift {
+        let side = std.num.max(std.f64.abs(way.x), std.f64.abs(way.y))
+        way = shape.at(if way.x < 0.0 { -side } else { side }, if way.y < 0.0 { -side } else { side })
+    }
+    let from = if touch.mods.opt { touch.from.minus(way) } else { touch.from }
+    let b = shape.Bounds.between(from, touch.from.plus(way))
+    shape.Bounds { left: std.f64.round(b.left), top: std.f64.round(b.top), right: std.f64.round(b.right), bottom: std.f64.round(b.bottom) }
+}
