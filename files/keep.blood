@@ -1,0 +1,256 @@
+/// Keeps a document in several files that are written a little at a time, and again only where it
+/// changed. An index says where each tile is, and nothing that an index needs is ever written over.
+namespace files
+
+/// Where the packed bytes of a tile are.
+@derive(Copy)
+priv struct Place { file: u64, at: u64, length: u64 }
+
+/// The tiles of a layer, a mask or a selection, in the order that `save_document` numbers them.
+@derive(Copy)
+priv struct Sheet { key: u64, revision: u64, count: u64 }
+
+/// The marks of the tiles that were looked at so far, while a sheet had this revision.
+priv struct Looked { revision: u64, marks: Vec<u64> = [] }
+
+/// One tile to look at.
+@derive(Copy)
+priv struct Look { sheet: u64, key: paint.TileKey }
+
+pub struct KeptDocument {
+    /// The tiles in the files, by their marks.
+    places: Map<u64, Place> = Map.new()
+    looked: Map<u64, Looked> = Map.new()
+    /// The numbers of all files that are there.
+    numbers: Vec<u64> = []
+    next: u64 = 0
+    /// An index that wasn't checked yet, and `Document.turn` for it.
+    index: Option<(KeptIndex, u64)> = .None
+}
+
+/// What to do before the next step.
+pub enum KeepStep {
+    None
+    /// Write a new file.
+    File { name: str, bytes: Vec<u8> }
+    /// Replace the index, and then remove the files that it doesn't need. `turn` is what
+    /// `Document.turn` was for it.
+    Index { bytes: Vec<u8>, unused: Vec<str>, turn: u64 }
+}
+
+@derive(std.Json)
+pub struct KeptIndex {
+    version: u64
+    document: SavedDocument
+    /// For each sheet, four numbers for each tile: the file, where it starts, its length and its mark.
+    places: Vec<Vec<u64>>
+}
+
+priv fn tiles_name(number: u64) -> str { "tiles-$number" }
+
+/// Files don't get much larger than this.
+priv const FILE_BYTES: u64 = 4_194_304
+
+/// Does about `budget` nanoseconds of work. The document can change between steps. Its index comes
+/// once every tile is in a file.
+pub fn KeptDocument.step(mut p: KeptDocument, d: document.Document, budget: u64) -> KeepStep needs { std.tasks.Tasks } fails { Error } {
+    if std.mem.take(mut p.index) is .Some((index, turn)) { return p.finish(move index, turn)? }
+    let end = std.perf.now_ns() + budget
+    let sheets = list_sheets(d)
+    for sheet in sheets { if !(p.looked.get_view(sheet.key) is .Some(old) && old.revision == sheet.revision) { p.looked.insert(sheet.key, Looked { revision: sheet.revision }) } }
+    let bytes: Vec<u8> = []
+    let first: u64 = 0
+    loop {
+        let looks = p.next_looks(d, sheets, mut first)
+        if looks.is_empty() { break }
+        let found = std.tasks.par_map_dynamic(looks, 1) { look => p.look_at(d, look) }
+        for i in 0..looks.len() {
+            let (mark, packed) = found[i]
+            let _ = p.looked.modify(sheets[looks[i].sheet].key) { mut looked => looked.marks.push(mark) }
+            if packed.is_empty() || p.places.contains(mark) { continue }
+            p.places.insert(mark, Place { file: p.next, at: bytes.len(), length: packed.len() })
+            bytes.push_bytes(packed)
+        }
+        if std.perf.now_ns() >= end || bytes.len() >= FILE_BYTES { break }
+    }
+    if !bytes.is_empty() {
+        p.numbers.push(p.next)
+        p.next += 1
+        return .File { name: tiles_name(p.next - 1), bytes: move bytes }
+    }
+    if first == sheets.len() { p.index = .Some((p.make_index(d, sheets), d.turn)) }
+    .None
+}
+
+/// Forgets a file that couldn't be written.
+pub fn KeptDocument.lose(mut p: KeptDocument, name: str) {
+    let lost = [number for number in p.numbers if tiles_name(number) == name]
+    p.keep_files([number for number in p.numbers if !lost.contains(number)])
+    p.looked = Map.new()
+}
+
+/// Forgets the tiles in all other files.
+priv fn KeptDocument.keep_files(mut p: KeptDocument, move numbers: Vec<u64>) {
+    let places: Map<u64, Place> = Map.new()
+    for mark in p.places.keys_view() { if p.places.get_cloned(mark) is .Some(place) && numbers.contains(place.file) { places.insert(mark, place) } }
+    p.places = move places
+    p.numbers = move numbers
+}
+
+/// The next tiles for the threads to look at. `first` moves to the first sheet that isn't done.
+priv fn KeptDocument.next_looks(p: KeptDocument, d: document.Document, sheets: [Sheet], mut first: u64) -> Vec<Look> needs { std.tasks.Tasks } {
+    let out: Vec<Look> = []
+    let most = std.tasks.Tasks.width()
+    for sheet in first..sheets.len() {
+        let done = if p.looked.get_view(sheets[sheet].key) is .Some(looked) { looked.marks.len() } else { 0 }
+        if done >= sheets[sheet].count { if sheet == first { first += 1 }; continue }
+        let left = sheet
+        let .Some(tiles) = nth_tiles(d, mut left) else { continue }
+        let end = std.num.min(done + most - out.len(), sheets[sheet].count)
+        for key in tiles.keys()[done..end] { out.push(Look { sheet, key }) }
+        if out.len() >= most { break }
+    }
+    out
+}
+
+/// The mark of a tile, and its packed bytes if no file has them.
+priv fn KeptDocument.look_at(p: KeptDocument, d: document.Document, look: Look) -> (u64, Vec<u8>) {
+    let left = look.sheet
+    let .Some(tiles) = nth_tiles(d, mut left) else { return (0, []) }
+    let .Some(tile) = tiles.get(look.key) else { return (0, []) }
+    let mark = mark_of(tile.view_of())
+    (mark, if p.places.contains(mark) { [] } else { pack_tile(tile.view_of(), tiles.channels) })
+}
+
+priv fn KeptDocument.make_index(mut p: KeptDocument, d: document.Document, sheets: [Sheet]) -> KeptIndex {
+    let kept: Map<u64, Looked> = Map.new()
+    let places: Vec<Vec<u64>> = []
+    for sheet in sheets {
+        let own: Vec<u64> = []
+        let .Some(looked) = p.looked.remove(sheet.key) else { places.push(move own); continue }
+        for mark in looked.marks { if p.places.get_cloned(mark) is .Some(place) { for number in [place.file, place.at, place.length, mark] { own.push(number) } } }
+        kept.insert(sheet.key, move looked)
+        places.push(move own)
+    }
+    p.looked = move kept
+    let count: u64 = 0
+    KeptIndex { version: VERSION, document: save_document(d, mut count), places: move places }
+}
+
+/// Checks an index, since the one before it would be lost to one that nobody can read.
+priv fn KeptDocument.finish(mut p: KeptDocument, move index: KeptIndex, turn: u64) -> KeepStep needs { std.tasks.Tasks } fails { Error } {
+    let bytes = std.bytes.of_str(std.json.encode(index))
+    let needed = index.numbers()
+    if !can_read(move index.document) { fail unsupported("saving a document with a number that isn't finite") }
+    let unused = [tiles_name(number) for number in p.numbers if !needed.contains(number)]
+    p.keep_files(move needed)
+    .Index { bytes: move bytes, unused: move unused, turn }
+}
+
+priv fn KeptIndex.numbers(index: KeptIndex) -> Vec<u64> {
+    let seen: Map<u64, bool> = Map.new()
+    for own in index.places { for i in 0..own.len() / 4 { if !seen.contains(own[i * 4]) { seen.insert(own[i * 4], true) } } }
+    seen.keys_view().to_vec()
+}
+
+/// Two tiles with the same mark have the same pixels.
+priv fn mark_of(words: [u16]) -> u64 {
+    let marks: [u64; 4] = SEEDS
+    let i: u64 = 0
+    while i + 32 <= words.len() {
+        for k in 0..4u64 { marks[k] = std.hash.wymix(four_words(words, i + k * 8) ^ SEEDS[k], four_words(words, i + k * 8 + 4) ^ marks[k]) }
+        i += 32
+    }
+    std.hash.wymix(std.hash.wymix(marks[0], marks[1] ^ SEEDS[2]) ^ words.len(), std.hash.wymix(marks[2], marks[3] ^ SEEDS[3]) ^ SEEDS[1])
+}
+
+priv const SEEDS: [u64; 4] = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3]
+
+@inline(always)
+priv fn four_words(w: [u16], i: u64) -> u64 { w[i].to_u64() | w[i + 1].to_u64() << 16 | w[i + 2].to_u64() << 32 | w[i + 3].to_u64() << 48 }
+
+/// All sheets of a document.
+priv fn list_sheets(d: document.Document) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    add_sheets(d, 0, mut out)
+    out
+}
+
+/// `place` tells the documents in smart objects apart.
+priv fn add_sheets(d: document.Document, place: u64, mut out: Vec<Sheet>) {
+    add_node_sheets(d.nodes, place, mut out)
+    // Nothing changes a pattern.
+    for pattern in d.patterns { out.push(sheet_of(place, 4, pattern.id, 0, pattern.tiles, 0)) }
+    if d.selection is .Some(tiles) { out.push(sheet_of(place, 5, 0, 0, tiles, d.turn)) }
+    for one in d.kept { out.push(sheet_of(place, 6, one.id, 0, one.tiles, d.turn)) }
+    let versions: Vec<u64> = []
+    list_versions(d.nodes, mut versions)
+    for version in versions { if find_placed(d.nodes, version) is .Some(placed) { add_sheets(placed.source.view(), std.hash.mix64(place ^ version), mut out) } }
+}
+
+priv fn add_node_sheets(nodes: [document.Node], place: u64, mut out: Vec<Sheet>) {
+    for node in nodes {
+        if node.mask is .Some(mask) { out.push(sheet_of(place, 1, node.id, 0, mask.tiles, node.revision)) }
+        for part in node.filter_masks { out.push(sheet_of(place, 2, node.id, part.id, part.mask.tiles, node.revision)) }
+        if node.content is .Pixels(pixels) { out.push(sheet_of(place, 3, node.id, 0, pixels.tiles, node.revision)) }
+        add_node_sheets(node.children, place, mut out)
+    }
+}
+
+priv fn sheet_of(place: u64, kind: u64, id: u64, part: u64, tiles: paint.Tiles, revision: u64) -> Sheet {
+    let key = std.hash.mix64(std.hash.mix64(std.hash.mix64(place ^ kind) ^ id) ^ part)
+    Sheet { key, revision, count: tiles.keys().len() }
+}
+
+pub fn read_kept_index(bytes: [u8]) -> KeptIndex fails { Error } {
+    let .Ok(head) = try std.json.decode_bytes<SavedVersion>(bytes) else { fail damaged("the document can't be read") }
+    if head.version > VERSION { fail .TooNew { version: head.version } }
+    let .Ok(index) = try std.json.decode_bytes<KeptIndex>(bytes) else { fail damaged("the document can't be read") }
+    index
+}
+
+/// The files that `open` needs, in this order.
+pub fn KeptIndex.names(index: KeptIndex) -> Vec<str> { [tiles_name(number) for number in index.numbers()] }
+
+/// The document, and what is needed to go on with the same files.
+pub fn KeptIndex.open(move index: KeptIndex, bytes: [Vec<u8>]) -> (document.Document, KeptDocument) needs { std.tasks.Tasks } fails { Error } {
+    let numbers = index.numbers()
+    let KeptIndex { document: saved, places, .. } = move index
+    let by_number: Map<u64, u64> = Map.new()
+    for i in 0..numbers.len() { by_number.insert(numbers[i], i) }
+    let lists: Vec<SavedTiles> = []
+    list_saved(saved, mut lists)
+    if lists.len() != places.len() || bytes.len() != numbers.len() { fail damaged("some pixels are missing") }
+    for sheet in 0..lists.len() { if lists[sheet].sheet != sheet || lists[sheet].keys.len() * 2 != places[sheet].len() { fail damaged("some pixels are missing") } }
+    let parts = parts_of(lists)?
+    let unpacked = std.tasks.par_map_dynamic(parts, 1) { part => read_places(places[part.sheet], part.index, lists[part.sheet], by_number, bytes) }
+    let d = load_with_tiles(move saved, lists, parts, move unpacked)?
+    let p = KeptDocument {}
+    for number in numbers { p.next = std.num.max(p.next, number + 1) }
+    p.numbers = move numbers
+    let sheets = list_sheets(d)
+    for sheet in 0..sheets.len() {
+        let own = places[sheet].view_of()
+        let looked = Looked { revision: sheets[sheet].revision }
+        for i in 0..own.len() / 4 {
+            looked.marks.push(own[i * 4 + 3])
+            p.places.insert(own[i * 4 + 3], Place { file: own[i * 4], at: own[i * 4 + 1], length: own[i * 4 + 2] })
+        }
+        p.looked.insert(sheets[sheet].key, move looked)
+    }
+    (move d, move p)
+}
+
+/// Some tiles of a sheet, or nothing if one isn't where it should be.
+priv fn read_places(own: [u64], index: u64, list: SavedTiles, by_number: Map<u64, u64>, bytes: [Vec<u8>]) -> Option<Vec<paint.TileChange>> {
+    let out: Vec<paint.TileChange> = []
+    let first = index * TILES_IN_ENTRY
+    for i in first..std.num.min(first + TILES_IN_ENTRY, list.keys.len() / 2) {
+        let (at, length) = (own[i * 4 + 1], own[i * 4 + 2])
+        let file = bytes[by_number.get_cloned(own[i * 4])?].view_of()
+        if at > file.len() || length > file.len() - at { return .None }
+        let tile = unpack_tile(file[at..at + length], list.channels)?
+        out.push(paint.TileChange { key: paint.TileKey { column: list.keys[i * 2], row: list.keys[i * 2 + 1] }, tile: .Some(move tile) })
+    }
+    .Some(move out)
+}

@@ -222,12 +222,19 @@ fn picture_bytes(p: paint.Picture) -> Vec<u8> {
 }
 
 /// A number that isn't finite has no JSON, and nobody could open the file again.
-priv fn can_read(text: str) -> bool { (try std.json.decode<SavedFile>(text)).is_ok() }
+/// Takes the nodes out, which are checked by all threads.
+priv fn can_read(move d: SavedDocument) -> bool needs { std.tasks.Tasks } {
+    let nodes = std.mem.take(mut d.nodes)
+    let checked = std.tasks.par_map(nodes) { node => (try std.json.decode<SavedNode>(std.json.encode(node))).is_ok() }
+    (checked.all { is_ok => is_ok }) && (try std.json.decode<SavedDocument>(std.json.encode(d))).is_ok()
+}
 
 /// The bytes of a `.sunset` file with everything in the document except its history.
 pub fn save(d: document.Document) -> Vec<u8> needs { lettering.Native, std.tasks.Tasks } fails { Error } {
     let sheets: u64 = 0
-    let text = std.json.encode(SavedFile { version: VERSION, document: save_document(d, mut sheets) })
+    let file = SavedFile { version: VERSION, document: save_document(d, mut sheets) }
+    let text = std.json.encode(file)
+    if !can_read(move file.document) { fail unsupported("saving a document with a number that isn't finite") }
     let parts: Vec<Part> = []
     for sheet in 0..sheets {
         let left = sheet
@@ -235,14 +242,12 @@ pub fn save(d: document.Document) -> Vec<u8> needs { lettering.Native, std.tasks
         for index in 0..(count + TILES_IN_ENTRY - 1) / TILES_IN_ENTRY { parts.push(Part { sheet, index }) }
     }
     // None of these needs another, and each can take long in some documents.
-    let (is_readable, front, picture, entries) = scope {
-        let checked = fork { can_read(text) }
+    let (front, picture, entries) = scope {
         let packed = fork { std.compress.deflate.deflate(text) }
         let drawn = fork { draw_preview(d) }
         let made = std.tasks.par_map_dynamic(parts, 1) { part => pack_part(d, part) }
-        (std.tasks.Task.join_ok(move checked), std.tasks.Task.join_ok(move packed), std.tasks.Task.join_ok(move drawn), move made)
+        (std.tasks.Task.join_ok(move packed), std.tasks.Task.join_ok(move drawn), move made)
     }
-    if !is_readable { fail unsupported("saving a document with a number that isn't finite") }
     let archive = zip.Archive.new()
     try {
         archive.put_entry(zip.Entry { path: "document.json", method: .Deflated, crc32: std.hash.crc32(text), uncompressed_size: text.len(), raw_compressed: move front })?
@@ -285,12 +290,23 @@ pub fn load(bytes: [u8]) -> document.Document needs { std.tasks.Tasks } fails { 
 
     let lists: Vec<SavedTiles> = []
     list_saved(saved.document, mut lists)
+    let parts = parts_of(lists)?
+    let unpacked = std.tasks.par_map_dynamic(parts, 1) { part => unpack_part(archive, lists[part.sheet], part.index) }
+    load_with_tiles(move saved.document, lists, parts, move unpacked)?
+}
+
+/// What threads can unpack at the same time.
+priv fn parts_of(lists: [SavedTiles]) -> Vec<Part> fails { Error } {
     let parts: Vec<Part> = []
     for sheet in 0..lists.len() {
         if !lists[sheet].is_valid() { fail damaged("some pixels have no place") }
         for index in 0..(lists[sheet].keys.len() / 2 + TILES_IN_ENTRY - 1) / TILES_IN_ENTRY { parts.push(Part { sheet, index }) }
     }
-    let unpacked = std.tasks.par_map_dynamic(parts, 1) { part => unpack_part(archive, lists[part.sheet], part.index) }
+    parts
+}
+
+/// The document with the tiles that each of the parts had.
+priv fn load_with_tiles(move saved: SavedDocument, lists: [SavedTiles], parts: [Part], move unpacked: Vec<Option<Vec<paint.TileChange>>>) -> document.Document fails { Error } {
     let sheets: Map<u64, paint.Tiles> = Map.new()
     for list in lists { sheets.insert(list.sheet, paint.Tiles { channels: list.channels, empty: list.empty }) }
     let i: u64 = 0
@@ -303,7 +319,7 @@ pub fn load(bytes: [u8]) -> document.Document needs { std.tasks.Tasks } fails { 
         }
         i += 1
     }
-    load_document(move saved.document, mut sheets)?
+    load_document(move saved, mut sheets)?
 }
 
 @derive(Copy, std.Json)

@@ -35,3 +35,68 @@ test "unsaved documents come back at the next start" {
         assert(folders_in(base).is_empty())
     }
 }
+
+/// Ends a run without anything that it does in order.
+priv fn crash(move r: Recovery) needs { std.sys.Fs } {
+    let Recovery { lock, .. } = move r
+    let _ = try std.sys.Fs.close(move lock)
+}
+
+test "copies stay through several crashes, and are written a little at a time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let base = "/tmp/sunset-recovery-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let first = App {}
+        let .Some(kept) = first.recover(base, "a") else { assert(false); return }
+        for i in 0..2u64 {
+            let d = document.Document.new(600, 400)
+            let _ = d.add("Paper", document.Node { id: d.take_id(), content: .Pixels(document.Pixels.of(paint.Picture.filled(d.area(), paint.Color { r: i.to_f32() }))) }, .None)
+            first.open_document(move d, "/tmp/$i.sunset")
+            first.tabs[i].document.make("Guides", [.Setup(document.Setup { guides: [document.Guide { is_vertical: true, at: 4.0 }] })])
+        }
+        // An index that can't be written for one leaves the other alone.
+        first.tabs[0].document.make("Guides", [.Setup(document.Setup { guides: [document.Guide { is_vertical: true, at: 0.0 / 0.0f64.black_box() }] })])
+        assert(!first.keep_work(mut kept))
+        let _ = first.tabs[0].document.undo()
+        first.keep_sometimes(mut kept)
+        kept.next = 1
+        first.keep_sometimes(mut kept)
+        while kept.is_busy { first.keep_sometimes(mut kept) }
+        assert(kept.next > 1)
+        crash(move kept)
+
+        // None of these runs ends in order.
+        for run in ["b", "c", "d"] {
+            let next = App {}
+            let .Some(last) = next.recover(base, run) else { assert(false); return }
+            assert(folders_in(base).len() == 1)
+            assert(next.tabs.len() == 2)
+            for i in 0..2u64 {
+                assert(next.tabs[i].path == "/tmp/$i.sunset")
+                assert(next.tabs[i].document.setup.guides.len() == 1)
+                assert(next.tabs[i].document.nodes.len() == 1)
+                assert(next.tabs[i].has_changes())
+            }
+            crash(move last)
+        }
+    }
+}
+
+test "whole files from earlier versions open too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let base = "/tmp/sunset-recovery-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let old = std.path.join(base, "old")
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write(std.path.join(old, "3.sunset"), files.save(document.Document.new(30, 20))?)?
+        std.sys.Fs.write(std.path.join(old, "3.sunset.from"), std.bytes.of_str("/tmp/there.sunset"))?
+        for run in ["a", "b"] {
+            let app = App {}
+            let .Some(kept) = app.recover(base, run) else { assert(false); return }
+            assert(app.tabs.len() == 1 && app.tabs[0].document.width == 30)
+            assert(app.tabs[0].path == "/tmp/there.sunset")
+            assert(folders_in(base).len() == 1)
+            kept.finish()
+        }
+    }
+}

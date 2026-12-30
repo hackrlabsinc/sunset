@@ -1,0 +1,138 @@
+namespace files
+
+/// Files as the app would write them.
+priv struct Folder { files: Map<str, Vec<u8>> = Map.new(), index: Vec<u8> = [], written: u64 = 0, turn: u64 = 0 }
+
+/// Takes one step, and returns whether it replaced the index.
+priv fn Folder.step(mut f: Folder, mut kept: KeptDocument, d: document.Document) -> bool needs { std.tasks.Tasks } fails { Error } {
+    match kept.step(d, 0)? {
+        .None => false
+        .File { name, bytes } => {
+            assert !f.files.contains(name)
+            f.files.insert(name, bytes.clone())
+            f.written += bytes.len()
+            false
+        }
+        .Index { bytes, unused, turn } => {
+            f.index = bytes.clone()
+            f.turn = turn
+            for name in unused { let _ = f.files.remove(name) }
+            true
+        }
+    }
+}
+
+priv fn Folder.finish(mut f: Folder, mut kept: KeptDocument, d: document.Document) needs { std.tasks.Tasks } fails { Error } { while !f.step(mut kept, d)? {} }
+
+priv fn Folder.open(f: Folder) -> (document.Document, KeptDocument) needs { std.tasks.Tasks } fails { Error } {
+    let index = read_kept_index(f.index)?
+    let bytes: Vec<Vec<u8>> = []
+    for name in index.names() { if f.files.get_view(name) is .Some(found) { bytes.push(found.to_owned()) } }
+    index.open(bytes)?
+}
+
+/// Paints on a tile of the first layer with pixels.
+priv fn paint_dot(mut d: document.Document, id: u64, x: i64) {
+    let area = paint.Area { x, y: 3, width: 4, height: 4 }
+    d.begin("Dot")
+    d.edit_tiles(id, .Content, area) { mut tiles, left, top, mut journal => tiles.write(paint.Picture.filled(area.moved(-left, -top), paint.WHITE), mut journal) }
+    d.commit()
+}
+
+priv fn large_document() -> document.Document {
+    let d = document.Document.new(1000, 700)
+    for id in 1..4u64 { add(mut d, document.Node { id, content: .Pixels(document.Pixels { tiles: noisy_tiles(paint.Area { width: 1000, height: 700 }, id.to_i64() * 7) }) }) }
+    d.reserve_ids()
+    d
+}
+
+test "a kept document opens as it was" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let d = full_document()
+        let (f, kept) = (Folder {}, KeptDocument {})
+        f.finish(mut kept, d)?
+        let (opened, _) = f.open()?
+        assert is_same_document(d, opened)
+    }
+}
+
+test "only what changed is written again" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let d = large_document()
+        let (f, kept) = (Folder {}, KeptDocument {})
+        f.finish(mut kept, d)?
+        let whole = f.written
+        f.written = 0
+        paint_dot(mut d, 2, 300)
+        f.finish(mut kept, d)?
+        assert f.written > 0 && f.written < whole / 20
+        let (opened, again) = f.open()?
+        assert is_same_document(d, opened)
+
+        // It goes on with the same files after it was opened.
+        f.written = 0
+        f.finish(mut again, opened)?
+        assert f.written == 0
+        paint_dot(mut opened, 3, 600)
+        f.finish(mut again, opened)?
+        assert f.written < whole / 20
+        let (last, _) = f.open()?
+        assert is_same_document(opened, last)
+
+        // Undoing brings back tiles whose files may be gone.
+        let _ = opened.undo()
+        f.finish(mut again, opened)?
+        let (back, _) = f.open()?
+        assert is_same_document(d, back)
+    }
+}
+
+test "a document can change while it is kept" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let d = large_document()
+        let (f, kept) = (Folder {}, KeptDocument {})
+        f.finish(mut kept, d)?
+        let before = large_document()
+        for i in 0..6i64 {
+            paint_dot(mut d, 1 + i.to_u64() % 3, i * 90)
+            let _ = f.step(mut kept, d)?
+            // Until the index is replaced, the copy from before is whole.
+            if f.turn == 0 { let (opened, _) = f.open()?; assert is_same_document(before, opened) }
+        }
+        d.make("Select", [.Selection(.Some(paint.Tiles.mask(1.0)))])
+        while f.turn != d.turn { let _ = f.step(mut kept, d)? }
+        let (opened, _) = f.open()?
+        assert is_same_document(d, opened)
+    }
+}
+
+test "a file that couldn't be written is made again" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let d = large_document()
+        let (f, kept) = (Folder {}, KeptDocument {})
+        let lost = "tiles-0"
+        while !f.files.contains(lost) { let _ = f.step(mut kept, d)? }
+        let _ = f.files.remove(lost)
+        kept.lose(lost)
+        f.finish(mut kept, d)?
+        let (opened, _) = f.open()?
+        assert is_same_document(d, opened)
+    }
+}
+
+test "an index that nobody could read doesn't replace the one before" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let d = large_document()
+        let (f, kept) = (Folder {}, KeptDocument {})
+        f.finish(mut kept, d)?
+        let index = f.index.clone()
+        d.make("Turn", [.Props { id: 1, props: document.Props { opacity: 0.0f32 / 0.0f32.black_box() } }])
+        let failed = try f.finish(mut kept, d)
+        assert failed is .Err(_)
+        assert f.index == index
+        let _ = d.undo()
+        f.finish(mut kept, d)?
+        let (opened, _) = f.open()?
+        assert is_same_document(d, opened)
+    }
+}
