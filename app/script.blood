@@ -8,7 +8,12 @@
 ///   prints how long the frames took
 /// - `repeat COUNT STEP` does a step such as `scroll`, `key` or `do` that many times with a frame after each,
 ///   and prints how long they took. The step `rest` does nothing, to see what an idle window costs.
-/// - `right X Y` clicks there with the right button
+/// - `right X Y` clicks there with the right button, and `alt X Y` with Alt held
+/// - `tool NAME` picks a tool by its title, also one that hides behind another in the strip
+/// - `brush SIZE` sets the size of the brush, in pixels of the document
+/// - `slide NUMBER FRAMES` drags a slider of the active adjustment, or of the last filter of the active
+///   layer, from one end to the other. It prints how long each frame took, and how long it took until
+///   all of a new value showed, which can be several frames.
 /// - `scroll X Y DY` turns the wheel there
 /// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
 /// - `type TEXT` types into the focused field
@@ -34,7 +39,8 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
             "nodes" => print_nodes(scene, rest)
             "glide" => if !glide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             "repeat" => if !repeat(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
-            "right" => if !right_click(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "slide" => if !slide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "right" | "alt" => if !click_with(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             _ => if !act(mut scene, mut app, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
         }
         settle(mut turns, mut window, mut scene, mut app, 60)
@@ -137,16 +143,63 @@ priv fn print_times(name: str, move times: Vec<u64>, input: u64, before: u64, dr
     std.sys.Stdio.eprintln("$name: ${ms(times[frames / 2])} ms per frame, slowest ${ms(times[frames - 1])} (events ${ms(input / frames)}, before ${ms(before / frames)}, draw ${ms(drawing / frames)})")
 }
 
-/// The other steps can't say which button they press.
-priv fn right_click(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
+/// Drags a slider without waiting between frames.
+priv fn slide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+} {
+    if words.len() != 3 { return false }
+    let index = std.num.parse_u64(words[1]) ?? return false
+    let count = std.num.max(std.num.parse_u64(words[2]) ?? return false, 1)
+    let .Some(node) = app.active_node() else { return false }
+    let field: Field = if node.content is .Adjustment(_) { .Adjustment(index) } else {
+        if node.props.filters.is_empty() { return false }
+        .Filter { filter: node.props.filters.len() - 1, control: index }
+    }
+    let .Some(control) = app.control_at(field) else { return false }
+    let .Slider { min, max, .. } = control.kind else { return false }
+    let (before, drawing): (u64, u64) = (0, 0)
+    let (times, whole): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..count {
+        let start = std.perf.now_ns()
+        let value = min + (max - min) * (i + 1).to_f32() / count.to_f32()
+        app.set_field(field, value.to_f64(), i + 1 == count)
+        scene.invalidate()
+        // What takes long is spread over several frames.
+        for _ in 0..MOST_FRAMES {
+            let from = std.perf.now_ns()
+            let has_more = before_frame(mut app, mut window)
+            if has_more { scene.invalidate() }
+            let prepared = std.perf.now_ns()
+            turns.draw_frame(mut window, mut scene, app, draw)
+            let end = std.perf.now_ns()
+            before += prepared - from
+            drawing += end - prepared
+            times.push(end - from)
+            if !has_more { break }
+        }
+        whole.push(std.perf.now_ns() - start)
+    }
+    print_times("slide", move times, 0, before, drawing)
+    print_times("slide until all shows", move whole, 0, before, drawing)
+    true
+}
+
+priv const MOST_FRAMES: u64 = 500
+
+/// Alt in the keys of an event.
+priv const ALT_HELD: u32 = 4
+
+/// Clicks with the right button or with Alt, which the other steps can't say.
+priv fn click_with(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
     std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
 } {
     if words.len() != 3 { return false }
     // Events count in sixteenths of a point.
     let x = std.f64.round((std.num.parse_f64(words[1]) ?? return false) * 16.0).to_i32()
     let y = std.f64.round((std.num.parse_f64(words[2]) ?? return false) * 16.0).to_i32()
+    let mods: u32 = if words[0] == "alt" { ALT_HELD } else { 1 << ui.engine.BUTTON_SHIFT }
     for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
-        let event = ui.engine.HostEvent { kind, mods: 1 << ui.engine.BUTTON_SHIFT, a: x, b: y, t_ns: std.perf.now_ns() }
+        let event = ui.engine.HostEvent { kind, mods, a: x, b: y, t_ns: std.perf.now_ns() }
         let _ = turns.handle_event(mut window, mut scene, mut app, event, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) })
     }
     true
@@ -183,6 +236,11 @@ priv fn act(mut scene: ui.Scene<Msg>, mut app: App, words: [str], rest: str) -> 
             let dy = (std.num.parse_f64(words[3]) ?? return false).to_f32()
             send(mut scene, mut app, .Wheel { x, y, dx: 0.0, dy })
         }
+        "tool" => {
+            for tool in TOOLS { if tool.title() == rest { app.set_tool(tool); scene.invalidate(); return true } }
+            return false
+        }
+        "brush" => { app.tools.brush.size = (std.num.parse_f64(rest) ?? return false).to_f32(); scene.invalidate() }
         "type" => send(mut scene, mut app, .Commit { text: rest.clone() })
         "do" => {
             let found = for action in app.enabled_actions() { if action.label == rest { break action.msg.clone() } } else { Option<Msg>.None }
