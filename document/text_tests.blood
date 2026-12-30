@@ -1,0 +1,42 @@
+namespace document
+
+fn styled(size: f64, is_underlined: bool) -> TextStyle { TextStyle { font: lettering.Type { size }, is_underlined } }
+
+test "the same word has the shape of its own style" {
+    provide { lettering.Native } {
+        // The second run starts with the second word, and the third one is only a line break and a word.
+        let t = Text { text: "sun sun sun\nsun", runs: [
+            TextRun { length: 4, style: styled(20.0, false) }, TextRun { length: 7, style: styled(60.0, true) }, TextRun { length: 4, style: styled(20.0, false) },
+        ] }
+        let laid = t.layout()
+        for glyph in laid.glyphs {
+            let run = if glyph.start < 4 { 0u64 } else if glyph.start < 11 { 1 } else { 2 }
+            assert glyph.run == run
+        }
+        let firsts = [glyph.clone() for glyph in laid.glyphs if t.text.byte(glyph.start) == 's' && glyph.advance > 0.0]
+        assert firsts.len() == 4
+        let height = lettering.outline("s", styled(20.0, false).font)[0].path.bounds()
+        for (i, scale) in [(0u64, 1.0f64), (1, 3.0), (2, 3.0), (3, 1.0)] {
+            let bounds = firsts[i].path.bounds()
+            assert std.f64.abs((bounds.bottom - bounds.top) - (height.bottom - height.top) * scale) < 0.5
+            assert std.f64.abs(bounds.left - firsts[i].x - height.left * scale) < 0.5
+        }
+        // They go to the right, each at its own place.
+        assert firsts[0].x < firsts[1].x && firsts[1].x < firsts[2].x && firsts[3].x == firsts[0].x
+        assert firsts[3].baseline > firsts[0].baseline
+    }
+}
+
+test "measuring gives the lines of the layout" {
+    provide { lettering.Native } {
+        for align in [TextAlign.Left, TextAlign.Center, TextAlign.Right, TextAlign.Justify] {
+            let text = "The sun sets over the sea, and the sun rises over the sea again"
+            let t = Text { text: text.clone(), runs: [TextRun { length: text.len(), style: styled(24.0, true) }], width: .Some(200.0), align }
+            let laid = t.layout()
+            assert laid.lines.len() > 2
+            let extent = shape.Bounds { left: 0.0, right: 200.0, top: laid.lines[0].baseline - laid.lines[0].ascent, bottom: laid.lines[laid.lines.len() - 1].baseline + laid.lines[0].descent }
+            for line in laid.lines { extent.left = std.num.min(extent.left, line.left); extent.right = std.num.max(extent.right, line.right) }
+            assert t.measured().extent == extent
+        }
+    }
+}

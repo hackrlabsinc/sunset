@@ -27,19 +27,22 @@ typedef struct {
 #include <hb-ft.h>
 #include <hb.h>
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
 
 __asm__(".section .deplibs,\"MS\",@llvm_dependent_libraries,1\n"
         ".asciz \"freetype\"\n.asciz \"harfbuzz\"\n.asciz \"fontconfig\"\n.previous\n");
 
-enum { MAX_FACES = 24, MAX_RUNS = 256, MAX_AXES = 16, MAX_FEATURES = 32, KEY_SIZE = 160 };
+enum { MAX_FACES = 24, MAX_RUNS = 256, MAX_AXES = 16, MAX_FEATURES = 32, FAMILY_SIZE = 140 };
 
 typedef struct {
-    char key[KEY_SIZE];
+    // What `find_face` was asked for.
+    char family[FAMILY_SIZE];
+    uint32_t style, needed;
     FT_Face face;
     hb_font_t *shaper;
+    // The size that both have now, in 1/64 pixel.
+    FT_F26Dot6 size;
     uint64_t used;
 } LoadedFace;
 
@@ -100,10 +103,8 @@ static LoadedFace *oldest_slot(void) {
 
 // The font for `line`, or the closest one that has `needed` if that isn't 0.
 static LoadedFace *find_face(const Line *line, uint32_t needed) {
-    char key[KEY_SIZE];
-    snprintf(key, sizeof key, "%u/%x/%s", (unsigned)line->style, (unsigned)needed, line->family);
     for (int i = 0; i < MAX_FACES; i++) {
-        if (faces[i].face && strcmp(faces[i].key, key) == 0) {
+        if (faces[i].face && faces[i].style == line->style && faces[i].needed == needed && strncmp(faces[i].family, line->family, FAMILY_SIZE - 1) == 0) {
             faces[i].used = ++turn;
             return &faces[i];
         }
@@ -127,7 +128,9 @@ static LoadedFace *find_face(const Line *line, uint32_t needed) {
     if (match) {
         slot = oldest_slot();
         if (load_match(match, slot)) {
-            memcpy(slot->key, key, sizeof key);
+            strncpy(slot->family, line->family, FAMILY_SIZE - 1);
+            slot->style = line->style;
+            slot->needed = needed;
             slot->used = ++turn;
         } else slot = NULL;
         FcPatternDestroy(match);
@@ -199,6 +202,14 @@ static unsigned read_features(const char *text, hb_feature_t *features) {
     return count;
 }
 
+static void set_size(LoadedFace *font, float size) {
+    FT_F26Dot6 wanted = (FT_F26Dot6)(size * 64.0f + 0.5f);
+    if (font->size == wanted) return;
+    FT_Set_Char_Size(font->face, 0, wanted, 72, 72);
+    hb_ft_font_changed(font->shaper);
+    font->size = wanted;
+}
+
 // Calls `visit` for each glyph, and returns how far the line goes.
 static float visit_line(const Line *line, GlyphVisitor visit, void *context) {
     static Run runs[MAX_RUNS];
@@ -206,11 +217,11 @@ static float visit_line(const Line *line, GlyphVisitor visit, void *context) {
     float x = 0;
     hb_feature_t features[MAX_FEATURES];
     unsigned feature_count = read_features(line->features, features);
-    hb_buffer_t *buffer = hb_buffer_create();
+    static hb_buffer_t *buffer;
+    if (!buffer) buffer = hb_buffer_create();
     for (int i = 0; i < count; i++) {
         LoadedFace *font = runs[i].font;
-        FT_Set_Char_Size(font->face, 0, (FT_F26Dot6)(line->size * 64.0f + 0.5f), 72, 72);
-        hb_ft_font_changed(font->shaper);
+        set_size(font, line->size);
         hb_buffer_clear_contents(buffer);
         hb_buffer_add_utf8(buffer, (const char *)line->text, (int)line->length, (unsigned)runs[i].start, (int)(runs[i].end - runs[i].start));
         hb_buffer_guess_segment_properties(buffer);
@@ -226,7 +237,6 @@ static float visit_line(const Line *line, GlyphVisitor visit, void *context) {
             x += advance;
         }
     }
-    hb_buffer_destroy(buffer);
     return x;
 }
 
