@@ -1,29 +1,234 @@
 /// Changes of colors that look at one pixel at a time.
 namespace paint
 
+/// Percents are from 0 or -100 to 100 and angles are in degrees, as `Adjustment.controls` tells.
 @derive(Eq, Show, std.Json)
 pub enum Adjustment {
+    BrightnessContrast { brightness: f32, contrast: f32, is_legacy: bool }
+    Levels { all: Levels, red: Levels, green: Levels, blue: Levels }
+    Curves { all: Vec<CurvePoint>, red: Vec<CurvePoint>, green: Vec<CurvePoint>, blue: Vec<CurvePoint> }
+    /// In stops. `offset` is added to linear light.
+    Exposure { exposure: f32, offset: f32, gamma: f32 }
+    Vibrance { vibrance: f32, saturation: f32 }
+    /// When it colorizes, the hue and saturation of `all` are those of the result.
+    HueSaturation { all: HueChange, ranges: Vec<HueRange>, is_colorize: bool }
+    ColorBalance { shadows: Balance, midtones: Balance, highlights: Balance, keeps_luminosity: bool }
+    BlackWhite { mix: GrayMix, is_tinted: bool, tint: Color }
+    PhotoFilter { color: Color, density: f32, keeps_luminosity: bool }
+    ChannelMixer { red: ChannelMix, green: ChannelMix, blue: ChannelMix, gray: ChannelMix, is_monochrome: bool }
+    ColorLookup { table: ColorTable, strength: f32 }
     Invert
-    /// Both from -1 to 1.
-    BrightnessContrast { brightness: f32, contrast: f32 }
+    Posterize { levels: f32 }
+    /// `level` is from 1 to 255.
+    Threshold { level: f32 }
+    GradientMap { gradient: Gradient }
+    /// The nine groups of `INK_RANGES`.
+    SelectiveColor { ranges: Vec<InkChange>, is_absolute: bool }
+    Desaturate
+    /// `from` is the layer itself, and `to` is what it should look like.
+    MatchColor { from: ColorSpread, to: ColorSpread, luminance: f32, intensity: f32, fade: f32 }
+    ReplaceColor { color: Color, fuzziness: f32, change: HueChange }
+}
+
+/// Every adjustment in the order of the menu, before any change. Most of them do nothing yet.
+pub fn adjustments() -> Vec<Adjustment> {
+    [
+        .BrightnessContrast { brightness: 0.0, contrast: 0.0, is_legacy: false }
+        .Levels { all: Levels {}, red: Levels {}, green: Levels {}, blue: Levels {} }
+        .Curves { all: straight_curve(), red: straight_curve(), green: straight_curve(), blue: straight_curve() }
+        .Exposure { exposure: 0.0, offset: 0.0, gamma: 1.0 }
+        .Vibrance { vibrance: 0.0, saturation: 0.0 }
+        .HueSaturation { all: HueChange {}, ranges: hue_ranges(), is_colorize: false }
+        .ColorBalance { shadows: Balance {}, midtones: Balance {}, highlights: Balance {}, keeps_luminosity: true }
+        .BlackWhite { mix: GrayMix {}, is_tinted: false, tint: Color.from_rgb(0xE1D3B3) }
+        .PhotoFilter { color: Color.from_rgb(0xEC8A00), density: 25.0, keeps_luminosity: true }
+        .ChannelMixer {
+            red: ChannelMix { red: 100.0 }, green: ChannelMix { green: 100.0 }, blue: ChannelMix { blue: 100.0 }
+            gray: ChannelMix { red: 40.0, green: 40.0, blue: 20.0 }, is_monochrome: false
+        }
+        .ColorLookup { table: ColorTable {}, strength: 100.0 }
+        .Invert
+        .Posterize { levels: 4.0 }
+        .Threshold { level: 128.0 }
+        .GradientMap { gradient: Gradient { has_dither: false, ..Gradient {} } }
+        .SelectiveColor { ranges: Vec.filled(9, InkChange {}), is_absolute: false }
+        .Desaturate
+        .MatchColor { from: ColorSpread {}, to: ColorSpread {}, luminance: 100.0, intensity: 100.0, fade: 0.0 }
+        .ReplaceColor { color: Color.from_rgb(0xFF0000), fuzziness: 40.0, change: HueChange {} }
+    ]
 }
 
 pub fn Adjustment.title(a: Adjustment) -> str {
-    match a { .Invert => "Invert", .BrightnessContrast { .. } => "Brightness and contrast" }
+    match a {
+        .BrightnessContrast { .. } => "Brightness and contrast", .Levels { .. } => "Levels", .Curves { .. } => "Curves", .Exposure { .. } => "Exposure"
+        .Vibrance { .. } => "Vibrance", .HueSaturation { .. } => "Hue and saturation", .ColorBalance { .. } => "Color balance"
+        .BlackWhite { .. } => "Black and white", .PhotoFilter { .. } => "Photo filter", .ChannelMixer { .. } => "Channel mixer"
+        .ColorLookup { .. } => "Color lookup", .Invert => "Invert", .Posterize { .. } => "Posterize", .Threshold { .. } => "Threshold"
+        .GradientMap { .. } => "Gradient map", .SelectiveColor { .. } => "Selective color", .Desaturate => "Desaturate"
+        .MatchColor { .. } => "Match color", .ReplaceColor { .. } => "Replace color"
+    }
 }
 
 /// Changes every pixel.
 pub fn Adjustment.apply(a: Adjustment, mut p: Picture) {
-    for i in 0..p.area.pixels() {
-        let alpha = p.pixels[i * 4 + 3]
-        if alpha <= 0.0 { continue }
-        for k in 0..3u64 {
-            let value = p.pixels[i * 4 + k] / alpha
-            let changed = match a {
-                .Invert => 1.0 - value
-                .BrightnessContrast { brightness, contrast } => (value - 0.5) * (1.0 + contrast) + 0.5 + brightness * 0.5
-            }
-            p.pixels[i * 4 + k] = std.num.clamp(changed, 0.0, 1.0) * alpha
+    match a {
+        .BrightnessContrast { brightness, contrast, is_legacy } => {
+            let tones = brightness_tones(brightness, contrast, is_legacy)
+            p.retone(tones, tones, tones)
         }
+        .Levels { all, red, green, blue } => {
+            let last = all.tones()
+            p.retone(red.tones().then(last), green.tones().then(last), blue.tones().then(last))
+        }
+        .Curves { all, red, green, blue } => {
+            let last = curve_tones(all)
+            p.retone(curve_tones(red).then(last), curve_tones(green).then(last), curve_tones(blue).then(last))
+        }
+        .Exposure { exposure, offset, gamma } => {
+            let tones = exposure_tones(exposure, offset, gamma)
+            p.retone(tones, tones, tones)
+        }
+        .Vibrance { vibrance, saturation } => p.saturate(vibrance, saturation)
+        .HueSaturation { all, ranges, is_colorize } => if is_colorize { p.colorize(all) } else { p.change_hues(all, ranges) }
+        .ColorBalance { shadows, midtones, highlights, keeps_luminosity } => p.balance(shadows, midtones, highlights, keeps_luminosity)
+        .BlackWhite { mix, is_tinted, tint } => p.make_gray(mix, if is_tinted { .Some(tint) } else { .None })
+        .PhotoFilter { color, density, keeps_luminosity } => p.photo_filter(color, density, keeps_luminosity)
+        .ChannelMixer { red, green, blue, gray, is_monochrome } => {
+            if is_monochrome { p.recolor() { c => [gray.of(c); 3] } } else { p.recolor() { c => [red.of(c), green.of(c), blue.of(c)] } }
+        }
+        .ColorLookup { table, strength } => p.look_up(table, strength)
+        .Invert => p.recolor() { c => [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]] }
+        .Posterize { levels } => {
+            let n = std.num.max(std.f32.round(levels), 2.0)
+            p.recolor() { c => [posterized(c[0], n), posterized(c[1], n), posterized(c[2], n)] }
+        }
+        .Threshold { level } => {
+            // Files with 16 bits can't store most levels exactly.
+            let limit = level / 255.0 - 0.00001
+            p.recolor() { c => if luminance(c) >= limit { [1.0; 3] } else { [0.0; 3] } }
+        }
+        .GradientMap { gradient } => p.map_to_gradient(gradient)
+        .SelectiveColor { ranges, is_absolute } => p.change_inks(ranges, is_absolute)
+        .Desaturate => p.recolor() { c => [(highest(c) + lowest(c)) * 0.5; 3] }
+        .MatchColor { from, to, luminance, intensity, fade } => p.match_color(from, to, luminance, intensity, fade)
+        .ReplaceColor { color, fuzziness, change } => p.replace_color(color, fuzziness, change)
+    }
+}
+
+/// What a dialog shows. Levels, curves and gradients need an editor of their own.
+pub fn Adjustment.controls(a: Adjustment) -> Vec<Control> {
+    match a {
+        .BrightnessContrast { brightness, contrast, is_legacy } => {
+            let (most, least): (f32, f32) = if is_legacy { (100.0, -100.0) } else { (150.0, -50.0) }
+            [number("Brightness", brightness, -most, most), number("Contrast", contrast, least, 100.0), toggle("Move all tones the same", is_legacy)]
+        }
+        .Levels { .. } | .Curves { .. } | .GradientMap { .. } | .Invert | .Desaturate => []
+        .Exposure { exposure, offset, gamma } => {
+            [slider("Exposure", exposure, -20.0, 20.0, 0.01, "stops"), slider("Offset", offset, -0.5, 0.5, 0.001, ""), slider("Gamma", gamma, 0.01, 9.99, 0.01, "")]
+        }
+        .Vibrance { vibrance, saturation } => [percent("Vibrance", vibrance, -100.0, 100.0), percent("Saturation", saturation, -100.0, 100.0)]
+        .HueSaturation { all, ranges, is_colorize } => {
+            let out = [toggle("Colorize", is_colorize)]
+            if is_colorize { out.push(degrees("Hue", all.hue, 0.0, 360.0)) } else { out.push(degrees("Hue", all.hue, -180.0, 180.0)) }
+            out.push(percent("Saturation", all.saturation, if is_colorize { 0.0 } else { -100.0 }, 100.0))
+            out.push(percent("Lightness", all.lightness, -100.0, 100.0))
+            for i in 0..std.num.min(ranges.len(), 6) { for control in move hue_controls(ranges[i].change) { out.push(control.in_group(HUE_NAMES[i])) } }
+            out
+        }
+        .ColorBalance { shadows, midtones, highlights, keeps_luminosity } => {
+            let out = [toggle("Preserve luminosity", keeps_luminosity)]
+            for (name, b) in [("Shadows", shadows), ("Midtones", midtones), ("Highlights", highlights)] {
+                out.push(number("Cyan to red", b.cyan_red, -100.0, 100.0).in_group(name))
+                out.push(number("Magenta to green", b.magenta_green, -100.0, 100.0).in_group(name))
+                out.push(number("Yellow to blue", b.yellow_blue, -100.0, 100.0).in_group(name))
+            }
+            out
+        }
+        .BlackWhite { mix, is_tinted, tint } => {
+            let values = [mix.reds, mix.yellows, mix.greens, mix.cyans, mix.blues, mix.magentas]
+            let out = [percent(HUE_NAMES[i], values[i], -200.0, 300.0) for i in 0..6u64]
+            out.push(toggle("Tint", is_tinted))
+            out.push(color_of("Tint color", tint))
+            out
+        }
+        .PhotoFilter { color: glass, density, keeps_luminosity } => {
+            [color_of("Color", glass), percent("Density", density, 0.0, 100.0), toggle("Preserve luminosity", keeps_luminosity)]
+        }
+        .ChannelMixer { red, green, blue, gray, is_monochrome } => {
+            let out = [toggle("Monochrome", is_monochrome)]
+            for (name, m) in [("Red output", red), ("Green output", green), ("Blue output", blue), ("Gray output", gray)] {
+                out.push(percent("Red", m.red, -200.0, 200.0).in_group(name))
+                out.push(percent("Green", m.green, -200.0, 200.0).in_group(name))
+                out.push(percent("Blue", m.blue, -200.0, 200.0).in_group(name))
+                out.push(percent("Constant", m.constant, -200.0, 200.0).in_group(name))
+            }
+            out
+        }
+        .ColorLookup { strength, .. } => [percent("Strength", strength, 0.0, 100.0)]
+        .Posterize { levels } => [number("Levels", levels, 2.0, 255.0)]
+        .Threshold { level: limit } => [number("Level", limit, 1.0, 255.0)]
+        .SelectiveColor { ranges, is_absolute } => {
+            let out = [toggle("Absolute", is_absolute)]
+            for i in 0..std.num.min(ranges.len(), 9) {
+                let r = ranges[i]
+                for (name, value) in [("Cyan", r.cyan), ("Magenta", r.magenta), ("Yellow", r.yellow), ("Black", r.black)] {
+                    out.push(percent(name, value, -100.0, 100.0).in_group(INK_RANGES[i]))
+                }
+            }
+            out
+        }
+        .MatchColor { luminance, intensity, fade, .. } => {
+            [percent("Luminance", luminance, 1.0, 200.0), percent("Color intensity", intensity, 1.0, 200.0), percent("Fade", fade, 0.0, 100.0)]
+        }
+        .ReplaceColor { color: old, fuzziness, change } => {
+            let out = [color_of("Color", old), number("Fuzziness", fuzziness, 0.0, 200.0)]
+            for control in move hue_controls(change) { out.push(move control) }
+            out
+        }
+    }
+}
+
+priv fn hue_controls(c: HueChange) -> Vec<Control> {
+    [degrees("Hue", c.hue, -180.0, 180.0), percent("Saturation", c.saturation, -100.0, 100.0), percent("Lightness", c.lightness, -100.0, 100.0)]
+}
+
+priv fn hue_change(v: [f32]) -> HueChange { HueChange { hue: v[0], saturation: v[1], lightness: v[2] } }
+priv fn balance_of(v: [f32]) -> Balance { Balance { cyan_red: v[0], magenta_green: v[1], yellow_blue: v[2] } }
+priv fn channel_mix(v: [f32]) -> ChannelMix { ChannelMix { red: v[0], green: v[1], blue: v[2], constant: v[3] } }
+
+/// Changes the value of the control with this number.
+pub fn Adjustment.with_control(a: Adjustment, index: u64, value: f32) -> Adjustment {
+    let v = values_with(a.controls(), index, value)
+    match a {
+        .BrightnessContrast { .. } => .BrightnessContrast { brightness: v[0], contrast: v[1], is_legacy: v[2] == 1.0 }
+        .Levels { .. } | .Curves { .. } | .GradientMap { .. } | .Invert | .Desaturate => a.clone()
+        .Exposure { .. } => .Exposure { exposure: v[0], offset: v[1], gamma: v[2] }
+        .Vibrance { .. } => .Vibrance { vibrance: v[0], saturation: v[1] }
+        .HueSaturation { ranges, .. } => {
+            let changed = ranges.clone()
+            for i in 0..std.num.min(changed.len(), 6) { changed[i].change = hue_change(v[4 + i * 3..7 + i * 3]) }
+            .HueSaturation { all: hue_change(v[1..4]), ranges: move changed, is_colorize: v[0] == 1.0 }
+        }
+        .ColorBalance { .. } => .ColorBalance { shadows: balance_of(v[1..4]), midtones: balance_of(v[4..7]), highlights: balance_of(v[7..10]), keeps_luminosity: v[0] == 1.0 }
+        .BlackWhite { tint, .. } => {
+            .BlackWhite { mix: GrayMix { reds: v[0], yellows: v[1], greens: v[2], cyans: v[3], blues: v[4], magentas: v[5] }, is_tinted: v[6] == 1.0, tint: color_from(tint, v[7]) }
+        }
+        .PhotoFilter { color: glass, .. } => .PhotoFilter { color: color_from(glass, v[0]), density: v[1], keeps_luminosity: v[2] == 1.0 }
+        .ChannelMixer { .. } => {
+            .ChannelMixer { red: channel_mix(v[1..5]), green: channel_mix(v[5..9]), blue: channel_mix(v[9..13]), gray: channel_mix(v[13..17]), is_monochrome: v[0] == 1.0 }
+        }
+        .ColorLookup { table, .. } => .ColorLookup { table: table.clone(), strength: v[0] }
+        .Posterize { .. } => .Posterize { levels: v[0] }
+        .Threshold { .. } => .Threshold { level: v[0] }
+        .SelectiveColor { ranges, .. } => {
+            let changed = ranges.clone()
+            for i in 0..std.num.min(changed.len(), 9) {
+                let at = 1 + i * 4
+                changed[i] = InkChange { cyan: v[at], magenta: v[at + 1], yellow: v[at + 2], black: v[at + 3] }
+            }
+            .SelectiveColor { ranges: move changed, is_absolute: v[0] == 1.0 }
+        }
+        .MatchColor { from, to, .. } => .MatchColor { from, to, luminance: v[0], intensity: v[1], fade: v[2] }
+        .ReplaceColor { color: old, .. } => .ReplaceColor { color: color_from(old, v[0]), fuzziness: v[1], change: hue_change(v[2..5]) }
     }
 }

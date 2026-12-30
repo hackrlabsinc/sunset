@@ -1,0 +1,109 @@
+/// Tables that give a new color for any color, as .cube files have them.
+namespace paint
+
+@derive(Eq, Show, std.Json)
+pub struct ColorTable {
+    pub title: str = ""
+    /// The entries along each side.
+    pub size: u64 = 0
+    /// Whether it has one line for each channel, not a cube of colors.
+    pub is_line: bool = false
+    /// Red, green and blue of each entry. In a cube, red changes the fastest.
+    pub values: Vec<f32> = []
+    /// The colors of the first and last entries.
+    pub low: Color = BLACK
+    pub high: Color = WHITE
+}
+
+/// None if the table has no entries, or not as many as it says.
+pub fn parse_cube(text: str) -> Option<ColorTable> {
+    let out = ColorTable {}
+    let (low, high): ([f32; 3], [f32; 3]) = ([0.0; 3], [1.0; 3])
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words: Vec<str> = [word.clone() for word in line.replace("\t", " ").split(" ") if !word.is_empty()]
+        if words[0] == "TITLE" {
+            out.title = line[5..].trim().replace("\"", "")
+        } else if words[0] == "LUT_3D_SIZE" || words[0] == "LUT_1D_SIZE" {
+            // A file has one table.
+            if out.size > 0 || words.len() != 2 { return .None }
+            out.size = std.num.parse_u64(words[1]) ?? 0
+            out.is_line = words[0] == "LUT_1D_SIZE"
+            if out.size < 2 || out.size > if out.is_line { 65536 } else { 256 } { return .None }
+        } else if words[0] == "DOMAIN_MIN" {
+            low = numbers_in(words, 1)?
+        } else if words[0] == "DOMAIN_MAX" {
+            high = numbers_in(words, 1)?
+        } else if words[0].ends_with("_INPUT_RANGE") {
+            if words.len() != 3 { return .None }
+            low = [number_in(words[1])?; 3]
+            high = [number_in(words[2])?; 3]
+        } else {
+            let color = numbers_in(words, 0)?
+            for k in 0..3u64 { out.values.push(color[k]) }
+        }
+    }
+    for k in 0..3u64 { if high[k] <= low[k] { return .None } }
+    out.low = Color { r: low[0], g: low[1], b: low[2] }
+    out.high = Color { r: high[0], g: high[1], b: high[2] }
+    if out.is_complete() { .Some(move out) } else { .None }
+}
+
+priv fn number_in(word: str) -> Option<f32> {
+    let x = (std.num.parse_f64(word) ?? std.f64.NAN).to_f32()
+    if std.f32.is_finite(x) { .Some(x) } else { .None }
+}
+
+priv fn numbers_in(words: [str], from: u64) -> Option<[f32; 3]> {
+    if words.len() != from + 3 { return .None }
+    .Some([number_in(words[from])?, number_in(words[from + 1])?, number_in(words[from + 2])?])
+}
+
+priv fn ColorTable.is_complete(t: ColorTable) -> bool {
+    if t.size < 2 || t.size > 65536 || (!t.is_line && t.size > 256) { return false }
+    t.values.len() == if t.is_line { t.size * 3 } else { t.size * t.size * t.size * 3 }
+}
+
+/// Goes by `strength`, in percent, to the colors of the table.
+fn Picture.look_up(mut p: Picture, table: ColorTable, strength: f32) {
+    if !table.is_complete() { return }
+    let (low, high) = ([table.low.r, table.low.g, table.low.b], [table.high.r, table.high.g, table.high.b])
+    let by: [f32; 3] = [0.0; 3]
+    let last = table.size - 1
+    for k in 0..3u64 { by[k] = last.to_f32() / std.num.max(high[k] - low[k], 0.000001) }
+    let values = table.values.view_of()
+    let share = share_of(strength)
+    let steps = [3u64, table.size * 3, table.size * table.size * 3]
+    let is_line = table.is_line
+    p.recolor() { c =>
+        let first: [u64; 3] = [0; 3]
+        let part: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 {
+            let spot = std.num.clamp((c[k] - low[k]) * by[k], 0.0, last.to_f32())
+            first[k] = std.num.min(spot.to_u64(), last - 1)
+            part[k] = spot - first[k].to_f32()
+        }
+        let out: [f32; 3] = [0.0; 3]
+        if is_line {
+            for k in 0..3u64 {
+                let at = first[k] * 3 + k
+                out[k] = values[at] + (values[at + 3] - values[at]) * part[k]
+            }
+        } else {
+            // From the first corner of the cell to the last, along the channels with the largest
+            // part first. That keeps grays gray.
+            let at = first[0] * steps[0] + first[1] * steps[1] + first[2] * steps[2]
+            let (a, b, d): (u64, u64, u64) = if part[0] >= part[1] {
+                if part[1] >= part[2] { (0, 1, 2) } else if part[0] >= part[2] { (0, 2, 1) } else { (2, 0, 1) }
+            } else if part[2] >= part[1] { (2, 1, 0) } else if part[2] >= part[0] { (1, 2, 0) } else { (1, 0, 2) }
+            let second = at + steps[a]
+            let third = second + steps[b]
+            let fourth = third + steps[d]
+            for k in 0..3u64 {
+                out[k] = values[at + k] * (1.0 - part[a]) + values[second + k] * (part[a] - part[b]) + values[third + k] * (part[b] - part[d]) + values[fourth + k] * part[d]
+            }
+        }
+        [c[0] + (out[0] - c[0]) * share, c[1] + (out[1] - c[1]) * share, c[2] + (out[2] - c[2]) * share]
+    }
+}

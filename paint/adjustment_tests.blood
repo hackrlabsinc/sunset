@@ -1,0 +1,209 @@
+namespace paint
+
+fn one_pixel(r: f32, g: f32, b: f32, a: f32) -> Picture { Picture.filled(Area { width: 1, height: 1 }, Color { r, g, b, a }) }
+
+/// The color that an adjustment makes of another one.
+fn adjusted(a: Adjustment, r: f32, g: f32, b: f32) -> [f32; 3] {
+    let p = one_pixel(r, g, b, 1.0)
+    a.apply(mut p)
+    [p.pixels[0], p.pixels[1], p.pixels[2]]
+}
+
+fn is_near(c: [f32; 3], r: f32, g: f32, b: f32) -> bool {
+    std.f32.abs(c[0] - r) < 0.003 && std.f32.abs(c[1] - g) < 0.003 && std.f32.abs(c[2] - b) < 0.003
+}
+
+/// Every color of a small picture is another one, some of them transparent.
+fn many_colors() -> Picture {
+    let p = Picture.clear(Area { x: 3, y: -4, width: 40, height: 40 })
+    for i in 0..p.area.pixels() {
+        let c = Color { r: chance(i.to_i64(), 1), g: chance(i.to_i64(), 2), b: chance(i.to_i64(), 3), a: std.num.clamp(chance(i.to_i64(), 4) * 1.5 - 0.2, 0.0, 1.0) }
+        let pixel = c.multiplied()
+        for k in 0..4u64 { p.pixels[i * 4 + k] = pixel[k] }
+    }
+    p
+}
+
+fn plain_levels(all: Levels) -> Adjustment { .Levels { all, red: Levels {}, green: Levels {}, blue: Levels {} } }
+
+fn plain_curves(move all: Vec<CurvePoint>) -> Adjustment { .Curves { all: move all, red: straight_curve(), green: straight_curve(), blue: straight_curve() } }
+
+test "every adjustment keeps alpha and stays in range" {
+    for a in adjustments() {
+        let p = many_colors()
+        let before = p.clone()
+        a.apply(mut p)
+        for i in 0..p.area.pixels() {
+            assert p.pixels[i * 4 + 3] == before.pixels[i * 4 + 3]
+            for k in 0..3u64 { assert p.pixels[i * 4 + k] >= 0.0 && p.pixels[i * 4 + k] <= p.pixels[i * 4 + 3] + 0.00001 }
+        }
+    }
+}
+
+test "adjustments at zero change nothing" {
+    for a in adjustments() {
+        if a is .BlackWhite | .PhotoFilter | .Invert | .Posterize | .Threshold | .GradientMap | .Desaturate { continue }
+        let p = many_colors()
+        let before = p.clone()
+        a.apply(mut p)
+        for i in 0..p.pixels.len() { assert std.f32.abs(p.pixels[i] - before.pixels[i]) < 0.002 }
+    }
+}
+
+test "adjustments can be saved and changed by their controls" {
+    for a in adjustments() {
+        assert std.json.decode<Adjustment>(std.json.encode(a))? == a
+        let controls = a.controls()
+        for i in 0..controls.len() {
+            assert a.with_control(i, controls[i].value) == a
+            let to: f32 = match controls[i].kind { .Slider { min, max, .. } => min + (max - min) * 0.75, .Toggle => 1.0 - controls[i].value, .Choice(_) => 1.0, .Color => 66051.0 }
+            let changed = a.with_control(i, to).controls()
+            assert std.f32.abs(changed[i].value - to) < 0.0001
+        }
+    }
+}
+
+test "brightness keeps the ends, and the legacy way moves them" {
+    let light = Adjustment.BrightnessContrast { brightness: 100.0, contrast: 0.0, is_legacy: false }
+    assert is_near(adjusted(light, 0.0, 0.0, 1.0), 0.0, 0.0, 1.0) && adjusted(light, 0.5, 0.5, 0.5)[0] > 0.6
+    let moved = Adjustment.BrightnessContrast { brightness: 51.0, contrast: 0.0, is_legacy: true }
+    assert is_near(adjusted(moved, 0.0, 0.5, 0.9), 0.2, 0.7, 1.0)
+    let steep = Adjustment.BrightnessContrast { brightness: 0.0, contrast: 50.0, is_legacy: true }
+    assert is_near(adjusted(steep, 0.4, 0.5, 0.6), 0.3, 0.5, 0.7)
+}
+
+test "levels stretch, bend and limit" {
+    assert is_near(adjusted(plain_levels(Levels { black: 51.0, white: 204.0 }), 0.2, 0.5, 0.8), 0.0, 0.5, 1.0)
+    assert is_near(adjusted(plain_levels(Levels { gamma: 2.0 }), 0.25, 0.0, 1.0), 0.5, 0.0, 1.0)
+    assert is_near(adjusted(plain_levels(Levels { out_black: 51.0, out_white: 0.0 }), 0.0, 0.5, 1.0), 0.2, 0.1, 0.0)
+}
+
+test "a curve goes through its points and never overshoots" {
+    let points = [curve_point(0.0, 0.0), curve_point(51.0, 102.0), curve_point(102.0, 102.0), curve_point(255.0, 204.0)]
+    let tones = curve_tones(points)
+    for point in points { assert std.f32.abs(tones.at(point.x / 255.0) - point.y / 255.0) < 0.0005 }
+    for i in 0..100u64 { assert tones.at((i + 1).to_f32() / 100.0) >= tones.at(i.to_f32() / 100.0) - 0.00001 }
+    assert std.f32.abs(tones.at(0.3) - 0.4) < 0.0005
+    assert is_near(adjusted(plain_curves([curve_point(0.0, 255.0), curve_point(255.0, 0.0)]), 0.1, 0.5, 1.0), 0.9, 0.5, 0.0)
+}
+
+test "one stop doubles linear light" {
+    let c = adjusted(.Exposure { exposure: 1.0, offset: 0.0, gamma: 1.0 }, 0.5, 0.2, 0.0)
+    assert std.f32.abs(to_linear(c[0]) - 2.0 * to_linear(0.5)) < 0.002 && std.f32.abs(to_linear(c[1]) - 2.0 * to_linear(0.2)) < 0.002 && c[2] == 0.0
+}
+
+test "vibrance changes weak colors more, and saturation can remove all" {
+    let more = Adjustment.Vibrance { vibrance: 100.0, saturation: 0.0 }
+    let weak = adjusted(more, 0.5, 0.45, 0.4)
+    let strong = adjusted(more, 0.9, 0.5, 0.1)
+    assert (weak[0] - weak[2]) / 0.1 > 1.8 && (strong[0] - strong[2]) / 0.8 < 1.25
+    let gray = adjusted(.Vibrance { vibrance: 0.0, saturation: -100.0 }, 0.9, 0.5, 0.1)
+    let light = luminance([0.9, 0.5, 0.1])
+    assert is_near(gray, light, light, light)
+}
+
+test "hues turn, and only those of the range" {
+    let turn = Adjustment.HueSaturation { all: HueChange { hue: 120.0 }, ranges: hue_ranges(), is_colorize: false }
+    assert is_near(adjusted(turn, 1.0, 0.0, 0.0), 0.0, 1.0, 0.0) && is_near(adjusted(turn, 0.2, 0.4, 0.8), 0.8, 0.2, 0.4)
+    let ranges = hue_ranges()
+    ranges[0].change = HueChange { saturation: -100.0 }
+    let reds = Adjustment.HueSaturation { all: HueChange {}, ranges: move ranges, is_colorize: false }
+    assert is_near(adjusted(reds, 1.0, 0.0, 0.0), 0.5, 0.5, 0.5) && is_near(adjusted(reds, 0.0, 0.2, 1.0), 0.0, 0.2, 1.0)
+    // Orange at 30 degrees is halfway out of the reds.
+    assert is_near(adjusted(reds, 1.0, 0.5, 0.0), 0.75, 0.5, 0.25)
+}
+
+test "the ranges of the hues add up to one everywhere" {
+    for degree in 0..360u64 {
+        let sum: f32 = 0.0
+        for r in hue_ranges() { sum += r.share(degree.to_f32()) }
+        assert std.f32.abs(sum - 1.0) < 0.001
+    }
+}
+
+test "colors survive the way to other models and back" {
+    for i in 0..50i64 {
+        let c = [chance(i, 5), chance(i, 6), chance(i, 7)]
+        assert is_near(from_hsl(to_hsl(c)), c[0], c[1], c[2]) && is_near(from_oklab(to_oklab(c)), c[0], c[1], c[2])
+    }
+}
+
+test "color balance moves shadows without the highlights" {
+    let a = Adjustment.ColorBalance { shadows: Balance { cyan_red: 100.0 }, midtones: Balance {}, highlights: Balance {}, keeps_luminosity: false }
+    let dark = adjusted(a, 0.1, 0.1, 0.1)
+    assert dark[0] > 0.35 && std.f32.abs(dark[1] - 0.1) < 0.001 && is_near(adjusted(a, 0.9, 0.9, 0.9), 0.9, 0.9, 0.9)
+    let kept = Adjustment.ColorBalance { shadows: Balance {}, midtones: Balance { yellow_blue: -80.0 }, highlights: Balance {}, keeps_luminosity: true }
+    let c = adjusted(kept, 0.5, 0.5, 0.5)
+    assert c[2] < 0.4 && std.f32.abs(luminance(c) - 0.5) < 0.002
+}
+
+test "black and white weighs each hue" {
+    let a = Adjustment.BlackWhite { mix: GrayMix {}, is_tinted: false, tint: BLACK }
+    assert is_near(adjusted(a, 1.0, 0.0, 0.0), 0.4, 0.4, 0.4) && is_near(adjusted(a, 1.0, 1.0, 0.0), 0.6, 0.6, 0.6)
+    assert is_near(adjusted(a, 0.3, 0.3, 0.3), 0.3, 0.3, 0.3) && is_near(adjusted(a, 0.0, 0.0, 1.0), 0.2, 0.2, 0.2)
+}
+
+test "a photo filter warms gray and keeps its luminance" {
+    let c = adjusted(.PhotoFilter { color: Color.from_rgb(0xEC8A00), density: 50.0, keeps_luminosity: true }, 0.5, 0.5, 0.5)
+    assert c[0] > c[1] && c[1] > c[2] && std.f32.abs(luminance(c) - 0.5) < 0.002
+    let dark = adjusted(.PhotoFilter { color: Color { r: 1.0, g: 0.5, b: 0.0 }, density: 100.0, keeps_luminosity: false }, 0.6, 0.6, 0.6)
+    assert is_near(dark, 0.6, 0.3, 0.0)
+}
+
+test "the channel mixer swaps and adds channels" {
+    let a = Adjustment.ChannelMixer { red: ChannelMix { blue: 100.0 }, green: ChannelMix { green: 50.0, constant: 10.0 }, blue: ChannelMix { red: 100.0 }, gray: ChannelMix { red: 50.0, blue: 50.0 }, is_monochrome: false }
+    assert is_near(adjusted(a, 0.2, 0.4, 0.8), 0.8, 0.3, 0.2)
+    assert is_near(adjusted(a.with_control(0, 1.0), 0.2, 0.4, 0.8), 0.5, 0.5, 0.5)
+}
+
+test "tones in few steps" {
+    assert is_near(adjusted(.Posterize { levels: 3.0 }, 0.1, 0.5, 0.9), 0.0, 0.5, 1.0)
+    assert adjusted(.Threshold { level: 128.0 }, 0.51, 0.51, 0.51)[0] == 1.0 && adjusted(.Threshold { level: 128.0 }, 0.49, 0.49, 0.49)[0] == 0.0
+    assert is_near(adjusted(.Invert, 0.1, 0.5, 1.0), 0.9, 0.5, 0.0) && is_near(adjusted(.Desaturate, 0.2, 0.3, 0.8), 0.5, 0.5, 0.5)
+}
+
+test "a gradient map goes by luminance" {
+    let gradient = Gradient { has_dither: false, ..Gradient.between(Color { r: 1.0, g: 0.0, b: 0.0 }, Color { r: 0.0, g: 0.0, b: 1.0 }) }
+    let a = Adjustment.GradientMap { gradient: move gradient }
+    assert is_near(adjusted(a, 0.0, 0.0, 0.0), 1.0, 0.0, 0.0) && is_near(adjusted(a, 0.25, 0.25, 0.25), 0.75, 0.0, 0.25)
+}
+
+test "selective color changes the ink of one group" {
+    let ranges = Vec.filled(9, InkChange {})
+    ranges[0] = InkChange { cyan: 50.0, magenta: -40.0 }
+    let absolute = Adjustment.SelectiveColor { ranges: ranges.clone(), is_absolute: true }
+    assert is_near(adjusted(absolute, 1.0, 0.0, 0.0), 0.5, 0.4, 0.0) && is_near(adjusted(absolute, 0.0, 0.0, 1.0), 0.0, 0.0, 1.0)
+    // There is no cyan in pure red, so there is nothing to take a share of.
+    assert is_near(adjusted(.SelectiveColor { ranges: move ranges, is_absolute: false }, 1.0, 0.0, 0.0), 1.0, 0.4, 0.0)
+}
+
+test "a cube file gives the colors of its entries and between them" {
+    // Swaps red and blue.
+    let text = "TITLE \"Swap\"\n# a comment\nLUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"
+    let .Some(table) = parse_cube(text) else { assert false; return }
+    assert table.title == "Swap" && table.size == 2
+    assert is_near(adjusted(.ColorLookup { table: table.clone(), strength: 100.0 }, 0.2, 0.5, 0.9), 0.9, 0.5, 0.2)
+    assert is_near(adjusted(.ColorLookup { table: move table, strength: 50.0 }, 0.2, 0.5, 0.8), 0.5, 0.5, 0.5)
+    let .Some(line) = parse_cube("LUT_1D_SIZE 3\r\nDOMAIN_MIN 0 0 0\r\nDOMAIN_MAX 1 1 1\r\n0 1 0\r\n0.25 0.5 0\r\n1 0 0.5\r\n") else { assert false; return }
+    assert line.is_line && is_near(adjusted(.ColorLookup { table: move line, strength: 100.0 }, 0.5, 0.25, 1.0), 0.25, 0.75, 0.5)
+    assert parse_cube("LUT_3D_SIZE 2\n0 0 0\n").is_none() && parse_cube("LUT_3D_SIZE 2\n0 0 x\n").is_none() && parse_cube("").is_none()
+}
+
+test "matching colors gives a picture the average of another" {
+    let p = Picture.clear(Area { width: 30, height: 30 })
+    let other = Picture.clear(p.area)
+    for i in 0..p.area.pixels() {
+        let (a, b) = (chance(i.to_i64(), 1), chance(i.to_i64(), 2))
+        let (one, two) = ([a * 0.4, b * 0.4 + 0.1, a * 0.3, 1.0f32], [0.5 + a * 0.3, 0.4 + b * 0.2, 0.3 + b * 0.2, 1.0f32])
+        for k in 0..4u64 { p.pixels[i * 4 + k] = one[k]; other.pixels[i * 4 + k] = two[k] }
+    }
+    let to = ColorSpread.of(other)
+    Adjustment.MatchColor { from: ColorSpread.of(p), to, luminance: 100.0, intensity: 100.0, fade: 0.0 }.apply(mut p)
+    let after = ColorSpread.of(p)
+    assert std.f32.abs(after.light - to.light) < 0.01 && std.f32.abs(after.red - to.red) < 0.01 && std.f32.abs(after.light_spread - to.light_spread) < 0.01
+}
+
+test "replacing a color leaves other colors" {
+    let a = Adjustment.ReplaceColor { color: Color { r: 1.0, g: 0.0, b: 0.0 }, fuzziness: 40.0, change: HueChange { hue: 120.0 } }
+    assert is_near(adjusted(a, 1.0, 0.0, 0.0), 0.0, 1.0, 0.0) && is_near(adjusted(a, 0.2, 0.3, 0.9), 0.2, 0.3, 0.9)
+}

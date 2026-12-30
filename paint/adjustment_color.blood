@@ -1,0 +1,332 @@
+/// Adjustments that look at the hue and strength of colors.
+namespace paint
+
+@inline(always)
+fn highest(c: [f32; 3]) -> f32 { std.num.max(c[0], std.num.max(c[1], c[2])) }
+
+@inline(always)
+fn lowest(c: [f32; 3]) -> f32 { std.num.min(c[0], std.num.min(c[1], c[2])) }
+
+/// Sliders give percents.
+@inline(always)
+fn share_of(percent: f32) -> f32 { percent / 100.0 }
+
+/// The hue in degrees, and the saturation and lightness from 0 to 1.
+@inline(always)
+pub fn to_hsl(c: [f32; 3]) -> [f32; 3] {
+    let (high, low) = (highest(c), lowest(c))
+    let light = (high + low) * 0.5
+    let range = high - low
+    if range <= 0.000001 { return [0.0, 0.0, light] }
+    let hue = if high == c[0] { (c[1] - c[2]) / range } else if high == c[1] { 2.0 + (c[2] - c[0]) / range } else { 4.0 + (c[0] - c[1]) / range }
+    [if hue < 0.0 { hue * 60.0 + 360.0 } else { hue * 60.0 }, range / (1.0 - std.f32.abs(2.0 * light - 1.0) + 0.0000001), light]
+}
+
+@inline(always)
+pub fn from_hsl(c: [f32; 3]) -> [f32; 3] {
+    let range = (1.0 - std.f32.abs(2.0 * c[2] - 1.0)) * c[1]
+    let place = c[0] / 60.0
+    let low = c[2] - range * 0.5
+    [
+        low + range * std.num.clamp(std.f32.abs(place - 3.0) - 1.0, 0.0, 1.0)
+        low + range * std.num.clamp(2.0 - std.f32.abs(place - 2.0), 0.0, 1.0)
+        low + range * std.num.clamp(2.0 - std.f32.abs(place - 4.0), 0.0, 1.0)
+    ]
+}
+
+@inline(always)
+fn turned_hue(hue: f32, by: f32) -> f32 { std.f32.rem_euclid(hue + by, 360.0) }
+
+/// Makes the strong colors a bit and the weak ones much stronger. Both are from -100 to 100.
+fn Picture.saturate(mut p: Picture, vibrance: f32, saturation: f32) {
+    let (weak, all) = (share_of(vibrance), 1.0 + share_of(saturation))
+    p.recolor() { c =>
+        let range = highest(c) - lowest(c)
+        let by = std.num.max((1.0 + weak * (1.0 - range)) * all, 0.0)
+        let light = luminance(c)
+        with_luminance([light + (c[0] - light) * by, light + (c[1] - light) * by, light + (c[2] - light) * by], light)
+    }
+}
+
+/// `hue` is in degrees, and the others are from -100 to 100.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HueChange { pub hue: f32 = 0.0, pub saturation: f32 = 0.0, pub lightness: f32 = 0.0 }
+
+/// A change for a part of the hues. It is whole between `from` and `to`, and fades until `before`
+/// and `after`. All four are degrees, clockwise from red.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HueRange { pub before: f32, pub from: f32, pub to: f32, pub after: f32, pub change: HueChange = HueChange {} }
+
+const HUE_NAMES: [str; 6] = ["Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas"]
+
+/// Reds, yellows, greens, cyans, blues and magentas, without a change.
+pub fn hue_ranges() -> Vec<HueRange> {
+    [HueRange { before: turned_hue(i.to_f32() * 60.0, -45.0), from: turned_hue(i.to_f32() * 60.0, -15.0), to: i.to_f32() * 60.0 + 15.0, after: i.to_f32() * 60.0 + 45.0 } for i in 0..6u64]
+}
+
+/// How much of the change a hue gets, from 0 to 1.
+pub fn HueRange.share(r: HueRange, hue: f32) -> f32 {
+    let place = turned_hue(hue, -r.before)
+    let (from, to, after) = (turned_hue(r.from, -r.before), turned_hue(r.to, -r.before), turned_hue(r.after, -r.before))
+    if place < from { place / from } else if place <= to { 1.0 } else if place < after { (after - place) / (after - to) } else { 0.0 }
+}
+
+@inline(always)
+fn HueChange.apply(change: HueChange, c: [f32; 3]) -> [f32; 3] {
+    let hsl = to_hsl(c)
+    let saturation = share_of(std.num.clamp(change.saturation, -100.0, 100.0))
+    let strength = if saturation <= 0.0 { 1.0 + saturation } else { 1.0 / std.num.max(1.0 - saturation, 0.0001) }
+    toward_white(from_hsl([turned_hue(hsl[0], change.hue), std.num.min(hsl[1] * strength, 1.0), hsl[2]]), change.lightness)
+}
+
+/// Towards white for `lightness` up to 100, and black down to -100.
+@inline(always)
+fn toward_white(c: [f32; 3], lightness: f32) -> [f32; 3] {
+    let t = share_of(std.num.clamp(lightness, -100.0, 100.0))
+    if t >= 0.0 { [c[0] + (1.0 - c[0]) * t, c[1] + (1.0 - c[1]) * t, c[2] + (1.0 - c[2]) * t] } else { [c[0] * (1.0 + t), c[1] * (1.0 + t), c[2] * (1.0 + t)] }
+}
+
+fn Picture.change_hues(mut p: Picture, all: HueChange, ranges: [HueRange]) {
+    let has_ranges = false
+    for r in ranges { if r.change != (HueChange {}) { has_ranges = true } }
+    if !has_ranges { return p.recolor() { c => all.apply(c) } }
+    let sums: Vec<HueChange> = []
+    for degree in 0..361u64 {
+        let sum = HueChange {}
+        for r in ranges {
+            let share = r.share(degree.to_f32())
+            sum = HueChange { hue: sum.hue + r.change.hue * share, saturation: sum.saturation + r.change.saturation * share, lightness: sum.lightness + r.change.lightness * share }
+        }
+        sums.push(sum)
+    }
+    p.recolor() { c =>
+        let hsl = to_hsl(c)
+        let low = std.num.min(hsl[0].to_u64(), 359)
+        let t = hsl[0] - low.to_f32()
+        let (a, b) = (sums[low], sums[low + 1])
+        // Gray has no hue, so its lightness must not change with that of the reds.
+        let share = std.num.min(hsl[1] * 4.0, 1.0)
+        HueChange {
+            hue: all.hue + a.hue + (b.hue - a.hue) * t
+            saturation: all.saturation + a.saturation + (b.saturation - a.saturation) * t
+            lightness: all.lightness + (a.lightness + (b.lightness - a.lightness) * t) * share
+        }.apply(c)
+    }
+}
+
+/// Makes everything shades of one hue.
+fn Picture.colorize(mut p: Picture, change: HueChange) {
+    let (hue, saturation) = (turned_hue(change.hue, 0.0), share_of(std.num.clamp(change.saturation, 0.0, 100.0)))
+    p.recolor() { c => toward_white(from_hsl([hue, saturation, luminance(c)]), change.lightness) }
+}
+
+/// From -100, for the first color of each name, to 100 for the second.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Balance { pub cyan_red: f32 = 0.0, pub magenta_green: f32 = 0.0, pub yellow_blue: f32 = 0.0 }
+
+fn Picture.balance(mut p: Picture, shadows: Balance, midtones: Balance, highlights: Balance, keeps_luminosity: bool) {
+    let red = balance_tones(shadows.cyan_red, midtones.cyan_red, highlights.cyan_red)
+    let green = balance_tones(shadows.magenta_green, midtones.magenta_green, highlights.magenta_green)
+    let blue = balance_tones(shadows.yellow_blue, midtones.yellow_blue, highlights.yellow_blue)
+    p.recolor() { c =>
+        let out = [red.at(c[0]), green.at(c[1]), blue.at(c[2])]
+        if keeps_luminosity { with_luminance(out, luminance(c)) } else { out }
+    }
+}
+
+/// How much 100 on a slider adds at most.
+priv const BALANCE_REACH: f32 = 0.35
+
+priv fn balance_tones(dark: f32, middle: f32, light: f32) -> Tones {
+    Tones.of() { x =>
+        let shadow = 1.0 - std.f32.smoothstep(0.0, 0.6, x)
+        let highlight = std.f32.smoothstep(0.4, 1.0, x)
+        x + share_of(dark * shadow + middle * (1.0 - shadow - highlight) + light * highlight) * BALANCE_REACH
+    }
+}
+
+/// How bright each color becomes, in percent.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GrayMix {
+    pub reds: f32 = 40.0
+    pub yellows: f32 = 60.0
+    pub greens: f32 = 40.0
+    pub cyans: f32 = 60.0
+    pub blues: f32 = 20.0
+    pub magentas: f32 = 80.0
+}
+
+/// A color is gray, plus some of a mixed color, plus some of a pure one. Each part has its weight.
+@inline(always)
+fn GrayMix.gray(m: GrayMix, c: [f32; 3]) -> f32 {
+    let (high, low) = (highest(c), lowest(c))
+    let middle = c[0] + c[1] + c[2] - high - low
+    let pure = if high == c[0] { m.reds } else if high == c[1] { m.greens } else { m.blues }
+    let mixed = if low == c[2] { m.yellows } else if low == c[0] { m.cyans } else { m.magentas }
+    std.num.clamp(low + (middle - low) * share_of(mixed) + (high - middle) * share_of(pure), 0.0, 1.0)
+}
+
+fn Picture.make_gray(mut p: Picture, mix: GrayMix, tint: Option<Color>) {
+    let .Some(color) = tint else { return p.recolor() { c => [mix.gray(c); 3] } }
+    p.recolor() { c => with_luminance([color.r, color.g, color.b], mix.gray(c)) }
+}
+
+/// As if a piece of colored glass were before the lens.
+fn Picture.photo_filter(mut p: Picture, color: Color, density: f32, keeps_luminosity: bool) {
+    let d = share_of(density)
+    let glass = [1.0 + (color.r - 1.0) * d, 1.0 + (color.g - 1.0) * d, 1.0 + (color.b - 1.0) * d]
+    p.recolor() { c =>
+        let out = [c[0] * glass[0], c[1] * glass[1], c[2] * glass[2]]
+        if keeps_luminosity { with_luminance(out, luminance(c)) } else { out }
+    }
+}
+
+/// How much of each old channel goes in a new one, and what is added, all in percent.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChannelMix { pub red: f32 = 0.0, pub green: f32 = 0.0, pub blue: f32 = 0.0, pub constant: f32 = 0.0 }
+
+@inline(always)
+fn ChannelMix.of(m: ChannelMix, c: [f32; 3]) -> f32 { share_of(m.red * c[0] + m.green * c[1] + m.blue * c[2] + m.constant) }
+
+/// How much more of each ink a group of colors gets, from -100 to 100.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InkChange { pub cyan: f32 = 0.0, pub magenta: f32 = 0.0, pub yellow: f32 = 0.0, pub black: f32 = 0.0 }
+
+const INK_RANGES: [str; 9] = ["Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Whites", "Neutrals", "Blacks"]
+
+/// How much a color belongs to each of `INK_RANGES`.
+@inline(always)
+fn ink_shares(c: [f32; 3]) -> [f32; 9] {
+    let (high, low) = (highest(c), lowest(c))
+    let middle = c[0] + c[1] + c[2] - high - low
+    let out: [f32; 9] = [0.0; 9]
+    let pure: u64 = if high == c[0] { 0 } else if high == c[1] { 2 } else { 4 }
+    let mixed: u64 = if low == c[2] { 1 } else if low == c[0] { 3 } else { 5 }
+    out[pure] = high - middle
+    out[mixed] = middle - low
+    out[6] = std.num.max(low * 2.0 - 1.0, 0.0)
+    out[7] = 1.0 - std.f32.abs(high - 0.5) - std.f32.abs(low - 0.5)
+    out[8] = std.num.max(1.0 - high * 2.0, 0.0)
+    out
+}
+
+/// Changes the inks of each group of colors. Relative changes are shares of the ink that is there.
+fn Picture.change_inks(mut p: Picture, ranges: [InkChange], is_absolute: bool) {
+    let inks: [[f32; 4]; 9] = [[0.0; 4]; 9]
+    for i in 0..std.num.min(ranges.len(), 9) {
+        let r = ranges[i]
+        inks[i] = [share_of(r.cyan), share_of(r.magenta), share_of(r.yellow), share_of(r.black)]
+    }
+    p.recolor() { c =>
+        let shares = ink_shares(c)
+        let out = c
+        for k in 0..3u64 {
+            let ink = 1.0 - c[k]
+            for i in 0..9u64 {
+                if shares[i] <= 0.0 { continue }
+                let more = inks[i][k] + inks[i][3] * (1.0 + inks[i][k])
+                out[k] -= std.num.clamp(if is_absolute { more } else { more * ink }, -ink, c[k]) * shares[i]
+            }
+        }
+        out
+    }
+}
+
+/// How close a color is to another one, from 0 to 1. `fuzziness` is from 0 to 200.
+@inline(always)
+pub fn likeness(c: [f32; 3], to: Color, fuzziness: f32) -> f32 {
+    let (r, g, b) = (c[0] - to.r, c[1] - to.g, c[2] - to.b)
+    let away = std.f32.sqrt(r * r + g * g + b * b)
+    let reach = std.num.max(fuzziness, 0.0) / 200.0
+    std.num.clamp(1.0 - (away - reach * 0.25) / (reach * 0.75 + 0.002), 0.0, 1.0)
+}
+
+fn Picture.replace_color(mut p: Picture, color: Color, fuzziness: f32, change: HueChange) {
+    p.recolor() { c =>
+        let share = likeness(c, color, fuzziness)
+        if share <= 0.0 { return c }
+        let to = change.apply(c)
+        [c[0] + (to[0] - c[0]) * share, c[1] + (to[1] - c[1]) * share, c[2] + (to[2] - c[2]) * share]
+    }
+}
+
+/// The average color of a picture and how much its colors differ, in Oklab.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColorSpread {
+    pub light: f32 = 0.5
+    pub red: f32 = 0.0
+    pub yellow: f32 = 0.0
+    pub light_spread: f32 = 0.2
+    pub red_spread: f32 = 0.05
+    pub yellow_spread: f32 = 0.05
+}
+
+@inline(always)
+pub fn to_oklab(c: [f32; 3]) -> [f32; 3] {
+    let (r, g, b) = (to_linear(c[0]), to_linear(c[1]), to_linear(c[2]))
+    let l = std.f32.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f32.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f32.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s]
+}
+
+@inline(always)
+pub fn from_oklab(c: [f32; 3]) -> [f32; 3] {
+    let l = c[0] + 0.3963377774 * c[1] + 0.2158037573 * c[2]
+    let m = c[0] - 0.1055613458 * c[1] - 0.0638541728 * c[2]
+    let s = c[0] - 0.0894841775 * c[1] - 1.2914855480 * c[2]
+    let (l3, m3, s3) = (l * l * l, m * m * m, s * s * s)
+    [
+        from_linear(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3)
+        from_linear(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3)
+        from_linear(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3)
+    ]
+}
+
+/// Looks at the pixels that aren't transparent.
+pub fn ColorSpread.of(p: Picture) -> ColorSpread {
+    let sums: [f64; 6] = [0.0; 6]
+    let total: f64 = 0.0
+    for i in 0..p.area.pixels() {
+        let a = p.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        let c = to_oklab([p.pixels[i * 4] / a, p.pixels[i * 4 + 1] / a, p.pixels[i * 4 + 2] / a])
+        total += a.to_f64()
+        for k in 0..3u64 {
+            let x = c[k].to_f64()
+            sums[k] += x * a.to_f64()
+            sums[k + 3] += x * x * a.to_f64()
+        }
+    }
+    if total <= 0.0 { return ColorSpread {} }
+    let spreads: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let middle = sums[k] / total
+        spreads[k] = std.f64.sqrt(std.num.max(sums[k + 3] / total - middle * middle, 0.0)).to_f32()
+    }
+    ColorSpread {
+        light: (sums[0] / total).to_f32(), red: (sums[1] / total).to_f32(), yellow: (sums[2] / total).to_f32()
+        light_spread: spreads[0], red_spread: spreads[1], yellow_spread: spreads[2]
+    }
+}
+
+/// Colors that hardly differ must not become noise.
+priv fn stretch_to(from: f32, to: f32) -> f32 { std.num.min(to / std.num.max(from, 0.0001), 8.0) }
+
+/// Moves and stretches the colors so that they are spread like others, after Reinhard and others.
+fn Picture.match_color(mut p: Picture, from: ColorSpread, to: ColorSpread, brightness: f32, intensity: f32, fade: f32) {
+    let light = stretch_to(from.light_spread, to.light_spread)
+    let strength = share_of(intensity)
+    let (red, yellow) = (stretch_to(from.red_spread, to.red_spread) * strength, stretch_to(from.yellow_spread, to.yellow_spread) * strength)
+    let share = 1.0 - share_of(fade)
+    p.recolor() { c =>
+        let lab = to_oklab(c)
+        let out = from_oklab([
+            std.num.max((to.light + (lab[0] - from.light) * light) * share_of(brightness), 0.0)
+            to.red * strength + (lab[1] - from.red) * red
+            to.yellow * strength + (lab[2] - from.yellow) * yellow
+        ])
+        for k in 0..3u64 { out[k] = c[k] + (std.num.clamp(out[k], 0.0, 1.0) - c[k]) * share }
+        out
+    }
+}

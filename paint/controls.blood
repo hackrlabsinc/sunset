@@ -1,0 +1,69 @@
+/// What a dialog shows for the numbers of an adjustment or a filter.
+namespace paint
+
+@derive(Eq, Show)
+pub enum ControlKind {
+    Slider { min: f32, max: f32, step: f32, unit: str }
+    /// 0 or 1.
+    Toggle
+    /// The number of one of these.
+    Choice(Vec<str>)
+    /// A number like `0x3366FF`. See `Control.color`.
+    Color
+}
+
+@derive(Eq, Show)
+pub struct Control {
+    pub title: str
+    pub kind: ControlKind
+    pub value: f32
+    /// Controls next to each other with the same group belong together. Empty for none.
+    pub group: str = ""
+}
+
+pub fn Control.color(c: Control) -> Color { Color.from_rgb(c.value.to_u32()) }
+
+/// The unit of lengths, which change with the size of the picture.
+const PIXELS: str = "px"
+
+fn slider(title: str, value: f32, min: f32, max: f32, step: f32, unit: str) -> Control {
+    Control { title: title.clone(), kind: .Slider { min, max, step, unit: unit.clone() }, value }
+}
+
+fn pixels(title: str, value: f32, min: f32, max: f32) -> Control { slider(title, value, min, max, if min < 1.0 && max <= 250.0 { 0.1 } else { 1.0 }, PIXELS) }
+fn percent(title: str, value: f32, min: f32, max: f32) -> Control { slider(title, value, min, max, 1.0, "%") }
+fn degrees(title: str, value: f32, min: f32, max: f32) -> Control { slider(title, value, min, max, 1.0, "°") }
+
+/// A brightness as files with 8 bits count it.
+fn tone(title: str, value: f32) -> Control { slider(title, value, 0.0, 255.0, 1.0, "") }
+
+/// Whole numbers without a unit.
+fn number(title: str, value: f32, min: f32, max: f32) -> Control { slider(title, value, min, max, 1.0, "") }
+fn toggle(title: str, value: bool) -> Control { Control { title: title.clone(), kind: .Toggle, value: if value { 1.0 } else { 0.0 } } }
+fn color_of(title: str, value: Color) -> Control { Control { title: title.clone(), kind: .Color, value: value.rgb().to_f32() } }
+fn choice(title: str, value: f32, move titles: Vec<str>) -> Control { Control { title: title.clone(), kind: .Choice(move titles), value } }
+
+fn Control.in_group(move c: Control, group: str) -> Control { Control { group: group.clone(), ..c } }
+
+/// The values of `controls` after one of them changed. What is out of its range moves to the end of it.
+fn values_with(controls: [Control], index: u64, value: f32) -> Vec<f32> {
+    let out = [c.value for c in controls]
+    if index >= out.len() { return out }
+    out[index] = match controls[index].kind {
+        .Slider { min, max, .. } => std.num.clamp(value, min, max)
+        .Toggle => if value > 0.5 { 1.0 } else { 0.0 }
+        .Choice(titles) => std.num.clamp(std.f32.round(value), 0.0, titles.len().to_f32() - 1.0)
+        .Color => std.num.clamp(value, 0.0, 16777215.0)
+    }
+    out
+}
+
+/// The color for a changed value. One that stays keeps parts that have no place in the number.
+fn color_from(old: Color, value: f32) -> Color { if old.rgb().to_f32() == value { old } else { Color.from_rgb(value.to_u32()) } }
+
+fn place_in<T: Eq>(list: [T], x: T) -> f32 {
+    for i in 0..list.len() { if list[i] == x { return i.to_f32() } }
+    0.0
+}
+
+fn pick<T: Copy>(list: [T], value: f32) -> T { list[std.num.min(value.to_u64(), list.len() - 1)] }

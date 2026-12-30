@@ -1,0 +1,165 @@
+/// Adjustments that give each brightness another one.
+namespace paint
+
+/// The steps of a table. With this many, every color of a file with 8 bits has an entry of its own.
+priv const STEPS: u64 = 1020
+
+/// A new brightness for each one, from 0 to 1.
+pub struct Tones { pub entries: Vec<f32> }
+
+@inline(always)
+pub fn Tones.of(f: (f32) -> f32) -> Tones { Tones { entries: [std.num.clamp(f(i.to_f32() / STEPS.to_f32()), 0.0, 1.0) for i in 0..STEPS + 1] } }
+
+@inline(always)
+pub fn Tones.at(t: Tones, x: f32) -> f32 {
+    let spot = std.num.clamp(x, 0.0, 1.0) * STEPS.to_f32()
+    let low = std.num.min(spot.to_u64(), STEPS - 1)
+    t.entries[low] + (t.entries[low + 1] - t.entries[low]) * (spot - low.to_f32())
+}
+
+/// Does `t`, then `next`.
+fn Tones.then(t: Tones, next: Tones) -> Tones { Tones.of() { x => next.at(t.at(x)) } }
+
+/// Gives every pixel that isn't transparent another color.
+@inline(always)
+fn Picture.recolor(mut p: Picture, f: ([f32; 3]) -> [f32; 3]) {
+    let values = p.pixels.view_of_mut()
+    for i in 0..values.len() / 4 {
+        let at = i * 4
+        let a = values[at + 3]
+        if a <= 0.0 { continue }
+        let c = f([values[at] / a, values[at + 1] / a, values[at + 2] / a])
+        for k in 0..3u64 { values[at + k] = std.num.clamp(c[k], 0.0, 1.0) * a }
+    }
+}
+
+/// Changes red, green and blue by themselves.
+fn Picture.retone(mut p: Picture, red: Tones, green: Tones, blue: Tones) { p.recolor() { c => [red.at(c[0]), green.at(c[1]), blue.at(c[2])] } }
+
+@inline(always)
+pub fn to_linear(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+
+@inline(always)
+pub fn from_linear(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// Black and white stay unless it is `legacy`, which moves and stretches everything the same.
+fn brightness_tones(brightness: f32, contrast: f32, is_legacy: bool) -> Tones {
+    if is_legacy {
+        let c = std.num.clamp(contrast / 100.0, -1.0, 0.99)
+        let slope = if c < 0.0 { 1.0 + c } else { 1.0 / (1.0 - c) }
+        return Tones.of() { x => (x + brightness / 255.0 - 0.5) * slope + 0.5 }
+    }
+    let b = std.num.clamp(brightness / 150.0, -1.0, 1.0) * 55.0
+    let c = std.num.clamp(contrast / 100.0, -1.0, 1.0) * 45.0
+    let lighter = curve_tones([curve_point(0.0, 0.0), curve_point(127.5 - b, 127.5 + b), curve_point(255.0, 255.0)])
+    lighter.then(curve_tones([curve_point(0.0, 0.0), curve_point(64.0, 64.0 - c), curve_point(191.0, 191.0 + c), curve_point(255.0, 255.0)]))
+}
+
+/// The ends of the tones that stay, and where they go. All but `gamma` are from 0 to 255.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Levels {
+    pub black: f32 = 0.0
+    /// Above 1 makes midtones brighter.
+    pub gamma: f32 = 1.0
+    pub white: f32 = 255.0
+    pub out_black: f32 = 0.0
+    pub out_white: f32 = 255.0
+}
+
+pub fn Levels.at(l: Levels, x: f32) -> f32 {
+    let share = std.num.clamp((x * 255.0 - l.black) / std.num.max(l.white - l.black, 0.01), 0.0, 1.0)
+    (l.out_black + std.f32.pow(share, 1.0 / std.num.clamp(l.gamma, 0.01, 10.0)) * (l.out_white - l.out_black)) / 255.0
+}
+
+pub fn Levels.tones(l: Levels) -> Tones { Tones.of() { x => l.at(x) } }
+
+/// A place on a curve. Both numbers are from 0 to 255.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CurvePoint { pub x: f32, pub y: f32 }
+
+pub fn curve_point(x: f32, y: f32) -> CurvePoint { CurvePoint { x, y } }
+
+/// The curve that changes nothing.
+pub fn straight_curve() -> Vec<CurvePoint> { [curve_point(0.0, 0.0), curve_point(255.0, 255.0)] }
+
+/// A smooth line through points in order of `x`, which never goes higher or lower than the points
+/// around it. It is flat before the first and after the last one.
+pub fn curve_tones(points: [CurvePoint]) -> Tones {
+    let kept: Vec<CurvePoint> = []
+    for point in points { if kept.is_empty() || point.x > kept[kept.len() - 1].x { kept.push(point) } }
+    if kept.is_empty() { return Tones.of() { x => x } }
+    if kept.len() == 1 { return Tones.of() { _ => kept[0].y / 255.0 } }
+    let slopes = curve_slopes(kept)
+    let last = kept.len() - 1
+    let entries: Vec<f32> = Vec.with_capacity(STEPS + 1)
+    let i: u64 = 0
+    for step in 0..STEPS + 1 {
+        let x = step.to_f32() * 255.0 / STEPS.to_f32()
+        while i + 1 < last && x > kept[i + 1].x { i += 1 }
+        let (a, b) = (kept[i], kept[i + 1])
+        let width = b.x - a.x
+        let t = std.num.clamp((x - a.x) / width, 0.0, 1.0)
+        let u = 1.0 - t
+        let y = a.y * (1.0 + 2.0 * t) * u * u + slopes[i] * width * t * u * u + b.y * t * t * (3.0 - 2.0 * t) - slopes[i + 1] * width * t * t * u
+        entries.push(std.num.clamp(y / 255.0, 0.0, 1.0))
+    }
+    Tones { entries: move entries }
+}
+
+/// After Fritsch and Butland, so that the line between two points stays between them.
+priv fn curve_slopes(points: [CurvePoint]) -> Vec<f32> {
+    let last = points.len() - 1
+    let steps = [(points[i + 1].y - points[i].y) / (points[i + 1].x - points[i].x) for i in 0..last]
+    let slopes: Vec<f32> = [steps[0]]
+    for i in 1..last {
+        let (before, after) = (steps[i - 1], steps[i])
+        if before * after <= 0.0 { slopes.push(0.0); continue }
+        let (near, far) = (points[i].x - points[i - 1].x, points[i + 1].x - points[i].x)
+        slopes.push(3.0 * (near + far) / ((2.0 * far + near) / before + (far + 2.0 * near) / after))
+    }
+    // The ends bend like the rest of the line, as far as that keeps the order of tones.
+    if last >= 2 {
+        slopes[0] = end_slope(steps[0], slopes[1])
+        slopes.push(end_slope(steps[last - 1], slopes[last - 1]))
+    } else { slopes.push(steps[0]) }
+    slopes
+}
+
+priv fn end_slope(step: f32, next: f32) -> f32 {
+    let slope = (3.0 * step - next) * 0.5
+    if slope * step <= 0.0 { 0.0 } else if std.f32.abs(slope) > 3.0 * std.f32.abs(step) { 3.0 * step } else { slope }
+}
+
+/// Changes light as a camera would: `exposure` in stops, `offset` is added to linear light.
+fn exposure_tones(exposure: f32, offset: f32, gamma: f32) -> Tones {
+    let gain = std.f32.exp2(exposure)
+    let power = 1.0 / std.num.clamp(gamma, 0.01, 10.0)
+    Tones.of() { x => from_linear(std.f32.pow(std.num.clamp(to_linear(x) * gain + offset, 0.0, 1.0), power)) }
+}
+
+/// Only this many different values for each channel.
+@inline(always)
+fn posterized(x: f32, levels: f32) -> f32 { std.num.min(std.f32.floor(x * levels), levels - 1.0) / (levels - 1.0) }
+
+/// Gives each brightness the color at its place in a gradient. Its transparency has no effect.
+fn Picture.map_to_gradient(mut p: Picture, g: Gradient) {
+    let ramp: Vec<[f32; 3]> = []
+    for i in 0..STEPS + 1 {
+        let c = g.color_at(i.to_f32() / STEPS.to_f32())
+        ramp.push([c.r, c.g, c.b])
+    }
+    let i: u64 = 0
+    for y in p.area.y..p.area.bottom() {
+        for x in p.area.x..p.area.right() {
+            let at = i
+            i += 4
+            let a = p.pixels[at + 3]
+            if a <= 0.0 { continue }
+            let light = std.num.clamp(luminance([p.pixels[at], p.pixels[at + 1], p.pixels[at + 2]]) / a, 0.0, 1.0)
+            let spot = light * STEPS.to_f32()
+            let low = std.num.min(spot.to_u64(), STEPS - 1)
+            let noise = if g.has_dither { (chance(x, y) - 0.5) / 255.0 } else { 0.0 }
+            for k in 0..3u64 { p.pixels[at + k] = std.num.clamp(ramp[low][k] + (ramp[low + 1][k] - ramp[low][k]) * (spot - low.to_f32()) + noise, 0.0, 1.0) * a }
+        }
+    }
+}
