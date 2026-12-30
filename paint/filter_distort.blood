@@ -176,11 +176,20 @@ fn Picture.wave(p: Picture, frame: shape.Bounds, inner: Area, count: f32, shorte
     }
     let part = height.to_f64() / total.to_f64()
     let (x_part, y_part) = (part * across.to_f64() / 100.0, part * down.to_f64() / 100.0)
-    p.distort(frame, inner, outside) { at =>
-        let (dx, dy): (f64, f64) = (0.0, 0.0)
-        for w in waves { dx += form.at(at.y / w[0] + w[1]); dy += form.at(at.x / w[2] + w[3]) }
-        shape.at(at.x + dx * x_part, at.y + dy * y_part)
+    // All pixels of a row move across by the same, and all of a column down.
+    let (shifts, drops): (Vec<f64>, Vec<f64>) = ([], [])
+    for y in inner.y..inner.bottom() {
+        let sum: f64 = 0.0
+        for w in waves { sum += form.at((y.to_f64() + 0.5) / w[0] + w[1]) }
+        shifts.push(sum * x_part)
     }
+    for x in inner.x..inner.right() {
+        let sum: f64 = 0.0
+        for w in waves { sum += form.at((x.to_f64() + 0.5) / w[2] + w[3]) }
+        drops.push(sum * y_part)
+    }
+    let (left, top) = (inner.x.to_f64(), inner.y.to_f64())
+    p.distort(frame, inner, outside) { at => shape.at(at.x + shifts[(at.y - top).to_u64()], at.y + drops[(at.x - left).to_u64()]) }
 }
 
 @derive(Copy, Eq, Show, std.Json)
