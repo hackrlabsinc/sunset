@@ -1,0 +1,83 @@
+/// The paths of basic shapes.
+namespace shape
+
+/// How far the handles of a quarter circle are from its ends.
+pub const QUARTER: f64 = 0.5522847498307936
+
+pub fn rectangle(b: Bounds) -> Path { polygon(b.corners()) }
+
+pub fn polygon(points: [Point]) -> Path {
+    Path { contours: [Contour { anchors: [Anchor.corner(point) for point in points], is_closed: true }] }
+}
+
+/// A rectangle with round corners, clockwise from the top left. Radii that don't fit get smaller.
+pub fn rounded_rectangle(b: Bounds, radii: [f64; 4]) -> Path {
+    let fit: f64 = 1.0
+    let sides = [(b.width(), radii[0] + radii[1]), (b.height(), radii[1] + radii[2]), (b.width(), radii[2] + radii[3]), (b.height(), radii[3] + radii[0])]
+    for (side, both) in sides { if both > side && both > 0.0 { fit = std.num.min(fit, side / both) } }
+    let anchors: Vec<Anchor> = []
+    let corners = b.corners()
+    for i in 0..4 {
+        let (corner, radius) = (corners[i], radii[i] * fit)
+        if radius < 0.0001 { anchors.push(Anchor.corner(corner)); continue }
+        let from = corners[(i + 3) % 4].minus(corner).unit()
+        let to = corners[(i + 1) % 4].minus(corner).unit()
+        let (start, end) = (corner.plus(from.times(radius)), corner.plus(to.times(radius)))
+        anchors.push(Anchor { point: start, before: start, after: start.mix(corner, QUARTER), is_smooth: true })
+        anchors.push(Anchor { point: end, before: end.mix(corner, QUARTER), after: end, is_smooth: true })
+    }
+    Path.of(Contour { anchors: move anchors, is_closed: true })
+}
+
+pub fn ellipse(b: Bounds) -> Path {
+    let center = b.center()
+    let (rx, ry) = ((b.right - b.left) * 0.5, (b.bottom - b.top) * 0.5)
+    Path.of(Contour {
+        is_closed: true
+        anchors: [
+            Anchor.smooth(at(center.x, b.top), at(center.x + rx * QUARTER, b.top))
+            Anchor.smooth(at(b.right, center.y), at(b.right, center.y + ry * QUARTER))
+            Anchor.smooth(at(center.x, b.bottom), at(center.x - rx * QUARTER, b.bottom))
+            Anchor.smooth(at(b.left, center.y), at(b.left, center.y - ry * QUARTER))
+        ]
+    })
+}
+
+pub fn line(from: Point, to: Point) -> Path { Path.of(Contour { anchors: [Anchor.corner(from), Anchor.corner(to)] }) }
+
+/// A shape with equal sides. The first corner is above the center, turned by `angle`.
+pub fn regular_polygon(center: Point, radius: f64, sides: u64, angle: f64) -> Path {
+    let count = std.num.max(sides, 3)
+    polygon([circle_place(center, radius, angle, i.to_f64() / count.to_f64()) for i in 0..count])
+}
+
+/// `inner` is the share of the radius that the corners between the tips have.
+pub fn star(center: Point, radius: f64, inner: f64, tips: u64, angle: f64) -> Path {
+    let count = std.num.max(tips, 3) * 2
+    polygon([circle_place(center, if i % 2 == 0 { radius } else { radius * inner }, angle, i.to_f64() / count.to_f64()) for i in 0..count])
+}
+
+/// The place after a share of a clockwise turn that starts at the top.
+priv fn circle_place(center: Point, radius: f64, angle: f64, share: f64) -> Point {
+    let turn = angle + 2.0 * std.f64.PI * share
+    at(center.x + radius * std.f64.sin(turn), center.y - radius * std.f64.cos(turn))
+}
+
+/// A line that turns outwards. Each turn is `1 - decay` times smaller than the one around it.
+pub fn spiral(center: Point, radius: f64, decay: f64, quarters: u64, angle: f64) -> Path {
+    let path = Path {}
+    let step = std.f64.PI * 0.5
+    let size = radius
+    for i in 0..quarters {
+        let next = size * std.num.clamp(decay, 0.05, 1.0)
+        let from = angle - step * i.to_f64()
+        let to = from - step
+        let (a, d) = (center.plus(at(std.f64.cos(from), std.f64.sin(from)).times(size)), center.plus(at(std.f64.cos(to), std.f64.sin(to)).times(next)))
+        if i == 0 { path.move_to(a) }
+        let b = a.plus(at(std.f64.sin(from), -std.f64.cos(from)).times(size * QUARTER))
+        let c = d.minus(at(std.f64.sin(to), -std.f64.cos(to)).times(next * QUARTER))
+        path.curve_to(b, c, d)
+        size = next
+    }
+    path
+}

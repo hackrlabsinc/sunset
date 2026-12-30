@@ -1,0 +1,62 @@
+namespace shape
+
+fn filled(path: Path, rule: FillRule, width: u64, height: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(width * height, 0.0)
+    Edges.of(path.flatten(Matrix {}, 0.005)).cover(rule, 0, 0, width, mut out.view_of_mut())
+    out
+}
+
+fn sum(values: [f32]) -> f64 {
+    let total: f64 = 0.0
+    for value in values { total += value.to_f64() }
+    total
+}
+
+test "a rectangle covers its exact share of the pixels at its sides" {
+    let out = filled(rectangle(Bounds.of(1.25, 1.0, 2.0, 1.0)), .NonZero, 5, 3)
+    assert out[5] == 0.0 && out[6] == 0.75 && out[7] == 1.0 && out[8] == 0.25 && out[9] == 0.0
+    assert out[1] == 0.0 && out[11] == 0.0
+}
+
+test "a circle covers its area" {
+    let area = sum(filled(ellipse(Bounds.of(2.0, 2.0, 60.0, 60.0)), .NonZero, 64, 64))
+    assert std.f64.abs(area - std.f64.PI * 900.0) < 1.0
+}
+
+test "the rule decides about a hole" {
+    let path = rectangle(Bounds.of(0.0, 0.0, 10.0, 10.0))
+    path.append(rectangle(Bounds.of(2.0, 2.0, 6.0, 6.0)))
+    assert std.f64.abs(sum(filled(path, .NonZero, 10, 10)) - 100.0) < 0.01
+    assert std.f64.abs(sum(filled(path, .EvenOdd, 10, 10)) - 64.0) < 0.01
+}
+
+test "a part in the middle is the same as in the whole" {
+    let edges = Edges.of(ellipse(Bounds.of(0.0, 0.0, 40.0, 40.0)).flatten(Matrix {}, 0.05))
+    let whole: Vec<f32> = Vec.filled(1600, 0.0)
+    edges.cover(.NonZero, 0, 0, 40, mut whole.view_of_mut())
+    let part: Vec<f32> = Vec.filled(100, 0.0)
+    edges.cover(.NonZero, 5, 7, 10, mut part.view_of_mut())
+    for y in 0..10 { for x in 0..10 { assert std.f32.abs(part[y * 10 + x] - whole[(y + 7) * 40 + x + 5]) < 0.0001 } }
+}
+
+test "the outline of a line is as wide as its stroke" {
+    let stroke = Stroke { width: 4.0 }
+    let out: Vec<f32> = Vec.filled(400, 0.0)
+    let outline = stroke.outline(line(at(5.0, 10.0), at(15.0, 10.0)).flatten(Matrix {}, 0.05), 0.05)
+    Edges.of(outline).cover(.NonZero, 0, 0, 20, mut out.view_of_mut())
+    assert std.f64.abs(sum(out) - 40.0) < 0.05
+}
+
+test "dashes leave out the gaps" {
+    let stroke = Stroke { width: 2.0, dashes: [3.0, 2.0] }
+    let out: Vec<f32> = Vec.filled(400, 0.0)
+    Edges.of(stroke.outline(line(at(0.0, 10.0), at(20.0, 10.0)).flatten(Matrix {}, 0.05), 0.05)).cover(.NonZero, 0, 0, 20, mut out.view_of_mut())
+    assert std.f64.abs(sum(out) - 24.0) < 0.05
+}
+
+test "a square stroke with miters has full corners" {
+    let stroke = Stroke { width: 2.0 }
+    let out: Vec<f32> = Vec.filled(400, 0.0)
+    Edges.of(stroke.outline(rectangle(Bounds.of(5.0, 5.0, 10.0, 10.0)).flatten(Matrix {}, 0.05), 0.05)).cover(.NonZero, 0, 0, 20, mut out.view_of_mut())
+    assert std.f64.abs(sum(out) - (144.0 - 64.0)) < 0.05
+}

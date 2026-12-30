@@ -1,0 +1,218 @@
+/// Turns paths into coverage: how much of each pixel is inside.
+namespace shape
+
+/// Straight lines through points, without a line from the last to the first.
+pub struct Polyline { pub points: Vec<Point> = [], pub is_closed: bool = false }
+
+/// The lines of a transformed path. No point of a curve is further than `tolerance` from them.
+pub fn Path.flatten(p: Path, m: Matrix, tolerance: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    for contour in p.contours {
+        if contour.anchors.is_empty() { continue }
+        let points: Vec<Point> = [m.apply(contour.anchors[0].point)]
+        for i in 0..contour.len() { contour.curve(i).transformed(m).flatten_into(tolerance, mut points) }
+        if contour.is_closed && points.len() > 1 { points.truncate(points.len() - 1) }
+        out.push(Polyline { points: move points, is_closed: contour.is_closed })
+    }
+    out
+}
+
+/// Adds the points after the first one.
+fn Cubic.flatten_into(q: Cubic, tolerance: f64, mut points: Vec<Point>) {
+    let steps = q.steps(tolerance)
+    for i in 1..steps { points.push(q.at(i.to_f64() / steps.to_f64())) }
+    points.push(q.d)
+}
+
+/// How many equal parts are straight enough.
+pub fn Cubic.steps(q: Cubic, tolerance: f64) -> u64 {
+    if q.is_straight() { return 1 }
+    // The second derivative says how far a chord can be from the curve.
+    let bend = std.num.max(q.a.minus(q.b.times(2.0)).plus(q.c).length(), q.b.minus(q.c.times(2.0)).plus(q.d).length())
+    let steps = std.f64.ceil(std.f64.sqrt(0.75 * bend / tolerance))
+    std.num.clamp(steps, 1.0, 512.0).to_u64()
+}
+
+/// A line that isn't level, from its top to its bottom.
+@derive(Copy)
+priv struct Edge {
+    top: f64
+    bottom: f64
+    /// Where it is at `top`, and how far it goes to the right for each pixel down.
+    x: f64
+    slope: f64
+    /// 1 if the path goes down here, and -1 if it goes up.
+    winding: i32
+}
+
+/// Lines that are ready to fill. Closed or not, every polyline is filled as if it were closed.
+pub struct Edges {
+    edges: Vec<Edge> = []
+    pub bounds: Bounds = Bounds.nothing()
+}
+
+pub fn Edges.of(lines: [Polyline]) -> Edges {
+    let out = Edges {}
+    for line in lines { out.add(line) }
+    out.edges.sort_by { (a: Edge, b: Edge) -> std.Ordering => if a.top < b.top { .Less } else if a.top > b.top { .Greater } else { .Equal } }
+    out
+}
+
+priv fn Edges.add(mut e: Edges, line: Polyline) {
+    let count = line.points.len()
+    for i in 0..count {
+        let (a, b) = (line.points[i], line.points[(i + 1) % count])
+        e.bounds = e.bounds.with_point(a)
+        if a.y == b.y { continue }
+        let (top, bottom, winding): (Point, Point, i32) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) }
+        e.edges.push(Edge { top: top.y, bottom: bottom.y, x: top.x, slope: (bottom.x - top.x) / (bottom.y - top.y), winding })
+    }
+}
+
+pub fn Edges.is_empty(e: Edges) -> bool { e.edges.is_empty() }
+
+/// Rows of samples in each row of pixels.
+priv const SAMPLES: u64 = 8
+
+@derive(Copy)
+priv struct Crossing { x: f64, winding: i32 }
+
+/// Writes how much of each pixel is inside, from 0 to 1. The first pixel of `out` is at `(x, y)`,
+/// and each row has `width` of them.
+pub fn Edges.cover(e: Edges, rule: FillRule, x: i64, y: i64, width: u64, mut out: [f32]) {
+    if width == 0 { return }
+    let height = out.len() / width
+    let (left, right) = (x.to_f64(), x.to_f64() + width.to_f64())
+    let changes: Vec<f32> = Vec.filled(width + 2, 0.0)
+    let crossings: Vec<Crossing> = []
+    let active: Vec<u64> = []
+    let next: u64 = 0
+    for row in 0..height {
+        let top = (y + row.to_i64()).to_f64()
+        for i in 0..width { out[row * width + i] = 0.0 }
+        while next < e.edges.len() && e.edges[next].top < top + 1.0 {
+            if e.edges[next].bottom > top { active.push(next) }
+            next += 1
+        }
+        active.retain { i => e.edges[i].bottom > top }
+        if active.is_empty() { continue }
+        for change in mut changes { change = 0.0 }
+        let has_any = false
+        for sample in 0..SAMPLES {
+            let at = top + (sample.to_f64() + 0.5) / SAMPLES.to_f64()
+            crossings.clear()
+            for i in active {
+                let edge = e.edges[i]
+                if edge.top <= at && edge.bottom > at { crossings.push(Crossing { x: edge.x + (at - edge.top) * edge.slope, winding: edge.winding }) }
+            }
+            sort_crossings(mut crossings)
+            if add_spans(crossings, rule, left, right, mut changes) { has_any = true }
+        }
+        if !has_any { continue }
+        let sum: f32 = 0.0
+        for i in 0..width {
+            sum += changes[i]
+            out[row * width + i] = std.num.clamp(sum / SAMPLES.to_f32(), 0.0, 1.0)
+        }
+    }
+}
+
+/// There are few of them, and they are nearly in order.
+priv fn sort_crossings(mut list: Vec<Crossing>) {
+    for i in 1..list.len() {
+        let held = list[i]
+        let at = i
+        while at > 0 && list[at - 1].x > held.x {
+            list[at] = list[at - 1]
+            at -= 1
+        }
+        list[at] = held
+    }
+}
+
+/// Adds the parts of one row of samples that are inside.
+priv fn add_spans(crossings: [Crossing], rule: FillRule, left: f64, right: f64, mut changes: [f32]) -> bool {
+    let winding: i32 = 0
+    let start: f64 = 0.0
+    let has_any = false
+    for crossing in crossings {
+        let was_inside = is_inside(winding, rule)
+        winding += crossing.winding
+        let is_in = is_inside(winding, rule)
+        if !was_inside && is_in { start = crossing.x }
+        if was_inside && !is_in && crossing.x > left && start < right {
+            add_step(std.num.max(start, left) - left, 1.0, mut changes)
+            add_step(std.num.min(crossing.x, right) - left, -1.0, mut changes)
+            has_any = true
+        }
+    }
+    has_any
+}
+
+fn is_inside(winding: i32, rule: FillRule) -> bool { if rule == .NonZero { winding != 0 } else { winding % 2 != 0 } }
+
+/// Splits a step between two pixels, so that the sum up to a pixel is its exact share.
+priv fn add_step(x: f64, by: f32, mut changes: [f32]) {
+    let whole = std.f64.floor(x)
+    let part = (x - whole).to_f32()
+    let i = whole.to_u64()
+    changes[i] += by * (1.0 - part)
+    changes[i + 1] += by * part
+}
+
+/// How many times the path goes around `p`.
+pub fn winding_at(lines: [Polyline], p: Point) -> i32 {
+    let winding: i32 = 0
+    for line in lines {
+        let count = line.points.len()
+        for i in 0..count {
+            let (a, b) = (line.points[i], line.points[(i + 1) % count])
+            if (a.y <= p.y) == (b.y <= p.y) { continue }
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
+            if x > p.x { winding += if a.y < b.y { 1 } else { -1 } }
+        }
+    }
+    winding
+}
+
+pub fn Path.contains(p: Path, point: Point, rule: FillRule) -> bool {
+    if !p.bounds().contains(point) { return false }
+    is_inside(winding_at(p.flatten(Matrix {}, 0.1), point), rule)
+}
+
+/// The closest place on a path.
+@derive(Copy, Show)
+pub struct Near { pub contour: u64, pub curve: u64, pub t: f64, pub point: Point, pub distance: f64 }
+
+pub fn Path.nearest(p: Path, to: Point) -> Option<Near> {
+    let best: Option<Near> = .None
+    for c in 0..p.contours.len() {
+        for i in 0..p.contours[c].len() {
+            let (t, distance) = p.contours[c].curve(i).nearest(to)
+            if best is .Some(found) && found.distance <= distance { continue }
+            best = .Some(Near { contour: c, curve: i, t, point: p.contours[c].curve(i).at(t), distance })
+        }
+    }
+    best
+}
+
+/// Where the curve is closest to `to`, and how far that is.
+pub fn Cubic.nearest(q: Cubic, to: Point) -> (f64, f64) {
+    let steps: u64 = if q.is_straight() { 4 } else { 24 }
+    let (best, distance): (f64, f64) = (0.0, 1.0e300)
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let d = q.at(t).distance(to)
+        if d < distance { best = t; distance = d }
+    }
+    let step = 0.5 / steps.to_f64()
+    while step > 0.0000001 {
+        let is_better = false
+        for t in [std.num.max(best - step, 0.0), std.num.min(best + step, 1.0)] {
+            let d = q.at(t).distance(to)
+            if d < distance { best = t; distance = d; is_better = true }
+        }
+        if !is_better { step = step * 0.5 }
+    }
+    (best, distance)
+}

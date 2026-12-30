@@ -1,0 +1,284 @@
+/// Lines with a width, as outlines that can be filled.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Join { Miter, Round, Bevel }
+
+/// Which side of the path the line is on. Open paths are always in the middle.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StrokeSide { Center, Inside, Outside }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Arrow { None, Triangle, Open, Stealth, Circle, Square, Diamond, Bar }
+
+/// A place where a line has another width. `left` and `right` are shares of half its width.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WidthPoint { pub at: f64, pub left: f64, pub right: f64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Stroke {
+    pub width: f64 = 1.0
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    /// A corner that is longer than this many widths becomes a bevel.
+    pub miter_limit: f64 = 10.0
+    pub side: StrokeSide = .Center
+    /// The lengths of lines and gaps in turn. Empty for a line without gaps.
+    pub dashes: Vec<f64> = []
+    pub dash_offset: f64 = 0.0
+    pub start: Arrow = .None
+    pub end: Arrow = .None
+    /// The size of the arrowheads, where 1 is normal.
+    pub arrow_scale: f64 = 1.0
+    /// From the start to the end of the path. Empty for the same width everywhere.
+    pub profile: Vec<WidthPoint> = []
+}
+
+/// How far the outline can be from the path.
+pub fn Stroke.reach(s: Stroke) -> f64 {
+    let widest: f64 = 1.0
+    for point in s.profile { widest = std.num.max(widest, std.num.max(point.left, point.right)) }
+    let half = s.width * 0.5 * widest * if s.side == .Center { 1.0 } else { 2.0 }
+    let corners = if s.join == .Miter { half * std.num.max(s.miter_limit, 1.0) } else { half * 1.5 }
+    let arrows = if s.start == .None && s.end == .None { 0.0 } else { s.width * 5.0 * s.arrow_scale }
+    std.num.max(corners, arrows) + 1.0
+}
+
+/// The outline of a stroke. It overlaps itself, so fill it with `NonZero`. `tolerance` is how far
+/// round parts may be from a circle.
+pub fn Stroke.outline(s: Stroke, lines: [Polyline], tolerance: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    for line in lines {
+        let clean = without_repeats(line)
+        if clean.points.is_empty() { continue }
+        if clean.points.len() == 1 {
+            if s.cap != .Butt { add_dot(s, clean.points[0], tolerance, mut out) }
+            continue
+        }
+        let total = clean.length()
+        if s.dashes.is_empty() || !has_length(s.dashes) { s.outline_line(clean, 0.0, total, tolerance, mut out) } else {
+            for (dash, from) in cut_dashes(clean, s.dashes, s.dash_offset) { s.outline_line(dash, from, total, tolerance, mut out) }
+        }
+        if !clean.is_closed { s.add_arrows(clean, tolerance, mut out) }
+    }
+    out
+}
+
+priv fn has_length(dashes: [f64]) -> bool {
+    let sum: f64 = 0.0
+    for dash in dashes { sum += dash }
+    sum > 0.0001
+}
+
+pub fn Polyline.length(line: Polyline) -> f64 {
+    let length: f64 = 0.0
+    for i in 1..line.points.len() { length += line.points[i - 1].distance(line.points[i]) }
+    if line.is_closed && line.points.len() > 1 { length + line.points[line.points.len() - 1].distance(line.points[0]) } else { length }
+}
+
+priv fn without_repeats(line: Polyline) -> Polyline {
+    let points: Vec<Point> = []
+    for point in line.points { if points.is_empty() || points[points.len() - 1].distance(point) > 0.00001 { points.push(point) } }
+    while line.is_closed && points.len() > 1 && points[0].distance(points[points.len() - 1]) <= 0.00001 { points.truncate(points.len() - 1) }
+    let is_closed = line.is_closed && points.len() > 2
+    Polyline { points: move points, is_closed }
+}
+
+/// The dashes of a line, each with how far along the line it starts.
+priv fn cut_dashes(line: Polyline, dashes: [f64], offset: f64) -> Vec<(Polyline, f64)> {
+    let period: f64 = 0.0
+    for dash in dashes { period += std.num.max(dash, 0.0) }
+    // An odd list goes on with lines and gaps swapped.
+    let count = if dashes.len() % 2 == 0 { dashes.len() } else { dashes.len() * 2 }
+    if dashes.len() % 2 != 0 { period = period * 2.0 }
+    let out: Vec<(Polyline, f64)> = []
+    let index: u64 = 0
+    let at = offset - std.f64.floor(offset / period) * period
+    while at >= std.num.max(dashes[index % dashes.len()], 0.0) {
+        at -= std.num.max(dashes[index % dashes.len()], 0.0)
+        index = (index + 1) % count
+    }
+    let left = std.num.max(dashes[index % dashes.len()], 0.0) - at
+    let points = line.points.clone()
+    if line.is_closed { points.push(line.points[0]) }
+    let current: Vec<Point> = if index % 2 == 0 { [points[0]] } else { [] }
+    let (start, travelled): (f64, f64) = (0.0, 0.0)
+    for i in 1..points.len() {
+        let from = points[i - 1]
+        let length = from.distance(points[i])
+        let done: f64 = 0.0
+        while length - done > left {
+            done += left
+            let here = from.mix(points[i], done / length)
+            if index % 2 == 0 {
+                current.push(here)
+                out.push((Polyline { points: std.mem.take(mut current) }, start))
+            } else { current = [here]; start = travelled + done }
+            index = (index + 1) % count
+            left = std.num.max(dashes[index % dashes.len()], 0.0)
+            // Dots have no length, but would never end the loop.
+            if left == 0.0 && index % 2 == 0 {
+                out.push((Polyline { points: [here, here.plus(points[i].minus(from).unit().times(0.0001))] }, travelled + done))
+                current = []
+                index = (index + 1) % count
+                left = std.num.max(dashes[index % dashes.len()], 0.01)
+            }
+        }
+        left -= length - done
+        travelled += length
+        if index % 2 == 0 { current.push(points[i]) }
+    }
+    if index % 2 == 0 && current.len() > 1 { out.push((Polyline { points: move current }, start)) }
+    out
+}
+
+/// Half of the width on both sides, at a share of the whole path.
+priv fn Stroke.halves(s: Stroke, share: f64) -> (f64, f64) {
+    let half = s.width * 0.5
+    if s.profile.is_empty() { return (half, half) }
+    let before = s.profile[0]
+    for point in s.profile {
+        if point.at >= share {
+            let span = point.at - before.at
+            let t = if span > 0.0 { (share - before.at) / span } else { 1.0 }
+            // Widths change slowly near each point.
+            let eased = t * t * (3.0 - 2.0 * t)
+            return (half * (before.left + (point.left - before.left) * eased), half * (before.right + (point.right - before.right) * eased))
+        }
+        before = point
+    }
+    (half * before.left, half * before.right)
+}
+
+/// Adds the outline of one line, as a quad for each part and a patch for each corner. Overlaps
+/// don't matter as long as all of them wind the same way.
+priv fn Stroke.outline_line(s: Stroke, line: Polyline, from: f64, total: f64, tolerance: f64, mut out: Vec<Polyline>) {
+    let points = line.points.clone()
+    if line.is_closed { points.push(line.points[0]) }
+    let travelled = from
+    let last = points.len() - 1
+    for i in 0..last {
+        let (a, b) = (points[i], points[i + 1])
+        let ahead = b.minus(a).unit()
+        let side = ahead.turned()
+        let next = travelled + a.distance(b)
+        let (left_a, right_a) = s.halves(travelled / total)
+        let (left_b, right_b) = s.halves(next / total)
+        push_wound([a.minus(side.times(left_a)), b.minus(side.times(left_b)), b.plus(side.times(right_b)), a.plus(side.times(right_a))], mut out)
+        if i + 1 < last || line.is_closed {
+            let after = points[if i + 1 < last { i + 2 } else { 1 }].minus(b).unit()
+            s.add_join(b, ahead, after, left_b, right_b, tolerance, mut out)
+        } else { s.add_cap(b, ahead, std.num.max(left_b, right_b), tolerance, mut out) }
+        if i == 0 && !line.is_closed { s.add_cap(a, ahead.times(-1.0), std.num.max(left_a, right_a), tolerance, mut out) }
+        travelled = next
+    }
+}
+
+/// Adds a polygon so that it winds to the right.
+fn push_wound(points: [Point], mut out: Vec<Polyline>) {
+    let area: f64 = 0.0
+    for i in 0..points.len() { area += points[i].cross(points[(i + 1) % points.len()]) }
+    if area == 0.0 { return }
+    let list = points.to_vec()
+    if area < 0.0 { list.reverse() }
+    out.push(Polyline { points: move list, is_closed: true })
+}
+
+priv fn Stroke.add_join(s: Stroke, at: Point, ahead: Point, after: Point, left: f64, right: f64, tolerance: f64, mut out: Vec<Polyline>) {
+    let turn = ahead.cross(after)
+    let along = ahead.dot(after)
+    if std.f64.abs(turn) < 0.000001 && along > 0.0 { return }
+    // The outer side is the one the path turns away from.
+    let is_left = turn > 0.0
+    let half = if is_left { left } else { right }
+    let sign: f64 = if is_left { -1.0 } else { 1.0 }
+    let (a, b) = (at.plus(ahead.turned().times(half * sign)), at.plus(after.turned().times(half * sign)))
+    // A flattened curve turns a little at each point, which always looks round.
+    let is_corner = along < 0.96
+    if s.join == .Round || !is_corner { return add_arc(at, a, b, half, tolerance, mut out) }
+    // The length of a corner is one over the sine of half its angle.
+    let sine = std.f64.sqrt(std.num.max((1.0 + along) * 0.5, 0.0))
+    if s.join == .Miter && sine > 0.0001 && 1.0 / sine <= s.miter_limit {
+        let tip = at.plus(a.minus(at).plus(b.minus(at)).unit().times(half / sine))
+        push_wound([at, a, tip, b], mut out)
+    } else { push_wound([at, a, b], mut out) }
+}
+
+/// A slice of a circle from `a` to `b`, the short way around.
+priv fn add_arc(center: Point, a: Point, b: Point, radius: f64, tolerance: f64, mut out: Vec<Polyline>) {
+    let (from, to) = (a.minus(center), b.minus(center))
+    let angle = std.f64.atan2(from.cross(to), from.dot(to))
+    let count = arc_steps(radius, std.f64.abs(angle), tolerance)
+    let points: Vec<Point> = [center]
+    for i in 0..=count { points.push(center.plus(Matrix.turning(angle * i.to_f64() / count.to_f64()).apply(from))) }
+    push_wound(points, mut out)
+}
+
+fn arc_steps(radius: f64, angle: f64, tolerance: f64) -> u64 {
+    if radius <= tolerance { return 1 }
+    let step = 2.0 * std.f64.acos(1.0 - tolerance / radius)
+    std.num.clamp(std.f64.ceil(angle / step), 1.0, 256.0).to_u64()
+}
+
+/// Adds the end of a line that goes towards `ahead`.
+priv fn Stroke.add_cap(s: Stroke, at: Point, ahead: Point, half: f64, tolerance: f64, mut out: Vec<Polyline>) {
+    let side = ahead.turned().times(half)
+    match s.cap {
+        .Butt => ()
+        .Square => {
+            let tip = ahead.times(half)
+            push_wound([at.minus(side), at.minus(side).plus(tip), at.plus(side).plus(tip), at.plus(side)], mut out)
+        }
+        .Round => {
+            let tip = at.plus(ahead.times(half))
+            add_arc(at, at.minus(side), tip, half, tolerance, mut out)
+            add_arc(at, tip, at.plus(side), half, tolerance, mut out)
+        }
+    }
+}
+
+priv fn add_dot(s: Stroke, at: Point, tolerance: f64, mut out: Vec<Polyline>) {
+    let half = s.width * 0.5
+    if s.cap == .Square { return push_wound(Bounds { left: at.x - half, top: at.y - half, right: at.x + half, bottom: at.y + half }.corners(), mut out) }
+    out.push(Polyline { points: circle_points(at, half, tolerance), is_closed: true })
+}
+
+fn circle_points(center: Point, radius: f64, tolerance: f64) -> Vec<Point> {
+    let count = std.num.max(arc_steps(radius, 2.0 * std.f64.PI, tolerance), 8)
+    [center.plus(Matrix.turning(2.0 * std.f64.PI * i.to_f64() / count.to_f64()).apply(at(radius, 0.0))) for i in 0..count]
+}
+
+priv fn Stroke.add_arrows(s: Stroke, line: Polyline, tolerance: f64, mut out: Vec<Polyline>) {
+    let last = line.points.len() - 1
+    s.add_arrow(s.start, line.points[0], line.points[0].minus(line.points[1]).unit(), tolerance, mut out)
+    s.add_arrow(s.end, line.points[last], line.points[last].minus(line.points[last - 1]).unit(), tolerance, mut out)
+}
+
+/// The tip goes past the end of the line, so that the line doesn't show beside it.
+priv fn Stroke.add_arrow(s: Stroke, arrow: Arrow, end: Point, ahead: Point, tolerance: f64, mut out: Vec<Polyline>) {
+    let size = std.num.max(s.width, 1.0) * s.arrow_scale
+    let side = ahead.turned()
+    // From a head at the origin that points to the right.
+    let m = Matrix { a: ahead.x * size, b: ahead.y * size, c: side.x * size, d: side.y * size, e: end.x, f: end.y }
+    match arrow {
+        .None => ()
+        .Triangle => push_placed(m, [at(3.0, 0.0), at(-1.0, 2.0), at(-1.0, -2.0)], mut out)
+        .Stealth => push_placed(m, [at(3.0, 0.0), at(-1.5, 2.0), at(-0.5, 0.0), at(-1.5, -2.0)], mut out)
+        .Open => {
+            push_placed(m, [at(1.4, 0.0), at(0.0, 0.0), at(-2.0, 2.0), at(-1.3, 2.7)], mut out)
+            push_placed(m, [at(1.4, 0.0), at(0.0, 0.0), at(-2.0, -2.0), at(-1.3, -2.7)], mut out)
+        }
+        .Circle => out.push(Polyline { points: circle_points(end, 1.8 * size, tolerance), is_closed: true })
+        .Square => push_placed(m, [at(-1.6, -1.6), at(1.6, -1.6), at(1.6, 1.6), at(-1.6, 1.6)], mut out)
+        .Diamond => push_placed(m, [at(2.2, 0.0), at(0.0, 2.2), at(-2.2, 0.0), at(0.0, -2.2)], mut out)
+        .Bar => push_placed(m, [at(0.0, -2.2), at(1.0, -2.2), at(1.0, 2.2), at(0.0, 2.2)], mut out)
+    }
+}
+
+priv fn push_placed(m: Matrix, points: [Point], mut out: Vec<Polyline>) {
+    let placed: Vec<Point> = [m.apply(point) for point in points]
+    push_wound(placed, mut out)
+}
