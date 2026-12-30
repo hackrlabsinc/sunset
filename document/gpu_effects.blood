@@ -21,7 +21,7 @@ struct GpuTask { work: GpuWork, job: u64 }
 @derive(Copy)
 enum GpuWork {
     /// Draws a part of the screen.
-    View(graphics.Texture)
+    View { texture: graphics.Texture, width: u64, height: u64 }
     /// Draws a node by itself into the scratch memory.
     Layer { width: u64, height: u64 }
     /// Changes planes in the scratch memory.

@@ -57,7 +57,7 @@ fn gpu_difference(mut g: GpuView, mut d: Document, mut cache: Cache, area: paint
     let .Some(texture) = g.gpu.texture(area.width, area.height) else { return (999, 999) }
     // With boards, transparent parts stay transparent.
     let paper = Paper { canvas: d.area(), right: 0.0, bottom: 0.0, has_boards: true }
-    if !g.draw(cache, d, [GpuTarget { texture, area }], scale, paper) { return (998, 998) }
+    if !g.draw(cache, d, [GpuTarget { texture, area, stale: area }], scale, paper) { return (998, 998) }
     let .Some(shown) = g.gpu.read(texture) else { return (997, 997) }
     texture.release()
     let p = cache.render(d, area, scale)

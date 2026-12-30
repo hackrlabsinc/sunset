@@ -29,7 +29,7 @@ fn count_different(d: document.Document, ratio: f64) -> u64 needs { graphics.Nat
     let count: u64 = 0
     for key in [paint.TileKey { column: 0, row: 0 }, paint.TileKey { column: 1, row: 0 }, paint.TileKey { column: 1, row: 1 }] {
         let .Some(texture) = gpu.texture(TILE.to_u64(), TILE.to_u64()) else { return 999_998 }
-        if !view.draw(cache, changed, [document.GpuTarget { texture, area: tile_area(key) }], ratio, paper) { return 999_997 }
+        if !view.draw(cache, changed, [document.GpuTarget { texture, area: tile_area(key), stale: tile_area(key) }], ratio, paper) { return 999_997 }
         let .Some(shown) = gpu.read(texture) else { return 999_996 }
         texture.release()
         let wanted = draw_part(cache, changed, tile_area(key), ratio, paper)

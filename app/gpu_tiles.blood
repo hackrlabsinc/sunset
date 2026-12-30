@@ -36,10 +36,10 @@ priv fn ViewTiles.draw_together(
     let targets: Vec<document.GpuTarget> = []
     let fresh: Vec<(paint.TileKey, ui.ImageId, graphics.Texture)> = []
     for key in keys {
-        if t.shown.get_view(key) is .Some(tile) && tile.texture is .Some(texture) { targets.push(document.GpuTarget { texture, area: tile_area(key) }); continue }
+        if t.shown.get_view(key) is .Some(tile) && tile.texture is .Some(texture) { targets.push(document.GpuTarget { texture, area: tile_area(key), stale: tile.stale }); continue }
         let .Some((image, texture)) = make_target(gpu.gpu(), mut window) else { break }
         fresh.push((key, image, texture))
-        targets.push(document.GpuTarget { texture, area: tile_area(key) })
+        targets.push(document.GpuTarget { texture, area: tile_area(key), stale: tile_area(key) })
     }
     if targets.len() < keys.len() || !gpu.draw(cache, d, targets, ratio, paper) {
         for (_, image, texture) in fresh { window.release_image(image); texture.release() }

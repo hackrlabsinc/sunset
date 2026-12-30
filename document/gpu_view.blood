@@ -49,9 +49,9 @@ pub struct Paper {
     pub has_boards: bool
 }
 
-/// A texture, and the part of the document that it shows.
+/// A texture, the part of the document that it shows, and what of that has to be drawn again.
 @derive(Copy)
-pub struct GpuTarget { pub texture: graphics.Texture, pub area: paint.Area }
+pub struct GpuTarget { pub texture: graphics.Texture, pub area: paint.Area, pub stale: paint.Area }
 
 /// The stack in the shader.
 priv const MAX_DEPTH: u64 = 16
@@ -187,7 +187,7 @@ priv fn GpuView.write_jobs(mut g: GpuView, s: Scene, d: Document, targets: [GpuT
     let all = paper.shown_together(targets)
     if !all.is_empty() && !g.make_nodes(s, d.nodes, all) { return false }
     for target in targets {
-        if !g.write_job(s, d, target, paper.shown(target.area), paper) { return false }
+        if !g.write_job(s, d, target, paper) { return false }
     }
     true
 }
@@ -195,9 +195,12 @@ priv fn GpuView.write_jobs(mut g: GpuView, s: Scene, d: Document, targets: [GpuT
 /// All of what shows, as pictures are drawn and made for all targets at once.
 priv fn Paper.shown_together(p: Paper, targets: [GpuTarget]) -> paint.Area {
     let out = paint.Area {}
-    for target in targets { out = out.with(p.shown(target.area)) }
+    for target in targets { out = out.with(p.read_part(target)) }
     out
 }
+
+/// The last pixels of the canvas and the outline of a selection look at the pixels next to them.
+priv fn Paper.read_part(p: Paper, target: GpuTarget) -> paint.Area { p.shown(target.area).common(target.stale.grown(1)) }
 
 priv fn Paper.shown(p: Paper, area: paint.Area) -> paint.Area { if p.has_boards { area } else { area.common(p.canvas) } }
 
@@ -216,14 +219,14 @@ priv fn GpuView.run_tasks(mut g: GpuView) -> bool needs { graphics.Native } {
     let (words, tiles): (graphics.Binding, graphics.Binding) = (.Storage(g.word_memory), .Storage(g.store.memory))
     for task in g.tasks {
         let job: graphics.Binding = .Uniform { buffer: g.jobs, offset: task.job * graphics.UNIFORM_STEP, size: JOB_SIZE }
-        if task.work is .View(texture) { g.gpu.dispatch(g.pipeline, [job, words, tiles, .Target(texture)], groups(texture.width), groups(texture.height)); continue }
+        if task.work is .View { texture, width, height } { g.gpu.dispatch(g.pipeline, [job, words, tiles, .Target(texture)], groups(width), groups(height)); continue }
         let .Some(effects) = g.effects else { return false }
         match task.work {
             .Layer { width, height } => g.gpu.dispatch(effects.layer, [job, words, tiles, scratch], groups(width), groups(height))
             .Mix { width, height } => g.gpu.dispatch(effects.mix, [job, words, .Unused, scratch], groups(width), groups(height))
             .Lines { count, blocks } => g.gpu.dispatch(effects.lines, [job, .Unused, .Unused, scratch], (count + 63) / 64, blocks)
             .Store => g.gpu.dispatch(effects.store, [job, .Unused, .Unused, scratch, tiles], groups(paint.SIDE), groups(paint.SIDE))
-            .View(_) => ()
+            .View { .. } => ()
         }
     }
     g.gpu.submit()
@@ -284,8 +287,9 @@ priv fn GpuView.send_words(mut g: GpuView) -> bool needs { graphics.Native } {
 }
 
 /// Writes the steps for one target, and what the shader has to know about it.
-priv fn GpuView.write_job(mut g: GpuView, s: Scene, d: Document, target: GpuTarget, shown: paint.Area, paper: Paper) -> bool needs { graphics.Native } {
+priv fn GpuView.write_job(mut g: GpuView, s: Scene, d: Document, target: GpuTarget, paper: Paper) -> bool needs { graphics.Native } {
     let area = target.area
+    let shown = paper.read_part(target)
     g.depth = 0
     let outline: u64 = 0
     let steps = Steps { words: [] }
@@ -308,14 +312,20 @@ priv fn GpuView.write_job(mut g: GpuView, s: Scene, d: Document, target: GpuTarg
     steps.add(0, [])
     let start = g.words.len()
     g.words.append_copy(steps.words)
-    let is_shown = !shown.is_empty()
-    let place: [i64; 4] = if is_shown { [shown.x - area.x, shown.y - area.y, shown.right() - area.x, shown.bottom() - area.y] } else { [0; 4] }
-    g.add_task(.View(target.texture), [
+    let place = corners(paper.shown(area), area)
+    let part = corners(target.stale.common(area), area)
+    g.add_task(.View { texture: target.texture, width: (part[2] - part[0]).to_u64(), height: (part[3] - part[1]).to_u64() }, [
         start.to_u32(), if paper.has_boards { 1 } else { 0 }, whole(area.x), whole(area.y)
         whole(place[0]), whole(place[1]), whole(place[2]), whole(place[3])
         end_of(paper.right, area.x), end_of(paper.bottom, area.y), outline.to_u32(), 0
+        whole(part[0]), whole(part[1]), whole(part[2]), whole(part[3])
     ])
     true
+}
+
+/// The first and last corner of a part of an area, from the corner of that.
+priv fn corners(part: paint.Area, area: paint.Area) -> [i64; 4] {
+    if part.is_empty() { [0; 4] } else { [part.x - area.x, part.y - area.y, part.right() - area.x, part.bottom() - area.y] }
 }
 
 /// The bits of where the canvas ends. A last pixel that is too little in it to show isn't.
