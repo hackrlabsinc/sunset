@@ -83,60 +83,90 @@ priv fn average_line(from: [f32], mut to: [f32], half: f32) {
 }
 
 /// The most samples that a pixel of a radial blur takes. One more than a power of 2.
-priv const SAMPLES: u64 = 129
+const SAMPLES: u64 = 129
 
-/// How many steps of the finest samples to go at once, when the pixel moves this far.
+/// How many of the finest samples to go at once, when the pixel moves this far: 1, 2, 4, 8 or 16. This is
+/// its power of 2.
 @inline(always)
-priv fn sample_step(way: f64) -> u64 { if way > 96.0 { 1 } else if way > 48.0 { 2 } else if way > 24.0 { 4 } else if way > 12.0 { 8 } else { 16 } }
+fn sample_level(way: f64) -> u64 { if way > 96.0 { 0 } else if way > 48.0 { 1 } else if way > 24.0 { 2 } else if way > 12.0 { 3 } else { 4 } }
 
-/// Averages what is inside of the frame at the places that `at` gives for -0.5 to 0.5. None is further
-/// than half of `way` from `middle`.
-@inline(always)
-priv fn Picture.average_way(p: Picture, inside: Area, middle: shape.Point, way: f64, at: (u64) -> shape.Point) -> [f32; 4] {
-    let near = way * 0.5 + 2.0
-    let shared = inside.common(p.area)
-    let is_inside = middle.x - near > shared.x.to_f64() && middle.y - near > shared.y.to_f64() && middle.x + near < shared.right().to_f64() && middle.y + near < shared.bottom().to_f64()
-    if is_inside { return p.average_way_inside(way, at) }
-    let sum: [f32; 4] = [0.0; 4]
-    let total: f32 = 0.0
-    let step = sample_step(way)
-    let i: u64 = 0
-    while i < SAMPLES {
-        let place = at(i)
-        if inside.contains(std.f64.floor(place.x).to_i64(), std.f64.floor(place.y).to_i64()) {
-            let c = p.between(place.x, place.y)
-            for k in 0..4u64 { sum[k] += c[k] }
-            total += 1.0
+/// The way of all pixels around a center. A place `x` and `y` away from it moves to `x * along + y * across`
+/// and `y * along - x * across`. Each level has half as many samples, with room up to a multiple of 8.
+/// `exact` has those of level 0, to tell on which side of the frame's edge a place is.
+priv struct Way { center: shape.Point, exact: Vec<(f64, f64)>, along: Vec<Vec<f32>>, across: Vec<Vec<f32>> }
+
+/// `at` gives the two numbers for each sample, from 0 to 1.
+priv fn Way.of(center: shape.Point, at: (f64) -> (f64, f64)) -> Way {
+    let out = Way { center, exact: [at(i.to_f64() / (SAMPLES - 1).to_f64()) for i in 0..SAMPLES], along: [], across: [] }
+    for level in 0..5u64 {
+        let (along, across): (Vec<f32>, Vec<f32>) = ([], [])
+        for i in 0..way_samples(level) {
+            let (one, two) = out.exact[i << level]
+            along.push(one.to_f32())
+            across.push(two.to_f32())
         }
-        i += step
+        while along.len() % 8 != 0 { along.push(along[along.len() - 1]); across.push(across[across.len() - 1]) }
+        out.along.push(move along)
+        out.across.push(move across)
     }
-    if total <= 0.0 { return [0.0; 4] }
-    [sum[0] / total, sum[1] / total, sum[2] / total, sum[3] / total]
+    out
 }
 
-/// The same where every place has four pixels around it, which is most of them.
 @inline(always)
-priv fn Picture.average_way_inside(p: Picture, way: f64, at: (u64) -> shape.Point) -> [f32; 4] {
-    let (values, stride) = (p.pixels.view_of(), p.area.width * 4)
-    let (left, top) = (p.area.x.to_f64() + 0.5, p.area.y.to_f64() + 0.5)
-    let sum = std.simd.f32x4.splat(0.0)
-    let step = sample_step(way)
-    let i: u64 = 0
-    while i < SAMPLES {
-        let place = at(i)
-        let (x, y) = (place.x - left, place.y - top)
-        let (column, row) = (x.to_u32(), y.to_u32())
-        let tx = std.simd.f32x4.splat((x - column.to_f64()).to_f32())
-        let ty = std.simd.f32x4.splat((y - row.to_f64()).to_f32())
-        let first = row.to_u64() * stride + column.to_u64() * 4
-        let (above, below) = (values[first..first + 8], values[first + stride..first + stride + 8])
-        let (a, c) = (std.simd.f32x4.load_slice(above, 0), std.simd.f32x4.load_slice(below, 0))
-        let one = a + (std.simd.f32x4.load_slice(above, 4) - a) * tx
-        let two = c + (std.simd.f32x4.load_slice(below, 4) - c) * tx
-        sum = sum + (one + (two - one) * ty)
-        i += step
+priv fn way_samples(level: u64) -> u64 { ((SAMPLES - 1) >> level) + 1 }
+
+/// Averages what is inside of the frame on the way of a pixel, which is `length` long. `shared` is what of the
+/// frame the picture has.
+@inline(always)
+priv fn Picture.average_way(p: Picture, inside: Area, shared: Area, way: Way, away: shape.Point, length: f64) -> [f32; 4] {
+    let level = sample_level(length)
+    let (values, width) = (p.pixels.view_of(), p.area.width)
+    let (x_first, y_first) = (p.area.x.to_f64() + 0.5, p.area.y.to_f64() + 0.5)
+    let (left, top) = (std.simd.f32x8.splat((way.center.x - x_first).to_f32()), std.simd.f32x8.splat((way.center.y - y_first).to_f32()))
+    let (away_x, away_y) = (std.simd.f32x8.splat(away.x.to_f32()), std.simd.f32x8.splat(away.y.to_f32()))
+    let (along, across) = (way.along[level].view_of(), way.across[level].view_of())
+    // From here to there, four pixels are around a place, and rounding can't move it out of the frame.
+    let (low_x, high_x) = (std.simd.f32x8.splat((shared.x - p.area.x + 1).to_f32()), std.simd.f32x8.splat((shared.right() - p.area.x - 3).to_f32()))
+    let (low_y, high_y) = (std.simd.f32x8.splat((shared.y - p.area.y + 1).to_f32()), std.simd.f32x8.splat((shared.bottom() - p.area.y - 3).to_f32()))
+    // Each sum is of the pixels on the left, then of those on the right.
+    let (whole, shifted) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    let sum: [f32; 4] = [0.0; 4]
+    let total: u64 = 0
+    let (start, count) = (0u64, way_samples(level))
+    while start < count {
+        let size = std.num.min(count - start, 8)
+        let (one, two) = (std.simd.f32x8.load_slice(along, start), std.simd.f32x8.load_slice(across, start))
+        let (x, y) = (left + away_x * one + away_y * two, top + away_y * one - away_x * two)
+        let room = std.simd.f32x8.min(std.simd.f32x8.min(x - low_x, high_x - x), std.simd.f32x8.min(y - low_y, high_y - y))
+        if std.simd.f32x8.reduce_min(room) >= 0.0 {
+            let (columns, rows) = (std.simd.f32x8.to_i32(x), std.simd.f32x8.to_i32(y))
+            let (tx, ty) = (std.simd.f32x8.to_array(x - std.simd.i32x8.to_f32(columns)), std.simd.f32x8.to_array(y - std.simd.i32x8.to_f32(rows)))
+            let (column, row) = (std.simd.i32x8.to_array(columns), std.simd.i32x8.to_array(rows))
+            for n in 0..size {
+                let first = (row[n].to_u64() * width + column[n].to_u64()) * 4
+                let above = std.simd.f32x8.load_slice(values, first)
+                let below = std.simd.f32x8.load_slice(values, first + width * 4)
+                let both = above + (below - above) * std.simd.f32x8.splat(ty[n])
+                whole = whole + both
+                shifted = shifted + both * std.simd.f32x8.splat(tx[n])
+            }
+            total += size
+        } else {
+            for i in start..start + size {
+                let (along, across) = way.exact[i << level]
+                let place = shape.at(way.center.x + away.x * along + away.y * across, way.center.y + away.y * along - away.x * across)
+                if !inside.contains(std.f64.floor(place.x).to_i64(), std.f64.floor(place.y).to_i64()) { continue }
+                let c = p.between(place.x, place.y)
+                for k in 0..4u64 { sum[k] += c[k] }
+                total += 1
+            }
+        }
+        start += 8
     }
-    std.simd.f32x4.to_array(sum / std.simd.f32x4.splat(((SAMPLES - 1) / step + 1).to_f32()))
+    if total == 0 { return [0.0; 4] }
+    let (all, right) = (std.simd.f32x8.to_array(whole), std.simd.f32x8.to_array(shifted))
+    for k in 0..4u64 { sum[k] = (sum[k] + all[k] - right[k] + right[k + 4]) / total.to_f32() }
+    sum
 }
 
 /// Parts of an area that are so narrow that what a few hundred of its rows read stays in the cache.
@@ -154,16 +184,16 @@ fn Picture.spin_blur(p: Picture, frame: shape.Bounds, inner: Area, angle: f32, c
     let whole_turn = angle.to_f64() * std.f64.PI / 180.0
     let out = p.part(inner)
     if whole_turn == 0.0 { return move out }
-    let turns: Vec<(f64, f64)> = [std.f64.sin_cos(whole_turn * (i.to_f64() / (SAMPLES - 1).to_f64() - 0.5)) for i in 0..SAMPLES]
+    let way = Way.of(center) { share =>
+        let (sin, cos) = std.f64.sin_cos(whole_turn * (share - 0.5))
+        (cos, -sin)
+    }
     let inside = Area.of_bounds(frame)
+    let shared = inside.common(p.area)
     for part in narrow_parts(inner.common(inside)) {
         out.redraw(part) { _, x, y =>
-            let at = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
-            let away = at.minus(center)
-            p.average_way(inside, at, away.length() * std.f64.abs(whole_turn)) { i =>
-                let (sin, cos) = turns[i]
-                shape.at(center.x + away.x * cos - away.y * sin, center.y + away.x * sin + away.y * cos)
-            }
+            let away = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(center)
+            p.average_way(inside, shared, way, away, away.length() * std.f64.abs(whole_turn))
         }
     }
     out
@@ -175,10 +205,12 @@ fn Picture.zoom_blur(p: Picture, frame: shape.Bounds, inner: Area, amount: f32, 
     let out = p.part(inner)
     if by == 0.0 { return move out }
     let inside = Area.of_bounds(frame)
+    let way = Way.of(center) { share => (1.0 - by * share, 0.0) }
+    let shared = inside.common(p.area)
     for part in narrow_parts(inner.common(inside)) {
         out.redraw(part) { _, x, y =>
             let away = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(center)
-            p.average_way(inside, center.plus(away.times(1.0 - by * 0.5)), away.length() * by) { i => center.plus(away.times(1.0 - by * i.to_f64() / (SAMPLES - 1).to_f64())) }
+            p.average_way(inside, shared, way, away, away.length() * by)
         }
     }
     out

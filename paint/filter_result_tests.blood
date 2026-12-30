@@ -373,3 +373,32 @@ test "parts of a wave and of a halftone fit together" {
         for y in part.y..part.bottom() { for x in part.x..part.right() { for k in 0..4u64 { assert is_close(one.at(x, y)[k], all.at(x, y)[k], 0.00001) } } }
     }
 }
+
+test "radial blurs are the average of all samples on the way that are in the frame" {
+    let p = Picture.clear(Area { width: 90, height: 70 })
+    for i in 0..p.pixels.len() { p.pixels[i] = if i % 4 == 3 { 1.0 } else { chance((i / 4 % 90 / 3).to_i64(), (i / 360 / 2 * 4 + i % 4).to_i64()) } }
+    let center = shape.at(40.5, 28.0)
+    for (is_spin, amount) in [(true, 12.0f32), (true, -90.0), (true, 360.0), (false, 40.0), (false, 100.0)] {
+        let (x, y) = ((center.x / 90.0 * 100.0).to_f32(), (center.y / 70.0 * 100.0).to_f32())
+        let out = on(if is_spin { Filter.SpinBlur { angle: amount, x, y } } else { Filter.ZoomBlur { amount, x, y } }, p)
+        let by = if is_spin { amount.to_f64() * std.f64.PI / 180.0 } else { amount.to_f64() / 100.0 }
+        for row in 0..70i64 {
+            for column in 0..90i64 {
+                let away = shape.at(column.to_f64() + 0.5, row.to_f64() + 0.5).minus(center)
+                let step = 1u64 << sample_level(away.length() * std.f64.abs(by))
+                let (sum, count): (f32, f32) = (0.0, 0.0)
+                for i in 0..(SAMPLES - 1) / step + 1 {
+                    let share = (i * step).to_f64() / (SAMPLES - 1).to_f64()
+                    let place = if is_spin {
+                        let (sin, cos) = std.f64.sin_cos(by * (share - 0.5))
+                        center.plus(shape.at(away.x * cos - away.y * sin, away.x * sin + away.y * cos))
+                    } else { center.plus(away.times(1.0 - by * share)) }
+                    if place.x < 0.0 || place.y < 0.0 || place.x >= 90.0 || place.y >= 70.0 { continue }
+                    sum += p.between(place.x, place.y)[1]
+                    count += 1.0
+                }
+                assert is_close(out.at(column, row)[1], sum / count, 0.001)
+            }
+        }
+    }
+}
