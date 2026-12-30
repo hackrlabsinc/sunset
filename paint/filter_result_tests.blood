@@ -76,6 +76,32 @@ test "blurs that change over the picture stay sharp in their middle" {
     assert largest_change(on(iris, p), p, middle) < 0.0001 && largest_change(on(iris, p), p, Area { x: 3, y: -4, width: 4, height: 4 }) > 0.1
 }
 
+test "sharpening makes an edge steeper and leaves flat colors" {
+    let p = two_halves()
+    p.blur(1.5)
+    for value in mut p.pixels { value = value * 0.5 }
+    p.make_solid()
+    for i in 0..p.area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = p.pixels[i * 4 + k] * 0.5 + 0.25 } }
+    let before = p.at(21, 20)[0] - p.at(18, 20)[0]
+    for f in [Filter.UnsharpMask { amount: 100.0, radius: 2.0, threshold: 0.0 }, Filter.SmartSharpen { amount: 100.0, radius: 2.0, noise: 0.0 }, Filter.SharpenEdges { amount: 200.0 }] {
+        let out = on(f, p)
+        assert out.at(21, 20)[0] - out.at(18, 20)[0] > before * 1.05
+        assert is_close(out.at(8, 20)[0], p.at(8, 20)[0], 0.002)
+    }
+    assert is_close(on(.HighPass { radius: 3.0 }, gray(0.8)).at(20, 20)[0], 0.5, 0.0001)
+}
+
+test "a threshold keeps small differences" {
+    let p = gray(0.5)
+    for k in 0..3u64 { p.pixels[(20 * 41 + 20) * 4 + k] = 0.52 }
+    assert is_close(on(.UnsharpMask { amount: 200.0, radius: 2.0, threshold: 12.0 }, p).at(20, 20)[0], 0.52, 0.0001)
+}
+
+test "shadows get lighter and highlights darker, and midtones stay" {
+    let f = Filter.ShadowsHighlights { shadows: 100.0, highlights: 100.0, width: 40.0, radius: 6.0, color: 0.0, contrast: 0.0 }
+    assert on(f, gray(0.1)).at(20, 20)[0] > 0.2 && on(f, gray(0.9)).at(20, 20)[0] < 0.88 && is_close(on(f, gray(0.5)).at(20, 20)[0], 0.5, 0.001)
+}
+
 /// A picture whose red and green tell where a pixel came from.
 fn places() -> Picture {
     let p = Picture.filled(SQUARE, WHITE)

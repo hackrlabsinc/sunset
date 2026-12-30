@@ -1,0 +1,165 @@
+/// Filters that bring out edges, and those that lighten shadows.
+namespace paint
+
+/// Adds how far each color is from a blurred one. `amount` is in percent, and differences below
+/// `threshold`, from 0 to 255, stay.
+fn Picture.unsharp_mask(mut p: Picture, inner: Area, amount: f32, radius: f32, threshold: f32) {
+    if amount == 0.0 || radius <= 0.05 { return }
+    let soft = p.soft(radius)
+    let from = p.divided()
+    let (by, limit) = (share_of(amount), threshold / 255.0)
+    p.repaint(inner) { i, _, _ =>
+        let out = rgb_at(from.pixels, i)
+        for k in 0..3u64 {
+            let change = out[k] - soft.pixels[i * 4 + k]
+            // It begins softly at half of the threshold, so that it leaves no outlines.
+            let share = if limit <= 0.0 { 1.0 } else { unit(std.f32.abs(change) * 2.0 / limit - 1.0) }
+            out[k] += change * by * share
+        }
+        out
+    }
+}
+
+/// Sharpens the luminance without halos, and leaves differences that are as small as noise.
+fn Picture.smart_sharpen(mut p: Picture, inner: Area, amount: f32, radius: f32, noise: f32) {
+    if amount == 0.0 || radius <= 0.05 { return }
+    let soft = p.soft(radius).lights()
+    let from = p.divided()
+    let lights = from.lights()
+    let (by, quiet) = (share_of(amount), share_of(noise) * 0.06)
+    p.repaint(inner) { i, x, y =>
+        let light = lights[i]
+        let change = light - soft[i]
+        let kept = if quiet > 0.0 { change * change / (change * change + quiet * quiet) } else { 1.0 }
+        let (low, high) = (light, light)
+        for at in from.area.nine(x, y) {
+            if from.pixels[at * 4 + 3] <= 0.0 { continue }
+            low = std.num.min(low, lights[at])
+            high = std.num.max(high, lights[at])
+        }
+        let to = std.num.clamp(light + change * by * kept, low - 0.06, high + 0.06)
+        let c = rgb_at(from.pixels, i)
+        [c[0] + to - light, c[1] + to - light, c[2] + to - light]
+    }
+}
+
+/// Gray, plus what a blur would take away.
+fn Picture.high_pass(mut p: Picture, inner: Area, radius: f32) {
+    let soft = p.soft(radius)
+    let from = p.divided()
+    p.repaint(inner) { i, _, _ => [0.5 + from.pixels[i * 4] - soft.pixels[i * 4], 0.5 + from.pixels[i * 4 + 1] - soft.pixels[i * 4 + 1], 0.5 + from.pixels[i * 4 + 2] - soft.pixels[i * 4 + 2]] }
+}
+
+/// How fast each channel changes at a pixel, across and down, after Sobel. The colors aren't
+/// multiplied by their alpha, and transparent pixels count as if they had the color in the middle.
+@inline(always)
+fn Picture.slopes(from: Picture, i: u64, x: i64, y: i64) -> ([f32; 3], [f32; 3]) {
+    let near = from.area.nine(x, y)
+    let (across, down): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0; 3])
+    let middle = rgb_at(from.pixels, i)
+    for n in 0..9u64 {
+        if n == 4 { continue }
+        let at = near[n]
+        let c = if from.pixels[at * 4 + 3] > 0.0 { rgb_at(from.pixels, at) } else { middle }
+        let (wx, wy) = (SOBEL[n], SOBEL_DOWN[n])
+        for k in 0..3u64 { across[k] += c[k] * wx; down[k] += c[k] * wy }
+    }
+    (across, down)
+}
+
+priv const SOBEL: [f32; 9] = [-0.25, 0.0, 0.25, -0.5, 0.0, 0.5, -0.25, 0.0, 0.25]
+priv const SOBEL_DOWN: [f32; 9] = [-0.25, -0.5, -0.25, 0.0, 0.0, 0.0, 0.25, 0.5, 0.25]
+
+/// How strong the edge of each channel is at a pixel. 1 is that from black to white.
+@inline(always)
+fn Picture.edges_at(from: Picture, i: u64, x: i64, y: i64) -> [f32; 3] {
+    let (across, down) = from.slopes(i, x, y)
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 { out[k] = std.f32.sqrt(across[k] * across[k] + down[k] * down[k]) }
+    out
+}
+
+/// How strong the edges of the luminance are at each pixel.
+fn Picture.light_edges(from: Picture) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(from.area.pixels())
+    let i: u64 = 0
+    for y in from.area.y..from.area.bottom() {
+        for x in from.area.x..from.area.right() {
+            let (across, down) = from.slopes(i, x, y)
+            let (a, b) = (luminance(across), luminance(down))
+            out.push(std.f32.sqrt(a * a + b * b))
+            i += 1
+        }
+    }
+    out
+}
+
+/// Sharpens only where there are edges, so that skin and skies stay smooth.
+fn Picture.sharpen_edges(mut p: Picture, inner: Area, amount: f32) {
+    let soft = p.soft(1.0)
+    let from = p.divided()
+    let by = share_of(amount)
+    p.repaint(inner) { i, x, y =>
+        let edges = from.edges_at(i, x, y)
+        let share = std.f32.smoothstep(0.05, 0.3, highest(edges)) * by
+        let c = rgb_at(from.pixels, i)
+        mix_rgb(c, rgb_at(soft.pixels, i), -share)
+    }
+}
+
+/// Smooths the luminance along its edges, after the guided filter of He and others. `half` is the
+/// size of its squares.
+fn Picture.guided_light(p: Picture, half: u64, flatness: f32) -> Vec<f32> {
+    let width = p.area.width
+    let count = p.area.pixels()
+    // Light, its square and the alpha, all with the alpha as weight.
+    let sums: Vec<f32> = Vec.with_capacity(count * 3)
+    for i in 0..count {
+        let (a, light) = (p.pixels[i * 4 + 3], luminance(rgb_at(p.pixels, i)))
+        sums.push(light)
+        sums.push(if a > 0.0 { light * light / a } else { 0.0 })
+        sums.push(a)
+    }
+    average_squares(mut sums, width, 3, half)
+    let lines: Vec<f32> = Vec.with_capacity(count * 3)
+    for i in 0..count {
+        let a = sums[i * 3 + 2]
+        if a <= 0.0001 { for _ in 0..3u64 { lines.push(0.0) }; continue }
+        let light = sums[i * 3] / a
+        let spread = std.num.max(sums[i * 3 + 1] / a - light * light, 0.0)
+        let slope = spread / (spread + flatness)
+        lines.push(slope * a)
+        lines.push(light * (1.0 - slope) * a)
+        lines.push(a)
+    }
+    average_squares(mut lines, width, 3, half)
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let (a, b) = (p.pixels[i * 4 + 3], lines[i * 3 + 2])
+        out.push(if a > 0.0 && b > 0.0 { (lines[i * 3] * luminance(rgb_at(p.pixels, i)) / a + lines[i * 3 + 1]) / b } else { 0.0 })
+    }
+    out
+}
+
+/// Lightens what is in the shade and darkens what is in the light, with the contrast of details.
+/// All but `radius` are in percent. `width` is how many of the tones count as shadows or highlights.
+fn Picture.even_light(mut p: Picture, inner: Area, shadows: f32, highlights: f32, width: f32, radius: f32, color: f32, contrast: f32) {
+    let base = p.guided_light(whole(radius * 0.5), 0.01)
+    let from = p.divided()
+    let reach = std.num.max(share_of(width), 0.01)
+    p.repaint(inner) { i, _, _ =>
+        let around = unit(base[i])
+        let (dark, bright) = (unit(1.0 - around / reach), unit(1.0 - (1.0 - around) / reach))
+        let change = share_of(shadows) * dark * dark * (3.0 - 2.0 * dark) - share_of(highlights) * bright * bright * (3.0 - 2.0 * bright)
+        let c = rgb_at(from.pixels, i)
+        let light = luminance(c)
+        // A gamma moves the tones without cutting off black or white.
+        let bent = std.f32.pow(unit(light), std.f32.exp2(-change * 1.5))
+        let to = unit(bent + (bent - 0.5) * share_of(contrast) * 4.0 * bent * (1.0 - bent))
+        let gain = to / std.num.max(light, 0.0001)
+        let strength = 1.0 + share_of(color) * std.f32.abs(change)
+        let out: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { out[k] = to + (c[k] - light) * gain * strength }
+        with_luminance(out, to)
+    }
+}
