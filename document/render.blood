@@ -246,6 +246,8 @@ priv fn Scene.follow(s: Scene, node: Node, move old: Filtered, look: Look, area:
         for live in node.props.filters { if !live.filter.moves_along() { return .None } }
     }
     if is_moved {
+        // A transform comes after the move, so it changes how far that is.
+        if look.matrix is .Some(_) { return .None }
         // Between whole pixels, all of them change.
         if std.f64.abs(x - std.f64.round(x)) > 0.000001 || std.f64.abs(y - std.f64.round(y)) > 0.000001 || !node.filter_masks.is_empty() { return .None }
         picture.area = picture.area.moved(std.f64.round(x).to_i64(), std.f64.round(y).to_i64())

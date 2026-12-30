@@ -239,3 +239,14 @@ test "nodes that get another base to be clipped to are drawn again" {
         check_change(d, 1.0, .Insert { parent: 0, index: 4, node: move small })
     }
 }
+
+test "a transformed layer with a far blur moves by as much as its transform says" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(400, 300)
+        let node = block(1, 60, 60, 120, RED)
+        node.props = blurred(30.0)
+        d.nodes.push(move node)
+        let _ = d.apply(.Lift { id: 1, lift: .Some(shape.Matrix.scaling(0.5, 2.0)) })
+        check_change(d, 1.0, .Shift { id: 1, x: 40, y: 20 })
+    }
+}
