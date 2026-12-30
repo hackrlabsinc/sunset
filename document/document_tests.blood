@@ -167,3 +167,22 @@ test "a gradient fill layer goes across the document" {
         assert std.f32.abs(render_part(d, paint.Area { width: 50, height: 5 }, 0.5).at(25, 2)[0] - 0.51) < 0.002
     }
 }
+
+test "filters that reach far look the same in parts" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(400, 300)
+        let id = d.take_id()
+        let spot = Drawing { path: shape.ellipse(shape.Bounds { left: 60.0, top: 40.0, right: 330.0, bottom: 200.0 }), marks: [Mark.fill(paint.Color { r: 0.9, g: 0.3, b: 0.1 })] }
+        let _ = d.add("Shape", Node { id, content: .Shape(move spot), props: Props { filters: [LiveFilter { filter: .Twirl { angle: 300.0 } }] } }, .None)
+        let whole = render_all(d)
+        let area = paint.Area { x: 100, y: 90, width: 70, height: 50 }
+        let part = render_part(d, area, 1.0)
+        for y in area.y..area.bottom() { for x in area.x..area.right() { for k in 0..4u64 { assert(std.f32.abs(part.at(x, y)[k] - whole.at(x, y)[k]) < 0.001) } } }
+        // A change shows, although the filtered picture was kept.
+        let cache = Cache {}
+        cache.prepare(mut d, 1.0)
+        d.make("Hide", [.Content { id, content: .Shape(Drawing { path: shape.Path {}, marks: [] }) }])
+        cache.prepare(mut d, 1.0)
+        assert(cache.render(d, area, 1.0).at(120, 110)[3] == 0.0)
+    }
+}

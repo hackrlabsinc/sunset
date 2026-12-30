@@ -15,6 +15,9 @@ struct Ready {
     blend: paint.Blend = .Normal
 }
 
+/// A node after its filters, in pixels of the screen.
+struct Filtered { stamp: u64, scale: f64, picture: paint.Picture }
+
 struct Shapes { revision: u64, scale: f64, ready: Vec<Ready> = [], mask: Option<shape.Edges> = .None }
 
 @derive(Copy, Eq, Hash)
@@ -26,6 +29,8 @@ pub struct Cache {
     pyramids: Map<Source, paint.Pyramid> = Map.new()
     /// The pixels of smart objects, by their version.
     placed: Map<u64, paint.Tiles> = Map.new()
+    /// For filters that reach far.
+    filtered: Map<u64, Filtered> = Map.new()
 }
 
 /// Curves are at most this far from their true place, in pixels of the screen.
@@ -34,8 +39,9 @@ priv const TOLERANCE: f64 = 0.08
 /// Gets everything ready to draw at `scale`.
 pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
     c.follow_touches(d)
+    for id in c.filtered.keys_view().to_vec() { if d.find(id) is .None { let _ = c.filtered.remove(id) } }
     d.touched.clear()
-    c.prepare_nodes(d.nodes, scale)
+    c.prepare_nodes(d, d.nodes, scale)
 }
 
 priv fn Cache.follow_touches(mut c: Cache, d: Document) {
@@ -67,13 +73,46 @@ priv fn Cache.follow_touches(mut c: Cache, d: Document) {
     }
 }
 
-priv fn Cache.prepare_nodes(mut c: Cache, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
-    for node in nodes { if node.props.is_visible { c.prepare_node(node, scale) } }
+priv fn Cache.prepare_nodes(mut c: Cache, d: Document, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    for node in nodes { if node.props.is_visible { c.prepare_node(d, node, scale) } }
 }
 
-priv fn Cache.prepare_node(mut c: Cache, node: Node, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+priv fn Cache.prepare_node(mut c: Cache, d: Document, node: Node, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    c.prepare_content(d, node, scale)
+    c.prepare_filters(d, node, scale)
+}
+
+/// Filters that reach further than this are drawn once for the whole node. Each tile would need most
+/// of it anyway.
+priv const FAR: f64 = 128.0
+/// Larger nodes would take too much memory at once.
+priv const MAX_FILTERED: u64 = 24_000_000
+
+priv fn Cache.prepare_filters(mut c: Cache, d: Document, node: Node, scale: f64) {
+    if node.props.filters.is_empty() || node.filter_reach() * scale < FAR { let _ = c.filtered.remove(node.id); return }
+    let stamp = node.stamp()
+    if c.filtered.get_view(node.id) is .Some(done) && done.stamp == stamp && done.scale == scale { return }
+    let _ = c.filtered.remove(node.id)
+    let .Some(reach) = node.reach() else { return }
+    if reach.is_nothing() { return }
+    let scene = Scene { cache: c, patterns: d.patterns, scale, page: d.bounds() }
+    let area = scene.on_screen(reach)
+    if area.is_empty() || area.pixels() > MAX_FILTERED { return }
+    let picture = scene.content(node, area)
+    scene.filter(node.props.filters, scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), scale), mut picture)
+    c.filtered.insert(node.id, Filtered { stamp, scale, picture: move picture })
+}
+
+/// Changes when anything about the node or what is in it does.
+priv fn Node.stamp(n: Node) -> u64 {
+    let out = n.revision.wrapping_mul(31).wrapping_add(n.id)
+    for child in n.children { out = out.wrapping_mul(1_000_003).wrapping_add(child.stamp()) }
+    out
+}
+
+priv fn Cache.prepare_content(mut c: Cache, d: Document, node: Node, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
     let is_small = paint.level_for(scale) > 0
-    c.prepare_nodes(node.children, scale)
+    c.prepare_nodes(d, node.children, scale)
     if is_small && node.mask is .Some(mask) { c.halve(Source { id: node.id, is_mask: true }, mask.tiles) }
     match node.content {
         .Pixels(pixels) => { if is_small || pixels.lift is .Some(_) { c.halve(Source { id: node.id, is_mask: false }, pixels.tiles) } }
@@ -160,7 +199,7 @@ pub fn render_all(d: Document) -> paint.Picture needs { lettering.Native, std.ta
 /// A part at any size, with a cache of its own.
 pub fn render_part(d: Document, area: paint.Area, scale: f64) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
     let cache = Cache {}
-    cache.prepare_nodes(d.nodes, scale)
+    cache.prepare_nodes(d, d.nodes, scale)
     joined(std.tasks.par_map(strips(area)) { strip => cache.render(d, strip, scale) }, area)
 }
 
@@ -186,7 +225,7 @@ priv const STRIP: u64 = 128
 /// Draws some nodes on nothing, with their opacity, masks and effects.
 pub fn render_nodes(d: Document, ids: [u64], area: paint.Area) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
     let cache = Cache {}
-    for id in ids { if d.find(id) is .Some(node) { cache.prepare_node(node, 1.0) } }
+    for id in ids { if d.find(id) is .Some(node) { cache.prepare_node(d, node, 1.0) } }
     let parts = std.tasks.par_map(strips(area)) { strip =>
         let out = paint.Picture.clear(strip)
         let scene = Scene { cache, patterns: d.patterns, scale: 1.0, page: d.bounds() }
@@ -206,7 +245,7 @@ pub fn render_node(d: Document, id: u64, area: paint.Area) -> paint.Picture need
     let out = paint.Picture.clear(area)
     let cache = Cache {}
     let .Some(node) = d.find(id) else { return move out }
-    cache.prepare_node(node, 1.0)
+    cache.prepare_node(d, node, 1.0)
     Scene { cache, patterns: d.patterns, scale: 1.0, page: d.bounds() }.draw_with(node, Props { opacity: 1.0, blend: .Normal, ..node.props.clone() }, [], mut out)
     out
 }
@@ -250,10 +289,13 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
     for live in props.filters { if live.is_on { filter_reach += live.filter.scaled(s.scale.to_f32()).reach(bounds).to_f64() } }
     let effects_area = below.area.grown(std.f64.ceil(extra * s.scale).to_u64())
     let area = effects_area.grown(std.f64.ceil(filter_reach).to_u64())
-    let content = s.content(node, area)
-    if !props.filters.is_empty() {
-        s.filter(props.filters, bounds, mut content)
-        content = content.part(effects_area)
+    let content = if s.cache.filtered.get_view(node.id) is .Some(done) && done.scale == s.scale && done.stamp == node.stamp() { done.picture.part(effects_area) } else {
+        let fresh = s.content(node, area)
+        if !props.filters.is_empty() {
+            s.filter(props.filters, bounds, mut fresh)
+            fresh = fresh.part(effects_area)
+        }
+        fresh
     }
     if s.masks(node, effects_area) is .Some(mask) { content.fade_by(mask) }
     let canvas = Canvas { scale: s.scale.to_f32(), bounds, patterns: s.patterns }
