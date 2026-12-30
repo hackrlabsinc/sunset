@@ -79,7 +79,7 @@ priv fn SvgTree.add_letters(t: SvgTree, element: u64, look: SvgLook, space: SvgS
                 let name = t.elements[inner].name.clone()
                 if t.property(inner, "display") is .Some(how) && how == "none" { continue }
                 let own = t.look(inner, look, space)
-                if name == "tspan" || name == "a" { t.add_letters(inner, own, space, path.clone(), mut pen) }
+                if name == "tspan" || name == "a" { t.add_letters(inner, own, space, path, mut pen) }
                 if name == "textPath" {
                     let link = t.attribute(inner, "href") ?? continue
                     let along = t.plain_path(t.target(link) ?? continue, space) ?? continue
@@ -96,7 +96,7 @@ priv fn SvgTree.add_letters(t: SvgTree, element: u64, look: SvgLook, space: SvgS
                 let text = if keeps_spaces { raw.replace("\n", " ").replace("\t", " ") } else { single_spaces(raw, pen.ends_in_space) }
                 if text.is_empty() { continue }
                 pen.ends_in_space = !keeps_spaces && text.ends_with(" ")
-                if !has_moves { pen.add(text, look, color, path.clone()); continue }
+                if !has_moves { pen.add(text, look, color, path); continue }
                 // Each letter with a place of its own starts a piece, and so does the one after the last.
                 let most = std.num.max(std.num.max(xs.len(), ys.len()), std.num.max(dxs.len(), dys.len()))
                 let rest = ""
@@ -112,11 +112,11 @@ priv fn SvgTree.add_letters(t: SvgTree, element: u64, look: SvgLook, space: SvgS
                         if by.x != 0.0 || by.y != 0.0 { pen.start = pen.end().plus(by); pen.is_new = true }
                         let one = ""
                         one.push_scalar(c)
-                        if letter + 1 == most { rest = move one } else { pen.add(one, look, color, path.clone()) }
+                        if letter + 1 == most { rest = move one } else { pen.add(one, look, color, path) }
                     } else { rest.push_scalar(c) }
                     letter += 1
                 }
-                if !rest.is_empty() { pen.add(rest, look, color, path.clone()) }
+                if !rest.is_empty() { pen.add(rest, look, color, path) }
             }
         }
     }

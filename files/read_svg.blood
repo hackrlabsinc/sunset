@@ -513,7 +513,7 @@ fn add_outlines(node: document.Node, mut out: shape.Path) needs { lettering.Nati
     }
 }
 
-priv fn signed_area(line: shape.Polyline) -> f64 {
+fn signed_area(line: shape.Polyline) -> f64 {
     let sum: f64 = 0.0
     for i in 0..line.points.len() { sum += line.points[i].cross(line.points[(i + 1) % line.points.len()]) }
     sum * 0.5

@@ -154,8 +154,8 @@ priv fn png_address(p: paint.Picture) -> str needs { Native, std.tasks.Tasks } {
 priv fn plain_shadow(node: document.Node) -> Option<document.Shadow> {
     let e = node.props.effects.clone()
     if e.drop_shadows.len() != 1 { return .None }
-    let shadow = e.drop_shadows[0].clone()
-    if (document.Effects { drop_shadows: [shadow.clone()] }) != e || shadow.spread > 0.0 || !shadow.is_on || node.props.fill < 1.0 { return .None }
+    let shadow = e.drop_shadows[0]
+    if (document.Effects { drop_shadows: [shadow] }) != e || shadow.spread > 0.0 || !shadow.is_on || node.props.fill < 1.0 { return .None }
     let is_black = shadow.color.r == 0.0 && shadow.color.g == 0.0 && shadow.color.b == 0.0
     if shadow.blend == .Normal || (shadow.blend == .Multiply && is_black) { .Some(shadow) } else { .None }
 }
@@ -589,7 +589,9 @@ priv fn SvgWriter.runs(w: SvgWriter, text: document.Text, from: u64, to: u64, pl
         if end <= start { continue }
         let shift = if run.style.shift != raised { " dy=\"${w.number(raised - run.style.shift)}\"" } else { "" }
         raised = run.style.shift
-        out.push("<tspan${if is_first { place.clone() } else { "" }}$shift${font_text(run.style)}>${escaped(text.text[start..end].clone())}</tspan>")
+        out.push("<tspan")
+        if is_first { out.push(place) }
+        out.push("$shift${font_text(run.style)}>${escaped(text.text[start..end].clone())}</tspan>")
         is_first = false
     }
     out
