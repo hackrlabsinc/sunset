@@ -162,3 +162,20 @@ test "marks mix with their own shape and not with the page" {
         assert std.text.from_utf8_lossy(export_svg(d, SvgOptions {})).contains("isolation=\"isolate\"")
     }
 }
+
+test "layers with the same name get the next free number in a saved SVG" {
+    provide { lettering.Native, Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(50, 50)
+        for name in ["Box", "Box-3", "Box", "Box", "Box", "Box-3", "Box"] {
+            let content = document.Drawing { path: shape.rectangle(shape.Bounds.of(1.0, 1.0, 9.0, 9.0)) }
+            d.nodes.push(document.Node { id: d.take_id(), props: document.Props { name: name.clone() }, content: .Shape(move content) })
+        }
+        let text = std.text.from_utf8_lossy(export_svg(d, SvgOptions {}))
+        let at: u64 = 0
+        for id in ["Box", "Box-3", "Box-2", "Box-4", "Box-5", "Box-3-2", "Box-6"] {
+            let next = text[at..].find("id=\"$id\"") ?? 1000000
+            assert next < 1000000
+            at += next + 1
+        }
+    }
+}

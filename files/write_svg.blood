@@ -21,7 +21,8 @@ priv struct SvgWriter {
     shared: str = ""
     depth: u64 = 1
     count: u64 = 0
-    ids: Map<str, bool> = Map.new()
+    /// Those that are taken, each with the first number that may be free after it.
+    ids: Map<str, u64> = Map.new()
     options: SvgOptions
     page: shape.Bounds
 }
@@ -57,7 +58,7 @@ priv fn SvgWriter.share(mut w: SvgWriter, kind: str) -> str {
     w.count += 1
     let id = "$kind${w.count}"
     while w.ids.contains(id) { w.count += 1; id = "$kind${w.count}" }
-    w.ids.insert(id.clone(), true)
+    w.ids.insert(id.clone(), 2)
     id
 }
 
@@ -94,9 +95,12 @@ priv fn SvgWriter.id_of(mut w: SvgWriter, name: str) -> str {
     clean = clean.trim_matches("-")
     if clean.is_empty() || !(std.text.is_ascii_alpha(clean.byte(0)) || clean.byte(0) >= 128) { clean = "layer-$clean".trim_matches("-") }
     let out = clean.clone()
-    let count: u64 = 2
-    while w.ids.contains(out) { out = "$clean-$count"; count += 1 }
-    w.ids.insert(out.clone(), true)
+    if w.ids.get_cloned(clean) is .Some(next) {
+        let count = next
+        while w.ids.contains(out) { out = "$clean-$count"; count += 1 }
+        w.ids.insert(clean.clone(), count)
+    }
+    w.ids.insert(out.clone(), 2)
     out
 }
 
