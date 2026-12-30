@@ -62,7 +62,7 @@ fn App.select_box(app: App, touch: Touch, how: SelectHow) -> shape.Bounds {
 fn App.release_freehand(mut app: App, points: [shape.Point], how: SelectHow, touch: Touch) {
     let i = app.current
     if points.len() < 3 { return }
-    if app.tools.tool == .Lasso { return app.tabs[i].select_path("Lasso", shape.polygon(points), how, app.tools.options.feather) }
+    if app.tools.tool is .Lasso | .MagneticLasso | .Patch { return app.tabs[i].select_path(app.tools.tool.title(), shape.polygon(points), how, app.tools.options.feather) }
     let is_closed = points[0].distance(points[points.len() - 1]) <= 2.0 * GRAB * touch.reach
     let path = shape.Path.of(through(points, is_closed, 2.0 * touch.reach))
     let marks = app.colors.marks(!is_closed)

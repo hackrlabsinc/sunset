@@ -97,6 +97,10 @@ priv fn image_actions(has: bool) -> Vec<Action> {
         grouped(command("Flip canvas horizontally", .Turn(.Across), .None, has))
         command("Flip canvas vertically", .Turn(.Down), .None, has)
         operation(.PerspectiveCrop, has)
+        grouped(convert_action(.Auto(.Tone), has))
+        convert_action(.Auto(.Contrast), has)
+        convert_action(.Auto(.Color), has)
+        convert_action(.Auto(.Equalize), has)
         grouped(command("Flatten image", .Flatten, .None, has))
     ]
 }
@@ -117,6 +121,7 @@ priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         command("Fill from surroundings", .FillAround, special(.Backspace, SHIFT), has)
         grouped(command("Swap colors", .SwapColors, letter('x', PLAIN), true))
         command("Reset colors", .ResetColors, letter('d', PLAIN), true)
+        convert_action(.AddSwatch, has)
         grouped(command("Select all layers", .PickAll, letter('a', CTRL_ALT), has))
     ]
 }
@@ -147,6 +152,14 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
         Action { label: "Color layer", msg: .Some(.AddFill { is_gradient: false }), is_disabled: !has }
         Action { label: "Gradient layer", msg: .Some(.AddFill { is_gradient: true }), is_disabled: !has }
         grouped(command("Merge layers", .Merge, letter('e', CTRL), has_nodes))
+        grouped(convert_action(.Mask, has_nodes))
+        convert_action(.ReleaseMask, has_nodes)
+        convert_action(.Envelope, has_nodes)
+        grouped(convert_action(.OutlineText, has_nodes))
+        convert_action(.TextOnPath, has_nodes)
+        convert_action(.TextOffPath, has_nodes)
+        convert_action(.Rasterize, has_nodes)
+        convert_action(.Pattern, has_nodes)
         command("Convert to smart object", .MakeSmart, .None, has_nodes)
     ]
 }
@@ -159,6 +172,7 @@ priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         command("Invert selection", .Select(.Inverse), letter('i', CTRL_SHIFT), has)
         grouped(command("Subject", .Select(.Subject), .None, has))
         command("Layer pixels", .Select(.Pixels), .None, has_nodes)
+        convert_action(.SelectionFromPath, has_nodes)
         operation(.SelectColor, has)
         operation(.SelectSharp, has)
         grouped(operation(.RefineEdge, has_selection))
@@ -167,6 +181,8 @@ priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         by_amount("Feather", { by => .Feather(by) }, has_selection)
         by_amount("Smooth", { by => .Smooth(by) }, has_selection)
         by_amount("Border", { by => .Border(by) }, has_selection)
+        grouped(convert_action(.PathFromSelection, has_selection))
+        convert_action(.MaskFromSelection, has_selection && has_nodes)
     ]
 }
 
@@ -191,6 +207,9 @@ priv fn view_actions(app: App, has: bool) -> Vec<Action> {
         Action { label: "Fit on screen", msg: .Some(.Zoom(.Fit)), keys: letter('0', CTRL), is_disabled: !has }
         Action { label: "Actual pixels", msg: .Some(.Zoom(.Ratio(1.0))), keys: letter('1', CTRL), is_disabled: !has }
         grouped(Action { label: "Panels", msg: .Some(.Shell(.TogglePanels)), keys: special(.Tab, PLAIN), is_checked: !app.shell.right.is_collapsed })
+        Action { label: "Rulers", msg: .Some(.Do(.ToggleRulers)), keys: letter('r', CTRL), is_checked: app.shell.has_rulers }
+        Action { label: "Grid", msg: .Some(.Do(.ToggleGrid)), keys: letter('\'', CTRL), is_checked: app.shell.has_grid }
+        command("Clear guides", .ClearGuides, .None, has && !app.tabs[app.current].document.setup.guides.is_empty())
         command(if app.is_dark { "Light theme" } else { "Dark theme" }, .ToggleTheme, .None, true)
     ]
 }

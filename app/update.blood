@@ -16,6 +16,8 @@ pub enum Command {
     Escape, Finish
     Select(SelectCommand)
     Path(PathCommand)
+    Convert(ConvertCommand)
+    ClearGuides, ToggleRulers, ToggleGrid
     Align(document.Edge)
     Distribute { is_across: bool }
     FillFront, FillBack, FillAround
@@ -94,6 +96,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 if index < actions.len() && actions[index].msg is .Some(does) { cmds.send(does.clone()) }
             }
         }
+        .Ruler { is_vertical, event } => app.pull_guide(is_vertical, event)
         .Operate(kind) => app.start_operation(kind, mut cmds)
         .EndOperation { applies } => app.close_operation(applies)
         .Dialog(change) => app.update_dialog(move change, mut cmds)
@@ -143,6 +146,8 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
     match command {
         .New => { app.dialogs.kind = .New; return }
         .ToggleTheme => { app.is_dark = !app.is_dark; return }
+        .ToggleRulers => { app.shell.has_rulers = !app.shell.has_rulers; return }
+        .ToggleGrid => { app.shell.has_grid = !app.shell.has_grid; return }
         .SwapColors => { let front = app.colors.front; app.colors.front = app.colors.back; app.colors.back = front; return }
         .ResetColors => { app.colors.front = paint.BLACK; app.colors.back = paint.WHITE; return }
         .BrushLarger => return app.size_brush(1.2)
@@ -169,7 +174,7 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
             app.tabs[i].document.commit()
             app.tabs[i].pick(ids)
         }
-        .Delete => if !app.tabs[i].delete_points() && !app.tabs[i].clear_selected() {
+        .Delete => if !app.remove_board() && !app.tabs[i].delete_points() && !app.tabs[i].clear_selected() {
             app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
         }
         .DeleteNodes => app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
@@ -189,6 +194,8 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .Reorder(order) => app.tabs[i].document.reorder(picked, order)
         .Nudge { x, y } => app.tabs[i].nudge(shape.at(x, y))
         .Path(what) => app.run_path(what, mut cmds)
+        .Convert(what) => app.run_convert(what, mut cmds)
+        .ClearGuides => { let setup = app.tabs[i].document.setup.clone(); setup.guides.clear(); app.tabs[i].document.make("Clear guides", [.Setup(move setup)]) }
         .Align(edge) => {
             // One thing lines up with the canvas, and several with each other.
             let frame = if picked.len() > 1 { app.tabs[i].document.bounds_of(picked) } else { app.tabs[i].document.bounds() }
@@ -201,7 +208,7 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
             app.tabs[i].fill_mask("Fill", mask, if command == .FillFront { app.colors.front } else { app.colors.back })
         }
         .FillAround => app.fill_from_around(mut cmds)
-        .New | .Close | .Escape | .Finish | .ToggleTheme | .SwapColors | .ResetColors | .BrushLarger | .BrushSmaller => ()
+        .New | .Close | .Escape | .Finish | .ToggleTheme | .SwapColors | .ResetColors | .BrushLarger | .BrushSmaller | .ToggleRulers | .ToggleGrid => ()
     }
     app.tabs[i].tidy()
 }

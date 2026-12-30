@@ -10,9 +10,9 @@ fn App.drag_shape(mut app: App, touch: Touch) {
         else if app.tools.tool == .Spiral {
             let way = touch.at.minus(touch.from)
             shape.spiral(touch.from, way.length(), 0.8, 14, std.f64.atan2(way.y, way.x))
-        } else { live.path() ?? shape.Path {} }
+        } else if app.tools.tool == .Flare { return app.draw_flare(touch) } else if app.tools.tool is .Arc | .Grid | .PolarGrid { app.line_shape(touch) } else { live.path() ?? shape.Path {} }
     if path.bounds().width() + path.bounds().height() < 0.5 { return }
-    let is_open = app.tools.tool == .Line || app.tools.tool == .Spiral
+    let is_open = app.tools.tool is .Line | .Spiral | .Grid | .PolarGrid || (app.tools.tool == .Arc && app.tools.options.arc == 0)
     let drawing = document.Drawing { path: move path, marks: app.colors.marks(is_open), live: move live }
     let id = app.tabs[i].document.take_id()
     let (parent, index) = app.tabs[i].document.place_above(.Some(app.tabs[i].active()))
@@ -27,6 +27,36 @@ pub fn Colors.marks(c: Colors, is_open: bool) -> Vec<document.Mark> {
     if c.stroke != .None { out.push(document.Mark { kind: .Stroke(c.line.clone()), ink: c.stroke.clone() }) }
     else if is_open { out.push(document.Mark { kind: .Stroke(c.line.clone()), ink: .Solid(c.front) }) }
     out
+}
+
+/// The shapes that are mostly lines.
+priv fn App.line_shape(app: App, touch: Touch) -> shape.Path {
+    let b = dragged_box(touch)
+    let options = app.tools.options
+    match app.tools.tool {
+        .Arc => shape.arc(b, options.arc_start.to_f64() * std.f64.PI / 180.0, options.arc_sweep.to_f64() * std.f64.PI / 180.0, paint.pick([shape.ArcKind.Open, shape.ArcKind.Chord, shape.ArcKind.Pie], options.arc.to_f32()))
+        .Grid => shape.rectangular_grid(b, options.columns, options.rows, 0.0, 0.0)
+        _ => shape.polar_grid(b, options.rows, options.columns, 0.0, 0.0)
+    }
+}
+
+/// Draws a flare from its light to its last ring, as a group.
+priv fn App.draw_flare(mut app: App, touch: Touch) {
+    let i = app.current
+    let flare = shape.flare(shape.FlareOptions { center: touch.from, end: touch.at, radius: std.num.max(touch.at.distance(touch.from) * 0.12, 1.0), rays: app.tools.options.tips * 3, seed: app.tools.turn })
+    let children: Vec<document.Node> = []
+    for (path, opacity) in [(flare.rays.clone(), 0.35f32), (flare.halo.clone(), 0.25), (flare.center.clone(), 0.9)] { children.push(app.tabs[i].light(path, opacity)) }
+    for ring in flare.rings { children.push(app.tabs[i].light(ring, 0.18)) }
+    let id = app.tabs[i].document.take_id()
+    let (parent, index) = app.tabs[i].document.place_above(.Some(app.tabs[i].active()))
+    app.tabs[i].document.change(.Insert { parent, index, node: document.Node { id, props: document.Props { name: "Lens flare", blend: .Screen }, content: .Group, children: move children } })
+    app.tools.made = .Some(id)
+}
+
+priv fn Tab.light(mut tab: Tab, path: shape.Path, opacity: f32) -> document.Node {
+    let id = tab.document.take_id()
+    let warm = paint.Gradient { kind: .Radial, from: shape.at(0.5, 0.5), to: shape.at(1.0, 0.5), ..paint.Gradient.between(paint.WHITE, paint.Color { r: 1.0, g: 0.85, b: 0.6, a: 0.2 }) }
+    document.Node { id, props: document.Props { name: "Light", opacity }, content: .Shape(document.Drawing { path: path.clone(), marks: [document.Mark { ink: .Gradient(move warm) }] }) }
 }
 
 priv fn App.live_shape(app: App, touch: Touch) -> document.Live {

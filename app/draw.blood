@@ -96,7 +96,25 @@ priv fn draw_desk(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let desk = DESK.frame_with(mut v, ui.Style { bg: .Some(ui.Color.from_rgb(if t.is_dark { 0x1B1B1D } else { 0xD9D9DC }, 1.0)), ..base })
     v.stack("desk", desk) { mut v =>
         if !app.has_tab() { return }
-        draw_document(app, app.tabs[app.current], mut v, t)
+        draw_ruled(app, app.tabs[app.current], mut v, t)
+    }
+}
+
+/// The document with rulers above it and at its left.
+priv fn draw_ruled(app: App, tab: Tab, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if !app.shell.has_rulers { return draw_document(app, tab, mut v, t) }
+    let space = tab.viewer.space_with(app.viewer_options())
+    let inch = tab.document.resolution.to_f32()
+    let (x, y) = if app.tools.is_over { (Option<f32>.Some(app.tools.at.x.to_f32()), Option<f32>.Some(app.tools.at.y.to_f32())) } else { (Option<f32>.None, Option<f32>.None) }
+    v.col("ruled", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("above", ui.Box { w: .Fill }) { mut v =>
+            v.rect("corner", ui.Box { w: .Fixed { pt: bloodyui.RULER_SIZE }, h: .Fixed { pt: bloodyui.RULER_SIZE } })
+            bloodyui.ruler(mut v, t, "ruler", space, bloodyui.RulerOptions { pixels_per_inch: inch, marker: x }) { event => .Ruler { is_vertical: false, event } }
+        }
+        v.row("below", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            bloodyui.ruler(mut v, t, "side", space, bloodyui.RulerOptions { is_vertical: true, pixels_per_inch: inch, marker: y }) { event => .Ruler { is_vertical: true, event } }
+            draw_document(app, tab, mut v, t)
+        }
     }
 }
 

@@ -59,6 +59,8 @@ priv fn corners_of(space: bloodyui.ViewerSpace, b: shape.Bounds) -> Vec<ui.canva
 fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs {} {
     let m = Marks { size: space.size }
     if space.scale <= 0.0 { return move m }
+    if app.shell.has_grid { m.grid(space, tab.document.setup.grid) }
+    for k in 0..tab.document.setup.artboards.len() { if app.tools.tool == .Artboard { let b = tab.document.setup.artboards[k].bounds; m.box(corners_of(space, b), thin(ACCENT)); if app.tools.board == .Some(k) { for p in handle_places(b) { m.knob(place(space, p), 8.0, LIGHT) } } } }
     for guide in tab.document.setup.guides { m.guide(space, guide, ACCENT) }
     for guide in app.tools.snaps { m.guide(space, guide, SNAP) }
     if app.operation is .Some(op) { m.operation(space, app, op); return move m }
@@ -70,12 +72,23 @@ fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs
     m.corners(space, app)
     m.brush(space, app)
     m.typed(space, app.typed)
+    if app.tools.tool == .Measure && app.tools.measured is .Some((a, b)) { m.outlined(place(space, a), place(space, b)); m.knob(place(space, a), 5.0, LIGHT); m.knob(place(space, b), 5.0, LIGHT) }
     m
 }
 
 priv fn Marks.guide(mut m: Marks, space: bloodyui.ViewerSpace, guide: document.Guide, ink: ui.Color) {
     let p = place(space, shape.at(guide.at, guide.at))
     if guide.is_vertical { m.line(ui.canvas.Pt { x: p.x, y: 0.0 }, ui.canvas.Pt { x: p.x, y: space.size.h }, thin(ink)) } else { m.line(ui.canvas.Pt { x: 0.0, y: p.y }, ui.canvas.Pt { x: space.size.w, y: p.y }, thin(ink)) }
+}
+
+/// Lines every `step` pixels. Those that would be too close stay away.
+priv fn Marks.grid(mut m: Marks, space: bloodyui.ViewerSpace, step: f64) {
+    let gap = step
+    while gap * space.scale.to_f64() < 8.0 { gap *= 4.0 }
+    let (a, b) = (space.to_picture(0.0, 0.0), space.to_picture(space.size.w, space.size.h))
+    let line = thin(ui.Color.from_rgb(0x808080, 0.35))
+    for k in std.f64.ceil(a.0.to_f64() / gap).to_i64()..std.f64.floor(b.0.to_f64() / gap).to_i64() + 1 { let x = place(space, shape.at(k.to_f64() * gap, 0.0)).x; m.line(ui.canvas.Pt { x, y: 0.0 }, ui.canvas.Pt { x, y: space.size.h }, line) }
+    for k in std.f64.ceil(a.1.to_f64() / gap).to_i64()..std.f64.floor(b.1.to_f64() / gap).to_i64() + 1 { let y = place(space, shape.at(0.0, k.to_f64() * gap)).y; m.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: space.size.w, y }, line) }
 }
 
 /// The line of a path. It is flattened as finely as the zoom shows.
@@ -131,6 +144,10 @@ priv fn Marks.drag(mut m: Marks, space: bloodyui.ViewerSpace, app: App) {
             m.path(space, if app.tools.tool == .EllipseSelect { shape.ellipse(b) } else { shape.rectangle(b) }, thin(LIGHT))
         }
         .Gradient => m.outlined(place(space, touch.from), place(space, if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }))
+        .Patch { outline } => for line in outline {
+            let by = touch.at.minus(touch.from)
+            for i in 0..line.points.len() { m.outlined(place(space, line.points[i].plus(by)), place(space, line.points[(i + 1) % line.points.len()].plus(by))) }
+        }
         .Freehand { points, .. } => for i in 1..points.len() { m.outlined(place(space, points[i - 1]), place(space, points[i])) }
         _ => ()
     }

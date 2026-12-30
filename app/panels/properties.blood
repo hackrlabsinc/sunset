@@ -88,6 +88,15 @@ priv fn draw_tool_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             draw_controls(app, mut v, t, settings, 0, settings.len(), { index => Field.Tool(index) })
         }
         section(app, mut v, t, "Brush details") { mut v => draw_controls(app, mut v, t, controls, 4, controls.len(), { index => Field.Brush(index) }) }
+    } else if tool == .Measure && app.tools.measured is .Some((a, b)) {
+        let way = b.minus(a)
+        let shown = bloodyui.NumberFieldOptions { decimals: 1 }
+        section(app, mut v, t, tool.title()) { mut v =>
+            for (label, value) in [("Length", "${shown.format(way.length())} px"), ("Across", "${shown.format(way.x)} px"), ("Down", "${shown.format(way.y)} px"), ("Angle", "${shown.format(std.f64.atan2(-way.y, way.x) * 180.0 / std.f64.PI)}°")] {
+                let row = PAIR.frame(mut v, t)
+                v.row(label, row) { mut v => bloodyui.text(mut v, t, "label", label, LABEL); bloodyui.text(mut v, t, "value", value, bloodyui.css("text-xs")) }
+            }
+        }
     } else if !settings.is_empty() && !(tool == .Text && has_text) {
         section(app, mut v, t, tool.title()) { mut v =>
             if tool == .Text { choice(mut v, t, "family", "Font", app.family_now(), .Family) }

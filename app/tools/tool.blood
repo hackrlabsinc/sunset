@@ -4,23 +4,24 @@ namespace sunset
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum Tool {
     Move, Points
-    RectSelect, EllipseSelect, Lasso, PolygonLasso
-    Crop
+    RectSelect, EllipseSelect, Lasso, PolygonLasso, MagneticLasso
+    Crop, Artboard, Measure
     Eyedropper
-    Pen, FreePen
+    Pen, FreePen, Blob, PathEraser, Scissors, Knife, Builder, Width
     Text
-    Rectangle, Ellipse, Polygon, Star, Line, Spiral
+    Rectangle, Ellipse, Polygon, Star, Line, Spiral, Arc, Grid, PolarGrid, Flare
     Object, QuickSelect, Wand
-    Brush, Mixer, Eraser, Clone, Heal, SpotHeal
+    Brush, Mixer, Eraser, Clone, Heal, SpotHeal, Patch, RedEye
     Blur, Sharpen, Smudge, Lighten, Darken, Sponge
     Gradient, Bucket
     Hand, Zoom
 }
 
 /// The tools in the order of the strip.
-pub const TOOLS: [Tool; 36] = [
-    .Move, .Points, .RectSelect, .EllipseSelect, .Lasso, .PolygonLasso, .Object, .QuickSelect, .Wand, .Crop, .Eyedropper, .SpotHeal, .Heal, .Brush, .Mixer, .Clone, .Eraser
-    .Gradient, .Bucket, .Blur, .Sharpen, .Smudge, .Lighten, .Darken, .Sponge, .Pen, .FreePen, .Text, .Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral, .Hand, .Zoom
+pub const TOOLS: [Tool; 51] = [
+    .Move, .Points, .RectSelect, .EllipseSelect, .Lasso, .PolygonLasso, .MagneticLasso, .Object, .QuickSelect, .Wand, .Crop, .Artboard, .Eyedropper, .Measure, .SpotHeal, .Heal, .Patch, .RedEye, .Brush, .Mixer, .Clone, .Eraser
+    .Gradient, .Bucket, .Blur, .Sharpen, .Smudge, .Lighten, .Darken, .Sponge, .Pen, .FreePen, .Blob, .PathEraser
+    .Scissors, .Knife, .Builder, .Width, .Text, .Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral, .Arc, .Grid, .PolarGrid, .Flare, .Hand, .Zoom
 ]
 
 /// Names a tool in the strip, from 1 on.
@@ -52,7 +53,10 @@ pub fn Tool.title(tool: Tool) -> str {
         .Rectangle => "Rectangle", .Ellipse => "Ellipse", .Polygon => "Polygon", .Star => "Star", .Line => "Line", .Spiral => "Spiral", .Hand => "Hand", .Zoom => "Zoom"
         .Object => "Select an object", .QuickSelect => "Quick selection", .Wand => "Magic wand", .Brush => "Brush", .Mixer => "Mixer brush", .Eraser => "Eraser"
         .Clone => "Clone", .Heal => "Healing brush", .SpotHeal => "Spot healing", .Blur => "Blur", .Sharpen => "Sharpen", .Smudge => "Smudge"
-        .Lighten => "Dodge", .Darken => "Burn", .Sponge => "Sponge", .Gradient => "Gradient", .Bucket => "Paint bucket"
+        .Lighten => "Dodge", .Darken => "Burn", .Sponge => "Sponge", .MagneticLasso => "Magnetic lasso", .Artboard => "Artboard", .Measure => "Measure"
+        .Blob => "Shape brush", .PathEraser => "Path eraser", .Scissors => "Scissors", .Knife => "Knife", .Builder => "Shape builder", .Width => "Line width"
+        .Arc => "Arc", .Grid => "Grid", .PolarGrid => "Polar grid", .Flare => "Lens flare", .Patch => "Patch", .RedEye => "Red eye"
+        .Gradient => "Gradient", .Bucket => "Paint bucket"
     }
 }
 
@@ -63,16 +67,19 @@ pub fn Tool.icon(tool: Tool) -> bloodyui.Icon {
         .Star => .Star, .Line => .Slash, .Spiral => .Shell, .Hand => .Hand, .Zoom => .ZoomIn
         .Object => .Scan, .QuickSelect => .WandSparkles, .Wand => .Wand, .Brush => .Brush, .Mixer => .Paintbrush, .Eraser => .Eraser
         .Clone => .Stamp, .Heal => .Bandage, .SpotHeal => .Sparkles, .Blur => .Droplet, .Sharpen => .Triangle, .Smudge => .Pointer
-        .Lighten => .Sun, .Darken => .Moon, .Sponge => .Droplets, .Gradient => .Blend, .Bucket => .PaintBucket
+        .Lighten => .Sun, .Darken => .Moon, .Sponge => .Droplets, .MagneticLasso => .Magnet, .Artboard => .Frame, .Measure => .Ruler
+        .Blob => .Highlighter, .PathEraser => .Eraser, .Scissors => .Scissors, .Knife => .Slice, .Builder => .Combine, .Width => .MoveHorizontal
+        .Arc => .Rainbow, .Grid => .Grid3x3, .PolarGrid => .Target, .Flare => .Aperture, .Patch => .Puzzle, .RedEye => .Eye
+        .Gradient => .Blend, .Bucket => .PaintBucket
     }
 }
 
 pub fn Tool.shortcut(tool: Tool) -> Option<u32> {
     match tool {
-        .Move => .Some('v'), .Points => .Some('a'), .RectSelect | .EllipseSelect => .Some('m'), .Lasso | .PolygonLasso => .Some('l'), .Crop => .Some('c')
-        .Eyedropper => .Some('i'), .Pen | .FreePen => .Some('p'), .Text => .Some('t'), .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => .Some('u')
+        .Move => .Some('v'), .Points => .Some('a'), .RectSelect | .EllipseSelect => .Some('m'), .Lasso | .PolygonLasso | .MagneticLasso => .Some('l'), .Crop | .Artboard => .Some('c')
+        .Eyedropper | .Measure => .Some('i'), .Pen | .FreePen | .Blob => .Some('p'), .PathEraser | .Scissors | .Knife => .Some('k'), .Builder | .Width => .Some('n'), .Text => .Some('t'), .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral | .Arc | .Grid | .PolarGrid | .Flare => .Some('u')
         .Hand => .Some('h'), .Zoom => .Some('z'), .Object | .QuickSelect | .Wand => .Some('w'), .Brush | .Mixer => .Some('b'), .Eraser => .Some('e'), .Clone => .Some('s')
-        .SpotHeal | .Heal => .Some('j'), .Lighten | .Darken | .Sponge => .Some('o'), .Gradient | .Bucket => .Some('g'), .Blur | .Sharpen | .Smudge => .None
+        .SpotHeal | .Heal | .Patch | .RedEye => .Some('j'), .Lighten | .Darken | .Sponge => .Some('o'), .Gradient | .Bucket => .Some('g'), .Blur | .Sharpen | .Smudge => .None
     }
 }
 
@@ -103,6 +110,12 @@ pub enum Drag {
     Paint
     Gradient
     Letters { node: u64 }
+    Patch { outline: Vec<shape.Polyline> }
+    /// `at` is the share of the line up to where it gets another width.
+    Width { node: u64, from: shape.Point, at: f64 }
+    Board { index: u64, handle: Handle, frame: shape.Bounds }
+    Guide { index: u64, is_vertical: bool }
+    Measure
     /// Something of the open operation.
     Operate { held: Held, last: shape.Point }
 }
@@ -155,6 +168,12 @@ pub struct ToolState {
     /// Counts strokes, so that no two get the same random numbers.
     pub turn: u64 = 0
     pub options: ToolOptions = ToolOptions {}
+    /// The edges that the magnetic lasso follows.
+    pub edges: Option<paint.EdgeMap> = .None
+    /// The artboard that is selected.
+    pub board: Option<u64> = .None
+    /// The two ends of what was measured.
+    pub measured: Option<(shape.Point, shape.Point)> = .None
 }
 
 /// How far a press can be from something small, in points of the screen.
@@ -209,17 +228,27 @@ priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
     let tool = app.tools.tool
     if tool != .Text { app.finish_typing() }
     match tool {
-        .Move => press_move(mut app.tabs[i], touch)
+        .Move => if app.tabs[i].guide_at(touch) is .Some(index) {
+            app.tabs[i].document.begin("Move guide")
+            .Guide { index, is_vertical: app.tabs[i].document.setup.guides[index].is_vertical }
+        } else { press_move(mut app.tabs[i], touch) }
         .Points => press_points(mut app.tabs[i], touch)
         .RectSelect | .EllipseSelect => .Select(how_of(touch.mods))
         .Lasso => .Freehand { points: [touch.at], how: how_of(touch.mods) }
+        .MagneticLasso => app.press_magnet(touch)
+        .Patch => app.press_patch(touch)
+        .RedEye => { app.press_red_eye(touch, mut cmds); .None }
+        .Scissors => { press_scissors(mut app.tabs[i], touch); .None }
+        .Width => press_width(mut app.tabs[i], touch)
+        .Artboard => app.press_board(touch)
+        .Measure => { app.tools.measured = .None; .Measure }
         .PolygonLasso => { app.add_corner(touch); .None }
         .Crop => app.press_crop(touch)
         .Eyedropper => { app.pick_color(touch); .Idle }
         .Pen => press_pen(mut app.tabs[i], mut app.tools, app.colors, touch)
-        .FreePen => .Freehand { points: [touch.at], how: .New }
+        .FreePen | .Blob | .PathEraser | .Knife | .Builder => .Freehand { points: [touch.at], how: how_of(touch.mods) }
         .Text => app.press_text(touch, mut cmds)
-        .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => { app.tabs[i].document.begin("Add ${std.text.lower(tool.title())}"); .Shape }
+        .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral | .Arc | .Grid | .PolarGrid | .Flare => { app.tabs[i].document.begin("Add ${std.text.lower(tool.title())}"); .Shape }
         .Object => .Select(how_of(touch.mods))
         .QuickSelect | .SpotHeal => .Freehand { points: [touch.at], how: how_of(touch.mods) }
         .Wand => { let mask = app.tabs[i].wand(app.tools.options.wand, touch.at); app.tabs[i].select_mask("Magic wand", mask, how_of(touch.mods)); .None }
@@ -249,12 +278,16 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.ta
         .Crop { handle, frame } => app.tools.crop = .Some(dragged_frame(handle, frame, touch))
         .Letters { node } => app.select_letters(node, touch)
         .Paint => app.drag_brush(touch)
+        .Width { node, from, at } => drag_width(mut app.tabs[i], node, from, at, touch)
+        .Board { index, handle, frame } => app.drag_board(index, handle, frame, touch)
+        .Guide { index, is_vertical } => app.tabs[i].drag_guide(index, is_vertical, touch.at)
+        .Measure => app.tools.measured = .Some((touch.from, if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }))
         .Operate { held, last } => app.drag_operation(held, last, touch)
         .Idle => if app.tools.tool == .Eyedropper || app.tools.tool.has_brush() { app.pick_color(touch) }
         _ => ()
     }
     app.tools.drag = match move drag {
-        .Freehand { points, how } => { if points.is_empty() || points[points.len() - 1].distance(touch.at) >= touch.reach { points.push(touch.at) }; .Freehand { points: move points, how } }
+        .Freehand { points, how } => .Freehand { points: app.extend_freehand(move points, touch), how }
         .Operate { held, .. } => .Operate { held, last: touch.at }
         other => move other
     }
@@ -264,8 +297,10 @@ priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cm
     let i = app.current
     let has_moved = app.tools.has_moved
     match move drag {
-        .None | .Idle | .Crop { .. } | .Letters { .. } | .Operate { .. } => ()
-        .Move { .. } | .Points { .. } | .Handle { .. } | .Bend { .. } | .PenHandle { .. } => app.tabs[i].document.commit()
+        .None | .Idle | .Crop { .. } | .Letters { .. } | .Operate { .. } | .Measure => ()
+        .Move { .. } | .Points { .. } | .Handle { .. } | .Bend { .. } | .PenHandle { .. } | .Width { .. } | .Guide { .. } => app.tabs[i].document.commit()
+        .Board { .. } => app.release_board()
+        .Patch { .. } => app.release_patch(touch, mut cmds)
         .Transform { handle, ids, frame } => {
             app.tabs[i].document.rewind()
             if has_moved { app.tabs[i].document.transform(ids, transform_of(handle, frame, touch, app.tabs[i].keeps_shape(ids)), app.tools.options.scales_strokes, true) }
@@ -277,14 +312,22 @@ priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cm
             if std.mem.take(mut app.tools.made) is .Some(id) { app.tabs[i].pick([id]) }
         }
         .Select(how) => if app.tools.tool == .Object && has_moved { app.release_object(touch, how) } else { app.release_select(how, touch) }
-        .Freehand { points, how } => if app.tools.tool == .QuickSelect { app.release_quick(points, how) } else if app.tools.tool == .SpotHeal { app.release_spot(points, mut cmds) } else { app.release_freehand(points, how, touch) }
+        .Freehand { points, how } => match app.tools.tool {
+            .QuickSelect => app.release_quick(points, how)
+            .SpotHeal => app.release_spot(points, mut cmds)
+            .Knife => release_knife(mut app.tabs[i], points, touch)
+            .PathEraser => release_path_eraser(mut app.tabs[i], points, app.tools.brush.size.to_f64(), touch)
+            .Blob => app.release_blob(points, touch)
+            .Builder => app.release_builder(points, how == .Subtract, mut cmds)
+            _ => app.release_freehand(points, how, touch)
+        }
         .Paint => app.release_brush(touch)
         .Gradient => if has_moved { app.release_gradient(touch) }
         .TextBox => app.release_text(touch, mut cmds)
     }
 }
 
-priv fn how_of(mods: ui.Mods) -> SelectHow { if mods.shift && mods.opt { .Intersect } else if mods.shift { .Add } else if mods.opt { .Subtract } else { .New } }
+fn how_of(mods: ui.Mods) -> SelectHow { if mods.shift && mods.opt { .Intersect } else if mods.shift { .Add } else if mods.opt { .Subtract } else { .New } }
 
 /// What Escape does: ends whatever goes on, or else drops the selection.
 pub fn App.escape(mut app: App) {
@@ -308,6 +351,7 @@ pub fn App.set_tool(mut app: App, tool: Tool) {
     app.tools.pen = .None
     app.tools.corners.clear()
     app.tools.crop = .None
+    app.tools.edges = .None
     app.tools.tool = tool
     app.strip.pick(tool.number())
     if tool == .Crop && app.has_tab() { app.tools.crop = .Some(app.tabs[app.current].document.bounds()) }

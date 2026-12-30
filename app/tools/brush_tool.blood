@@ -13,11 +13,11 @@ pub struct ActiveStroke {
 pub enum StrokeKind { Brush(paint.BrushStroke), Smear(paint.SmearStroke) }
 
 pub fn Tool.has_brush(tool: Tool) -> bool {
-    tool is .Brush | .Eraser | .Smudge | .Mixer | .Blur | .Sharpen | .Lighten | .Darken | .Sponge | .Clone | .Heal | .SpotHeal | .QuickSelect
+    tool is .Brush | .Eraser | .Smudge | .Mixer | .Blur | .Sharpen | .Lighten | .Darken | .Sponge | .Clone | .Heal | .SpotHeal | .QuickSelect | .Blob | .PathEraser
 }
 
 /// The layer that a tool changes, with where its pixels start: the active one, if it has pixels.
-priv fn Tab.pixel_target(tab: Tab) -> Option<(u64, document.Layer, i64, i64)> {
+fn Tab.pixel_target(tab: Tab) -> Option<(u64, document.Layer, i64, i64)> {
     let node = tab.document.find(tab.active())?
     if node.props.is_locked { return .None }
     if tab.edits_mask && node.mask is .Some(mask) { return .Some((node.id, document.Layer.Mask, mask.x, mask.y)) }
@@ -180,7 +180,7 @@ priv fn App.line_mask(app: App, points: [shape.Point], area: paint.Area) -> pain
 }
 
 /// What the pixels of a layer look like in an area of the document.
-priv fn Tab.layer_picture(tab: Tab, id: u64, area: paint.Area) -> paint.Picture {
+fn Tab.layer_picture(tab: Tab, id: u64, area: paint.Area) -> paint.Picture {
     let .Some(node) = tab.document.find(id) else { return paint.Picture.clear(area) }
     let .Pixels(pixels) = node.content else { return paint.Picture.clear(area) }
     let out = pixels.tiles.read(area.moved(-pixels.x, -pixels.y))

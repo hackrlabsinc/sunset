@@ -1,0 +1,173 @@
+/// Tools that cut paths, build shapes from their parts, and change how wide lines are.
+namespace sunset
+
+/// The path of a selected node that is closest to a place, or else that of what is there.
+priv fn Tab.path_near(mut tab: Tab, touch: Touch) -> Option<(u64, shape.Near)> {
+    let best: Option<(u64, shape.Near)> = .None
+    for id in tab.picked {
+        let .Some(path) = tab.path_of(id) else { continue }
+        if path.nearest(touch.at) is .Some(near) && near.distance <= GRAB * touch.reach && !(best is .Some((_, other)) && other.distance <= near.distance) { best = .Some((id, near)) }
+    }
+    if best is .Some(_) { return best }
+    let id = hit(tab.document.nodes, touch.at, GRAB * touch.reach, true)?
+    let near = tab.path_of(id)?.nearest(touch.at)?
+    if near.distance > GRAB * touch.reach { return .None }
+    tab.pick([id])
+    .Some((id, near))
+}
+
+/// Opens the path at the place that was clicked.
+fn press_scissors(mut tab: Tab, touch: Touch) {
+    let .Some((id, near)) = tab.path_near(touch) else { return }
+    let .Some(path) = tab.path_of(id) else { return }
+    path.cut(near.contour, near.curve, near.t)
+    tab.document.begin("Cut path")
+    tab.set_path(id, move path)
+    tab.document.commit()
+}
+
+/// The shapes that a freehand tool works on: the selected ones, or all.
+priv fn Tab.shapes_to_cut(tab: Tab) -> Vec<(u64, document.Drawing)> {
+    let shapes = tab.picked_shapes()
+    if !shapes.is_empty() { return shapes }
+    let out: Vec<(u64, document.Drawing)> = []
+    for (id, _) in tab.document.flat() { if tab.document.find(id) is .Some(node) && node.props.is_visible && !node.props.is_locked && node.content is .Shape(drawing) { out.push((id, drawing.clone())) } }
+    out
+}
+
+/// Cuts shapes along a line, into separate ones.
+fn release_knife(mut tab: Tab, points: [shape.Point], touch: Touch) {
+    let blade = through(points, false, touch.reach)
+    let line = shape.Path.of(blade.clone())
+    let ids: Vec<u64> = []
+    tab.document.begin("Knife")
+    for (id, drawing) in tab.shapes_to_cut() {
+        if !line.bounds().overlaps(drawing.path.bounds()) { continue }
+        let parts = drawing.path.sliced(drawing.rule, blade)
+        if parts.len() < 2 { continue }
+        let (parent, index) = tab.document.place_of(id) ?? (0, 0)
+        let props = if tab.document.find(id) is .Some(node) { node.props.clone() } else { document.Props {} }
+        tab.document.change(.Remove { id })
+        for k in 0..parts.len() {
+            let next = tab.document.take_id()
+            let content = document.Drawing { path: parts[k].clone(), live: .None, ..drawing.clone() }
+            tab.document.change(.Insert { parent, index: index + k, node: document.Node { id: next, props: props.clone(), content: .Shape(move content) } })
+            ids.push(next)
+        }
+    }
+    tab.document.commit()
+    if !ids.is_empty() { tab.pick(ids) }
+}
+
+/// Takes away what a line of this width passes over.
+fn release_path_eraser(mut tab: Tab, points: [shape.Point], width: f64, touch: Touch) {
+    let line = through(points, false, touch.reach)
+    let band = shape.Path.of(line.clone()).bounds().grown(width)
+    tab.document.begin("Erase paths")
+    for (id, drawing) in tab.shapes_to_cut() {
+        if !band.overlaps(drawing.path.bounds()) { continue }
+        let left = drawing.path.erased(drawing.rule, line, width)
+        if left == drawing.path { continue }
+        if left.is_empty() { tab.document.change(.Remove { id }) } else { tab.set_path(id, move left) }
+    }
+    tab.document.commit()
+    tab.tidy()
+}
+
+/// Paints a filled shape. It joins the one below it if that has the same color and is selected.
+fn App.release_blob(mut app: App, points: [shape.Point], touch: Touch) {
+    let i = app.current
+    let width = app.tools.brush.size.to_f64()
+    let line = if points.len() == 1 { shape.line(points[0], points[0].plus(shape.at(0.01, 0.0))) } else { shape.Path.of(through(points, false, 2.0 * touch.reach)) }
+    let path = shape.Stroke { width, cap: .Round, join: .Round }.expand(line)
+    let mark = document.Mark.fill(app.colors.front)
+    let below = app.tabs[i].active()
+    if app.tabs[i].document.find(below) is .Some(node) && node.content is .Shape(old) && old.marks.len() == 1 && old.marks[0] == mark && old.path.bounds().overlaps(path.bounds()) {
+        let next = document.Drawing { path: shape.combine([old.path.clone(), path.clone()], [old.rule, .NonZero], .Unite), rule: .NonZero, marks: [mark.clone()] }
+        return app.tabs[i].document.make("Shape brush", [.Content { id: below, content: .Shape(move next) }])
+    }
+    let id = app.tabs[i].document.take_id()
+    let _ = app.tabs[i].document.add("Shape brush", document.Node { id, props: document.Props { name: "Shape" }, content: .Shape(document.Drawing { path: move path, marks: [move mark] }) }, .Some(below))
+    app.tabs[i].pick([id])
+}
+
+/// Joins the parts of the selected shapes that a line passes through, or takes them away.
+fn App.release_builder(mut app: App, points: [shape.Point], removes: bool, mut cmds: ui.Cmds<Msg>) {
+    let i = app.current
+    let shapes = app.tabs[i].picked_shapes()
+    if shapes.is_empty() { return app.tell(.Neutral, "Select the shapes to build from first", mut cmds) }
+    let paths = [drawing.path.clone() for (_, drawing) in shapes]
+    let rules = [drawing.rule for (_, drawing) in shapes]
+    let regions = shape.regions(paths, rules)
+    let chosen = [regions[k].clone() for k in shape.regions_along(regions, points)]
+    if chosen.is_empty() { return }
+    let merged = shape.merge_regions(chosen)
+    app.tabs[i].document.begin(if removes { "Remove parts" } else { "Join parts" })
+    let front: u64 = 0
+    for k in 0..shapes.len() {
+        let is_touched = for part in chosen { if k < part.sources.len() && part.sources[k] { break true } } else { false }
+        if !is_touched { continue }
+        front = k
+        let (id, drawing) = shapes[k]
+        let left = shape.combine([drawing.path.clone(), merged.clone()], [drawing.rule, .NonZero], .MinusFront)
+        if left.is_empty() { app.tabs[i].document.change(.Remove { id }) }
+        else { app.tabs[i].document.change(.Content { id, content: .Shape(document.Drawing { path: move left, rule: .NonZero, live: .None, marks: drawing.marks.clone() }) }) }
+    }
+    let ids = [id for (id, _) in shapes]
+    if !removes {
+        let id = app.tabs[i].document.take_id()
+        let (parent, index) = app.tabs[i].document.place_above(.None)
+        let content = document.Drawing { path: move merged, rule: .NonZero, marks: shapes[front].1.marks.clone() }
+        app.tabs[i].document.change(.Insert { parent, index, node: document.Node { id, props: document.Props { name: "Shape" }, content: .Shape(move content) } })
+        ids.push(id)
+    }
+    app.tabs[i].document.commit()
+    app.tabs[i].pick(ids)
+}
+
+/// Takes hold of the edge of a line, to make it wider or narrower there.
+fn press_width(mut tab: Tab, touch: Touch) -> Drag {
+    // The edge of a wide line is far from its path.
+    let (best, found): (f64, Option<(u64, shape.Near, f64)>) = (1.0e300, .None)
+    for (id, drawing) in tab.shapes_to_cut() {
+        let .Some(stroke) = stroke_of(drawing) else { continue }
+        let .Some(near) = drawing.path.nearest(touch.at) else { continue }
+        if near.distance > stroke.width * 0.5 + GRAB * touch.reach || near.distance >= best { continue }
+        best = near.distance
+        let contour = drawing.path.contours[near.contour]
+        found = .Some((id, near, contour.distance_to(near.curve, near.t) / std.num.max(contour.length(), 0.001)))
+    }
+    let .Some((id, near, at)) = found else { return .None }
+    tab.pick([id])
+    tab.document.begin("Line width")
+    .Width { node: id, from: near.point, at }
+}
+
+fn drag_width(mut tab: Tab, node: u64, from: shape.Point, at: f64, touch: Touch) {
+    tab.document.rewind()
+    let change: Option<document.Change> = if tab.document.find(node) is .Some(found) && found.content is .Shape(old) {
+        let next = old.clone()
+        for mark in mut next.marks {
+            if mark.kind.clone() is .Stroke(stroke) {
+                let share = touch.at.distance(from) * 2.0 / std.num.max(stroke.width, 0.001)
+                let points: Vec<shape.WidthPoint> = if stroke.profile.is_empty() { [shape.WidthPoint { at: 0.0, left: 1.0, right: 1.0 }, shape.WidthPoint { at: 1.0, left: 1.0, right: 1.0 }] } else { stroke.profile.clone() }
+                mark.kind = .Stroke(shape.Stroke { profile: with_width(points, at, share), ..stroke.clone() })
+            }
+        }
+        .Some(.Content { id: node, content: .Shape(move next) })
+    } else { .None }
+    if move change is .Some(some) { tab.document.change(move some) }
+}
+
+/// A profile with another width at a place. One that is close already moves.
+priv fn with_width(points: [shape.WidthPoint], at: f64, share: f64) -> Vec<shape.WidthPoint> {
+    let out: Vec<shape.WidthPoint> = []
+    let is_done = false
+    for point in points {
+        let is_same = std.f64.abs(point.at - at) < 0.02
+        if !is_done && (is_same || point.at > at) { out.push(shape.WidthPoint { at: if is_same { point.at } else { at }, left: share, right: share }); is_done = true }
+        if !is_same { out.push(point) }
+    }
+    if !is_done { out.push(shape.WidthPoint { at, left: share, right: share }) }
+    out
+}

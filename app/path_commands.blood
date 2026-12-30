@@ -27,12 +27,20 @@ fn path_actions(has: bool) -> Vec<Action> {
         path_action(.Combine(.Intersect), has)
         path_action(.Combine(.Exclude), has)
         path_action(.Divide, has)
+        convert_action(.Compound, has)
+        convert_action(.ReleaseCompound, has)
         grouped(path_action(.OutlineStroke, has))
         operation(.Offset, has)
         operation(.Simplify, has)
         operation(.Corners, has)
         Action { label: "Distort", actions: [operation(kind, has) for kind in [OperationKind.Zigzag, OperationKind.Roughen, OperationKind.Bloat, OperationKind.Twist]] }
         operation(.Blend, has)
+        grouped(convert_action(.Join, has))
+        convert_action(.Average, has)
+        convert_action(.AverageAcross, has)
+        convert_action(.AverageDown, has)
+        convert_action(.Reverse, has)
+        convert_action(.Tidy, has)
         grouped(Action { label: "Trace image", actions: [path_action(.Trace(count), has) for count in counts] })
     ]
 }

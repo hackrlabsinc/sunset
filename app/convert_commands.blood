@@ -1,0 +1,241 @@
+/// Commands that turn things into others: text, shapes, masks, selections, patterns and paths.
+namespace sunset
+
+@derive(Copy, Eq, Show)
+pub enum ConvertCommand {
+    OutlineText, Rasterize
+    TextOnPath, TextOffPath
+    Mask, ReleaseMask
+    Compound, ReleaseCompound
+    PathFromSelection, SelectionFromPath, MaskFromSelection
+    Pattern
+    Join, Reverse, AverageAcross, AverageDown, Average, Tidy
+    /// Bends the others into the shape in front.
+    Envelope
+    AddSwatch
+    Auto(AutoKind)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoKind { Tone, Contrast, Color, Equalize }
+
+pub fn ConvertCommand.title(c: ConvertCommand) -> str {
+    match c {
+        .OutlineText => "Text to shapes", .Rasterize => "Turn into pixels", .TextOnPath => "Put text on path", .TextOffPath => "Take text off path", .Mask => "Mask with front shape", .ReleaseMask => "Release shape mask"
+        .Compound => "Make compound path", .ReleaseCompound => "Release compound path", .PathFromSelection => "Path from selection", .SelectionFromPath => "Selection from path", .MaskFromSelection => "Mask from selection"
+        .Pattern => "Make pattern from layers", .Join => "Join ends", .Reverse => "Reverse direction", .AverageAcross => "Line up points in a column", .AverageDown => "Line up points in a row", .Average => "Bring points together"
+        .Tidy => "Remove stray points", .Envelope => "Bend into front shape", .AddSwatch => "Keep color as swatch"
+        .Auto(.Tone) => "Auto tone", .Auto(.Contrast) => "Auto contrast", .Auto(.Color) => "Auto color", .Auto(.Equalize) => "Equalize"
+    }
+}
+
+fn convert_action(does: ConvertCommand, is_on: bool) -> Action { command(does.title(), .Convert(does), .None, is_on) }
+
+fn App.run_convert(mut app: App, what: ConvertCommand, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let picked = app.tabs[i].picked.clone()
+    let ids = app.tabs[i].document.outermost(picked)
+    let title = what.title()
+    let problem: Option<str> = match what {
+        .OutlineText => { app.tabs[i].document.begin(title); app.tabs[i].document.outline_text(ids); app.tabs[i].document.commit(); .None }
+        .Rasterize => {
+            app.tabs[i].document.begin(title)
+            for id in ids { app.tabs[i].document.rasterize(id) }
+            app.tabs[i].document.commit()
+            .None
+        }
+        .TextOnPath => app.tabs[i].put_text_on_path(title)
+        .TextOffPath => {
+            let .Some(text) = app.tabs[i].text_of(app.tabs[i].active()) else { return app.tell(.Neutral, "Select a text on a path first", mut cmds) }
+            text.path = .None
+            app.tabs[i].document.make(title, [.Content { id: app.tabs[i].active(), content: .Text(text.measured()) }])
+            .None
+        }
+        .Mask => app.tabs[i].mask_with_front(title, ids)
+        .ReleaseMask => app.tabs[i].release_mask(title, ids, app.colors.marks(true))
+        .Compound => app.tabs[i].make_compound(title)
+        .ReleaseCompound => app.tabs[i].release_compound(title)
+        .PathFromSelection => app.path_from_selection(title)
+        .SelectionFromPath => {
+            let path = shape.Path {}
+            for (_, drawing) in app.tabs[i].picked_shapes() { path.append(drawing.path.clone()) }
+            if path.is_empty() { .Some("Select a shape first") } else { app.tabs[i].select_path(title, path, .New, 0.0); .None }
+        }
+        .MaskFromSelection => { app.add_mask(); .None }
+        .Pattern => app.make_pattern(ids)
+        .Join | .Reverse | .AverageAcross | .AverageDown | .Average | .Tidy => app.tabs[i].change_paths(what)
+        .Envelope => app.tabs[i].bend_into_front(title, ids)
+        .AddSwatch => {
+            let setup = app.tabs[i].document.setup.clone()
+            if !has(setup.swatches, app.colors.front) { setup.swatches.push(app.colors.front); app.tabs[i].document.make(title, [.Setup(move setup)]) }
+            .None
+        }
+        .Auto(kind) => {
+            let counts = paint.Histogram.of(document.render_all(app.tabs[i].document))
+            let next = match kind { .Tone => counts.auto_tone(), .Contrast => counts.auto_contrast(), .Color => counts.auto_color(), .Equalize => counts.equalized() }
+            app.add_cover(title, .Adjustment(move next))
+            .None
+        }
+    }
+    if problem is .Some(text) { app.tell(.Neutral, text, mut cmds) }
+}
+
+/// Lets the selected text follow the selected shape, which goes away.
+priv fn Tab.put_text_on_path(mut tab: Tab, title: str) -> Option<str> needs { lettering.Native } {
+    let shapes = tab.picked_shapes()
+    let text: Option<(u64, document.Text)> = .None
+    for id in tab.picked { if tab.text_of(id) is .Some(found) { text = .Some((id, move found)) } }
+    if shapes.is_empty() || text is .None { return .Some("Select a text and a shape first") }
+    let .Some((id, next)) = text else { return .None }
+    let (line, drawing) = shapes[shapes.len() - 1]
+    let changed = document.Text { path: .Some(drawing.path.clone()), width: .None, matrix: shape.Matrix {}, ..next.clone() }
+    tab.document.make(title, [.Content { id, content: .Text(changed.measured()) }, .Remove { id: line }])
+    tab.pick([id])
+    .None
+}
+
+/// Shows the others only inside of the shape in front.
+priv fn Tab.mask_with_front(mut tab: Tab, title: str, ids: [u64]) -> Option<str> {
+    let shapes = tab.picked_shapes()
+    if shapes.is_empty() || ids.len() < 2 { return .Some("Select a shape with what is below it first") }
+    let (front, drawing) = shapes[shapes.len() - 1]
+    let others = [id for id in ids if id != front]
+    tab.document.begin(title)
+    let group = tab.document.take_id()
+    let (parent, index) = tab.document.place_of(others[0]) ?? (0, 0)
+    tab.document.change(.Insert { parent, index, node: document.Node { id: group, props: document.Props { name: "Masked", vector_mask: .Some(document.VectorMask { path: drawing.path.clone() }) }, content: .Group } })
+    for k in 0..others.len() { tab.document.change(.Move { id: others[k], parent: group, index: k }) }
+    tab.document.change(.Remove { id: front })
+    tab.document.commit()
+    tab.pick([group])
+    .None
+}
+
+/// Makes shapes of the paths that mask nodes again.
+priv fn Tab.release_mask(mut tab: Tab, title: str, ids: [u64], marks: [document.Mark]) -> Option<str> {
+    let is_done = false
+    tab.document.begin(title)
+    for id in ids {
+        let props = if tab.document.find(id) is .Some(node) { node.props.clone() } else { continue }
+        let .Some(mask) = std.mem.take(mut props.vector_mask) else { continue }
+        is_done = true
+        tab.document.change(.Props { id, props: move props })
+        let made = tab.document.take_id()
+        let (parent, index) = tab.document.place_above(.Some(id))
+        tab.document.change(.Insert { parent, index, node: document.Node { id: made, props: document.Props { name: "Mask shape" }, content: .Shape(document.Drawing { path: mask.path.clone(), marks: marks.to_vec() }) } })
+    }
+    tab.document.commit()
+    if is_done { .None } else { .Some("Select something with a shape mask first") }
+}
+
+/// Makes one shape of several, in which overlaps are holes.
+priv fn Tab.make_compound(mut tab: Tab, title: str) -> Option<str> {
+    let shapes = tab.picked_shapes()
+    if shapes.len() < 2 { return .Some("Select two or more shapes first") }
+    let path = shape.Path {}
+    for (_, drawing) in shapes { path.append(drawing.path.clone()) }
+    let (back, first) = shapes[0].clone()
+    let changes: Vec<document.Change> = [.Content { id: back, content: .Shape(document.Drawing { path: move path, rule: .EvenOdd, marks: first.marks.clone() }) }]
+    for k in 1..shapes.len() { changes.push(.Remove { id: shapes[k].0 }) }
+    tab.document.make(title, move changes)
+    tab.pick([back])
+    .None
+}
+
+/// Makes a shape of each contour.
+priv fn Tab.release_compound(mut tab: Tab, title: str) -> Option<str> {
+    let ids: Vec<u64> = []
+    tab.document.begin(title)
+    for (id, drawing) in tab.picked_shapes() {
+        if drawing.path.contours.len() < 2 { ids.push(id); continue }
+        let (parent, index) = tab.document.place_of(id) ?? (0, 0)
+        tab.document.change(.Remove { id })
+        for k in 0..drawing.path.contours.len() {
+            let next = tab.document.take_id()
+            let content = document.Drawing { path: shape.Path.of(drawing.path.contours[k].clone()), marks: drawing.marks.clone() }
+            tab.document.change(.Insert { parent, index: index + k, node: document.Node { id: next, props: document.Props { name: "Shape" }, content: .Shape(move content) } })
+            ids.push(next)
+        }
+    }
+    let is_done = tab.document.open_changes() > 0
+    tab.document.commit()
+    if !is_done { return .Some("Select a shape with several parts first") }
+    tab.pick(ids)
+    .None
+}
+
+priv fn App.path_from_selection(mut app: App, title: str) -> Option<str> {
+    let i = app.current
+    let path = if app.tabs[i].document.selection is .Some(tiles) { paint.trace(tiles.read_mask(tiles.used_area().grown(1)), 0.7) } else { return .Some("Select a part of the picture first") }
+    let id = app.tabs[i].document.take_id()
+    let above = app.tabs[i].active()
+    let marks = app.colors.marks(false)
+    let _ = app.tabs[i].document.add(title, document.Node { id, props: document.Props { name: "Path" }, content: .Shape(document.Drawing { path: move path, rule: .EvenOdd, marks: move marks }) }, .Some(above))
+    app.tabs[i].pick([id])
+    .None
+}
+
+/// Keeps how the selected nodes look as a pattern, and fills shapes with it from now on.
+priv fn App.make_pattern(mut app: App, ids: [u64]) -> Option<str> needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    if ids.is_empty() { return .Some("Select what the pattern is made of first") }
+    let area = if app.tabs[i].document.selection is .Some(tiles) { tiles.used_area() } else { paint.Area.of_bounds(app.tabs[i].document.bounds_of(ids)) }
+    if area.is_empty() || area.pixels() > 4096 * 4096 { return .Some("This can't be a pattern: it is empty or too large") }
+    let picture = document.render_nodes(app.tabs[i].document, ids, area)
+    picture.area = paint.Area { width: area.width, height: area.height }
+    let id = app.tabs[i].document.take_id()
+    // Patterns stay when their shapes go, so making one isn't a step to undo.
+    app.tabs[i].document.patterns.push(document.Pattern { id, name: "Pattern ${app.tabs[i].document.patterns.len() + 1}", width: area.width, height: area.height, tiles: paint.Tiles.of(picture) })
+    app.colors.fill = .Pattern { id, scale: 1.0, angle: 0.0 }
+    .Some("New shapes are filled with the pattern")
+}
+
+/// Changes each selected path, or its selected points.
+priv fn Tab.change_paths(mut tab: Tab, what: ConvertCommand) -> Option<str> {
+    let shapes = tab.picked_shapes()
+    if shapes.is_empty() { return .Some("Select a shape first") }
+    let points = tab.points.clone()
+    tab.document.begin(what.title())
+    if what == .Join && shapes.len() == 2 && shapes[0].1.path.contours.len() == 1 && shapes[1].1.path.contours.len() == 1 {
+        let (first, a) = shapes[0].clone()
+        let (second, b) = shapes[1].clone()
+        tab.set_path(first, shape.Path.of(a.path.contours[0].joined(b.path.contours[0], 1.0)))
+        tab.document.change(.Remove { id: second })
+        tab.document.commit()
+        tab.pick([first])
+        return .None
+    }
+    for (id, drawing) in shapes {
+        let path = drawing.path.clone()
+        let chosen: Vec<(u64, u64)> = [(p.contour, p.anchor) for p in points if p.node == id]
+        if chosen.is_empty() { for p in tab.all_points(id) { chosen.push((p.contour, p.anchor)) } }
+        match what {
+            .Join => path.contours = [contour.closed(1.0) for contour in drawing.path.contours]
+            .Reverse => path.contours = [contour.reversed() for contour in drawing.path.contours]
+            .AverageAcross => path.average(chosen, .X)
+            .AverageDown => path.average(chosen, .Y)
+            .Average => path.average(chosen, .Both)
+            _ => path = drawing.path.tidied(0.01)
+        }
+        if path != drawing.path { tab.set_path(id, move path) }
+    }
+    tab.document.commit()
+    tab.tidy()
+    .None
+}
+
+priv fn Tab.bend_into_front(mut tab: Tab, title: str, ids: [u64]) -> Option<str> needs { lettering.Native, std.tasks.Tasks } {
+    let shapes = tab.picked_shapes()
+    if shapes.is_empty() || ids.len() < 2 { return .Some("Select a shape with what is below it first") }
+    let (front, drawing) = shapes[shapes.len() - 1]
+    let .Some(envelope) = shape.Envelope.of(drawing.path) else { return .Some("The shape in front has to be closed") }
+    let others = [id for id in ids if id != front]
+    let b = tab.document.bounds_of(others)
+    if b.is_nothing() || b.width() <= 0.0 || b.height() <= 0.0 { return .Some("There is nothing to bend") }
+    tab.document.begin(title)
+    tab.document.bend(others) { p => envelope.place((p.x - b.left) / b.width(), (p.y - b.top) / b.height()) }
+    tab.document.change(.Remove { id: front })
+    tab.document.commit()
+    tab.pick(others)
+    .None
+}

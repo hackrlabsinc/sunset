@@ -7,6 +7,8 @@ pub enum Msg {
     Do(Command)
     Panel(PanelMsg)
     Dialog(DialogMsg)
+    /// A drag out of a ruler, for a guide.
+    Ruler { is_vertical: bool, event: bloodyui.RulerEvent }
     /// Starts a change that is set up in the document.
     Operate(OperationKind)
     /// Ends it, and keeps the change or not.

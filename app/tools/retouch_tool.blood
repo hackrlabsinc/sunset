@@ -1,0 +1,68 @@
+/// The magnetic lasso, the patch and the red eye tool.
+namespace sunset
+
+/// Gets the edges of the picture ready for a lasso that clings to them.
+fn App.press_magnet(mut app: App, touch: Touch) -> Drag needs { lettering.Native, std.tasks.Tasks } {
+    let picture = document.render_all(app.tabs[app.current].document)
+    let edges = paint.EdgeMap.of(picture, 0.1)
+    let start = edges.snap(touch.at, 8.0 * touch.reach)
+    app.tools.edges = .Some(move edges)
+    .Freehand { points: [start], how: how_of(touch.mods) }
+}
+
+/// Goes on along the edges to a place near the pointer.
+priv fn App.follow_edges(app: App, mut points: Vec<shape.Point>, touch: Touch) {
+    let .Some(edges) = app.tools.edges else { return }
+    let last = points[points.len() - 1]
+    // Short steps would only follow the pointer.
+    if last.distance(touch.at) < std.num.max(12.0 * touch.reach, 6.0) { return }
+    for p in edges.line(last, edges.snap(touch.at, 8.0 * touch.reach)) { points.push(p) }
+}
+
+/// The next points of a freehand drag.
+fn App.extend_freehand(app: App, move points: Vec<shape.Point>, touch: Touch) -> Vec<shape.Point> {
+    if app.tools.tool == .MagneticLasso { app.follow_edges(mut points, touch) }
+    else if points.is_empty() || points[points.len() - 1].distance(touch.at) >= touch.reach { points.push(touch.at) }
+    move points
+}
+
+/// Drags what is selected to what it should look like. Without a selection, it draws one.
+fn App.press_patch(mut app: App, touch: Touch) -> Drag {
+    let chosen = app.tabs[app.current].document.selection
+    let is_inside = chosen is .Some(tiles) && tiles.read_mask(paint.Area.of_bounds(shape.Bounds.between(touch.at, touch.at.plus(shape.at(0.5, 0.5))))).values.contains(1.0)
+    if !is_inside || touch.mods.shift || touch.mods.opt { return .Freehand { points: [touch.at], how: how_of(touch.mods) } }
+    .Patch { outline: if chosen is .Some(tiles) { paint.contours(tiles.read_mask(tiles.used_area())) } else { [] } }
+}
+
+fn App.release_patch(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) {
+    let i = app.current
+    let by = touch.at.minus(touch.from)
+    let (x, y) = (std.f64.round(by.x).to_i64(), std.f64.round(by.y).to_i64())
+    let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
+    if x == 0 && y == 0 { return }
+    let mask = app.tabs[i].selected_mask()
+    app.tabs[i].document.begin("Patch")
+    app.tabs[i].document.edit_tiles(id, .Content, paint.heal_area(mask.area)) { mut tiles, left, top, mut journal =>
+        let moved = mask.part(mask.area)
+        moved.area = mask.area.moved(-left, -top)
+        tiles.patch(moved, x, y, mut journal)
+    }
+    app.tabs[i].document.commit()
+}
+
+fn App.press_red_eye(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) {
+    let i = app.current
+    let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
+    let (x, y) = (std.f64.floor(touch.at.x).to_i64(), std.f64.floor(touch.at.y).to_i64())
+    let radius = std.num.max(app.tools.options.eye.to_u64(), 1)
+    let area = paint.eye_area(x, y, radius)
+    let picture = app.tabs[i].layer_picture(id, area)
+    if !picture.fix_red_eye(x, y, radius, app.tools.options.strength) { return app.tell(.Neutral, "There is no red eye here", mut cmds) }
+    app.tabs[i].document.begin("Red eye")
+    app.tabs[i].document.edit_tiles(id, .Content, area) { mut tiles, left, top, mut journal =>
+        let moved = picture.part(area)
+        moved.area = area.moved(-left, -top)
+        tiles.write(moved, mut journal)
+    }
+    app.tabs[i].document.commit()
+}

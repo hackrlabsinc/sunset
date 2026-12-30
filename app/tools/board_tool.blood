@@ -1,0 +1,90 @@
+/// Artboards and guides.
+namespace sunset
+
+/// Takes hold of an artboard, or starts a new one.
+fn App.press_board(mut app: App, touch: Touch) -> Drag {
+    let i = app.current
+    let boards = app.tabs[i].document.setup.artboards.clone()
+    let old = app.tools.board
+    app.tabs[i].document.begin("Artboard")
+    if old is .Some(k) && k < boards.len() && handle_at(boards[k].bounds, touch.at, touch.reach) is .Some(handle) && handle != .Turn { return .Board { index: k, handle, frame: boards[k].bounds } }
+    for back in 0..boards.len() {
+        let k = boards.len() - 1 - back
+        if boards[k].bounds.contains(touch.at) { app.tools.board = .Some(k); return .Board { index: k, handle: .Inside, frame: boards[k].bounds } }
+    }
+    app.tools.board = .Some(boards.len())
+    .Board { index: boards.len(), handle: .Side(4), frame: shape.Bounds { left: std.f64.round(touch.at.x), top: std.f64.round(touch.at.y), right: std.f64.round(touch.at.x) + 1.0, bottom: std.f64.round(touch.at.y) + 1.0 } }
+}
+
+/// Moves an artboard with everything on it, or changes its size.
+fn App.drag_board(mut app: App, index: u64, handle: Handle, frame: shape.Bounds, touch: Touch) {
+    let i = app.current
+    app.tabs[i].document.rewind()
+    let setup = app.tabs[i].document.setup.clone()
+    // The first artboard takes the place of the canvas, which stays as one.
+    let is_first = setup.artboards.is_empty()
+    if is_first { setup.artboards.push(document.Artboard { name: "Artboard 1", bounds: app.tabs[i].document.bounds() }) }
+    let at = if is_first { index + 1 } else { index }
+    let next = dragged_frame(handle, frame, touch)
+    if at < setup.artboards.len() { setup.artboards[at].bounds = next } else { setup.artboards.push(document.Artboard { name: "Artboard ${setup.artboards.len() + 1}", bounds: next }) }
+    app.tabs[i].document.change(.Setup(move setup))
+    if handle != .Inside { return }
+    let ids: Vec<u64> = []
+    for node in app.tabs[i].document.nodes { if node.bounds() is .Some(b) && !b.is_nothing() && frame.contains(b.center()) { ids.push(node.id) } }
+    app.tabs[i].document.transform(ids, shape.Matrix.moving(shape.at(next.left - frame.left, next.top - frame.top)), true, false)
+}
+
+fn App.release_board(mut app: App) {
+    let i = app.current
+    app.tabs[i].document.commit()
+    let count = app.tabs[i].document.setup.artboards.len()
+    if !app.tools.has_moved && app.tools.board is .Some(k) && k >= count { app.tools.board = .None } else if app.tools.board is .Some(k) && k == 0 && count == 2 && app.tools.has_moved { app.tools.board = .Some(1) }
+}
+
+/// Removes the artboard that is selected. Returns whether there was one.
+fn App.remove_board(mut app: App) -> bool {
+    let .Some(k) = std.mem.take(mut app.tools.board) else { return false }
+    let i = app.current
+    let setup = app.tabs[i].document.setup.clone()
+    if app.tools.tool != .Artboard || k >= setup.artboards.len() { return false }
+    let _ = setup.artboards.try_remove(k)
+    app.tabs[i].document.make("Remove artboard", [.Setup(move setup)])
+    true
+}
+
+/// The guide at a place.
+fn Tab.guide_at(tab: Tab, touch: Touch) -> Option<u64> {
+    let guides = tab.document.setup.guides
+    for k in 0..guides.len() { if std.f64.abs((if guides[k].is_vertical { touch.at.x } else { touch.at.y }) - guides[k].at) <= 4.0 * touch.reach { return .Some(k) } }
+    .None
+}
+
+/// Moves a guide, or adds one. Outside of the canvas, it goes away.
+fn Tab.drag_guide(mut tab: Tab, index: u64, is_vertical: bool, at: shape.Point) {
+    tab.document.rewind()
+    let setup = tab.document.setup.clone()
+    let place = std.f64.round(if is_vertical { at.x } else { at.y })
+    let is_out = place < 0.0 || place > (if is_vertical { tab.document.width } else { tab.document.height }).to_f64()
+    if index < setup.guides.len() { if is_out && setup.artboards.is_empty() { let _ = setup.guides.try_remove(index) } else { setup.guides[index].at = place } }
+    else if !is_out || !setup.artboards.is_empty() { setup.guides.push(document.Guide { is_vertical, at: place }) }
+    tab.document.change(.Setup(move setup))
+}
+
+/// Stands for a guide that isn't there yet.
+priv const NO_GUIDE: u64 = 0xffffffff
+
+/// Pulls a new guide out of a ruler.
+fn App.pull_guide(mut app: App, is_vertical: bool, event: bloodyui.RulerEvent) {
+    if !app.has_tab() { return }
+    let i = app.current
+    match event {
+        .Pull { x, y } => {
+            if !app.tabs[i].document.is_open() { app.finish_typing(); app.cancel_drag(); app.tabs[i].document.begin("Add guide") }
+            let corner = app.tabs[i].viewer.corner()
+            let (left, top) = app.tabs[i].viewer.space_now().to_picture(x - corner.x, y - corner.y)
+            app.tabs[i].drag_guide(NO_GUIDE, is_vertical, shape.at(left.to_f64(), top.to_f64()))
+        }
+        .Drop => app.tabs[i].document.commit()
+        .Cancel => app.tabs[i].document.cancel()
+    }
+}

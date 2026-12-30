@@ -34,7 +34,7 @@ fn App.add_fill(mut app: App, is_gradient: bool) {
 }
 
 /// Adds something that covers everything, or only what is selected.
-priv fn App.add_cover(mut app: App, title: str, move content: document.Content) {
+fn App.add_cover(mut app: App, title: str, move content: document.Content) {
     if !app.has_tab() { return }
     app.finish_typing()
     app.cancel_drag()
