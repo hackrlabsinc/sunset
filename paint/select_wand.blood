@@ -96,17 +96,25 @@ priv fn marked_mask(p: Picture, marks: [u8], wanted: [f32; 4], is_smooth: bool) 
 
 /// Which colors a selection has, in a cube with this many steps on each side.
 priv const CUBE: u64 = 32
+/// The place in the cube of a transparent pixel.
+priv const NO_COLOR: u32 = 32768
 
 /// Adds everything that looks like what is selected. With `is_contiguous`, only what hangs
 /// together with it.
-pub fn Mask.grow_similar(mut m: Mask, p: Picture, tolerance: f32, is_contiguous: bool) {
-    let has: Vec<bool> = Vec.filled(CUBE * CUBE * CUBE, false)
-    for i in 0..m.values.len() { if m.values[i] >= 0.5 && cube_place(p.pixels, i) is .Some(place) { has[place] = true } }
+pub fn Mask.grow_similar(mut m: Mask, p: Picture, tolerance: f32, is_contiguous: bool) needs { std.tasks.Tasks } {
+    let places: Vec<u32> = Vec.filled(m.values.len(), NO_COLOR)
+    std.tasks.par_for_chunks_mut<u32>(mut places.view_of_mut(), SELECT_PART) { k, mut part =>
+        for i in 0..part.len() { if cube_place(p.pixels, k * SELECT_PART + i) is .Some(place) { part[i] = place.to_u32() } }
+    }
+    // One more for transparent pixels, which look like nothing.
+    let has: Vec<bool> = Vec.filled(CUBE * CUBE * CUBE + 1, false)
+    for i in 0..m.values.len() { if m.values[i] >= 0.5 { has[places[i].to_u64()] = true } }
+    has[NO_COLOR.to_u64()] = false
     let reach = std.f32.round(std.num.clamp(tolerance, 0.0, 1.0) * (CUBE - 1).to_f32()).to_u64()
     // Spreads along one axis after another.
     for step in [1u64, CUBE, CUBE * CUBE] {
         let old = has.clone()
-        for i in 0..old.len() {
+        for i in 0..NO_COLOR.to_u64() {
             if !old[i] { continue }
             let at = i / step % CUBE
             for next in at.saturating_sub(reach)..std.num.min(at + reach + 1, CUBE) { has[i - at * step + next * step] = true }
@@ -114,14 +122,14 @@ pub fn Mask.grow_similar(mut m: Mask, p: Picture, tolerance: f32, is_contiguous:
     }
     let width = m.area.width
     if !is_contiguous {
-        for i in 0..m.values.len() { if m.values[i] < 1.0 && cube_place(p.pixels, i) is .Some(place) && has[place] { m.values[i] = 1.0 } }
+        for i in 0..m.values.len() { if m.values[i] < 1.0 && has[places[i].to_u64()] { m.values[i] = 1.0 } }
         return
     }
     let open = [i for i in 0..m.values.len() if m.values[i] >= 0.5]
     while open.try_pop() is .Some(i) {
         for (exists, other) in [(i % width > 0, i.wrapping_sub(1)), (i % width + 1 < width, i + 1), (i >= width, i.wrapping_sub(width)), (i + width < m.values.len(), i + width)] {
             if !exists || m.values[other] >= 0.5 { continue }
-            if cube_place(p.pixels, other) is .Some(place) && has[place] { m.values[other] = 1.0; open.push(other) }
+            if has[places[other].to_u64()] { m.values[other] = 1.0; open.push(other) }
         }
     }
 }

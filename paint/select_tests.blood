@@ -96,13 +96,15 @@ test "the wand follows a winding region" {
 }
 
 test "growing takes what is next to it, and similar takes everything" {
-    let p = squares()
-    let m = Mask.filled(p.area, 0.0)
-    for x in 12..16i64 { m.values[p.area.index(x, 15)] = 1.0 }
-    let all = m.part(m.area)
-    m.grow_similar(p, 0.1, true)
-    all.grow_similar(p, 0.1, false)
-    assert mask_sum(m) == 400.0 && mask_sum(all) == 800.0
+    provide { std.tasks.PoolTasks } {
+        let p = squares()
+        let m = Mask.filled(p.area, 0.0)
+        for x in 12..16i64 { m.values[p.area.index(x, 15)] = 1.0 }
+        let all = m.part(m.area)
+        m.grow_similar(p, 0.1, true)
+        all.grow_similar(p, 0.1, false)
+        assert mask_sum(m) == 400.0 && mask_sum(all) == 800.0
+    }
 }
 
 test "ranges of colors and tones" {
