@@ -1,0 +1,73 @@
+namespace paint
+
+/// Where the middle of what is dark is.
+fn dark_middle(p: Picture) -> shape.Point {
+    let (sum, total) = (shape.Point {}, 0.0f64)
+    for y in p.area.y..p.area.bottom() {
+        for x in p.area.x..p.area.right() {
+            let dark = 1.0 - p.at(x, y)[0].to_f64()
+            sum = sum.plus(shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).times(dark))
+            total += dark
+        }
+    }
+    sum.times(1.0 / std.num.max(total, 0.001))
+}
+
+fn darkness(p: Picture) -> f64 { let sum: f64 = 0.0; for i in 0..p.area.pixels() { sum += 1.0 - p.pixels[i * 4].to_f64() }; sum }
+
+/// A dark dot on white.
+fn dot_at(x: i64, y: i64) -> Picture {
+    let p = Picture.filled(Area { width: 200, height: 200 }, WHITE)
+    for row in 0..200i64 { for column in 0..200i64 { if std.f64.hypot((column - x).to_f64() + 0.5, (row - y).to_f64() + 0.5) < 10.0 { for k in 0..3u64 { p.pixels[p.area.index(column, row) * 4 + k] = 0.0 } } } }
+    p
+}
+
+test "pushing moves pixels with the brush, and reconstructing brings them back" {
+    provide { std.tasks.PoolTasks } {
+        let p = dot_at(100, 100)
+        let l = Liquify.of(p.area)
+        let brush = LiquifyBrush { size: 100.0, pressure: 1.0, density: 1.0 }
+        let area = l.stroke(brush, shape.at(100.0, 100.0), shape.at(130.0, 100.0))
+        assert area.contains(100, 100) && !area.contains(100, 170) && l.is_changed()
+        let middle = dark_middle(p.warped(l.place_map(p.area), .Bilinear))
+        assert middle.x > 120.0 && middle.x < 132.0 && std.f64.abs(middle.y - 100.0) < 0.5
+        for _ in 0..60 { let _ = l.stroke(LiquifyBrush { tool: .Reconstruct, size: 400.0, ..brush }, shape.at(110.0, 100.0), shape.at(110.0, 100.0)) }
+        assert dark_middle(p.warped(l.place_map(p.area), .Bilinear)).distance(shape.at(100.0, 100.0)) < 0.5
+    }
+}
+
+/// A picture after a brush was held on its middle.
+fn held(tool: LiquifyTool, p: Picture) -> Picture {
+    let l = Liquify.of(p.area)
+    for _ in 0..8 { let _ = l.stroke(LiquifyBrush { tool, size: 160.0, pressure: 1.0, density: 1.0 }, shape.at(100.0, 100.0), shape.at(100.0, 100.0)) }
+    p.warped_part(l.place_map(p.area), .Bilinear)
+}
+
+test "twirling turns, bloating enlarges, and puckering shrinks" {
+    provide { std.tasks.PoolTasks } {
+        let (side, middle) = (dot_at(130, 100), dot_at(100, 100))
+        let brush = LiquifyBrush { size: 160.0, pressure: 1.0, density: 1.0 }
+        // Clockwise, what was on the right goes down.
+        assert dark_middle(held(.TwirlRight, side)).y > 110.0 && dark_middle(held(.TwirlLeft, side)).y < 90.0
+        assert darkness(held(.Bloat, middle)) > darkness(middle) * 1.5 && darkness(held(.Pucker, middle)) < darkness(middle) * 0.7
+        let l = Liquify.of(side.area)
+        let _ = l.stroke(LiquifyBrush { tool: .PushLeft, ..brush }, shape.at(130.0, 100.0), shape.at(150.0, 100.0))
+        assert dark_middle(side.warped(l.place_map(side.area), .Bilinear)).y < 90.0
+    }
+}
+
+test "frozen pixels don't move" {
+    let l = Liquify.of(Area { width: 200, height: 200 })
+    l.freeze(block(l.area, Area { width: 100, height: 200 }))
+    let _ = l.stroke(LiquifyBrush { size: 100.0, pressure: 1.0 }, shape.at(100.0, 100.0), shape.at(100.0, 130.0))
+    let map = l.place_map(l.area)
+    let (still, moved) = (map.places[115 * 201 + 90], map.places[115 * 201 + 105])
+    assert still == [90.0f32, 115.0] && moved[1] < 105.0 && l.frozen_mask(l.area).at(50, 50) == 1.0
+}
+
+test "a large area keeps fewer numbers, and still moves right" {
+    let l = Liquify.of(Area { width: 5000, height: 300 })
+    let _ = l.stroke(LiquifyBrush { size: 300.0, pressure: 1.0, density: 1.0 }, shape.at(2500.0, 150.0), shape.at(2520.0, 150.0))
+    let place = l.place_map(Area { x: 2515, y: 150, width: 1, height: 1 }).places[0]
+    assert is_near(place[0], 2496.0, 2.5) && is_near(place[1], 150.0, 0.1)
+}
