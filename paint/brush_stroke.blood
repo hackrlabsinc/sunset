@@ -309,7 +309,7 @@ priv fn BrushStroke.compose(s: BrushStroke, mut tiles: Tiles, key: TileKey, dirt
 }
 
 /// How much of the ink each pixel of an area gets.
-priv fn BrushStroke.shares(s: BrushStroke, cover: Cover, key: TileKey, area: Area) -> Vec<f32> {
+fn BrushStroke.shares(s: BrushStroke, cover: Cover, key: TileKey, area: Area) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(area.pixels())
     for y in area.y..area.bottom() {
         let at = key.area().index(area.x, y)
@@ -339,7 +339,7 @@ priv fn BrushStroke.shares(s: BrushStroke, cover: Cover, key: TileKey, area: Are
 }
 
 /// The pixels that an ink takes, for the pixels in `area` of the layer.
-priv fn BrushStroke.other_pixels(s: BrushStroke, tiles: Tiles, area: Area, source: Option<view Tiles>, journal: [TileChange]) -> Picture {
+fn BrushStroke.other_pixels(s: BrushStroke, tiles: Tiles, area: Area, source: Option<view Tiles>, journal: [TileChange]) -> Picture {
     match s.ink {
         .Paint { .. } | .Erase => Picture {}
         .Copy { x, y, .. } => {

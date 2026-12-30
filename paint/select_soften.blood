@@ -1,0 +1,47 @@
+/// Averages around pixels, for soft edges and for edges that follow a picture.
+namespace paint
+
+/// The mean of all pixels up to `reach` away in rows and columns. Near the sides, only pixels that
+/// exist count.
+fn mean_around(mut values: Vec<f32>, width: u64, channels: u64, reach: u64) {
+    if width == 0 || values.is_empty() || reach == 0 { return }
+    let stride = width * channels
+    let height = values.len() / stride
+    let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
+    mean_rows(values, mut spare.view_of_mut(), width, channels, reach)
+    // Goes down a whole row at a time, so that memory is read in order.
+    let sums: Vec<f32> = Vec.filled(stride, 0.0)
+    for y in 0..std.num.min(reach, height) { add_row(mut sums, spare.view_of()[y * stride..(y + 1) * stride], 1.0) }
+    for y in 0..height {
+        if y + reach < height { add_row(mut sums, spare.view_of()[(y + reach) * stride..(y + reach + 1) * stride], 1.0) }
+        if y > reach { add_row(mut sums, spare.view_of()[(y - reach - 1) * stride..(y - reach) * stride], -1.0) }
+        let share = 1.0 / (std.num.min(y + reach + 1, height) - y.saturating_sub(reach)).to_f32()
+        let line = values.slice_mut(y * stride, (y + 1) * stride)
+        for i in 0..stride { line[i] = sums[i] * share }
+    }
+}
+
+@inline(always)
+priv fn add_row(mut sums: [f32], row: [f32], by: f32) { for i in 0..sums.len() { sums[i] += row[i] * by } }
+
+priv fn mean_rows(from: [f32], mut to: [f32], width: u64, channels: u64, reach: u64) {
+    let stride = width * channels
+    for row in 0..from.len() / stride {
+        let line = from[row * stride..(row + 1) * stride]
+        for c in 0..channels {
+            let sum: f32 = 0.0
+            for x in 0..std.num.min(reach, width) { sum += line[x * channels + c] }
+            for x in 0..width {
+                if x + reach < width { sum += line[(x + reach) * channels + c] }
+                if x > reach { sum -= line[(x - reach - 1) * channels + c] }
+                to[row * stride + x * channels + c] = sum / (std.num.min(x + reach + 1, width) - x.saturating_sub(reach)).to_f32()
+            }
+        }
+    }
+}
+
+/// Close to a bell curve with this standard deviation.
+fn soften(mut values: Vec<f32>, width: u64, channels: u64, radius: f32) {
+    if radius <= 0.05 { return }
+    for size in box_sizes(radius) { mean_around(mut values, width, channels, size / 2) }
+}

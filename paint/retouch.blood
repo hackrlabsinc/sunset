@@ -33,10 +33,10 @@ pub fn Touch.reach(t: Touch) -> u64 {
 /// Changes a picture that has `reach` more pixels on each side than `area`, which it returns.
 pub fn Touch.apply(t: Touch, move from: Picture, area: Area) -> Picture {
     match t {
-        .Blur { radius } => { from.blur(radius); return from.part(area) }
+        .Blur { radius } => { soften(mut from.pixels, from.area.width, 4, radius); return from.part(area) }
         .Sharpen { amount } => {
             let out = from.part(area)
-            from.blur(SHARPEN_RADIUS)
+            soften(mut from.pixels, from.area.width, 4, SHARPEN_RADIUS)
             let soft = from.part(area)
             for i in 0..area.pixels() {
                 let a = out.pixels[i * 4 + 3]
