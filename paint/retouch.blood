@@ -84,3 +84,21 @@ priv fn darken(x: f32, tones: Tones, exposure: f32) -> f32 {
         .Highlights => x * (1.0 - exposure / 3.0)
     }
 }
+
+/// Where a clone brush copies from. An aligned one keeps its distance over many strokes, and
+/// another one starts from the same place each time.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CloneSource {
+    pub place: shape.Point
+    pub is_aligned: bool = true
+    shift: Option<shape.Point> = .None
+}
+
+pub fn CloneSource.at(place: shape.Point, is_aligned: bool) -> CloneSource { CloneSource { place, is_aligned } }
+
+/// The ink of a stroke that starts at `point`.
+pub fn CloneSource.start(mut c: CloneSource, point: shape.Point, mode: Blend) -> Ink {
+    let shift = if c.is_aligned && c.shift is .Some(kept) { kept } else { c.place.minus(point) }
+    c.shift = .Some(shift)
+    .Copy { x: std.f64.round(shift.x).to_i64(), y: std.f64.round(shift.y).to_i64(), mode }
+}

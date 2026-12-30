@@ -111,3 +111,28 @@ test "a red pupil gets dark, and skin and the reflection stay" {
     assert pupil[0] < 0.2 && is_near(pupil[0], pupil[1], 0.05) && p.at(10, 10) == skin && is_near(p.at(32, 30)[1], light[1], 0.05)
     assert !p.fix_red_eye(27, 28, 20, 0.5)
 }
+
+test "an aligned clone source keeps its distance" {
+    let c = CloneSource.at(shape.at(100.0, 50.0), true)
+    let first = c.start(shape.at(20.0, 60.0), .Normal)
+    assert first == Ink.Copy { x: 80, y: -10, mode: .Normal } && c.start(shape.at(5.0, 5.0), .Normal) == first
+    let free = CloneSource.at(shape.at(100.0, 50.0), false)
+    let _ = free.start(shape.at(20.0, 60.0), .Normal)
+    assert free.start(shape.at(90.0, 50.0), .Normal) == Ink.Copy { x: 10, y: 0, mode: .Normal }
+}
+
+test "a background eraser only takes one color, and recoloring keeps the light" {
+    let brush = Brush { size: 40.0, ..Brush {} }
+    let erased = Tiles.of(squares())
+    let journal: Vec<TileChange> = []
+    let stroke = BrushStroke.start(brush, .Erase, Pen { point: shape.at(8.0, 20.0) }, 0, 0, 1).with_gate(ColorGate { from: .Once, tolerance: 0.2 })
+    stroke.extend(Pen { point: shape.at(20.0, 20.0) })
+    stroke.draw(mut erased, .None, .None, mut journal)
+    assert erased.color_at(6, 20).a == 0.0 && erased.color_at(20, 20).a == 1.0
+    let painted = Tiles.of(squares())
+    let kept: Vec<TileChange> = []
+    let recolor = BrushStroke.start(brush, .Touch(.Recolor { color: Color { b: 1.0 }, mode: .Hue }), Pen { point: shape.at(20.0, 20.0) }, 0, 0, 1)
+    recolor.draw(mut painted, .None, .None, mut kept)
+    let c = painted.color_at(20, 20)
+    assert c.b > c.r + 0.3 && is_near(c.luminance(), 0.3, 0.02) && painted.color_at(5, 20) == WHITE
+}
