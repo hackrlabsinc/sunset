@@ -34,7 +34,7 @@ test "a mesh draws the picture where its points are" {
         for (u, v) in [(0.5f64, 0.5f64), (0.3, 0.6), (0.8, 0.2)] {
             let (to, from) = (m.at(u, v), shape.at(u * 150.0, v * 120.0))
             let (found, wanted) = (out.sample(to.x, to.y, .Bilinear), p.sample(from.x, from.y, .Bilinear))
-            for k in 0..4u64 { assert is_near(found[k], wanted[k], 0.02) }
+            for k in 0..4u64 { assert is_almost(found[k], wanted[k], 0.02) }
         }
     }
 }

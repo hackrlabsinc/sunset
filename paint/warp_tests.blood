@@ -19,7 +19,7 @@ test "an even picture stays even at every size" {
             for (width, height) in [(80u64, 60u64), (17, 11), (40, 90)] {
                 let out = p.resized(width, height, how)
                 assert out.area == (Area { x: 5, width, height })
-                for i in 0..width * height { assert is_near(out.pixels[i * 4], 0.3, 0.0001) && is_near(out.pixels[i * 4 + 3], 1.0, 0.0001) }
+                for i in 0..width * height { assert is_almost(out.pixels[i * 4], 0.3, 0.0001) && is_almost(out.pixels[i * 4 + 3], 1.0, 0.0001) }
             }
         }
     }
@@ -42,7 +42,7 @@ test "layers resize around their origin" {
         let out = t.resized(shape.at(2.0, 0.5), .Bicubic)
         assert out.used_area() == (Area { x: -20, y: 10, width: 60, height: 5 }) && out.color_at(-20, 10).a == 1.0
         let half = t.resized(shape.at(0.25, 1.0), .Bicubic)
-        assert is_near(half.color_at(-3, 25).a, 0.5, 0.001) && half.color_at(0, 25).a == 1.0
+        assert is_almost(half.color_at(-3, 25).a, 0.5, 0.001) && half.color_at(0, 25).a == 1.0
         let mask = Tiles.mask(1.0)
         let journal: Vec<TileChange> = []
         mask.write_mask(Mask.filled(Area { width: 10, height: 10 }, 0.0), mut journal)
@@ -94,7 +94,7 @@ test "fine stripes turn gray when they get small" {
         let p = Picture.filled(Area { width: 240, height: 240 }, WHITE)
         for i in 0..240 * 240u64 { if i % 2 == 0 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.0 } } }
         let small = p.warped(Homography.of(shape.Matrix.scaling(0.125, 0.125)).place_map(Area { width: 30, height: 30 }), .Bilinear)
-        for y in 2..28i64 { for x in 2..28i64 { assert is_near(small.at(x, y)[0], 0.5, 0.02) } }
+        for y in 2..28i64 { for x in 2..28i64 { assert is_almost(small.at(x, y)[0], 0.5, 0.02) } }
     }
 }
 

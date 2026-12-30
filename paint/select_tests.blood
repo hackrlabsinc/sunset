@@ -13,16 +13,16 @@ test "a path selects its area, soft or hard" {
     let soft = mask_of_path(path, area, 3.0, true)
     let hard = mask_of_path(path, area, 0.0, false)
     let whole = std.f32.PI * 900.0
-    assert is_near(mask_sum(sharp), whole, 2.0)
-    assert is_near(mask_sum(soft), whole, 15.0)
-    assert is_near(mask_sum(hard), whole, 20.0)
-    assert sharp.at(40, 5) == 0.0 && is_near(soft.at(40, 10), 0.5, 0.08) && soft.at(40, 7) > 0.05
+    assert is_almost(mask_sum(sharp), whole, 2.0)
+    assert is_almost(mask_sum(soft), whole, 15.0)
+    assert is_almost(mask_sum(hard), whole, 20.0)
+    assert sharp.at(40, 5) == 0.0 && is_almost(soft.at(40, 10), 0.5, 0.08) && soft.at(40, 7) > 0.05
     for value in hard.values { assert value == 0.0 || value == 1.0 }
 }
 
 test "a soft edge goes on past the side of the canvas" {
     let m = mask_of_path(shape.rectangle(shape.Bounds.of(0.0, 0.0, 40.0, 40.0)), Area { width: 40, height: 40 }, 4.0, true)
-    assert is_near(m.at(0, 20), 0.5, 0.08) && m.at(20, 20) > 0.99
+    assert is_almost(m.at(0, 20), 0.5, 0.08) && m.at(20, 20) > 0.99
 }
 
 test "selections add, subtract and intersect" {
@@ -50,7 +50,7 @@ test "expanding and contracting move the edge" {
     all.contract(5.0, false)
     assert mask_sum(all) == 1600.0
     all.contract(5.0, true)
-    assert is_near(mask_sum(all), 900.0, 2.0)
+    assert is_almost(mask_sum(all), 900.0, 2.0)
 }
 
 test "smoothing takes out dots and gaps" {
@@ -59,7 +59,7 @@ test "smoothing takes out dots and gaps" {
     m.values[m.area.index(5, 5)] = 1.0
     m.values[m.area.index(35, 35)] = 0.0
     m.smooth(3.0)
-    assert m.at(5, 5) == 0.0 && m.at(35, 35) == 1.0 && m.at(20, 20) < 0.3 && is_near(m.at(20, 35) + m.at(19, 35), 1.0, 0.05)
+    assert m.at(5, 5) == 0.0 && m.at(35, 35) == 1.0 && m.at(20, 20) < 0.3 && is_almost(m.at(20, 35) + m.at(19, 35), 1.0, 0.05)
     assert m.used_area().x >= 19
 }
 
@@ -83,7 +83,7 @@ test "the wand selects one region or all of them" {
 
 test "a smooth wand takes its share of mixed pixels only" {
     let m = Wand {}.select(squares(), 15, 15)
-    assert is_near(m.at(30, 20), 0.3, 0.001) && m.at(9, 20) == 0.0 && m.at(29, 20) == 1.0
+    assert is_almost(m.at(30, 20), 0.3, 0.001) && m.at(9, 20) == 0.0 && m.at(29, 20) == 1.0
 }
 
 test "the wand follows a winding region" {

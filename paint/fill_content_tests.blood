@@ -65,7 +65,7 @@ test "a hole with nothing around it is filled smoothly" {
     provide { std.tasks.PoolTasks } {
         let p = Picture.filled(Area { width: 12, height: 12 }, Color { r: 0.4, g: 0.4, b: 0.4 })
         let hole = block(p.area, Area { x: 3, y: 3, width: 6, height: 6 })
-        assert is_near(fill_content(spoiled(p, hole), hole, .None, 1).at(6, 6)[0], 0.4, 0.001)
+        assert is_almost(fill_content(spoiled(p, hole), hole, .None, 1).at(6, 6)[0], 0.4, 0.001)
     }
 }
 

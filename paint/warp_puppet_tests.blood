@@ -26,7 +26,7 @@ test "a bent puppet keeps its pins and nearly its area" {
         p.solve(12)
         for pin in p.pins { assert p.moved(pin.from).distance(pin.to) < 0.3 }
         let out = bar().warped(p.place_map(p.area()))
-        assert is_near(mask_sum(out), 8000.0, 500.0) && out.at(180, 110) > 0.99 && out.at(210, 30) == 0.0
+        assert is_almost(mask_sum(out), 8000.0, 500.0) && out.at(180, 110) > 0.99 && out.at(210, 30) == 0.0
     }
 }
 

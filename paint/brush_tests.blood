@@ -16,13 +16,13 @@ fn stroked(mut t: Tiles, brush: Brush, ink: Ink, points: [shape.Point], selectio
 
 fn paper(width: u64, height: u64, color: Color) -> Tiles { Tiles.of(Picture.filled(Area { width, height }, color)) }
 
-fn is_near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+fn is_almost(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
 
 test "a stroke that crosses itself never covers more than its opacity" {
     let t = Tiles.colors()
     let brush = Brush { size: 30.0, opacity: 0.5, ..Brush {} }
     let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(250.0, 50.0), shape.at(50.0, 50.0), shape.at(300.0, 50.0)], .None)
-    assert is_near(t.color_at(100, 50).a, 0.5, 0.001) && is_near(t.color_at(280, 50).a, 0.5, 0.001)
+    assert is_almost(t.color_at(100, 50).a, 0.5, 0.001) && is_almost(t.color_at(280, 50).a, 0.5, 0.001)
     assert t.color_at(100, 70).a == 0.0
 }
 
@@ -30,17 +30,17 @@ test "two strokes cover more than one" {
     let t = Tiles.colors()
     let brush = Brush { size: 30.0, opacity: 0.5, ..Brush {} }
     for _ in 0..2 { let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(90.0, 50.0)], .None) }
-    assert is_near(t.color_at(70, 50).a, 0.75, 0.001)
+    assert is_almost(t.color_at(70, 50).a, 0.75, 0.001)
 }
 
 test "flow builds up inside of a stroke" {
     let once = Tiles.colors()
     let brush = Brush { size: 30.0, flow: 0.2, spacing: 0.5, ..Brush {} }
     let _ = stroked(mut once, brush, Ink.color(BLACK), [shape.at(50.0, 50.0)], .None)
-    assert is_near(once.color_at(50, 50).a, 0.2, 0.001)
+    assert is_almost(once.color_at(50, 50).a, 0.2, 0.001)
     let more = Tiles.colors()
     let _ = stroked(mut more, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(110.0, 50.0)], .None)
-    assert is_near(more.color_at(80, 50).a, 0.36, 0.001) || is_near(more.color_at(80, 50).a, 0.488, 0.001)
+    assert is_almost(more.color_at(80, 50).a, 0.36, 0.001) || is_almost(more.color_at(80, 50).a, 0.488, 0.001)
 }
 
 test "a hard round dab covers the area of its circle" {
@@ -48,13 +48,13 @@ test "a hard round dab covers the area of its circle" {
     let _ = stroked(mut t, Brush { size: 41.0, ..Brush {} }, Ink.color(BLACK), [shape.at(100.3, 100.7)], .None)
     let sum: f32 = 0.0
     for value in t.read(Area { x: 60, y: 60, width: 80, height: 80 }).alpha().values { sum += value }
-    assert is_near(sum, std.f32.PI * 20.5 * 20.5, 8.0)
+    assert is_almost(sum, std.f32.PI * 20.5 * 20.5, 8.0)
 }
 
 test "a soft tip gets lighter towards its edge" {
     let t = Tiles.colors()
     let _ = stroked(mut t, Brush { size: 100.0, hardness: 0.0, ..Brush {} }, Ink.color(BLACK), [shape.at(100.5, 100.5)], .None)
-    assert t.color_at(100, 100).a > 0.99 && is_near(t.color_at(125, 100).a, 0.5, 0.03) && t.color_at(145, 100).a < 0.05 && t.color_at(151, 100).a == 0.0
+    assert t.color_at(100, 100).a > 0.99 && is_almost(t.color_at(125, 100).a, 0.5, 0.03) && t.color_at(145, 100).a < 0.05 && t.color_at(151, 100).a == 0.0
 }
 
 test "a pencil only paints whole pixels" {
@@ -73,7 +73,7 @@ test "a stroke stays inside of the selection" {
     let t = Tiles.colors()
     let chosen = Tiles.of_mask(Mask.filled(Area { x: 40, y: 0, width: 20, height: 100 }, 0.5))
     let _ = stroked(mut t, Brush { size: 20.0, ..Brush {} }, Ink.color(BLACK), [shape.at(10.0, 50.0), shape.at(90.0, 50.0)], .Some(chosen))
-    assert t.color_at(39, 50).a == 0.0 && is_near(t.color_at(50, 50).a, 0.5, 0.001) && t.color_at(60, 50).a == 0.0
+    assert t.color_at(39, 50).a == 0.0 && is_almost(t.color_at(50, 50).a, 0.5, 0.001) && t.color_at(60, 50).a == 0.0
 }
 
 test "the layer's place moves the stroke and the selection" {
@@ -89,10 +89,10 @@ test "the layer's place moves the stroke and the selection" {
 test "erasing leaves the color, and locked alpha keeps what is transparent" {
     let t = paper(60, 60, Color { r: 1.0 })
     let _ = stroked(mut t, Brush { size: 20.0, opacity: 0.5, ..Brush {} }, .Erase, [shape.at(30.0, 30.0)], .None)
-    assert is_near(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).r == 1.0
+    assert is_almost(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).r == 1.0
     let ink = Ink.Paint { color: Color { b: 1.0 }, background: WHITE, mode: .Normal, keeps_alpha: true }
     let _ = stroked(mut t, Brush { size: 30.0, ..Brush {} }, ink, [shape.at(30.0, 30.0), shape.at(80.0, 30.0)], .None)
-    assert is_near(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).b == 1.0 && t.color_at(70, 30).a == 0.0
+    assert is_almost(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).b == 1.0 && t.color_at(70, 30).a == 0.0
 }
 
 test "a stroke multiplies only once where it overlaps" {
@@ -100,13 +100,13 @@ test "a stroke multiplies only once where it overlaps" {
     let ink = Ink.Paint { color: Color { r: 0.5, g: 1.0, b: 0.0 }, background: WHITE, mode: .Multiply, keeps_alpha: false }
     let _ = stroked(mut t, Brush { size: 20.0, ..Brush {} }, ink, [shape.at(20.0, 50.0), shape.at(80.0, 50.0), shape.at(20.0, 50.0)], .None)
     let c = t.color_at(50, 50)
-    assert is_near(c.r, 0.25, 0.001) && is_near(c.g, 0.5, 0.001) && c.b == 0.0 && c.a == 1.0
+    assert is_almost(c.r, 0.25, 0.001) && is_almost(c.g, 0.5, 0.001) && c.b == 0.0 && c.a == 1.0
 }
 
 test "a mask gets the gray of the color" {
     let t = Tiles.mask(1.0)
     let _ = stroked(mut t, Brush { size: 20.0, opacity: 0.5, ..Brush {} }, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(60.0, 50.0), shape.at(50.0, 50.0)], .None)
-    assert is_near(t.value_at(55, 50), 0.5, 0.001) && t.value_at(100, 50) == 1.0
+    assert is_almost(t.value_at(55, 50), 0.5, 0.001) && t.value_at(100, 50) == 1.0
 }
 
 test "undoing the journal brings back the pixels" {
@@ -122,7 +122,7 @@ test "pressure changes the size, and dabs are as far apart as the spacing" {
     let line = DabLine.start(brush, BLACK, WHITE, Pen { pressure: 0.5, ..pen_at(0.0, 0.0) }, 1, mut dabs)
     line.extend(Pen { pressure: 0.5, ..pen_at(100.0, 0.0) }, mut dabs)
     assert dabs.len() == 21
-    for i in 0..dabs.len() { assert is_near(dabs[i].size, 20.0, 0.001) && std.f64.abs(dabs[i].point.x - 5.0 * i.to_f64()) < 0.0001 }
+    for i in 0..dabs.len() { assert is_almost(dabs[i].size, 20.0, 0.001) && std.f64.abs(dabs[i].point.x - 5.0 * i.to_f64()) < 0.0001 }
 }
 
 test "the angle can follow the stroke, and dabs can scatter to its sides" {
@@ -134,7 +134,7 @@ test "the angle can follow the stroke, and dabs can scatter to its sides" {
     assert dabs.len() == 31 * 3
     let widest: f64 = 0.0
     for dab in dabs {
-        assert is_near(dab.angle, std.f32.HALF_PI, 0.0001) && std.f64.abs(dab.point.x) <= 20.0
+        assert is_almost(dab.angle, std.f32.HALF_PI, 0.0001) && std.f64.abs(dab.point.x) <= 20.0
         widest = std.num.max(widest, std.f64.abs(dab.point.x))
     }
     assert widest > 10.0
@@ -165,14 +165,14 @@ test "an airbrush goes on while it rests, and others don't" {
         let stroke = BrushStroke.start(Brush { flow: 0.1, is_airbrush, ..Brush {} }, Ink.color(BLACK), pen_at(30.0, 30.0), 0, 0, 1)
         stroke.wait(1.0)
         stroke.draw(mut t, .None, .None, mut journal)
-        assert is_near(t.color_at(30, 30).a, if is_airbrush { 1.0 - std.f32.pow(0.9, 31.0) } else { 0.1 }, 0.002)
+        assert is_almost(t.color_at(30, 30).a, if is_airbrush { 1.0 - std.f32.pow(0.9, 31.0) } else { 0.1 }, 0.002)
     }
 }
 
 test "a color goes to its hue and back" {
     for c in [Color { r: 0.2, g: 0.7, b: 0.4 }, Color { r: 0.9, g: 0.1, b: 0.8 }, Color { r: 0.1, g: 0.2, b: 1.0 }, Color { r: 0.4, g: 0.4, b: 0.4 }] {
         let back = HueColor.of(c).color()
-        assert is_near(back.r, c.r, 0.0001) && is_near(back.g, c.g, 0.0001) && is_near(back.b, c.b, 0.0001)
+        assert is_almost(back.r, c.r, 0.0001) && is_almost(back.g, c.g, 0.0001) && is_almost(back.b, c.b, 0.0001)
     }
 }
 
@@ -182,11 +182,11 @@ test "every dab can have its own color" {
     let _ = stroked(mut t, brush, Ink.color(Color { r: 1.0 }), [shape.at(20.0, 20.0), shape.at(100.0, 20.0)], .None)
     let (a, b) = (t.color_at(20, 20), t.color_at(40, 20))
     assert a.a == 1.0 && b.a == 1.0 && a != b
-    assert is_near(HueColor.of(a).saturation, 1.0, 0.001) && is_near(HueColor.of(b).value, 1.0, 0.001)
+    assert is_almost(HueColor.of(a).saturation, 1.0, 0.001) && is_almost(HueColor.of(b).value, 1.0, 0.001)
 }
 
 test "a texture takes paint away in the same places every time" {
-    let brush = Brush { size: 60.0, texture: .Some(Texture { grain: .Noise, depth: 1.0 }), ..Brush {} }
+    let brush = Brush { size: 60.0, texture: .Some(BrushTexture { grain: .Noise, depth: 1.0 }), ..Brush {} }
     let (one, two) = (Tiles.colors(), Tiles.colors())
     let _ = stroked(mut one, brush, Ink.color(BLACK), [shape.at(50.0, 50.0)], .None)
     let _ = stroked(mut two, brush, Ink.color(BLACK), [shape.at(60.0, 50.0)], .None)
@@ -212,7 +212,7 @@ test "wet edges are darker than the middle" {
     let t = Tiles.colors()
     let _ = stroked(mut t, Brush { size: 100.0, hardness: 0.3, has_wet_edges: true, ..Brush {} }, Ink.color(BLACK), [shape.at(100.0, 100.0)], .None)
     let (middle, edge) = (t.color_at(100, 100).a, t.color_at(130, 100).a)
-    assert is_near(middle, 0.6, 0.01) && edge > middle + 0.08
+    assert is_almost(middle, 0.6, 0.01) && edge > middle + 0.08
 }
 
 test "a picture tip keeps its shape, and turns" {

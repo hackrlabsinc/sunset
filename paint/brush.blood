@@ -3,7 +3,7 @@ namespace paint
 
 /// What changes a part of a brush along a stroke.
 @derive(Copy, Eq, Show, std.Json)
-pub enum Control {
+pub enum PenControl {
     Off
     Pressure
     /// How far the pen leans.
@@ -18,7 +18,7 @@ pub enum Control {
 
 /// How one part of a brush changes. All numbers go from 0 to 1.
 @derive(Copy, Eq, Show, std.Json)
-pub struct Variation { pub jitter: f32 = 0.0, pub control: Control = .Off, pub least: f32 = 0.0 }
+pub struct Variation { pub jitter: f32 = 0.0, pub control: PenControl = .Off, pub least: f32 = 0.0 }
 
 /// A picture of a tip. 255 paints everything, and 0 nothing.
 @derive(Eq, Show, std.Json)
@@ -53,7 +53,7 @@ pub enum GrainMode {
 
 /// A surface below the paint, which stays in place when the brush moves.
 @derive(Eq, Show, std.Json)
-pub struct Texture { pub grain: Grain = .Paper, pub scale: f32 = 1.0, pub depth: f32 = 0.5, pub mode: GrainMode = .Multiply }
+pub struct BrushTexture { pub grain: Grain = .Paper, pub scale: f32 = 1.0, pub depth: f32 = 0.5, pub mode: GrainMode = .Multiply }
 
 /// A second tip. Only what both paint shows.
 @derive(Eq, Show, std.Json)
@@ -116,7 +116,7 @@ pub struct Brush {
     pub opacity_variation: Variation = Variation {}
     pub flow_variation: Variation = Variation {}
     pub scatter: Scatter = Scatter {}
-    pub texture: Option<Texture> = .None
+    pub texture: Option<BrushTexture> = .None
     pub dual: Option<DualTip> = .None
     pub color: ColorVariation = ColorVariation {}
     pub smoothing: Smoothing = .Off

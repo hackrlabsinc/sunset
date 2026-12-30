@@ -19,21 +19,21 @@ pub fn brush_presets() -> Vec<BrushPreset> {
         preset("Airbrush", "General", Brush { size: 120.0, hardness: 0.0, flow: 0.06, spacing: 0.08, is_airbrush: true, flow_variation: pressed })
         preset("Pencil", "Dry media", Brush {
             size: 6.0, hardness: 0.6, spacing: 0.12, flow: 0.7, size_variation: Variation { control: .Tilt, least: 0.6 }, opacity_variation: pressed
-            texture: .Some(Texture { grain: .Paper, scale: 0.5, depth: 0.75, mode: .Subtract })
+            texture: .Some(BrushTexture { grain: .Paper, scale: 0.5, depth: 0.75, mode: .Subtract })
         })
         preset("Chalk", "Dry media", Brush {
             tip: .Picture(rough_tip(11, 0.42, 14)), size: 44.0, spacing: 0.08, flow: 0.7, angle_variation: any_angle, opacity_variation: Variation { control: .Pressure, least: 0.3 }
-            texture: .Some(Texture { grain: .Paper, scale: 1.0, depth: 0.8, mode: .Subtract })
+            texture: .Some(BrushTexture { grain: .Paper, scale: 1.0, depth: 0.8, mode: .Subtract })
         })
         preset("Charcoal", "Dry media", Brush {
             tip: .Picture(rough_tip(23, 0.5, 26)), size: 36.0, spacing: 0.06, roundness: 0.45, flow: 0.35, angle_variation: Variation { jitter: 0.08, control: .Lean }
-            size_variation: Variation { control: .Tilt, least: 0.5 }, flow_variation: pressed, texture: .Some(Texture { grain: .Paper, scale: 0.75, depth: 0.65 })
+            size_variation: Variation { control: .Tilt, least: 0.5 }, flow_variation: pressed, texture: .Some(BrushTexture { grain: .Paper, scale: 0.75, depth: 0.65 })
         })
         preset("Ink pen", "Ink", Brush { size: 12.0, hardness: 0.95, spacing: 0.04, size_variation: pressed_size, smoothing: .Average { amount: 0.5 } })
         preset("Calligraphy", "Ink", Brush { size: 28.0, hardness: 0.95, spacing: 0.03, roundness: 0.18, angle: -0.7854, smoothing: .Average { amount: 0.4 } })
         preset("Dry ink", "Ink", Brush {
             tip: .Picture(bristle_tip(5, 26)), size: 34.0, spacing: 0.03, angle_variation: Variation { control: .Direction }, size_variation: pressed_size
-            texture: .Some(Texture { grain: .Paper, scale: 0.8, depth: 0.45, mode: .Subtract })
+            texture: .Some(BrushTexture { grain: .Paper, scale: 0.8, depth: 0.45, mode: .Subtract })
         })
         preset("Dry brush", "Paint", Brush {
             tip: .Picture(bristle_tip(17, 40)), size: 70.0, spacing: 0.03, flow: 0.55, angle_variation: Variation { control: .Direction }, opacity_variation: Variation { control: .Pressure, least: 0.4 }
@@ -44,7 +44,7 @@ pub fn brush_presets() -> Vec<BrushPreset> {
         })
         preset("Watercolor", "Paint", Brush {
             size: 80.0, hardness: 0.5, spacing: 0.05, opacity: 0.6, flow: 0.3, size_variation: Variation { jitter: 0.12, control: .Pressure, least: 0.4 }, has_wet_edges: true
-            texture: .Some(Texture { grain: .Paper, scale: 2.0, depth: 0.25 })
+            texture: .Some(BrushTexture { grain: .Paper, scale: 2.0, depth: 0.25 })
         })
         preset("Marker", "Paint", Brush { size: 36.0, hardness: 0.85, spacing: 0.04, roundness: 0.35, angle: 0.7854, opacity: 0.6 })
         preset("Spatter", "Effects", Brush {

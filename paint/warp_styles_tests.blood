@@ -36,7 +36,7 @@ test "a warped picture shows each place where the warp brings it" {
             for (x, y) in [(40i64, 30i64), (100, 80), (150, 60), (20, 100)] {
                 let to = warp.apply(p.area.bounds(), shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
                 let (found, wanted) = (out.sample(to.x, to.y, .Bilinear), p.at(x, y))
-                for k in 0..4u64 { assert is_near(found[k], wanted[k], 0.02) }
+                for k in 0..4u64 { assert is_almost(found[k], wanted[k], 0.02) }
             }
         }
     }

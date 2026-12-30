@@ -168,7 +168,7 @@ priv struct GrainTile { side: u64, values: Vec<f32>, depth: f32, mode: GrainMode
 /// The side of the square at a scale of 1.
 priv const GRAIN_SIDE: f32 = 256.0
 
-fn GrainTile.of(t: Texture) -> GrainTile {
+fn GrainTile.of(t: BrushTexture) -> GrainTile {
     // The weave and the lines need a whole number of threads.
     let side = std.num.clamp(std.f32.round(GRAIN_SIDE * t.scale), 16.0, 1024.0).to_u64()
     let values: Vec<f32> = Vec.with_capacity(side * side)

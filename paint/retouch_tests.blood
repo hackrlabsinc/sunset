@@ -14,10 +14,10 @@ fn touched(mut t: Tiles, touch: Touch, opacity: f32) {
 test "lightening and darkening change their tones, once in a stroke" {
     let t = paper(80, 60, Color { r: 0.5, g: 0.5, b: 0.5 })
     touched(mut t, .Lighten { tones: .Midtones, exposure: 1.0 }, 1.0)
-    assert is_near(t.color_at(40, 30).r, 0.7071, 0.001) && t.color_at(40, 50).r < 0.501
+    assert is_almost(t.color_at(40, 30).r, 0.7071, 0.001) && t.color_at(40, 50).r < 0.501
     let dark = paper(80, 60, Color { r: 0.9, g: 0.9, b: 0.9 })
     touched(mut dark, .Darken { tones: .Highlights, exposure: 0.5 }, 1.0)
-    assert is_near(dark.color_at(40, 30).r, 0.75, 0.001)
+    assert is_almost(dark.color_at(40, 30).r, 0.75, 0.001)
     let black = paper(80, 60, BLACK)
     touched(mut black, .Lighten { tones: .Highlights, exposure: 1.0 }, 1.0)
     assert black.color_at(40, 30).r == 0.0
@@ -27,7 +27,7 @@ test "a sponge takes color away or adds it" {
     let t = paper(80, 60, Color { r: 0.6, g: 0.4, b: 0.4 })
     touched(mut t, .Saturate { amount: -1.0 }, 1.0)
     let c = t.color_at(40, 30)
-    assert is_near(c.r, c.g, 0.001) && is_near(c.r, 0.46, 0.001)
+    assert is_almost(c.r, c.g, 0.001) && is_almost(c.r, 0.46, 0.001)
     let more = paper(80, 60, Color { r: 0.6, g: 0.4, b: 0.4 })
     touched(mut more, .Saturate { amount: 0.5 }, 1.0)
     assert more.color_at(40, 30).r > 0.65 && more.color_at(40, 30).g < 0.38
@@ -38,7 +38,7 @@ test "the blur brush softens an edge, and the sharpen brush makes it stronger" {
     for i in 0..80 * 60u64 { if i % 80 >= 40 { for k in 0..3u64 { edge.pixels[i * 4 + k] = 0.7 } } }
     let soft = Tiles.of(edge)
     touched(mut soft, .Blur { radius: 3.0 }, 1.0)
-    assert soft.color_at(39, 30).r > 0.4 && soft.color_at(40, 30).r < 0.6 && is_near(soft.color_at(39, 50).r, 0.3, 0.001)
+    assert soft.color_at(39, 30).r > 0.4 && soft.color_at(40, 30).r < 0.6 && is_almost(soft.color_at(39, 50).r, 0.3, 0.001)
     let sharp = Tiles.of(edge)
     touched(mut sharp, .Sharpen { amount: 0.5 }, 1.0)
     assert sharp.color_at(39, 30).r < 0.27 && sharp.color_at(40, 30).r > 0.73
@@ -48,7 +48,7 @@ test "recoloring keeps how bright a color is" {
     let t = paper(80, 60, Color { r: 0.5, g: 0.5, b: 0.5 })
     touched(mut t, .Recolor { color: Color { r: 0.9, g: 0.2, b: 0.2 }, mode: .Color }, 1.0)
     let c = t.color_at(40, 30)
-    assert c.r > c.g + 0.3 && is_near(c.luminance(), 0.5, 0.01)
+    assert c.r > c.g + 0.3 && is_almost(c.luminance(), 0.5, 0.01)
 }
 
 test "a clone stamp copies from its offset, and not what it just painted" {
@@ -68,7 +68,7 @@ test "healing carries details over, but not the light of their place" {
     stroke.draw(mut t, .None, .None, mut journal)
     assert t.color_at(50, 40).r > 0.6
     stroke.heal(mut t, .None, .None, mut journal)
-    for x in 28..75i64 { assert is_near(t.color_at(x, 40).r, p.at(x, 40)[0], 0.006) }
+    for x in 28..75i64 { assert is_almost(t.color_at(x, 40).r, p.at(x, 40)[0], 0.006) }
 }
 
 test "a smooth fill goes evenly from one side to the other" {
@@ -76,7 +76,7 @@ test "a smooth fill goes evenly from one side to the other" {
     let hole = Mask.filled(p.area, 0.0)
     for y in 10..80u64 { for x in 20..100u64 { hole.values[y * 120 + x] = 1.0; for k in 0..3u64 { p.pixels[(y * 120 + x) * 4 + k] = 1.0 } } }
     let out = fill_smoothly(p, hole)
-    for x in 20..100i64 { assert is_near(out.at(x, 45)[0], 0.1 + 0.8 * x.to_f32() / 119.0, 0.01) }
+    for x in 20..100i64 { assert is_almost(out.at(x, 45)[0], 0.1 + 0.8 * x.to_f32() / 119.0, 0.01) }
 }
 
 test "a patch takes other pixels and fits them in" {
@@ -84,7 +84,7 @@ test "a patch takes other pixels and fits them in" {
     let journal: Vec<TileChange> = []
     t.write(Picture.filled(Area { x: 40, y: 30, width: 6, height: 6 }, BLACK), mut journal)
     t.patch(Mask.filled(Area { x: 35, y: 25, width: 16, height: 16 }, 1.0), 80, 0, mut journal)
-    assert is_near(t.color_at(43, 33).r, 0.2 + 0.6 * 43.0 / 199.0, 0.01)
+    assert is_almost(t.color_at(43, 33).r, 0.2 + 0.6 * 43.0 / 199.0, 0.01)
 }
 
 test "a gate only lets a stroke change one color" {
@@ -108,7 +108,7 @@ test "a red pupil gets dark, and skin and the reflection stay" {
     let (skin, light) = (p.at(10, 10), p.at(32, 30))
     assert p.fix_red_eye(27, 28, 20, 0.5)
     let pupil = p.at(32, 36)
-    assert pupil[0] < 0.2 && is_near(pupil[0], pupil[1], 0.05) && p.at(10, 10) == skin && is_near(p.at(32, 30)[1], light[1], 0.05)
+    assert pupil[0] < 0.2 && is_almost(pupil[0], pupil[1], 0.05) && p.at(10, 10) == skin && is_almost(p.at(32, 30)[1], light[1], 0.05)
     assert !p.fix_red_eye(27, 28, 20, 0.5)
 }
 
@@ -134,5 +134,5 @@ test "a background eraser only takes one color, and recoloring keeps the light" 
     let recolor = BrushStroke.start(brush, .Touch(.Recolor { color: Color { b: 1.0 }, mode: .Hue }), Pen { point: shape.at(20.0, 20.0) }, 0, 0, 1)
     recolor.draw(mut painted, .None, .None, mut kept)
     let c = painted.color_at(20, 20)
-    assert c.b > c.r + 0.3 && is_near(c.luminance(), 0.3, 0.02) && painted.color_at(5, 20) == WHITE
+    assert c.b > c.r + 0.3 && is_almost(c.luminance(), 0.3, 0.02) && painted.color_at(5, 20) == WHITE
 }
