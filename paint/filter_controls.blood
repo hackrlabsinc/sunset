@@ -60,6 +60,18 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .Tiles { size: 50.0, offset: 10.0, gaps: BLACK }
             .OilPaint { radius: 4.0, levels: 20.0 }
         ] }
+        FilterGroup { title: "Distort", filters: [
+            .Twirl { angle: 50.0 }
+            .Pinch { amount: 50.0 }
+            .Spherize { amount: 100.0, mode: .Both }
+            .Ripple { amount: 100.0, size: 20.0 }
+            .Wave { count: 5.0, shortest: 10.0, longest: 120.0, height: 20.0, across: 100.0, down: 100.0, form: .Sine, seed: 1.0, outside: .Repeat }
+            .Zigzag { amount: 30.0, ridges: 8.0, style: .PondRipples }
+            .PolarCoordinates { is_back: false }
+            .Shear { top: -10.0, upper: 0.0, middle: 10.0, lower: 0.0, bottom: -10.0, outside: .Repeat }
+            .Displace { across: 20.0, down: 20.0, size: 60.0, seed: 1.0 }
+            .LensCorrection { distortion: 0.0, red: 0.0, blue: 0.0, vignette: 25.0, midpoint: 50.0 }
+        ] }
     ]
 }
 
@@ -265,6 +277,63 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
         }
         .Tiles { size, offset, gaps } => [pixels("Tile size", size, 4.0, 1000.0), percent("Maximum offset", offset, 1.0, 90.0), color_of("Gaps", gaps)]
         .OilPaint { radius, levels } => [pixels("Brush size", radius, 1.0, 50.0), number("Detail", levels, 2.0, 64.0)]
+        .Twirl { angle } => [degrees("Angle", angle, -999.0, 999.0)]
+        .Pinch { amount } => [percent("Amount", amount, -100.0, 100.0)]
+        .Spherize { amount, mode } => {
+            [
+                percent("Amount", amount, -100.0, 100.0)
+                choice("Mode", place_in(SPHERIZE_MODES, mode), [x.title() for x in SPHERIZE_MODES])
+            ]
+        }
+        .Ripple { amount, size } => [percent("Amount", amount, -999.0, 999.0), pixels("Size", size, 2.0, 200.0)]
+        .Wave { count, shortest, longest, height, across, down, form, seed, outside } => {
+            [
+                number("Generators", count, 1.0, 50.0)
+                pixels("Shortest wavelength", shortest, 1.0, 999.0)
+                pixels("Longest wavelength", longest, 1.0, 999.0)
+                pixels("Amplitude", height, 1.0, 999.0)
+                percent("Horizontal", across, 0.0, 100.0)
+                percent("Vertical", down, 0.0, 100.0)
+                choice("Type", place_in(WAVE_SHAPES, form), [x.title() for x in WAVE_SHAPES])
+                number("Pattern", seed, 1.0, 9999.0)
+                choice("Undefined areas", place_in(OUTSIDES, outside), [x.title() for x in OUTSIDES])
+            ]
+        }
+        .Zigzag { amount, ridges, style } => {
+            [
+                percent("Amount", amount, -100.0, 100.0)
+                number("Ridges", ridges, 1.0, 40.0)
+                choice("Style", place_in(ZIGZAG_STYLES, style), [x.title() for x in ZIGZAG_STYLES])
+            ]
+        }
+        .PolarCoordinates { is_back } => [toggle("Polar to rectangular", is_back)]
+        .Shear { top, upper, middle, lower, bottom, outside } => {
+            [
+                percent("Top", top, -100.0, 100.0)
+                percent("Upper quarter", upper, -100.0, 100.0)
+                percent("Middle", middle, -100.0, 100.0)
+                percent("Lower quarter", lower, -100.0, 100.0)
+                percent("Bottom", bottom, -100.0, 100.0)
+                choice("Undefined areas", place_in(OUTSIDES, outside), [x.title() for x in OUTSIDES])
+            ]
+        }
+        .Displace { across, down, size, seed } => {
+            [
+                pixels("Horizontal", across, -999.0, 999.0)
+                pixels("Vertical", down, -999.0, 999.0)
+                pixels("Size", size, 2.0, 1000.0)
+                number("Pattern", seed, 1.0, 9999.0)
+            ]
+        }
+        .LensCorrection { distortion, red, blue, vignette, midpoint } => {
+            [
+                percent("Remove distortion", distortion, -100.0, 100.0)
+                percent("Fix red fringe", red, -100.0, 100.0)
+                percent("Fix blue fringe", blue, -100.0, 100.0)
+                percent("Vignette", vignette, -100.0, 100.0)
+                percent("Midpoint", midpoint, 0.0, 100.0)
+            ]
+        }
         .Despeckle | .FindEdges | .Solarize => []
     }
 }
@@ -311,6 +380,19 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .Wind { .. } => .Wind { length: v[0], strength: v[1], is_to_left: v[2] == 1.0 }
         .Tiles { gaps, .. } => .Tiles { size: v[0], offset: v[1], gaps: color_from(gaps, v[2]) }
         .OilPaint { .. } => .OilPaint { radius: v[0], levels: v[1] }
+        .Twirl { .. } => .Twirl { angle: v[0] }
+        .Pinch { .. } => .Pinch { amount: v[0] }
+        .Spherize { .. } => .Spherize { amount: v[0], mode: pick(SPHERIZE_MODES, v[1]) }
+        .Ripple { .. } => .Ripple { amount: v[0], size: v[1] }
+        .Wave { .. } => .Wave {
+            count: v[0], shortest: v[1], longest: v[2], height: v[3], across: v[4]
+            down: v[5], form: pick(WAVE_SHAPES, v[6]), seed: v[7], outside: pick(OUTSIDES, v[8])
+        }
+        .Zigzag { .. } => .Zigzag { amount: v[0], ridges: v[1], style: pick(ZIGZAG_STYLES, v[2]) }
+        .PolarCoordinates { .. } => .PolarCoordinates { is_back: v[0] == 1.0 }
+        .Shear { .. } => .Shear { top: v[0], upper: v[1], middle: v[2], lower: v[3], bottom: v[4], outside: pick(OUTSIDES, v[5]) }
+        .Displace { .. } => .Displace { across: v[0], down: v[1], size: v[2], seed: v[3] }
+        .LensCorrection { .. } => .LensCorrection { distortion: v[0], red: v[1], blue: v[2], vignette: v[3], midpoint: v[4] }
         .Despeckle | .FindEdges | .Solarize => f.clone()
     }
 }

@@ -194,3 +194,34 @@ fn places() -> Picture {
     for y in 0..41u64 { for x in 0..41u64 { p.pixels[(y * 41 + x) * 4] = x.to_f32() / 40.0; p.pixels[(y * 41 + x) * 4 + 1] = y.to_f32() / 40.0 } }
     p
 }
+
+test "distortions read from the right places" {
+    let p = places()
+    // A pinch makes the middle smaller, so it shows what is further out. A sphere makes it larger.
+    assert on(.Pinch { amount: 100.0 }, p).at(25, 20)[0] > p.at(27, 20)[0] && on(.Spherize { amount: 100.0, mode: .Both }, p).at(30, 20)[0] < p.at(28, 20)[0]
+    let pipe = on(.Spherize { amount: 100.0, mode: .Horizontal }, p)
+    assert pipe.at(30, 20)[0] < p.at(28, 20)[0] && is_close(pipe.at(30, 32)[1], p.at(30, 32)[1], 0.001)
+    // With the clock, what was above the middle moves to the right of it.
+    let turned = on(.Twirl { angle: 200.0 }, p)
+    assert turned.at(26, 20)[1] < p.at(26, 18)[1] && is_close(turned.at(20, 20)[0], 0.5, 0.01)
+    let bent = on(.Shear { top: 10.0, upper: 0.0, middle: 0.0, lower: 0.0, bottom: 0.0, outside: .Repeat }, p)
+    assert is_close(bent.at(20, 0)[0], (20.0 - 4.1) / 40.0, 0.01) && is_close(bent.at(20, 30)[0], 0.5, 0.01)
+    // The top edge goes to the middle.
+    let polar = on(.PolarCoordinates { is_back: false }, p)
+    assert polar.at(20, 20)[1] < 0.05 && is_close(polar.at(20, 38)[1], 0.9, 0.05) && is_close(polar.at(20, 38)[0], 0.5, 0.05)
+    let back = on(.PolarCoordinates { is_back: true }, polar)
+    assert is_close(back.at(12, 20)[1], 0.5, 0.05) && is_close(back.at(12, 20)[0], 12.0 / 40.0, 0.05)
+}
+
+test "a vignette darkens corners and a fringe moves only its channel" {
+    let dark = on(.LensCorrection { distortion: 0.0, red: 0.0, blue: 0.0, vignette: -100.0, midpoint: 50.0 }, gray(0.8))
+    assert is_close(dark.at(20, 20)[0], 0.8, 0.001) && dark.at(0, 0)[0] < 0.1
+    let p = places()
+    let fringe = on(.LensCorrection { distortion: 0.0, red: -100.0, blue: 0.0, vignette: 0.0, midpoint: 50.0 }, p)
+    assert fringe.at(38, 20)[0] < p.at(38, 20)[0] - 0.003 && is_close(fringe.at(30, 38)[1], p.at(30, 38)[1], 0.0001)
+}
+
+test "only lengths change with the size of the picture" {
+    let f = Filter.Wave { count: 5.0, shortest: 10.0, longest: 120.0, height: 20.0, across: 100.0, down: 50.0, form: .Sine, seed: 3.0, outside: .Wrap }
+    assert f.scaled(0.5) == .Wave { count: 5.0, shortest: 5.0, longest: 60.0, height: 10.0, across: 100.0, down: 50.0, form: .Sine, seed: 3.0, outside: .Wrap }
+}

@@ -48,6 +48,16 @@ pub enum Filter {
     Solarize
     Tiles { size: f32, offset: f32, gaps: Color }
     OilPaint { radius: f32, levels: f32 }
+    Twirl { angle: f32 }
+    Pinch { amount: f32 }
+    Spherize { amount: f32, mode: SpherizeMode }
+    Ripple { amount: f32, size: f32 }
+    Wave { count: f32, shortest: f32, longest: f32, height: f32, across: f32, down: f32, form: WaveShape, seed: f32, outside: Outside }
+    Zigzag { amount: f32, ridges: f32, style: ZigzagStyle }
+    PolarCoordinates { is_back: bool }
+    Shear { top: f32, upper: f32, middle: f32, lower: f32, bottom: f32, outside: Outside }
+    Displace { across: f32, down: f32, size: f32, seed: f32 }
+    LensCorrection { distortion: f32, red: f32, blue: f32, vignette: f32, midpoint: f32 }
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -63,7 +73,10 @@ pub fn Filter.title(f: Filter) -> str {
         .Fragment { .. } => "Fragment", .Clouds { .. } => "Clouds", .DifferenceClouds { .. } => "Difference clouds", .Fibers { .. } => "Fibers"
         .LensFlare { .. } => "Lens flare", .FindEdges => "Find edges", .GlowingEdges { .. } => "Glowing edges"
         .TraceContour { .. } => "Trace contour", .Emboss { .. } => "Emboss", .Diffuse { .. } => "Diffuse", .Wind { .. } => "Wind"
-        .Solarize => "Solarize", .Tiles { .. } => "Tiles", .OilPaint { .. } => "Oil paint"
+        .Solarize => "Solarize", .Tiles { .. } => "Tiles", .OilPaint { .. } => "Oil paint", .Twirl { .. } => "Twirl", .Pinch { .. } => "Pinch"
+        .Spherize { .. } => "Spherize", .Ripple { .. } => "Ripple", .Wave { .. } => "Wave", .Zigzag { .. } => "Zigzag"
+        .PolarCoordinates { .. } => "Polar coordinates", .Shear { .. } => "Shear", .Displace { .. } => "Displace"
+        .LensCorrection { .. } => "Lens correction"
     }
 }
 
@@ -104,6 +117,16 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
         .Wind { length, .. } => whole(length)
         .Tiles { size, offset, .. } => enough(size.to_f64() * offset.to_f64() / 100.0) + 1
         .OilPaint { radius, .. } => whole(radius)
+        .Twirl { angle } => in_frame(twirl_reach(frame, angle), frame) + 3
+        .Pinch { amount } => in_frame(pinch_reach(frame, amount), frame) + 3
+        .Spherize { amount, .. } => in_frame(spherize_reach(frame, amount), frame) + 3
+        .Ripple { amount, size } => in_frame(std.f64.abs(ripple_height(amount, size)), frame) + 3
+        .Wave { height, outside, .. } => outside.reach(std.f64.abs(height.to_f64()), frame) + 3
+        .Zigzag { amount, .. } => in_frame(zigzag_reach(frame, amount), frame) + 3
+        .PolarCoordinates { .. } => in_frame(std.f64.MAX, frame) + 3
+        .Shear { top, upper, middle, lower, bottom, outside } => outside.reach(frame.width() * highest_offset([top, upper, middle, lower, bottom]), frame) + 3
+        .Displace { across, down, .. } => in_frame(std.num.max(std.f64.abs(across.to_f64()), std.f64.abs(down.to_f64())), frame) + 3
+        .LensCorrection { distortion, red, blue, .. } => in_frame(lens_reach(frame, distortion, red, blue), frame) + 3
         .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } | .Clouds { .. } | .DifferenceClouds { .. } | .Fibers { .. } | .LensFlare { .. } | .Solarize => 0
     }
 }
@@ -168,12 +191,22 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Solarize => p.recolor() { c => [std.num.min(c[0], 1.0 - c[0]), std.num.min(c[1], 1.0 - c[1]), std.num.min(c[2], 1.0 - c[2])] }
         .Tiles { size, offset, gaps } => p.cut_tiles(inner, size, offset, gaps)
         .OilPaint { radius, levels } => p.oil_paint(inner, radius, levels)
+        .Twirl { angle } => p.twirl(frame, inside, angle)
+        .Pinch { amount } => p.pinch(frame, inside, amount)
+        .Spherize { amount, mode } => p.spherize(frame, inside, amount, mode)
+        .Ripple { amount, size } => p.ripple(frame, inside, amount, size)
+        .Wave { count, shortest, longest, height, across, down, form, seed, outside } => p.wave(frame, inside, count, shortest, longest, height, across, down, form, seed, outside)
+        .Zigzag { amount, ridges, style } => p.zigzag(frame, inside, amount, ridges, style)
+        .PolarCoordinates { is_back } => p.polar(frame, inside, is_back)
+        .Shear { top, upper, middle, lower, bottom, outside } => p.shear(frame, inside, [top, upper, middle, lower, bottom], outside)
+        .Displace { across, down, size, seed } => p.displace(frame, inside, across, down, size, seed)
+        .LensCorrection { distortion, red, blue, vignette, midpoint } => p.correct_lens(frame, inside, distortion, red, blue, vignette, midpoint)
     }
 }
 
 /// Whether the filter reads and changes only what is in the frame, so that a picture for `apply` can
 /// end where the frame does, even if `reach` is more.
-pub fn Filter.stays_in_frame(f: Filter) -> bool { f is .SpinBlur { .. } | .ZoomBlur { .. } }
+pub fn Filter.stays_in_frame(f: Filter) -> bool { f is .SpinBlur { .. } | .ZoomBlur { .. } | .Twirl { .. } | .Pinch { .. } | .Spherize { .. } | .Ripple { .. } | .Wave { .. } | .Zigzag { .. } | .PolarCoordinates { .. } | .Shear { .. } | .Displace { .. } | .LensCorrection { .. } }
 
 /// The same as `Area.within`, but sides that are at the edge of the frame or outside of it stay.
 priv fn Area.within_frame(a: Area, by: u64, frame: shape.Bounds) -> Area {
