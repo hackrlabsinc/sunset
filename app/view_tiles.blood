@@ -41,8 +41,8 @@ pub fn ViewTiles.images(t: ViewTiles) -> Vec<bloodyui.ViewerImage> {
 /// Pictures larger than the canvas are only there with artboards.
 pub fn shows_outside(d: document.Document) -> bool { !d.setup.artboards.is_empty() }
 
-/// Draws what is missing or changed in the part that shows. Returns whether there is more to do,
-/// which waits for the next frame so that the window stays quick.
+/// Draws what is missing or changed in the part that shows. Returns whether the window needs another
+/// frame, to show what is new or to draw the rest, which waits so that the window stays quick.
 pub fn Tab.prepare_tiles(mut tab: Tab, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
     let ratio = tab.viewer.ratio().to_f64()
     if ratio <= 0.0 { return true }
@@ -63,8 +63,9 @@ pub fn Tab.prepare_tiles(mut tab: Tab, mut window: ui.Window) -> bool needs { ui
         at += batch.len()
     }
     if at < missing.len() { return true }
+    let is_new = at > 0 || !tab.tiles.before.is_empty()
     tab.tiles.release_before(mut window)
-    false
+    is_new
 }
 
 priv fn draw_tiles(cache: document.Cache, d: document.Document, keys: [paint.TileKey], ratio: f64, paper: Paper) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
