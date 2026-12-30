@@ -105,6 +105,7 @@ fn write_whole(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.
 /// Opens files, each in a tab of its own.
 pub fn App.open_paths(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     for path in paths {
+        if is_preset_file(path) { app.import_presets(path, mut cmds); continue }
         let there: Option<u64> = for i in 0..app.tabs.len() { if app.tabs[i].path == path { break .Some(i) } } else { .None }
         if there is .Some(i) { app.finish_typing(); app.cancel_drag(); app.current = i; continue }
         let .Some(bytes) = app.read_file(path, mut cmds) else { continue }
@@ -121,7 +122,7 @@ pub fn App.open_paths(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs 
     }
 }
 
-priv fn App.read_file(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+fn App.read_file(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let read = try std.sys.Fs.read(path)
     match move read {
         .Ok(bytes) => .Some(move bytes)

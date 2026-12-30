@@ -1,0 +1,49 @@
+/// Tests of brushes, gradients and palettes that people add.
+namespace sunset
+
+test "kept brushes and gradients are there at the next start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = "/tmp/sunset-presets-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.load_presets(folder)
+        app.tools.brush.size = 77.0
+        app.keep_brush(mut cmds)
+        app.colors.fill = .Gradient(paint.Gradient.between(paint.WHITE, paint.Color { r: 1.0 }))
+        app.open_document(document.Document.new(8, 8), "")
+        let id = app.tabs[0].document.take_id()
+        let _ = app.tabs[0].document.add("Shape", document.Node { id, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(0.0, 0.0, 5.0, 5.0)), marks: [document.Mark { ink: app.colors.fill.clone() }] }) }, .None)
+        app.tabs[0].pick([id])
+        app.keep_gradient(.Fill, mut cmds)
+
+        let next = App {}
+        next.load_presets(folder)
+        assert(next.presets.brushes.len() == 1 && next.presets.brushes[0].brush == app.tools.brush)
+        assert(next.presets.gradients.len() == 1)
+        let stops = next.presets.gradients[0].gradient.stops.clone()
+        assert(stops[0].color.g > 0.99 && stops[stops.len() - 1].color.g < 0.01)
+    }
+}
+
+test "swatches go to a palette file and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = "/tmp/sunset-palettes-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.make_dir_all(folder)?
+        let colors = [paint.Color.from_rgb(0x3366FF), paint.Color.from_rgb(0x00FF08)]
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_document(document.Document.new(8, 8), "")
+        app.tabs[0].document.make("Swatches", [.Setup(document.Setup { swatches: colors.to_vec() })])
+        for ending in ["ase", "aco", "gpl"] {
+            app.export_swatches("$folder/colors.$ending", mut cmds)
+            app.open_document(document.Document.new(8, 8), "")
+            app.import_presets("$folder/colors.$ending", mut cmds)
+            let found = app.tabs[app.current].document.setup.swatches.clone()
+            assert(found.len() == 2 && found[0].rgb() == 0x3366FF && found[1].rgb() == 0x00FF08)
+            app.close_now(app.current)
+            app.current = 0
+        }
+    }
+}

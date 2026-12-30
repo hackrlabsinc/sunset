@@ -83,6 +83,7 @@ priv fn ink_rows(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: InkSlot
 priv fn gradient_rows(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: InkSlot, gradient: paint.Gradient, first: u64) {
     let state = if app.panels.gradient_slot == slot { app.panels.gradient.clone() } else { bloodyui.GradientEditorState {} }
     bloodyui.gradient_editor(mut v, t, "stops $slot", "Gradient", ui_stops(gradient), state) { event => .Panel(.Gradient { slot, event }) }
+    choice(mut v, t, "gradient $slot", "Presets", "Choose…", .Gradients(slot))
     color_row(app, mut v, t, .Stop { slot, index: std.num.min(state.selected_stop(), std.num.max(gradient.stops.len(), 1) - 1) }, "Chosen color")
     if first < 5 && slot != .Map { draw_controls(app, mut v, t, gradient_controls(gradient), first, 5, { control => Field.Gradient { slot, control } }) }
 }

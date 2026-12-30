@@ -6,6 +6,9 @@ pub enum DialogKind {
     None
     New, ImageSize, CanvasSize
     Open, Place, SaveAs, Export, ExportTo
+    /// For files with brushes, gradients, patterns, palettes and color tables.
+    AddPresets
+    ExportSwatches
     /// Asks what to do with the changes of a document before it closes.
     Unsaved { tab: u64 }
 }
@@ -90,6 +93,8 @@ pub fn DialogState.browser_options(s: DialogState) -> bloodyui.FileBrowserOption
     match s.kind {
         .SaveAs => bloodyui.FileBrowserOptions { mode: .Save, extensions: ["sunset"], ..base }
         .ExportTo => bloodyui.FileBrowserOptions { mode: .Save, extensions: [s.export_ending()], confirm: "Export", ..base }
+        .AddPresets => bloodyui.FileBrowserOptions { is_multiple: true, extensions: PRESET_ENDINGS.to_vec(), confirm: "Add", ..base }
+        .ExportSwatches => bloodyui.FileBrowserOptions { mode: .Save, extensions: ["ase", "aco", "gpl"], confirm: "Export", ..base }
         .Place => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), confirm: "Place", ..base }
         _ => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), ..base }
     }
@@ -125,8 +130,9 @@ fn App.open_dialog(mut app: App, kind: DialogKind, mut cmds: ui.Cmds<Msg>) needs
         app.dialogs.resolution = resolution
         app.dialogs.shape = width / height
     }
-    if kind is .Open | .Place | .SaveAs | .ExportTo {
+    if kind is .Open | .Place | .SaveAs | .ExportTo | .AddPresets | .ExportSwatches {
         app.show_folder(app.dialogs.folder.clone())
+        if kind == .ExportSwatches && app.has_tab() { app.dialogs.browser.set_name("${bare_name(app.tabs[app.current].title())}.ase") }
         if kind is .SaveAs | .ExportTo && app.has_tab() {
             let name = bare_name(app.tabs[app.current].title())
             app.dialogs.browser.set_name(with_ending(name, if kind == .SaveAs { "sunset" } else { app.dialogs.export_ending() }))
@@ -205,6 +211,8 @@ priv fn App.pick_files(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs
     if paths.is_empty() { return }
     match kind {
         .Open => app.open_paths(paths, mut cmds)
+        .AddPresets => for path in paths { app.import_presets(path, mut cmds) }
+        .ExportSwatches => if app.has_tab() { app.export_swatches(if has_ending(paths[0], "gpl") || has_ending(paths[0], "aco") { paths[0].clone() } else { with_ending(paths[0], "ase") }, mut cmds) }
         .Place => if app.has_tab() { app.place_paths(paths, mut cmds) }
         .ExportTo => if app.has_tab() { app.export_to(with_ending(paths[0], app.dialogs.export_ending()), mut cmds) }
         .SaveAs => if app.has_tab() { let tab = app.current; app.save_and_go_on(tab, with_ending(paths[0], "sunset"), mut cmds) }

@@ -24,8 +24,8 @@ fn draw_dialog(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme)
                 }
             }
         }
-        .Open | .Place | .SaveAs | .ExportTo => {
-            let title = match s.kind { .Open => "Open", .Place => "Place", .SaveAs => "Save as", _ => "Export" }
+        .Open | .Place | .SaveAs | .ExportTo | .AddPresets | .ExportSwatches => {
+            let title = match s.kind { .Open => "Open", .Place => "Place", .SaveAs => "Save as", .AddPresets => "Add presets", .ExportSwatches => "Export swatches", _ => "Export" }
             let options = bloodyui.DialogOptions { width: 860.0, height: .Some(560.0), has_padding: false }
             bloodyui.dialog_with(mut v, t, "dialog", title, options, .Dialog(.Close)) { mut v =>
                 let id = v.scope_id().child("files")

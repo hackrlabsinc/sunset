@@ -39,6 +39,7 @@ pub fn main() -> u8 {
         app.dialogs.places = find_places(home, std.sys.Env.var("USER") ?? "")
         app.dialogs.folder = home
         app.panels.families = lettering.families()
+        app.load_presets(presets_folder())
         let cmds = ui.Cmds.new<Msg>()
         if is_scripted { app.open_paths(options.paths, mut cmds); run_script(mut window, mut scene, mut app, options.script); return 0 }
         let base = recovery_base()

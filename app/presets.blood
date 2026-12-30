@@ -1,0 +1,161 @@
+/// Brushes and gradients that people add, and files with brushes, gradients, patterns, palettes and
+/// color tables.
+namespace sunset
+
+/// What is there besides the brushes that come with the app.
+pub struct Presets {
+    pub brushes: Vec<paint.BrushPreset> = []
+    pub gradients: Vec<files.NamedGradient> = []
+    /// Where they stay for the next start, or empty.
+    folder: str = ""
+}
+
+const PRESET_ENDINGS: [str; 7] = ["abr", "grd", "pat", "ase", "aco", "gpl", "cube"]
+
+priv const OWN_BRUSHES: str = "Brushes.json"
+priv const OWN_GRADIENTS: str = "Your gradients.grd"
+
+/// The folder of presets. Without a home folder, there is none.
+pub fn presets_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(data) && !data.is_empty() { return std.path.join(data, "sunset/presets") }
+    let .Some(home) = std.sys.Env.var("HOME") else { return "" }
+    std.path.join(home, if std.os.target_os() == 1 { "Library/Application Support/Sunset/Presets" } else { ".local/share/sunset/presets" })
+}
+
+fn is_preset_file(path: str) -> bool { for ending in PRESET_ENDINGS { if has_ending(path, ending) { break true } } else { false } }
+
+/// Reads everything that was added before. Files that can't be read are left out.
+pub fn App.load_presets(mut app: App, folder: str) needs { std.sys.Fs } {
+    app.presets.folder = folder.clone()
+    let listed = try std.sys.Fs.list(folder)
+    let .Ok(entries) = move listed else { return }
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+    for name in names {
+        let read = try std.sys.Fs.read(std.path.join(folder, name))
+        let .Ok(bytes) = move read else { continue }
+        if name == OWN_BRUSHES {
+            let .Ok(text) = try std.text.from_utf8(bytes) else { continue }
+            let known: Option<Vec<paint.BrushPreset>> = try std.json.decode<Vec<paint.BrushPreset>>(text)
+            if move known is .Some(list) { for one in move list { app.presets.brushes.push(move one) } }
+        } else { let _ = try app.presets.add(name, bytes) }
+    }
+}
+
+/// Adds the brushes or gradients of a file. Returns how many there were.
+priv fn Presets.add(mut p: Presets, name: str, bytes: [u8]) -> u64 fails { files.Error } {
+    if has_ending(name, "abr") {
+        let brushes = files.open_brushes(bytes)?
+        // A newer file with the same name takes the place of the old one.
+        p.brushes = [one.clone() for one in p.brushes if one.group != bare_name(name)]
+        for one in brushes { p.brushes.push(paint.BrushPreset { name: one.name.clone(), group: bare_name(name), brush: one.brush.clone() }) }
+        return brushes.len()
+    }
+    if !has_ending(name, "grd") { return 0 }
+    let gradients = files.open_gradients(bytes)?
+    for one in gradients { p.gradients.push(one.clone()) }
+    gradients.len()
+}
+
+/// Adds what is in a file to the app or to the document.
+fn App.import_presets(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(bytes) = app.read_file(path, mut cmds) else { return }
+    let name = file_name(path)
+    let needs_document = !has_ending(path, "abr") && !has_ending(path, "grd")
+    if needs_document && !app.has_tab() { return app.tell_more(.Neutral, "Open a document first", "$name is for a document.", mut cmds) }
+    let made = try { if needs_document { app.import_into_document(name, bytes)? } else { app.presets.add(name, bytes)? } }
+    match made {
+        .Err(e) => return app.tell_more(.Destructive, "Can't open $name", e.message(), mut cmds)
+        .Ok(0) => return app.tell(.Neutral, "There is nothing to add in $name", mut cmds)
+        .Ok(_) => ()
+    }
+    if !needs_document && !app.presets.folder.is_empty() {
+        let kept = try app.presets.keep_file(name, move bytes)
+        if kept is .Err(e) { return app.tell_more(.Warning, "$name is only here until you quit", io_message(e), mut cmds) }
+    }
+    app.tell(.Success, "Added $name", mut cmds)
+}
+
+/// Copies a file to the folder, so that it is there at the next start.
+priv fn Presets.keep_file(p: Presets, name: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.folder)?
+    write_whole(std.path.join(p.folder, name), move bytes)?
+}
+
+/// Palettes become swatches, and a color table becomes an adjustment.
+priv fn App.import_into_document(mut app: App, name: str, bytes: [u8]) -> u64 needs { files.Native, std.tasks.Tasks } fails { files.Error } {
+    let i = app.current
+    if has_ending(name, "cube") {
+        app.add_adjustment(.ColorLookup { table: files.open_cube(bytes)?, strength: 100.0 })
+        return 1
+    }
+    if has_ending(name, "pat") {
+        // Patterns stay when their shapes go, so adding some isn't a step to undo.
+        let first = app.tabs[i].document.take_id()
+        let patterns = files.open_patterns(bytes, first)?
+        let count = patterns.len()
+        for pattern in move patterns { app.tabs[i].document.patterns.push(move pattern) }
+        app.tabs[i].document.reserve_ids()
+        return count
+    }
+    let palette = files.open_palette(name, bytes)?
+    let setup = app.tabs[i].document.setup.clone()
+    for swatch in palette.swatches { if !has(setup.swatches, swatch.color) { setup.swatches.push(swatch.color) } }
+    if setup != app.tabs[i].document.setup { app.tabs[i].document.make("Add swatches", [.Setup(move setup)]) }
+    palette.swatches.len()
+}
+
+/// Writes the swatches of the document as a palette, in the format of the ending.
+fn App.export_swatches(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let colors = app.tabs[app.current].document.setup.swatches.clone()
+    let palette = files.Palette { name: bare_name(path), swatches: [files.Swatch { name: hex_name(color), color } for color in colors] }
+    let kind: files.PaletteKind = if has_ending(path, "gpl") { .Gpl } else if has_ending(path, "aco") { .Aco } else { .Ase }
+    let wrote = try write_whole(path, files.export_palette(palette, kind))
+    if wrote is .Err(e) { app.tell_more(.Destructive, "Can't export ${file_name(path)}", io_message(e), mut cmds) } else { app.tell(.Success, "Exported ${file_name(path)}", mut cmds) }
+}
+
+/// A color as `#3366FF`.
+priv fn hex_name(color: paint.Color) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    let rgb = color.rgb().to_u64()
+    for k in 0..6u64 { let at = rgb >> (20 - k * 4) & 15; out.push(digits[at..at + 1]) }
+    out
+}
+
+/// All brushes to choose from.
+fn App.all_brushes(app: App) -> Vec<paint.BrushPreset> {
+    let out = paint.brush_presets()
+    for one in app.presets.brushes { out.push(one.clone()) }
+    out
+}
+
+priv const OWN_GROUP: str = "Yours"
+
+/// Keeps the brush as it is now for later.
+fn App.keep_brush(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let own = [one.clone() for one in app.presets.brushes if one.group == OWN_GROUP]
+    let made = paint.BrushPreset { name: "Brush ${own.len() + 1}", group: OWN_GROUP, brush: app.tools.brush.clone() }
+    own.push(made.clone())
+    app.presets.brushes.push(move made)
+    if app.presets.folder.is_empty() { return }
+    let kept = try app.presets.keep_file(OWN_BRUSHES, std.bytes.of_str(std.json.encode(own)))
+    if kept is .Err(e) { return app.tell_more(.Warning, "The brush is only here until you quit", io_message(e), mut cmds) }
+    app.tell(.Success, "Kept as Brush ${own.len()}", mut cmds)
+}
+
+/// Keeps a gradient for later.
+fn App.keep_gradient(mut app: App, slot: InkSlot, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let gradient: Option<paint.Gradient> = if app.ink_in(slot) is .Some(.Gradient(now)) { .Some(now.clone()) } else { .None }
+    let .Some(now) = move gradient else { return }
+    let own = [one.clone() for one in app.presets.gradients if one.name.starts_with(OWN_GRADIENT)]
+    let made = files.NamedGradient { name: "$OWN_GRADIENT${own.len() + 1}", gradient: move now }
+    own.push(made.clone())
+    app.presets.gradients.push(move made)
+    if app.presets.folder.is_empty() { return }
+    let kept = try app.presets.keep_file(OWN_GRADIENTS, files.export_gradients(own))
+    if kept is .Err(e) { return app.tell_more(.Warning, "The gradient is only here until you quit", io_message(e), mut cmds) }
+    app.tell(.Success, "Kept as $OWN_GRADIENT${own.len()}", mut cmds)
+}
+
+priv const OWN_GRADIENT: str = "Your gradient "

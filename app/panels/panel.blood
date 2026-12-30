@@ -40,7 +40,7 @@ pub enum ColorSlot { Front, Back, Ink(InkSlot), Stop { slot: InkSlot, index: u64
 
 /// A menu that opens from a panel.
 @derive(Copy, Eq, Show)
-pub enum Popup { None, Blend, Choice(Field), Layer, Family, Effect, Brushes, Pattern(InkSlot) }
+pub enum Popup { None, Blend, Choice(Field), Layer, Family, Effect, Brushes, Pattern(InkSlot), Gradients(InkSlot) }
 
 pub enum PanelMsg {
     Slide { field: Field, event: bloodyui.SliderRowEvent }
@@ -60,6 +60,7 @@ pub enum PanelMsg {
     Family(str)
     PickBrush(u64)
     PickPattern { slot: InkSlot, id: u64 }
+    PickGradient { slot: InkSlot, index: u64 }
     /// Paints and fills with a color that was kept.
     Swatch(u64)
     AddEffect(document.EffectKind)
@@ -143,8 +144,13 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
         .Channel(channel) => { app.panels.channel = channel; app.panels.curve = bloodyui.CurveState {} }
         .Family(name) => app.change_text("Font", 20, true) { mut style => style.font.face.family = name.clone() }
         .PickBrush(index) => {
-            let presets = paint.brush_presets()
+            let presets = app.all_brushes()
             if index < presets.len() { app.tools.brush = presets[index].brush.clone() }
+        }
+        .PickGradient { slot, index } => if index < app.presets.gradients.len() && app.ink_in(slot) is .Some(.Gradient(old)) {
+            // Its place stays, and only its colors change.
+            let next = paint.Gradient { stops: app.presets.gradients[index].gradient.stops.clone(), ..old.clone() }
+            app.set_ink(slot, .Gradient(move next), true)
         }
         .PickPattern { slot, id } => if app.ink_in(slot) is .Some(.Pattern { scale, angle, .. }) { app.set_ink(slot, .Pattern { id, scale, angle }, true) }
         .Swatch(index) => if app.has_tab() && index < app.tabs[app.current].document.setup.swatches.len() {
@@ -471,11 +477,20 @@ fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         }
         .Effect => for kind in document.EFFECT_KINDS { items.push(bloodyui.MenuItem { label: kind.title(), msg: .Some(.Panel(.AddEffect(kind))) }) }
         .Brushes => {
-            let presets = paint.brush_presets()
+            let presets = app.all_brushes()
             for k in 0..presets.len() {
                 if k > 0 && presets[k].group != presets[k - 1].group { items.push(bloodyui.MenuItem { is_separator: true }) }
                 items.push(bloodyui.MenuItem { label: presets[k].name.clone(), msg: .Some(.Panel(.PickBrush(k))) })
             }
+            items.push(bloodyui.MenuItem { is_separator: true })
+            items.push(bloodyui.MenuItem { label: "Keep this brush", msg: .Some(.KeepBrush) })
+            items.push(bloodyui.MenuItem { label: "Add from file…", msg: .Some(.Dialog(.Open(.AddPresets))) })
+        }
+        .Gradients(slot) => {
+            for k in 0..app.presets.gradients.len() { items.push(bloodyui.MenuItem { label: app.presets.gradients[k].name.clone(), msg: .Some(.Panel(.PickGradient { slot, index: k })) }) }
+            if !items.is_empty() { items.push(bloodyui.MenuItem { is_separator: true }) }
+            items.push(bloodyui.MenuItem { label: "Keep this gradient", msg: .Some(.KeepGradient(slot)) })
+            items.push(bloodyui.MenuItem { label: "Add from file…", msg: .Some(.Dialog(.Open(.AddPresets))) })
         }
         .Pattern(slot) => if app.has_tab() {
             let now: u64 = if app.ink_in(slot) is .Some(.Pattern { id, .. }) { id } else { 0 }

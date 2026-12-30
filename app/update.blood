@@ -102,6 +102,8 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Ruler { is_vertical, event } => app.pull_guide(is_vertical, event)
+        .KeepBrush => app.keep_brush(mut cmds)
+        .KeepGradient(slot) => app.keep_gradient(slot, mut cmds)
         .Operate(kind) => app.start_operation(kind, mut cmds)
         .EndOperation { applies } => app.close_operation(applies)
         .Dialog(change) => app.update_dialog(move change, mut cmds)

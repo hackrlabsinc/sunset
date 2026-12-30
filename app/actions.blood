@@ -62,7 +62,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     let has = app.has_tab()
     let has_nodes = has && !app.tabs[app.current].picked.is_empty()
     [
-        ActionMenu { title: "File", actions: file_actions(has) }
+        ActionMenu { title: "File", actions: file_actions(app, has) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
         ActionMenu { title: "Image", actions: image_actions(has) }
         ActionMenu { title: "Object", actions: object_actions(app, has, has_nodes) }
@@ -74,7 +74,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     ]
 }
 
-priv fn file_actions(has: bool) -> Vec<Action> {
+priv fn file_actions(app: App, has: bool) -> Vec<Action> {
     [
         command("New…", .New, letter('n', CTRL), true)
         dialog("Open…", .Open, letter('o', CTRL), true)
@@ -82,6 +82,8 @@ priv fn file_actions(has: bool) -> Vec<Action> {
         grouped(command("Save", .Save, letter('s', CTRL), has))
         command("Save as…", .SaveAs, letter('s', CTRL_SHIFT), has)
         dialog("Export…", .Export, letter('e', CTRL_SHIFT), has)
+        grouped(dialog("Add presets…", .AddPresets, .None, true))
+        dialog("Export swatches…", .ExportSwatches, .None, has && !app.tabs[app.current].document.setup.swatches.is_empty())
         grouped(command("Close", .Close, letter('w', CTRL), has))
         grouped(Action { label: "Quit", msg: .Some(.Quit), keys: letter('q', CTRL) })
     ]

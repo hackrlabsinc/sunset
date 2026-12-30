@@ -28,6 +28,8 @@ pub enum Msg {
     Toasts(bloodyui.ToastEvent)
     Command(bloodyui.CommandEvent)
     MenuBar(bloodyui.MenuBarEvent)
+    KeepBrush
+    KeepGradient(InkSlot)
     Quit
 }
 
@@ -67,6 +69,7 @@ pub struct App {
     pub tools: ToolState = ToolState {}
     pub operation: Option<Operation> = .None
     pub dialogs: DialogState = DialogState {}
+    pub presets: Presets = Presets {}
     /// What was copied, from the back to the front.
     pub clipboard: Vec<document.Node> = []
     pub panels: PanelState = PanelState {}
