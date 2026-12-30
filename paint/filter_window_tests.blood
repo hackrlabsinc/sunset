@@ -120,3 +120,29 @@ test "oil paint takes the color of the most common brightness around" {
         }
     }
 }
+
+test "dust is taken out where the median is further away than the threshold, wherever a part starts" {
+    let p = noisy(290, 60)
+    for i in 0..p.area.pixels() { let a = p.pixels[i * 4 + 3]; if a > 0.0 { for k in 0..3u64 { p.pixels[i * 4 + k] = closest_bin(p.pixels[i * 4 + k] / a).to_f32() / 255.0 * a } } }
+    let from = p.divided()
+    let filter = Filter.DustAndScratches { radius: 4.0, threshold: 20.0 }
+    let whole = filter.drawn(p, p.area, p.area.bounds())
+    let out = whole.divided()
+    let part = Area { x: 40, y: 2, width: 200, height: 9 }
+    assert filter.drawn(p, part, p.area.bounds()).pixels == whole.part(part).pixels
+    let ties: u64 = 0
+    for y in p.area.y..p.area.bottom() {
+        for x in p.area.x..p.area.right() {
+            if from.at(x, y)[3] <= 0.0 { continue }
+            let (away, middle): (i64, [i64; 3]) = (0, [0; 3])
+            for k in 0..3u64 {
+                let around = values_around(from, x, y, 4, k)
+                middle[k] = closest_bin(around[(around.len() - 1) / 2])
+                away = std.num.max(away, std.num.max(middle[k] - closest_bin(from.at(x, y)[k]), closest_bin(from.at(x, y)[k]) - middle[k]))
+            }
+            if away == 20 { ties += 1 }
+            for k in 0..3u64 { assert closest_bin(out.at(x, y)[k]) == if away > 20 { middle[k] } else { closest_bin(from.at(x, y)[k]) } }
+        }
+    }
+    assert ties > 0
+}

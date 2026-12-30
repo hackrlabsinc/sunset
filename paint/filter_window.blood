@@ -172,80 +172,13 @@ priv fn Picture.slide(mut p: Picture, inner: Area, half: u64, f: (mut Window, [f
 
 fn Picture.median(mut p: Picture, inner: Area, radius: f32) { p.slide(inner, whole(radius)) { mut w, _ => w.median() } }
 
-/// The same as a `Window` for one that moves pixel by pixel, which takes longer the larger it is. Its
-/// sums aren't whole numbers. `remove_dust` needs them as they are, since many colors of a picture with
-/// 8 bits are just as far from the median as its threshold, and their last bits decide.
-struct Bins {
-    counts: Vec<f32> = Vec.filled(768, 0.0)
-    sums: Vec<f32> = Vec.filled(768, 0.0)
-    /// The counts of 16 bins at once.
-    groups: Vec<f32> = Vec.filled(48, 0.0)
-    pixels: f32 = 0.0
-}
-
-/// Counts a pixel, or takes it out for a `sign` of -1. Transparent ones don't count.
-@inline(always)
-priv fn Bins.put(mut b: Bins, values: [f32], pixel: u64, sign: f32) {
-    if values[pixel * 4 + 3] <= 0.0 { return }
-    b.pixels += sign
-    for k in 0..3u64 {
-        let value = values[pixel * 4 + k]
-        let bin = (unit(value) * 255.0 + 0.5).to_u64()
-        b.counts[k * 256 + bin] += sign
-        b.sums[k * 256 + bin] += value * sign
-        b.groups[k * 16 + bin / 16] += sign
-    }
-}
-
-/// The color with as many darker as brighter ones, for each channel.
-@inline(always)
-priv fn Bins.median(b: Bins) -> [f32; 3] {
-    let out: [f32; 3] = [0.0; 3]
-    let limit = std.f32.floor((b.pixels - 1.0) * 0.5)
-    for k in 0..3u64 {
-        let sum: f32 = 0.0
-        let group = k * 16
-        while group < k * 16 + 15 && sum + b.groups[group] <= limit { sum += b.groups[group]; group += 1 }
-        let bin = group * 16
-        while bin < group * 16 + 15 && sum + b.counts[bin] <= limit { sum += b.counts[bin]; bin += 1 }
-        out[k] = b.sums[bin] / std.num.max(b.counts[bin], 1.0)
-    }
-    out
-}
-
-/// Repaints `inner` with what `f` makes of the square around each pixel and its own color.
-@inline(always)
-priv fn Picture.slide_by_pixels(mut p: Picture, inner: Area, half: u64, f: (Bins, [f32; 3]) -> [f32; 3]) {
-    if half == 0 || inner.is_empty() { return }
-    let from = p.divided()
-    let values = from.pixels.view_of()
-    let (width, side) = (p.area.width, half * 2 + 1)
-    let bins = Bins {}
-    for y in inner.y..inner.bottom() {
-        let top = p.area.index(inner.x, y) - half * width - half
-        for value in mut bins.counts { value = 0.0 }
-        for value in mut bins.sums { value = 0.0 }
-        for value in mut bins.groups { value = 0.0 }
-        bins.pixels = 0.0
-        for j in 0..side { for i in 0..side - 1 { bins.put(values, top + j * width + i, 1.0) } }
-        for n in 0..inner.width {
-            for j in 0..side { bins.put(values, top + j * width + side - 1 + n, 1.0) }
-            let at = top + half * width + half + n
-            let a = values[at * 4 + 3]
-            if a > 0.0 {
-                let c = f(bins, rgb_at(values, at))
-                for k in 0..3u64 { p.pixels[at * 4 + k] = unit(c[k]) * a }
-            }
-            for j in 0..side { bins.put(values, top + j * width + n, -1.0) }
-        }
-    }
-}
-
 /// The median only where it is far from the color, as at a speck of dust. `threshold` is from 0 to 255.
 fn Picture.remove_dust(mut p: Picture, inner: Area, radius: f32, threshold: f32) {
-    let limit = threshold / 255.0
-    p.slide_by_pixels(inner, whole(radius)) { bins, c =>
-        let middle = bins.median()
+    // Many colors of a picture with 8 bits are exactly this far from the median, and rounding must not
+    // decide about them.
+    let limit = (threshold + 0.001) / 255.0
+    p.slide(inner, whole(radius)) { mut w, c =>
+        let middle = w.median()
         let away = std.num.max(std.f32.abs(middle[0] - c[0]), std.num.max(std.f32.abs(middle[1] - c[1]), std.f32.abs(middle[2] - c[2])))
         if away > limit { middle } else { c }
     }
