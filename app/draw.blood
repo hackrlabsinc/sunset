@@ -15,6 +15,8 @@ pub fn typing_field() -> ui.Id { ui.key("root").child("window").child("body").ch
 pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
+    if app.has_tab() { app.tabs[app.current].drawn_frame.set(.Wanted) }
+    defer { if app.has_tab() { app.tabs[app.current].drawn_frame.set(.Unused) } }
     v.stack("root", page) { mut v =>
         // A probe only looks for what takes the pointer or a key, and shortcuts are not part of that.
         if !v.is_probe && !app.command.is_open && app.dialogs.kind == .None {

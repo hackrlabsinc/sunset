@@ -1,0 +1,45 @@
+/// Tests of what is kept from one frame to the next.
+namespace sunset
+
+priv fn one_square() -> document.Document {
+    let d = document.Document.new(200, 100)
+    let id = d.take_id()
+    let _ = d.add("Shape", document.Node { id, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 10.0, 20.0, 20.0)) }) }, .None)
+    d
+}
+
+test "the frame of the selection is only kept while the window is drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_document(one_square(), "")
+        app.tabs[0].drawn_frame.set(.Wanted)
+        assert(app.tabs[0].frame() is .Some(first) && first.left == 10.0)
+        assert(app.tabs[0].drawn_frame.get() is .Known(_))
+        app.tabs[0].drawn_frame.set(.Unused)
+        cmds = on(mut app, .Do(.Nudge { x: 5.0, y: 0.0 }), move cmds)
+        assert(app.tabs[0].frame() is .Some(second) && second.left == 15.0)
+        assert(app.tabs[0].drawn_frame.get() is .Unused)
+    }
+}
+
+test "the caret is placed again when it or the text changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_document(document.Document.new(200, 100), "")
+        assert(!app.update_typed())
+        app.set_tool(.Text)
+        let touch = Touch { at: shape.at(20.0, 50.0), from: shape.at(20.0, 50.0), mods: PLAIN, clicks: 1, reach: 1.0 }
+        app.release_text(touch, mut cmds)
+        assert(app.update_typed() && !app.update_typed())
+        cmds = on(mut app, .Type(.Insert("Hi")), move cmds)
+        assert(app.update_typed() && !app.update_typed())
+        cmds = on(mut app, .Type(.Key { key: .Left, mods: PLAIN }), move cmds)
+        assert(app.update_typed() && !app.update_typed())
+        cmds = on(mut app, .Type(.Key { key: .Right, mods: SHIFT }), move cmds)
+        assert(app.update_typed() && !app.typed.picked.is_empty())
+        app.finish_typing()
+        assert(app.update_typed() && app.typed.caret is .None && !app.update_typed())
+    }
+}

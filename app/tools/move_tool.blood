@@ -39,10 +39,24 @@ priv fn document.Node.touches(node: document.Node, p: shape.Point, reach: f64) -
 
 /// The frame around the selected nodes, unless there is nothing to transform.
 pub fn Tab.frame(tab: Tab) -> Option<shape.Bounds> {
-    if tab.picked.is_empty() { return .None }
+    if tab.drawn_frame.get() is .Known(frame) { return frame }
     let bounds = tab.document.bounds_of(tab.picked)
-    if bounds.is_nothing() { .None } else { .Some(bounds) }
+    let frame: Option<shape.Bounds> = if bounds.is_nothing() { .None } else { .Some(bounds) }
+    if tab.drawn_frame.get() is .Wanted { tab.drawn_frame.set(.Known(frame)) }
+    frame
 }
+
+/// The frame around the selected nodes while the window is drawn. Several panels show it, nothing can
+/// change it meanwhile, and long paths take a while to measure.
+@derive(Copy)
+pub enum DrawnFrame {
+    /// The window isn't being drawn, so the frame can change at any time.
+    Unused
+    Wanted
+    Known(Option<shape.Bounds>)
+}
+
+pub fn new_drawn_frame() -> std.cell.Cell<DrawnFrame> { std.cell.Cell.new(DrawnFrame.Unused) }
 
 /// The places of the eight handles, clockwise from the top left.
 pub fn handle_places(b: shape.Bounds) -> [shape.Point; 8] {
