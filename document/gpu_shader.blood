@@ -408,7 +408,7 @@ fn adjusted(at: u32, c: vec3<f32>, p: vec2<i32>) -> vec3<f32> {
             let a = numbers(own + 4u + low * 3u);
             let b = numbers(own + 7u + low * 3u);
             let more = a + (b - a) * (hsl.x - f32(low));
-            return with_change(c, all + more * vec3<f32>(1.0, 1.0, min(hsl.y * 4.0, 1.0)));
+            return with_change(c, all + more * vec3<f32>(1.0, 1.0, min(hsl.y * 4.0, 1.0) * min((highest(c) - lowest(c)) * 255.0, 1.0)));
         }
         case 5u: {
             let gray = gray_of(own + 4u, c);

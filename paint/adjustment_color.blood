@@ -110,8 +110,9 @@ fn Picture.change_hues(mut p: Picture, all: HueChange, ranges: [HueRange]) {
         let low = std.num.min(hsl[0].to_u64(), 359)
         let t = hsl[0] - low.to_f32()
         let (a, b) = (sums[low], sums[low + 1])
-        // Gray has no hue, so its lightness must not change with that of the reds.
-        let share = std.num.min(hsl[1] * 4.0, 1.0)
+        // Gray has no hue, so its lightness must not change with that of the reds. In what is black but
+        // for less than a step of 8 bits, the hue comes from rounding.
+        let share = std.num.min(hsl[1] * 4.0, 1.0) * std.num.min((highest(c) - lowest(c)) * 255.0, 1.0)
         HueChange {
             hue: all.hue + a.hue + (b.hue - a.hue) * t
             saturation: all.saturation + a.saturation + (b.saturation - a.saturation) * t

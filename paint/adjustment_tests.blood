@@ -207,3 +207,13 @@ test "replacing a color leaves other colors" {
     let a = Adjustment.ReplaceColor { color: Color { r: 1.0, g: 0.0, b: 0.0 }, fuzziness: 40.0, change: HueChange { hue: 120.0 } }
     assert is_near(adjusted(a, 1.0, 0.0, 0.0), 0.0, 1.0, 0.0) && is_near(adjusted(a, 0.2, 0.3, 0.9), 0.2, 0.3, 0.9)
 }
+
+test "what rounding leaves of black does not get the lightness of a hue" {
+    let ranges = hue_ranges()
+    for range in mut ranges { range.change = HueChange { lightness: 60.0 } }
+    let change = Adjustment.HueSaturation { all: HueChange {}, ranges: move ranges, is_colorize: false }
+    let p = Picture { area: Area { width: 2, height: 1 }, pixels: [0.00001, 0.0, 0.0, 1.0, 0.5, 0.2, 0.1, 1.0] }
+    change.apply(mut p)
+    for k in 0..3u64 { assert p.pixels[k] < 0.004 }
+    assert p.pixels[4] > 0.7
+}
