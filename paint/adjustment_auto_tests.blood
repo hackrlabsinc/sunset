@@ -1,0 +1,30 @@
+namespace paint
+
+test "a histogram counts pixels, and parts add up" {
+    let h = Histogram.of(Picture.filled(Area { width: 5, height: 2 }, Color { r: 1.0, g: 0.5, b: 0.0, a: 0.5 }))
+    assert h.pixels() == 10 && h.red[255] == 10 && h.green[128] == 10 && h.blue[0] == 10
+    h.add(Histogram.of(Picture.clear(Area { width: 9, height: 9 })))
+    h.add(Histogram.of(one_pixel(0.0, 0.0, 0.0, 1.0)))
+    assert h.pixels() == 11 && h.red[0] == 1 && std.f32.abs(average_of(h.red) - 231.8) < 0.1
+}
+
+test "auto adjustments use the whole range" {
+    let p = Picture.clear(Area { width: 101, height: 10 })
+    for i in 0..p.area.pixels() {
+        let x = (i % 101).to_f32() / 100.0
+        // Whole numbers for a file with 8 bits, at both ends.
+        let c = [0.2 + x * 0.4, 0.4 + x * 0.4, 0.4 + x * 0.2, 1.0]
+        for k in 0..4u64 { p.pixels[i * 4 + k] = c[k] }
+    }
+    let h = Histogram.of(p)
+    assert is_near(adjusted(h.auto_tone(), 0.2, 0.4, 0.4), 0.0, 0.0, 0.0) && is_near(adjusted(h.auto_tone(), 0.6, 0.8, 0.6), 1.0, 1.0, 1.0)
+    assert is_near(adjusted(h.auto_contrast(), 0.2, 0.5, 0.8), 0.0, 0.5, 1.0)
+    let even = p.clone()
+    h.auto_color().apply(mut even)
+    let after = Histogram.of(even)
+    assert std.f32.abs(average_of(after.red) - average_of(after.blue)) < 1.0 && std.f32.abs(average_of(after.red) - average_of(after.green)) < 1.0
+    let flat = Picture.clear(Area { width: 100, height: 1 })
+    for i in 0..100u64 { let x = if i < 50 { 0.4f32 } else if i < 75 { 0.5 } else { 0.6 }; for k in 0..3u64 { flat.pixels[i * 4 + k] = x }; flat.pixels[i * 4 + 3] = 1.0 }
+    Histogram.of(flat).equalized().apply(mut flat)
+    assert flat.pixels[0] < 0.01 && std.f32.abs(flat.pixels[60 * 4] - 0.5) < 0.01 && flat.pixels[99 * 4] > 0.99
+}

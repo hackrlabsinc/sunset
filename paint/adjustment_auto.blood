@@ -1,0 +1,126 @@
+/// How often each brightness is in a picture, and adjustments that follow from it.
+namespace paint
+
+/// The pixels with each of 256 values.
+@derive(Eq, Show)
+pub struct Histogram {
+    pub luminance: Vec<u64> = Vec.filled(256, 0)
+    pub red: Vec<u64> = Vec.filled(256, 0)
+    pub green: Vec<u64> = Vec.filled(256, 0)
+    pub blue: Vec<u64> = Vec.filled(256, 0)
+}
+
+@inline(always)
+priv fn bin_of(x: f32) -> u64 { (std.num.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u64() }
+
+/// Counts the pixels that aren't transparent.
+pub fn Histogram.of(p: Picture) -> Histogram {
+    let out = Histogram {}
+    for i in 0..p.area.pixels() {
+        let a = p.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        let c = [p.pixels[i * 4] / a, p.pixels[i * 4 + 1] / a, p.pixels[i * 4 + 2] / a]
+        out.luminance[bin_of(luminance(c))] += 1
+        out.red[bin_of(c[0])] += 1
+        out.green[bin_of(c[1])] += 1
+        out.blue[bin_of(c[2])] += 1
+    }
+    out
+}
+
+/// Adds the pixels of another part of the same picture.
+pub fn Histogram.add(mut h: Histogram, other: Histogram) {
+    for i in 0..256u64 {
+        h.luminance[i] += other.luminance[i]
+        h.red[i] += other.red[i]
+        h.green[i] += other.green[i]
+        h.blue[i] += other.blue[i]
+    }
+}
+
+pub fn Histogram.pixels(h: Histogram) -> u64 { sum_of(h.luminance) }
+
+fn sum_of(counts: [u64]) -> u64 {
+    let sum: u64 = 0
+    for count in counts { sum += count }
+    sum
+}
+
+/// The average of what was counted, from 0 to 255.
+pub fn average_of(counts: [u64]) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..counts.len() { sum += (i * counts[i]).to_f64() }
+    (sum / std.num.max(sum_of(counts), 1).to_f64()).to_f32()
+}
+
+/// The part of the pixels that may become black or white.
+priv const CLIPPED: f64 = 0.001
+
+/// The darkest and brightest values, without the few pixels at the ends.
+priv fn ends_of(counts: [u64]) -> (f32, f32) {
+    let skipped = (sum_of(counts).to_f64() * CLIPPED).to_u64()
+    let (low, high): (u64, u64) = (0, 255)
+    let sum = counts[0]
+    while low < 255 && sum <= skipped { low += 1; sum += counts[low] }
+    sum = counts[255]
+    while high > 0 && sum <= skipped { high -= 1; sum += counts[high] }
+    if high <= low { return (0.0, 255.0) }
+    (low.to_f32(), high.to_f32())
+}
+
+priv fn stretched(counts: [u64]) -> Levels {
+    let (black, white) = ends_of(counts)
+    Levels { black, white }
+}
+
+/// Uses the whole range of each channel, which can also take away a tint.
+pub fn Histogram.auto_tone(h: Histogram) -> Adjustment { .Levels { all: Levels {}, red: stretched(h.red), green: stretched(h.green), blue: stretched(h.blue) } }
+
+/// Uses the whole range of all channels together, so that colors stay.
+pub fn Histogram.auto_contrast(h: Histogram) -> Adjustment {
+    let counts = [h.red[i] + h.green[i] + h.blue[i] for i in 0..256u64]
+    .Levels { all: stretched(counts), red: Levels {}, green: Levels {}, blue: Levels {} }
+}
+
+/// Uses the whole range of each channel, and makes the average color gray.
+pub fn Histogram.auto_color(h: Histogram) -> Adjustment {
+    let channels = [stretched(h.red), stretched(h.green), stretched(h.blue)]
+    let averages = [channels[0].average(h.red), channels[1].average(h.green), channels[2].average(h.blue)]
+    let gray = (averages[0] + averages[1] + averages[2]) / 3.0
+    if gray > 0.02 && gray < 0.98 { for k in 0..3u64 { channels[k] = channels[k].with_average(if k == 0 { h.red } else if k == 1 { h.green } else { h.blue }, gray) } }
+    .Levels { all: Levels {}, red: channels[0], green: channels[1], blue: channels[2] }
+}
+
+/// The average after a change of the levels, from 0 to 1.
+priv fn Levels.average(l: Levels, counts: [u64]) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..256u64 { sum += l.at(i.to_f32() / 255.0).to_f64() * counts[i].to_f64() }
+    (sum / std.num.max(sum_of(counts), 1).to_f64()).to_f32()
+}
+
+/// Finds the gamma that makes the average `to`.
+priv fn Levels.with_average(l: Levels, counts: [u64], to: f32) -> Levels {
+    let (low, high): (f32, f32) = (0.2, 5.0)
+    for _ in 0..20u64 {
+        let middle = std.f32.sqrt(low * high)
+        if (Levels { gamma: middle, ..l }).average(counts) < to { low = middle } else { high = middle }
+    }
+    Levels { gamma: std.f32.sqrt(low * high), ..l }
+}
+
+/// A curve that makes every brightness about as common as the others.
+pub fn Histogram.equalized(h: Histogram) -> Adjustment {
+    let total = h.pixels()
+    let points: Vec<CurvePoint> = []
+    let sum: u64 = 0
+    let first: u64 = 0
+    for i in 0..256u64 {
+        if h.luminance[i] == 0 { continue }
+        // The darkest value becomes black.
+        if points.is_empty() { first = h.luminance[i] }
+        sum += h.luminance[i]
+        points.push(curve_point(i.to_f32(), if total > first { (sum - first).to_f32() * 255.0 / (total - first).to_f32() } else { i.to_f32() }))
+    }
+    if points.len() < 2 { points = straight_curve() }
+    .Curves { all: move points, red: straight_curve(), green: straight_curve(), blue: straight_curve() }
+}
