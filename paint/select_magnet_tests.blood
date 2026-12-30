@@ -1,19 +1,23 @@
 namespace paint
 
 test "a magnetic line follows a round edge and not the straight way" {
-    let p = Picture.filled(Area { width: 200, height: 200 }, WHITE)
-    for y in 0..200i64 { for x in 0..200i64 { if std.f32.hypot(x.to_f32() - 99.5, y.to_f32() - 99.5) < 60.0 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = 0.4 } } } }
-    let map = EdgeMap.of(p, 0.2)
-    let line = map.line(shape.at(40.0, 100.0), shape.at(100.0, 40.0))
-    assert line[0] == shape.at(40.0, 100.0) && line[line.len() - 1] == shape.at(100.0, 40.0)
-    for point in line { assert std.f64.abs(point.distance(shape.at(100.0, 100.0)) - 60.0) < 1.6 }
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 200, height: 200 }, WHITE)
+        for y in 0..200i64 { for x in 0..200i64 { if std.f32.hypot(x.to_f32() - 99.5, y.to_f32() - 99.5) < 60.0 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = 0.4 } } } }
+        let map = EdgeMap.of(p, 0.2)
+        let line = map.line(shape.at(40.0, 100.0), shape.at(100.0, 40.0))
+        assert line[0] == shape.at(40.0, 100.0) && line[line.len() - 1] == shape.at(100.0, 40.0)
+        for point in line { assert std.f64.abs(point.distance(shape.at(100.0, 100.0)) - 60.0) < 1.6 }
+    }
 }
 
 test "a click near an edge snaps to it" {
-    let p = Picture.filled(Area { x: 10, width: 100, height: 40 }, WHITE)
-    for y in 0..40i64 { for x in 50..110i64 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = 0.0 } } }
-    let map = EdgeMap.of(p, 0.2)
-    assert map.snap(shape.at(55.0, 20.0), 8.0) == shape.at(50.0, 20.0)
-    // Nothing is near, and the sides of the picture are no edges.
-    assert map.snap(shape.at(12.0, 20.0), 5.0) == shape.at(12.0, 20.0)
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { x: 10, width: 100, height: 40 }, WHITE)
+        for y in 0..40i64 { for x in 50..110i64 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = 0.0 } } }
+        let map = EdgeMap.of(p, 0.2)
+        assert map.snap(shape.at(55.0, 20.0), 8.0) == shape.at(50.0, 20.0)
+        // Nothing is near, and the sides of the picture are no edges.
+        assert map.snap(shape.at(12.0, 20.0), 5.0) == shape.at(12.0, 20.0)
+    }
 }

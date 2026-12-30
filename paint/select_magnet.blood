@@ -11,37 +11,43 @@ pub struct EdgeMap {
 priv const DEAREST: f32 = 250.0
 
 /// `contrast` is how strong an edge must be to attract the line, from 0 to 1.
-pub fn EdgeMap.of(p: Picture, contrast: f32) -> EdgeMap {
+pub fn EdgeMap.of(p: Picture, contrast: f32) -> EdgeMap needs { std.tasks.Tasks } {
     let (width, height) = (p.area.width, p.area.height)
-    let wide = Area { width: width + 2, height: height + 2, x: p.area.x - 1, y: p.area.y - 1 }
-    // The sides go on with the last pixel, so that they are no edges.
-    let colors = p.part(wide)
-    for y in 0..wide.height {
-        for x in 0..wide.width {
-            if x > 0 && x <= width && y > 0 && y <= height { continue }
-            if p.area.is_empty() { continue }
-            let (to, from) = (y * wide.width + x, std.num.clamp(y, 1, height) * wide.width + std.num.clamp(x, 1, width))
-            for k in 0..4u64 { colors.pixels[to * 4 + k] = colors.pixels[from * 4 + k] }
-        }
-    }
+    let area = Area { x: p.area.x, y: p.area.y, width: width + 1, height: height + 1 }
+    let costs: Vec<u16> = Vec.filled(area.pixels(), (4.0 + DEAREST).to_u16())
+    if p.area.is_empty() { return EdgeMap { area, costs: move costs } }
+    let stride = (width + 2) * 4
+    let colors: Vec<f32> = Vec.filled(stride * (height + 2), 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut colors.view_of_mut(), stride) { y, mut line => widen_row(p, std.num.clamp(y, 1, height) - 1, mut line) }
     // Twice, so that the middle of an edge is its strongest place.
-    for _ in 0..2 { mean_around(mut colors.pixels, wide.width, 4, 1) }
+    for _ in 0..2 { mean_everywhere(mut colors, width + 2, 4, 1) }
     let half = std.num.max(contrast, 0.005) * 0.5
-    let costs: Vec<u16> = Vec.with_capacity((width + 1) * (height + 1))
-    for y in 0..height + 1 {
-        for x in 0..width + 1 {
-            let i = (y * wide.width + x) * 4
-            let below = i + wide.width * 4
+    std.tasks.par_for_chunks_mut<u16>(mut costs.view_of_mut(), area.width) { y, mut line =>
+        for x in 0..line.len() {
+            let i = y * stride + x * 4
+            let below = i + stride
             let most: f32 = 0.0
             for k in 0..4u64 {
-                let (a, b) = (colors.pixels[i + k] - colors.pixels[below + 4 + k], colors.pixels[i + 4 + k] - colors.pixels[below + k])
+                let (a, b) = (colors[i + k] - colors[below + 4 + k], colors[i + 4 + k] - colors[below + k])
                 most = std.num.max(most, a * a + b * b)
             }
             let strength = std.f32.sqrt(most)
-            costs.push((4.0 + DEAREST * half / (half + strength)).to_u16())
+            line[x] = (4.0 + DEAREST * half / (half + strength)).to_u16()
         }
     }
-    EdgeMap { area: Area { x: p.area.x, y: p.area.y, width: width + 1, height: height + 1 }, costs: move costs }
+    EdgeMap { area, costs: move costs }
+}
+
+/// A row of a picture with its first and last pixel twice, so that the sides are no edges.
+priv fn widen_row(p: Picture, row: u64, mut line: [f32]) {
+    let first = row * p.area.width * 4
+    let last = first + (p.area.width - 1) * 4
+    let from = p.pixels.view_of()[first..last + 4]
+    for i in 0..from.len() { line[i + 4] = from[i] }
+    for k in 0..4u64 {
+        line[k] = p.pixels[first + k]
+        line[line.len() - 4 + k] = p.pixels[last + k]
+    }
 }
 
 priv fn EdgeMap.corner(m: EdgeMap, p: shape.Point) -> (i64, i64) {

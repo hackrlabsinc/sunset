@@ -33,16 +33,16 @@ priv struct Scene {
 /// How many pixels become one in each direction.
 priv fn cut_step(area: Area) -> u64 { std.num.max((std.num.max(area.width, area.height) + CUT_SIDE - 1) / CUT_SIDE, 1) }
 
-priv fn Scene.of(p: Picture, area: Area) -> Scene {
+priv fn Scene.of(p: Picture, area: Area) -> Scene needs { std.tasks.Tasks } {
     let step = cut_step(area)
     let (width, height) = ((area.width + step - 1) / step, (area.height + step - 1) / step)
-    let colors: Vec<[f32; 3]> = Vec.with_capacity(width * height)
-    for y in 0..height {
+    let colors: Vec<[f32; 3]> = Vec.filled(width * height, [0.0; 3])
+    std.tasks.par_for_chunks_mut<[f32; 3]>(mut colors.view_of_mut(), width) { y, mut line =>
         for x in 0..width {
             let part = Area { x: area.x + (x * step).to_i64(), y: area.y + (y * step).to_i64(), width: step, height: step }.common(area)
             let c = p.mean_color(part)
             // Transparent parts are far from every color.
-            colors.push([c[0] * c[3] + (c[3] - 1.0) * 0.5, c[1] * c[3] + (c[3] - 1.0) * 0.5, c[2] * c[3] + (c[3] - 1.0) * 0.5])
+            line[x] = [c[0] * c[3] + (c[3] - 1.0) * 0.5, c[1] * c[3] + (c[3] - 1.0) * 0.5, c[2] * c[3] + (c[3] - 1.0) * 0.5]
         }
     }
     Scene { width, height, colors: move colors, likely: Vec.filled(width * height, 0.5), fixed: Vec.filled(width * height, 0i8) }
@@ -207,11 +207,11 @@ priv fn Scene.enlarge(s: Scene, inside: [bool], p: Picture, area: Area) -> Mask 
     let small = Mask { area: Area { width: s.width, height: s.height }, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in inside] }
     if step > 1 { soften(mut small.values, s.width, 1, 0.6) }
     let out = Mask.filled(area, 0.0)
-    for y in 0..area.height {
-        for x in 0..area.width {
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), area.width) { y, mut line =>
+        for x in 0..line.len() {
             let (u, v) = ((x.to_f32() + 0.5) / step.to_f32() - 0.5, (y.to_f32() + 0.5) / step.to_f32() - 0.5)
             // The sides go on with the last pixel.
-            out.values[y * area.width + x] = tip_value(small, std.num.clamp(u, 0.0, (s.width - 1).to_f32()), std.num.clamp(v, 0.0, (s.height - 1).to_f32()))
+            line[x] = tip_value(small, std.num.clamp(u, 0.0, (s.width - 1).to_f32()), std.num.clamp(v, 0.0, (s.height - 1).to_f32()))
         }
     }
     let wide = follow_edges(out, p, step * 2 + 1, 0.0004)
