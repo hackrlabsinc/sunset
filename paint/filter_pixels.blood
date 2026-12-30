@@ -1,0 +1,196 @@
+/// What filters share: reading pixels around others, and writing the ones that are needed.
+namespace paint
+
+/// The part of an area that is at least `by` pixels from its edges.
+fn Area.within(a: Area, by: u64) -> Area {
+    let pad = std.num.min(by, 1 << 40).to_i64()
+    Area.between(a.x + pad, a.y + pad, a.right() - pad, a.bottom() - pad)
+}
+
+/// Where the pixel closest to `(x, y)` is in a list of rows.
+@inline(always)
+fn Area.nearest(a: Area, x: i64, y: i64) -> u64 { a.index(std.num.clamp(x, a.x, a.right() - 1), std.num.clamp(y, a.y, a.bottom() - 1)) }
+
+/// The nine pixels around and at a place, row by row.
+@inline(always)
+fn Area.nine(a: Area, x: i64, y: i64) -> [u64; 9] {
+    let (left, right) = (std.num.max(x - 1, a.x) - a.x, std.num.min(x + 1, a.right() - 1) - a.x)
+    let middle = (x - a.x).to_u64()
+    let above = (std.num.max(y - 1, a.y) - a.y).to_u64() * a.width
+    let here = (y - a.y).to_u64() * a.width
+    let below = (std.num.min(y + 1, a.bottom() - 1) - a.y).to_u64() * a.width
+    let (first, last) = (left.to_u64(), right.to_u64())
+    [above + first, above + middle, above + last, here + first, here + middle, here + last, below + first, below + middle, below + last]
+}
+
+/// Colors that aren't multiplied by their alpha. Transparent pixels are black.
+fn Picture.divided(p: Picture) -> Picture {
+    let out = p.clone()
+    let values = out.pixels.view_of_mut()
+    for i in 0..values.len() / 4 {
+        let a = values[i * 4 + 3]
+        if a <= 0.0 || a == 1.0 { continue }
+        for k in 0..3u64 { values[i * 4 + k] /= a }
+    }
+    out
+}
+
+/// The three parts of a pixel's color.
+@inline(always)
+fn rgb_at(values: [f32], pixel: u64) -> [f32; 3] { [values[pixel * 4], values[pixel * 4 + 1], values[pixel * 4 + 2]] }
+
+@inline(always)
+fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+
+@inline(always)
+fn times_rgb(a: [f32; 3], by: f32) -> [f32; 3] { [a[0] * by, a[1] * by, a[2] * by] }
+
+@inline(always)
+fn Color.parts(c: Color) -> [f32; 3] { [c.r, c.g, c.b] }
+
+@inline(always)
+fn unit(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
+
+/// Gives the pixels of `inner` that aren't transparent another color. `f` gets the number of the
+/// pixel and its place.
+@inline(always)
+fn Picture.repaint(mut p: Picture, inner: Area, f: (u64, i64, i64) -> [f32; 3]) {
+    let area = p.area
+    let values = p.pixels.view_of_mut()
+    for y in inner.y..inner.bottom() {
+        let first = area.index(inner.x, y)
+        for i in 0..inner.width {
+            let a = values[(first + i) * 4 + 3]
+            if a <= 0.0 { continue }
+            let c = f(first + i, inner.x + i.to_i64(), y)
+            for k in 0..3u64 { values[(first + i) * 4 + k] = unit(c[k]) * a }
+        }
+    }
+}
+
+/// Replaces the pixels of `inner`, with colors that are multiplied by their alpha.
+@inline(always)
+fn Picture.redraw(mut p: Picture, inner: Area, f: (u64, i64, i64) -> [f32; 4]) {
+    let area = p.area
+    let values = p.pixels.view_of_mut()
+    for y in inner.y..inner.bottom() {
+        let first = area.index(inner.x, y)
+        for i in 0..inner.width {
+            let c = f(first + i, inner.x + i.to_i64(), y)
+            let a = unit(c[3])
+            for k in 0..3u64 { values[(first + i) * 4 + k] = std.num.clamp(c[k], 0.0, a) }
+            values[(first + i) * 4 + 3] = a
+        }
+    }
+}
+
+/// The color between four pixels. The middle of the first one is at 0.5.
+@inline(always)
+fn Picture.between(p: Picture, x: f64, y: f64) -> [f32; 4] {
+    let (left, top) = (std.f64.floor(x - 0.5), std.f64.floor(y - 0.5))
+    let (tx, ty) = ((x - 0.5 - left).to_f32(), (y - 0.5 - top).to_f32())
+    let (column, row) = (left.to_i64() - p.area.x, top.to_i64() - p.area.y)
+    if column < 0 || row < 0 || column + 1 >= p.area.width.to_i64() || row + 1 >= p.area.height.to_i64() { return p.sample(x, y, .Bilinear) }
+    let first = (row.to_u64() * p.area.width + column.to_u64()) * 4
+    let second = first + p.area.width * 4
+    let (above, below) = (p.pixels.view_of()[first..first + 8], p.pixels.view_of()[second..second + 8])
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0..4u64 {
+        let one = above[k] + (above[k + 4] - above[k]) * tx
+        let two = below[k] + (below[k + 4] - below[k]) * tx
+        out[k] = one + (two - one) * ty
+    }
+    out
+}
+
+/// The same from sixteen pixels, which is sharper.
+@inline(always)
+fn Picture.sharp_between(p: Picture, x: f64, y: f64) -> [f32; 4] {
+    let (left, top) = (std.f64.floor(x - 0.5), std.f64.floor(y - 0.5))
+    let (column, row) = (left.to_i64() - p.area.x - 1, top.to_i64() - p.area.y - 1)
+    if column < 0 || row < 0 || column + 3 >= p.area.width.to_i64() || row + 3 >= p.area.height.to_i64() { return p.sample(x, y, .Bicubic) }
+    let (wx, wy) = (cubic_weights((x - 0.5 - left).to_f32()), cubic_weights((y - 0.5 - top).to_f32()))
+    let out: [f32; 4] = [0.0; 4]
+    for j in 0..4u64 {
+        let first = ((row.to_u64() + j) * p.area.width + column.to_u64()) * 4
+        let line = p.pixels.view_of()[first..first + 16]
+        for k in 0..4u64 { out[k] += (line[k] * wx[0] + line[k + 4] * wx[1] + line[k + 8] * wx[2] + line[k + 12] * wx[3]) * wy[j] }
+    }
+    let a = unit(out[3])
+    [std.num.clamp(out[0], 0.0, a), std.num.clamp(out[1], 0.0, a), std.num.clamp(out[2], 0.0, a), a]
+}
+
+/// The nearest whole number of pixels, and 0 for what isn't a length.
+fn whole(length: f32) -> u64 { std.num.clamp(std.f32.round(length), 0.0, 100000.0).to_u64() }
+
+/// The smallest whole number of pixels that is enough.
+fn enough(length: f64) -> u64 { std.num.clamp(std.f64.ceil(length), 0.0, 1.0e9).to_u64() }
+
+/// Averages squares of `half` pixels on each side, for `channels` numbers per pixel.
+fn average_squares(mut values: Vec<f32>, width: u64, channels: u64, half: u64) {
+    if half == 0 || width == 0 || values.is_empty() { return }
+    let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
+    box_rows(values, mut spare.view_of_mut(), width, channels, half * 2 + 1)
+    box_columns(spare, mut values.view_of_mut(), width * channels, half * 2 + 1)
+}
+
+/// A blurred copy whose colors aren't multiplied by their alpha.
+fn Picture.soft(p: Picture, radius: f32) -> Picture {
+    let out = p.clone()
+    out.blur(radius)
+    out.divided()
+}
+
+/// The luminance of colors that aren't multiplied by their alpha.
+fn Picture.lights(p: Picture) -> Vec<f32> { [luminance(rgb_at(p.pixels, i)) for i in 0..p.area.pixels()] }
+
+/// The place in the frame, both in percent. The origin if the layer has no edges.
+fn place_in_frame(frame: shape.Bounds, x: f32, y: f32) -> shape.Point {
+    if frame.is_nothing() { return shape.Point {} }
+    shape.at(frame.left + frame.width() * x.to_f64() / 100.0, frame.top + frame.height() * y.to_f64() / 100.0)
+}
+
+/// From the middle of a frame to a corner.
+fn half_diagonal(frame: shape.Bounds) -> f64 { shape.at(frame.width(), frame.height()).length() * 0.5 }
+
+/// A number from 0 to 1 for a pixel, or for a cell of a pattern. Each seed gives others.
+@inline(always) @overflow(wrap)
+fn chance_of(x: i64, y: i64, seed: u32) -> f32 { chance(x + (seed * 0x9E3779B1 >> 7).to_i64(), y + (seed * 0xC2B2AE3D >> 9).to_i64()) }
+
+/// Smooth noise from about -1 to 1 that changes over a distance of 1, after Perlin.
+@inline(always)
+fn noise_at(x: f64, y: f64, seed: u32) -> f32 {
+    let (left, top) = (std.f64.floor(x), std.f64.floor(y))
+    let (column, row) = (left.to_i64(), top.to_i64())
+    let (tx, ty) = ((x - left).to_f32(), (y - top).to_f32())
+    let (sx, sy) = (tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0), ty * ty * ty * (ty * (ty * 6.0 - 15.0) + 10.0))
+    let a = noise_slope(column, row, seed, tx, ty)
+    let b = noise_slope(column + 1, row, seed, tx - 1.0, ty)
+    let c = noise_slope(column, row + 1, seed, tx, ty - 1.0)
+    let d = noise_slope(column + 1, row + 1, seed, tx - 1.0, ty - 1.0)
+    let (above, below) = (a + (b - a) * sx, c + (d - c) * sx)
+    (above + (below - above) * sy) * 1.5
+}
+
+/// Eight directions, which are as many as anyone can tell apart in noise.
+priv const DIRECTIONS: [[f32; 2]; 8] = [[1.0, 0.0], [0.7071, 0.7071], [0.0, 1.0], [-0.7071, 0.7071], [-1.0, 0.0], [-0.7071, -0.7071], [0.0, -1.0], [0.7071, -0.7071]]
+
+@inline(always)
+priv fn noise_slope(column: i64, row: i64, seed: u32, x: f32, y: f32) -> f32 {
+    let direction = DIRECTIONS[std.num.min((chance_of(column, row, seed) * 8.0).to_u64(), 7)]
+    direction[0] * x + direction[1] * y
+}
+
+/// Noise with finer and finer details, down to those of one pixel. `size` is that of the largest.
+@inline(always)
+fn cloud_at(x: f64, y: f64, size: f64, seed: u32) -> f32 {
+    let (sum, share, cell): (f32, f32, f64) = (0.0, 0.5, std.num.max(size, 1.0))
+    let octave: u32 = 0
+    while cell >= 1.0 && octave < 10 {
+        sum += noise_at(x / cell, y / cell, seed + octave * 101) * share
+        share *= 0.5
+        cell *= 0.5
+        octave += 1
+    }
+    sum
+}

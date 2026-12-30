@@ -1,0 +1,108 @@
+namespace paint
+
+priv const FRAME: Area = Area { x: 10, y: -7, width: 120, height: 90 }
+
+/// A layer with smooth parts, hard edges, noise, a hole and soft borders.
+fn test_layer() -> Picture {
+    let p = Picture.clear(FRAME)
+    for y in FRAME.y..FRAME.bottom() {
+        for x in FRAME.x..FRAME.right() {
+            let (u, v) = ((x - FRAME.x).to_f32() / 120.0, (y - FRAME.y).to_f32() / 90.0)
+            let c = Color { r: u, g: 0.2 + v * 0.6, b: 1.0 - u * v }
+            if (x / 13 + y / 11) % 3 == 0 { c = Color { r: 0.9, g: 0.85 - v * 0.3, b: 0.2 } }
+            let noise = (chance(x, y) - 0.5) * 0.1
+            c = Color { r: unit(c.r + noise), g: unit(c.g + noise), b: unit(c.b - noise) }
+            let away = shape.at(x.to_f64(), y.to_f64()).distance(shape.at(75.0, 35.0)).to_f32()
+            c.a = if x >= 100 && x < 108 && y >= 60 && y < 66 { 0.0 } else { unit((away - 6.0) * 0.4) }
+            let (i, pixel) = (FRAME.index(x, y) * 4, c.multiplied())
+            for k in 0..4u64 { p.pixels[i + k] = pixel[k] }
+        }
+    }
+    p
+}
+
+/// What a filter makes of a part of a layer, as the renderer asks for it.
+fn filtered(f: Filter, layer: Picture, part: Area) -> Picture {
+    let frame = layer.area.bounds()
+    let p = layer.part(part.grown(f.reach(frame)))
+    f.apply(mut p, frame)
+    p.part(part)
+}
+
+/// The largest difference in a part that both have.
+fn largest_change(a: Picture, b: Picture, part: Area) -> f32 {
+    let out: f32 = 0.0
+    for y in part.y..part.bottom() { for x in part.x..part.right() { for k in 0..4u64 { out = std.num.max(out, std.f32.abs(a.at(x, y)[k] - b.at(x, y)[k])) } } }
+    out
+}
+
+fn check_parts(f: Filter, layer: Picture) needs { std.test.Asserts } {
+    let whole_layer = filtered(f, layer, FRAME)
+    for part in [Area { x: 41, y: 13, width: 23, height: 17 }, Area { x: 98, y: 55, width: 40, height: 40 }, Area { x: 10, y: -7, width: 9, height: 60 }] {
+        let change = largest_change(filtered(f, layer, part), whole_layer, part.common(FRAME))
+        if change > 0.003 { std.test.fail_msg("${f.title()} has a seam of $change") }
+    }
+}
+
+test "parts of a filtered layer fit together" {
+    let layer = test_layer()
+    for group in filter_groups() { for f in group.filters { check_parts(f, layer) } }
+}
+
+test "filters that stay in the frame need no pixels around it" {
+    let layer = test_layer()
+    let frame = FRAME.bounds()
+    for group in filter_groups() {
+        for f in group.filters {
+            if !f.stays_in_frame() { continue }
+            let p = layer.clone()
+            f.apply(mut p, frame)
+            assert largest_change(p, filtered(f, layer, FRAME), FRAME) < 0.003
+        }
+    }
+}
+
+test "filters keep colors and alpha in range at any size" {
+    let layer = test_layer()
+    let wrong: Vec<str> = []
+    for group in filter_groups() {
+        for f in group.filters {
+            for by in [1.0f32, 0.3, 0.02] {
+                let is_fine = true
+                for value in filtered(f.scaled(by), layer, FRAME.grown(3)).pixels { if !(value >= -0.00001 && value <= 1.00001) { is_fine = false } }
+                if !is_fine { wrong.push("${f.title()} at $by") }
+            }
+        }
+    }
+    assert std.text.join(wrong, ", ") == ""
+}
+
+test "filters work without a frame and on nothing" {
+    for group in filter_groups() {
+        for f in group.filters {
+            let nowhere = shape.Bounds.nothing()
+            let p = Picture.filled((Area { width: 9, height: 7 }).grown(f.reach(nowhere)), Color { r: 0.3, g: 0.6, b: 0.9, a: 0.5 })
+            f.apply(mut p, nowhere)
+            for value in p.pixels { assert value >= -0.00001 && value <= 1.00001 }
+            let nothing = Picture {}
+            f.apply(mut nothing, nowhere)
+            let small = Picture.filled(Area { width: 2, height: 1 }, WHITE)
+            f.apply(mut small, small.area.bounds())
+        }
+    }
+}
+
+test "filters can be saved and changed by their controls" {
+    for group in filter_groups() {
+        for f in group.filters {
+            assert std.json.decode<Filter>(std.json.encode(f))? == f
+            let controls = f.controls()
+            for i in 0..controls.len() {
+                assert f.with_control(i, controls[i].value) == f
+                let to: f32 = match controls[i].kind { .Slider { min, max, .. } => min + (max - min) * 0.75, .Toggle => 1.0 - controls[i].value, .Choice(_) => 1.0, .Color => 66051.0 }
+                if controls[i].kind is .Slider { min, max, .. } { assert controls[i].value >= min && controls[i].value <= max }
+                assert std.f32.abs(f.with_control(i, to).controls()[i].value - to) < 0.001
+            }
+        }
+    }
+}

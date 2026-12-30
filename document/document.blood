@@ -198,9 +198,7 @@ pub fn Document.reach(d: Document, id: u64) -> Option<shape.Bounds> {
         // A node that others are clipped to, or that is clipped itself, can change what they show.
         if parent == 0 { let _ = index; break }
         let .Some(group) = d.find(parent) else { break }
-        let extra = group.props.effects.reach()
-        for live in group.props.filters { if live.is_on { extra += live.filter.reach().to_f64() } }
-        out = out.grown(extra)
+        out = out.grown(group.props.effects.reach() + group.filter_reach())
         at = parent
     }
     .Some(out)
@@ -356,8 +354,7 @@ pub fn Document.damage_pixels(mut d: Document, id: u64, area: paint.Area) {
     let at = id
     loop {
         if d.find(at) is .Some(node) {
-            extra += node.props.effects.reach()
-            for live in node.props.filters { if live.is_on { extra += live.filter.reach().to_f64() } }
+            extra += node.props.effects.reach() + node.filter_reach()
         }
         let .Some((parent, _)) = d.place_of(at) else { break }
         if parent == 0 { break }

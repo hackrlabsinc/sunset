@@ -1,0 +1,114 @@
+/// The lists and dialogs of the filters.
+namespace paint
+
+pub struct FilterGroup { pub title: str, pub filters: Vec<Filter> }
+
+/// Every filter with the values it starts with, in the order of the menu.
+pub fn filter_groups() -> Vec<FilterGroup> {
+    [
+        FilterGroup { title: "Blur", filters: [
+            .GaussianBlur { radius: 5.0 }
+            .BoxBlur { radius: 5.0 }
+            .MotionBlur { angle: 0.0, distance: 20.0 }
+            .SpinBlur { angle: 10.0, x: 50.0, y: 50.0 }
+            .ZoomBlur { amount: 10.0, x: 50.0, y: 50.0 }
+            .SurfaceBlur { radius: 5.0, threshold: 15.0 }
+            .SmartBlur { radius: 3.0, threshold: 25.0, mode: .Normal }
+            .LensBlur { radius: 15.0, blades: 6.0, roundness: 0.0, angle: 0.0, glow: 20.0, threshold: 230.0 }
+            .TiltShift { radius: 15.0, position: 50.0, angle: 0.0, size: 20.0, fade: 30.0 }
+            .IrisBlur { radius: 15.0, x: 50.0, y: 50.0, width: 50.0, height: 50.0, fade: 60.0 }
+            .FieldBlur { x: 50.0, y: 0.0, radius: 15.0, to_x: 50.0, to_y: 100.0, to_radius: 0.0 }
+        ] }
+    ]
+}
+
+
+/// What a dialog shows, in the order of the fields.
+pub fn Filter.controls(f: Filter) -> Vec<Control> {
+    match f {
+        .GaussianBlur { radius } => [pixels("Radius", radius, 0.1, 250.0)]
+        .BoxBlur { radius } => [pixels("Radius", radius, 1.0, 500.0)]
+        .MotionBlur { angle, distance } => [degrees("Angle", angle, -180.0, 180.0), pixels("Distance", distance, 1.0, 999.0)]
+        .SpinBlur { angle, x, y } => {
+            [
+                degrees("Angle", angle, 0.0, 100.0)
+                percent("Horizontal center", x, 0.0, 100.0)
+                percent("Vertical center", y, 0.0, 100.0)
+            ]
+        }
+        .ZoomBlur { amount, x, y } => {
+            [
+                percent("Amount", amount, 0.0, 100.0)
+                percent("Horizontal center", x, 0.0, 100.0)
+                percent("Vertical center", y, 0.0, 100.0)
+            ]
+        }
+        .SurfaceBlur { radius, threshold } => [pixels("Radius", radius, 1.0, 100.0), number("Threshold", threshold, 2.0, 255.0)]
+        .SmartBlur { radius, threshold, mode } => {
+            [
+                pixels("Radius", radius, 1.0, 100.0)
+                number("Threshold", threshold, 1.0, 100.0)
+                choice("Mode", place_in(SMART_BLUR_MODES, mode), [x.title() for x in SMART_BLUR_MODES])
+            ]
+        }
+        .LensBlur { radius, blades, roundness, angle, glow, threshold } => {
+            [
+                pixels("Radius", radius, 0.0, 100.0)
+                number("Blades", blades, 3.0, 12.0)
+                percent("Blade curvature", roundness, 0.0, 100.0)
+                degrees("Rotation", angle, 0.0, 360.0)
+                percent("Highlight brightness", glow, 0.0, 100.0)
+                tone("Highlight threshold", threshold)
+            ]
+        }
+        .TiltShift { radius, position, angle, size, fade } => {
+            [
+                pixels("Blur", radius, 0.0, 250.0)
+                percent("Position", position, 0.0, 100.0)
+                degrees("Angle", angle, -90.0, 90.0)
+                percent("Sharp area", size, 0.0, 100.0)
+                percent("Transition", fade, 0.0, 100.0)
+            ]
+        }
+        .IrisBlur { radius, x, y, width, height, fade } => {
+            [
+                pixels("Blur", radius, 0.0, 250.0)
+                percent("Horizontal center", x, 0.0, 100.0)
+                percent("Vertical center", y, 0.0, 100.0)
+                percent("Width", width, 1.0, 200.0)
+                percent("Height", height, 1.0, 200.0)
+                percent("Transition", fade, 1.0, 200.0)
+            ]
+        }
+        .FieldBlur { x, y, radius, to_x, to_y, to_radius } => {
+            [
+                percent("First point across", x, 0.0, 100.0)
+                percent("First point down", y, 0.0, 100.0)
+                pixels("First blur", radius, 0.0, 250.0)
+                percent("Second point across", to_x, 0.0, 100.0)
+                percent("Second point down", to_y, 0.0, 100.0)
+                pixels("Second blur", to_radius, 0.0, 250.0)
+            ]
+        }
+    }
+}
+
+/// The same filter with other values for its controls.
+fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
+    match f {
+        .GaussianBlur { .. } => .GaussianBlur { radius: v[0] }
+        .BoxBlur { .. } => .BoxBlur { radius: v[0] }
+        .MotionBlur { .. } => .MotionBlur { angle: v[0], distance: v[1] }
+        .SpinBlur { .. } => .SpinBlur { angle: v[0], x: v[1], y: v[2] }
+        .ZoomBlur { .. } => .ZoomBlur { amount: v[0], x: v[1], y: v[2] }
+        .SurfaceBlur { .. } => .SurfaceBlur { radius: v[0], threshold: v[1] }
+        .SmartBlur { .. } => .SmartBlur { radius: v[0], threshold: v[1], mode: pick(SMART_BLUR_MODES, v[2]) }
+        .LensBlur { .. } => .LensBlur { radius: v[0], blades: v[1], roundness: v[2], angle: v[3], glow: v[4], threshold: v[5] }
+        .TiltShift { .. } => .TiltShift { radius: v[0], position: v[1], angle: v[2], size: v[3], fade: v[4] }
+        .IrisBlur { .. } => .IrisBlur { radius: v[0], x: v[1], y: v[2], width: v[3], height: v[4], fade: v[5] }
+        .FieldBlur { .. } => .FieldBlur { x: v[0], y: v[1], radius: v[2], to_x: v[3], to_y: v[4], to_radius: v[5] }
+    }
+}
+
+/// Changes the value of the control with this number.
+pub fn Filter.with_control(f: Filter, index: u64, value: f32) -> Filter { f.with_values(values_with(f.controls(), index, value)) }

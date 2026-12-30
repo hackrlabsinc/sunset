@@ -1,0 +1,84 @@
+namespace paint
+
+priv const SQUARE: Area = Area { width: 41, height: 41 }
+
+/// Black with one white pixel in the middle.
+fn white_dot() -> Picture {
+    let p = Picture.filled(SQUARE, BLACK)
+    for k in 0..3u64 { p.pixels[(20 * 41 + 20) * 4 + k] = 1.0 }
+    p
+}
+
+/// Black on the left and white from column 20 on.
+fn two_halves() -> Picture {
+    let p = Picture.filled(SQUARE, BLACK)
+    for y in 0..41u64 { for x in 20..41u64 { for k in 0..3u64 { p.pixels[(y * 41 + x) * 4 + k] = 1.0 } } }
+    p
+}
+
+fn gray(level: f32) -> Picture { Picture.filled(SQUARE, Color { r: level, g: level, b: level }) }
+
+fn on(f: Filter, p: Picture) -> Picture { filtered(f, p, p.area) }
+
+fn is_close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) < by }
+
+/// The average of red over pixels that no edge reaches.
+fn average_red(p: Picture, inside: Area) -> f32 {
+    let sum: f32 = 0.0
+    for y in inside.y..inside.bottom() { for x in inside.x..inside.right() { sum += p.at(x, y)[0] } }
+    sum / inside.pixels().to_f32()
+}
+
+test "a box blur averages a square, and motion blur a line" {
+    let square = on(.BoxBlur { radius: 2.0 }, white_dot())
+    assert is_close(square.at(22, 18)[0], 0.04, 0.0001) && is_close(square.at(23, 20)[0], 0.0, 0.0001)
+    let line = on(.MotionBlur { angle: 0.0, distance: 8.0 }, white_dot())
+    assert is_close(line.at(16, 20)[0], 1.0 / 9.0, 0.0001) && is_close(line.at(15, 20)[0], 0.0, 0.0001) && is_close(line.at(20, 21)[0], 0.0, 0.0001)
+    let upright = on(.MotionBlur { angle: 90.0, distance: 8.0 }, white_dot())
+    assert is_close(upright.at(20, 24)[0], 1.0 / 9.0, 0.001) && is_close(upright.at(21, 20)[0], 0.0, 0.001)
+    // 45 degrees against the clock goes up to the right.
+    let slanted = on(.MotionBlur { angle: 45.0, distance: 12.0 }, white_dot())
+    assert slanted.at(23, 17)[0] > 0.05 && slanted.at(17, 23)[0] > 0.05 && slanted.at(17, 17)[0] < 0.001
+}
+
+test "radial blurs keep the middle and what doesn't change on their way" {
+    let spun = on(.SpinBlur { angle: 60.0, x: 50.0, y: 50.0 }, white_dot())
+    assert spun.at(20, 20)[0] > 0.95 && spun.at(20, 30)[0] < 0.05
+    let zoomed = on(.ZoomBlur { amount: 50.0, x: 50.0, y: 50.0 }, two_halves())
+    assert zoomed.at(38, 5)[0] > 0.99 && zoomed.at(3, 5)[0] < 0.01
+}
+
+test "surface and smart blurs smooth noise but keep an edge" {
+    let p = two_halves()
+    for i in 0..p.area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = p.pixels[i * 4 + k] * 0.6 + 0.2 + (chance(i.to_i64(), 9) - 0.5) * 0.04 } }
+    for f in [Filter.SurfaceBlur { radius: 5.0, threshold: 20.0 }, Filter.SmartBlur { radius: 5.0, threshold: 25.0, mode: .Normal }] {
+        let out = on(f, p)
+        assert is_close(out.at(19, 20)[0], 0.2, 0.01) && is_close(out.at(20, 20)[0], 0.8, 0.01)
+    }
+}
+
+test "a lens blur makes a dot the shape of its iris" {
+    let round = on(.LensBlur { radius: 6.0, blades: 6.0, roundness: 100.0, angle: 0.0, glow: 0.0, threshold: 255.0 }, white_dot())
+    let share = 1.0 / (std.f32.PI * 36.0)
+    assert is_close(round.at(20, 20)[0], share, 0.0004) && is_close(round.at(23, 24)[0], share, 0.0004) && round.at(25, 25)[0] < 0.0001
+    let square = on(.LensBlur { radius: 6.0, blades: 4.0, roundness: 0.0, angle: 45.0, glow: 0.0, threshold: 255.0 }, white_dot())
+    assert square.at(23, 23)[0] > 0.01 && square.at(25, 20)[0] < 0.0001
+    let glowing = on(.LensBlur { radius: 6.0, blades: 6.0, roundness: 100.0, angle: 0.0, glow: 100.0, threshold: 200.0 }, white_dot())
+    assert glowing.at(20, 20)[0] > round.at(20, 20)[0] * 5.0
+}
+
+test "blurs that change over the picture stay sharp in their middle" {
+    let p = many_colors()
+    let middle = Area { x: 21, y: 14, width: 4, height: 4 }
+    let shift = Filter.TiltShift { radius: 5.0, position: 50.0, angle: 0.0, size: 30.0, fade: 20.0 }
+    assert largest_change(on(shift, p), p, middle) < 0.0001 && largest_change(on(shift, p), p, Area { x: 21, y: -4, width: 4, height: 4 }) > 0.1
+    let iris = Filter.IrisBlur { radius: 5.0, x: 50.0, y: 50.0, width: 40.0, height: 40.0, fade: 50.0 }
+    assert largest_change(on(iris, p), p, middle) < 0.0001 && largest_change(on(iris, p), p, Area { x: 3, y: -4, width: 4, height: 4 }) > 0.1
+}
+
+/// A picture whose red and green tell where a pixel came from.
+fn places() -> Picture {
+    let p = Picture.filled(SQUARE, WHITE)
+    for y in 0..41u64 { for x in 0..41u64 { p.pixels[(y * 41 + x) * 4] = x.to_f32() / 40.0; p.pixels[(y * 41 + x) * 4 + 1] = y.to_f32() / 40.0 } }
+    p
+}

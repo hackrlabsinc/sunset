@@ -1,22 +1,103 @@
 /// Changes of pixels that look at their surroundings.
 namespace paint
 
+/// Lengths are in pixels, percents mostly from 0 to 100 and angles in degrees, as `Filter.controls`
+/// tells. Places are in percent of the frame.
 @derive(Eq, Show, std.Json)
 pub enum Filter {
     GaussianBlur { radius: f32 }
+    BoxBlur { radius: f32 }
+    MotionBlur { angle: f32, distance: f32 }
+    /// As if the picture turned, by an angle in total.
+    SpinBlur { angle: f32, x: f32, y: f32 }
+    ZoomBlur { amount: f32, x: f32, y: f32 }
+    SurfaceBlur { radius: f32, threshold: f32 }
+    SmartBlur { radius: f32, threshold: f32, mode: SmartBlurMode }
+    LensBlur { radius: f32, blades: f32, roundness: f32, angle: f32, glow: f32, threshold: f32 }
+    TiltShift { radius: f32, position: f32, angle: f32, size: f32, fade: f32 }
+    IrisBlur { radius: f32, x: f32, y: f32, width: f32, height: f32, fade: f32 }
+    FieldBlur { x: f32, y: f32, radius: f32, to_x: f32, to_y: f32, to_radius: f32 }
 }
 
-pub fn Filter.title(f: Filter) -> str { match f { .GaussianBlur { .. } => "Gaussian blur" } }
+pub fn Filter.title(f: Filter) -> str {
+    match f {
+        .GaussianBlur { .. } => "Gaussian blur", .BoxBlur { .. } => "Box blur", .MotionBlur { .. } => "Motion blur", .SpinBlur { .. } => "Spin blur"
+        .ZoomBlur { .. } => "Zoom blur", .SurfaceBlur { .. } => "Surface blur", .SmartBlur { .. } => "Smart blur", .LensBlur { .. } => "Lens blur"
+        .TiltShift { .. } => "Tilt-shift blur", .IrisBlur { .. } => "Iris blur", .FieldBlur { .. } => "Field blur"
+    }
+}
 
-/// How many pixels around a pixel can change it.
-pub fn Filter.reach(f: Filter) -> u64 { match f { .GaussianBlur { radius } => blur_reach(radius) } }
+/// How many pixels around a pixel can change it. `frame` is where the whole layer is.
+pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
+    match f {
+        .GaussianBlur { radius } => blur_reach(radius)
+        .BoxBlur { radius } => whole(radius)
+        .MotionBlur { distance, .. } => enough(distance.to_f64() * 0.5) + 2
+        .SpinBlur { angle, x, y } => in_frame(farthest(frame, place_in_frame(frame, x, y)) * angle.to_f64() * std.f64.PI / 360.0, frame) + 2
+        .ZoomBlur { amount, x, y } => enough(farthest(frame, place_in_frame(frame, x, y)) * amount.to_f64() / 100.0) + 2
+        .SurfaceBlur { radius, .. } => whole(radius)
+        .SmartBlur { radius, .. } => whole(radius) + 1
+        .LensBlur { radius, .. } => enough(radius.to_f64()) + 2
+        .TiltShift { radius, .. } => blur_reach(radius)
+        .IrisBlur { radius, .. } => blur_reach(radius)
+        .FieldBlur { radius, to_radius, .. } => blur_reach(std.num.max(radius, to_radius))
+    }
+}
 
-/// The same filter for a picture that is `by` times as large.
-pub fn Filter.scaled(f: Filter, by: f32) -> Filter { match f { .GaussianBlur { radius } => .GaussianBlur { radius: radius * by } } }
+/// A length, or the longest side of the frame if that is shorter: nothing outside of it is read.
+priv fn in_frame(length: f64, frame: shape.Bounds) -> u64 { enough(std.num.min(length, std.num.max(frame.width(), frame.height()) + 1.0)) }
+
+priv fn farthest(frame: shape.Bounds, from: shape.Point) -> f64 {
+    if frame.is_nothing() { return 0.0 }
+    let out: f64 = 0.0
+    for corner in frame.corners() { out = std.num.max(out, corner.distance(from)) }
+    out
+}
 
 /// Filters a picture, which has `reach` more pixels on each side than what is needed. `frame` is
-/// where the whole layer is, for filters that have a middle.
+/// where the whole layer is, for filters that have a middle. The pixels that `Filter.reach` adds
+/// don't get a useful color. See also `Filter.stays_in_frame`.
 pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
-    let _ = frame
-    match f { .GaussianBlur { radius } => p.blur(radius) }
+    let reach = f.reach(frame)
+    let inner = p.area.within(reach)
+    let inside = p.area.within_frame(reach, frame)
+    match f {
+        .GaussianBlur { radius } => p.blur(radius)
+        .BoxBlur { radius } => p.box_blur(radius)
+        .MotionBlur { angle, distance } => p.motion_blur(angle, distance)
+        .SpinBlur { angle, x, y } => p.spin_blur(frame, inside, angle, place_in_frame(frame, x, y))
+        .ZoomBlur { amount, x, y } => p.zoom_blur(frame, inside, amount, place_in_frame(frame, x, y))
+        .SurfaceBlur { radius, threshold } => p.surface_blur(inner, radius, threshold)
+        .SmartBlur { radius, threshold, mode } => p.smart_blur(p.area.within(whole(radius)), radius, threshold, mode)
+        .LensBlur { radius, blades, roundness, angle, glow, threshold } => p.lens_blur(inner, radius, whole(blades), share_of(roundness), angle, share_of(glow), threshold / 255.0)
+        .TiltShift { radius, position, angle, size, fade } => p.tilt_shift(frame, inner, radius, position, angle, size, fade)
+        .IrisBlur { radius, x, y, width, height, fade } => p.iris_blur(frame, inner, radius, place_in_frame(frame, x, y), width, height, fade)
+        .FieldBlur { x, y, radius, to_x, to_y, to_radius } => p.field_blur(inner, place_in_frame(frame, x, y), radius, place_in_frame(frame, to_x, to_y), to_radius)
+    }
+}
+
+/// Whether the filter reads and changes only what is in the frame, so that a picture for `apply` can
+/// end where the frame does, even if `reach` is more.
+pub fn Filter.stays_in_frame(f: Filter) -> bool { f is .SpinBlur { .. } | .ZoomBlur { .. } }
+
+/// The same as `Area.within`, but sides that are at the edge of the frame or outside of it stay.
+priv fn Area.within_frame(a: Area, by: u64, frame: shape.Bounds) -> Area {
+    if frame.is_nothing() { return Area {} }
+    let whole_frame = Area.of_bounds(frame)
+    let pad = by.to_i64()
+    Area.between(
+        if a.x <= whole_frame.x { a.x } else { a.x + pad }, if a.y <= whole_frame.y { a.y } else { a.y + pad }
+        if a.right() >= whole_frame.right() { a.right() } else { a.right() - pad }, if a.bottom() >= whole_frame.bottom() { a.bottom() } else { a.bottom() - pad }
+    )
+}
+
+/// The same filter for a picture that is `by` times as large.
+pub fn Filter.scaled(f: Filter, by: f32) -> Filter {
+    if by == 1.0 { return f.clone() }
+    let values: Vec<f32> = []
+    for control in f.controls() {
+        let is_length = control.kind is .Slider { unit, .. } && unit == PIXELS
+        values.push(if is_length { control.value * by } else { control.value })
+    }
+    f.with_values(values)
 }

@@ -1,0 +1,270 @@
+/// Filters that make pictures softer.
+namespace paint
+
+fn Picture.box_blur(mut p: Picture, radius: f32) { average_squares(mut p.pixels, p.area.width, 4, whole(radius)) }
+
+/// Rows become columns.
+fn Picture.turned_over(p: Picture) -> Picture {
+    let area = Area { x: p.area.y, y: p.area.x, width: p.area.height, height: p.area.width }
+    let out = Picture.clear(area)
+    for y in 0..p.area.height {
+        for x in 0..p.area.width {
+            let (from, to) = ((y * p.area.width + x) * 4, (x * area.width + y) * 4)
+            for k in 0..4u64 { out.pixels[to + k] = p.pixels[from + k] }
+        }
+    }
+    out
+}
+
+/// Averages along a line in the direction of `angle`, in degrees against the clock.
+fn Picture.motion_blur(mut p: Picture, angle: f32, distance: f32) {
+    if distance <= 0.5 || p.area.is_empty() { return }
+    let turn = angle.to_f64() * std.f64.PI / 180.0
+    let (x, y) = (std.f64.cos(turn), -std.f64.sin(turn))
+    if std.f64.abs(x) >= std.f64.abs(y) { return p.blur_along(y / x, distance * std.f64.abs(x).to_f32() * 0.5) }
+    let turned = p.turned_over()
+    turned.blur_along(x / y, distance * std.f64.abs(y).to_f32() * 0.5)
+    p.pixels = turned.turned_over().pixels
+}
+
+/// Averages `half` pixels to both sides along lines that go down by `slope` for each pixel.
+priv fn Picture.blur_along(mut p: Picture, slope: f64, half: f32) {
+    let area = p.area
+    let width = area.width
+    // Each line starts at another row of column 0, so the same lines are used for any part.
+    let (steps, parts): (Vec<i64>, Vec<f32>) = ([], [])
+    for i in 0..width {
+        let drop = slope * (area.x + i.to_i64()).to_f64()
+        steps.push(std.f64.floor(drop).to_i64())
+        parts.push((drop - std.f64.floor(drop)).to_f32())
+    }
+    let first = area.y - std.num.max(steps[0], steps[width - 1]) - 1
+    let last = area.bottom() - std.num.min(steps[0], steps[width - 1])
+    let count = (last - first + 1).to_u64()
+    let lines: Vec<f32> = Vec.filled(count * width * 4, 0.0)
+    let line: Vec<f32> = Vec.filled(width * 4, 0.0)
+    let stride = width * 4
+    let averages = lines.view_of_mut()
+    for n in 0..count {
+        for i in 0..width {
+            let row = first + n.to_i64() + steps[i] - area.y
+            let t = parts[i]
+            for k in 0..4u64 { line[i * 4 + k] = 0.0 }
+            if row >= 0 && row < area.height.to_i64() { for k in 0..4u64 { line[i * 4 + k] = p.pixels[row.to_u64() * stride + i * 4 + k] * (1.0 - t) } }
+            if row >= -1 && row + 1 < area.height.to_i64() { for k in 0..4u64 { line[i * 4 + k] += p.pixels[(row + 1).to_u64() * stride + i * 4 + k] * t } }
+        }
+        average_line(line, mut averages[n * stride..(n + 1) * stride], half)
+    }
+    for y in 0..area.height {
+        for i in 0..width {
+            let at = ((area.y - first + y.to_i64() - steps[i]).to_u64() * width + i) * 4
+            let t = parts[i]
+            for k in 0..4u64 { p.pixels[y * stride + i * 4 + k] = lines[at - stride + k] * t + lines[at + k] * (1.0 - t) }
+        }
+    }
+}
+
+/// Averages `half` pixels to both sides, where the outermost ones count in part.
+priv fn average_line(from: [f32], mut to: [f32], half: f32) {
+    let width = from.len() / 4
+    let inside = half.to_u64()
+    let part = half - inside.to_f32()
+    let share = 1.0 / (2.0 * half + 1.0)
+    let sum: [f32; 4] = [0.0; 4]
+    for i in 0..std.num.min(inside, width) { for k in 0..4u64 { sum[k] += from[i * 4 + k] } }
+    for x in 0..width {
+        if x + inside < width { for k in 0..4u64 { sum[k] += from[(x + inside) * 4 + k] } }
+        for k in 0..4u64 {
+            let ends = (if x > inside { from[(x - inside - 1) * 4 + k] } else { 0.0 }) + if x + inside + 1 < width { from[(x + inside + 1) * 4 + k] } else { 0.0 }
+            to[x * 4 + k] = (sum[k] + ends * part) * share
+        }
+        if x >= inside { for k in 0..4u64 { sum[k] -= from[(x - inside) * 4 + k] } }
+    }
+}
+
+/// The most samples that a pixel of a radial blur takes. One more than a power of 2.
+priv const SAMPLES: u64 = 129
+
+/// How many steps of the finest samples to go at once, when the pixel moves this far.
+@inline(always)
+priv fn sample_step(way: f64) -> u64 { if way > 96.0 { 1 } else if way > 48.0 { 2 } else if way > 24.0 { 4 } else if way > 12.0 { 8 } else { 16 } }
+
+/// Averages what is inside of the frame at the places that `at` gives for -0.5 to 0.5.
+@inline(always)
+priv fn Picture.average_way(p: Picture, inside: Area, way: f64, at: (u64) -> shape.Point) -> [f32; 4] {
+    let sum: [f32; 4] = [0.0; 4]
+    let total: f32 = 0.0
+    let step = sample_step(way)
+    let i: u64 = 0
+    while i < SAMPLES {
+        let place = at(i)
+        if inside.contains(std.f64.floor(place.x).to_i64(), std.f64.floor(place.y).to_i64()) {
+            let c = p.between(place.x, place.y)
+            for k in 0..4u64 { sum[k] += c[k] }
+            total += 1.0
+        }
+        i += step
+    }
+    if total <= 0.0 { return [0.0; 4] }
+    [sum[0] / total, sum[1] / total, sum[2] / total, sum[3] / total]
+}
+
+/// As if the picture turned by `angle` degrees while it was taken.
+fn Picture.spin_blur(mut p: Picture, frame: shape.Bounds, inner: Area, angle: f32, center: shape.Point) {
+    let whole_turn = angle.to_f64() * std.f64.PI / 180.0
+    if whole_turn == 0.0 { return }
+    let turns: Vec<(f64, f64)> = [std.f64.sin_cos(whole_turn * (i.to_f64() / (SAMPLES - 1).to_f64() - 0.5)) for i in 0..SAMPLES]
+    let from = p.clone()
+    let inside = Area.of_bounds(frame)
+    p.redraw(inner.common(inside)) { _, x, y =>
+        let away = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(center)
+        from.average_way(inside, away.length() * std.f64.abs(whole_turn)) { i =>
+            let (sin, cos) = turns[i]
+            shape.at(center.x + away.x * cos - away.y * sin, center.y + away.x * sin + away.y * cos)
+        }
+    }
+}
+
+/// As if the camera zoomed in while it took the picture. `amount` is in percent.
+fn Picture.zoom_blur(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32, center: shape.Point) {
+    let by = amount.to_f64() / 100.0
+    if by == 0.0 { return }
+    let from = p.clone()
+    let inside = Area.of_bounds(frame)
+    p.redraw(inner.common(inside)) { _, x, y =>
+        let away = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(center)
+        from.average_way(inside, away.length() * by) { i => center.plus(away.times(1.0 - by * i.to_f64() / (SAMPLES - 1).to_f64())) }
+    }
+}
+
+/// Where each row of an iris starts and ends, from the middle of it. The first row is `-reach`.
+priv struct Iris { reach: i64, rows: Vec<[f32; 2]> }
+
+/// The edge of an iris with a radius of 1 in a direction. Each blade covers an angle of `blade`.
+priv fn iris_edge(turn: f64, blade: f64, roundness: f64) -> shape.Point {
+    let straight = std.f64.cos(blade * 0.5) / std.f64.cos(std.f64.rem_euclid(turn, blade) - blade * 0.5)
+    shape.at(std.f64.cos(turn), std.f64.sin(turn)).times(straight + (1.0 - straight) * roundness)
+}
+
+/// An iris with straight blades, or a circle for a `roundness` of 1.
+priv fn Iris.of(radius: f32, blades: u64, roundness: f32, angle: f32) -> Iris {
+    let reach = std.f32.ceil(radius).to_i64()
+    let rows: Vec<[f32; 2]> = Vec.filled((reach * 2 + 1).to_u64(), [1.0, -1.0])
+    let blade = 2.0 * std.f64.PI / std.num.max(blades, 3).to_f64()
+    let turned = angle.to_f64() * std.f64.PI / 180.0
+    let edges: u64 = 360
+    for i in 0..edges {
+        let (from, to) = (i.to_f64() * 2.0 * std.f64.PI / edges.to_f64(), (i + 1).to_f64() * 2.0 * std.f64.PI / edges.to_f64())
+        let a = iris_edge(from, blade, roundness.to_f64()).times(radius.to_f64())
+        let b = iris_edge(to, blade, roundness.to_f64()).times(radius.to_f64())
+        a = shape.Matrix.turning(turned).apply(a)
+        b = shape.Matrix.turning(turned).apply(b)
+        let (low, high) = (std.f64.ceil(std.num.min(a.y, b.y)).to_i64(), std.f64.floor(std.num.max(a.y, b.y)).to_i64())
+        for y in low..high + 1 {
+            if y < -reach || y > reach { continue }
+            let share = if std.f64.abs(b.y - a.y) < 0.000001 { 0.5 } else { (y.to_f64() - a.y) / (b.y - a.y) }
+            let x = (a.x + (b.x - a.x) * share).to_f32()
+            let row = rows[(y + reach).to_u64()]
+            rows[(y + reach).to_u64()] = if row[1] < row[0] { [x, x] } else { [std.num.min(row[0], x), std.num.max(row[1], x)] }
+        }
+    }
+    Iris { reach, rows: move rows }
+}
+
+/// Every point becomes the shape of the iris. Pixels brighter than `threshold` count more by
+/// `glow`, so that small lights become bright spots.
+fn Picture.lens_blur(mut p: Picture, inner: Area, radius: f32, blades: u64, roundness: f32, angle: f32, glow: f32, threshold: f32) {
+    if radius < 0.5 || inner.is_empty() { return }
+    let iris = Iris.of(radius, blades, roundness, angle)
+    let width = p.area.width
+    // Sums from the start of each row, of the weighted color and alpha, and of the alpha itself.
+    let stride = (width + 1) * 5
+    let sums: Vec<f32> = Vec.filled(stride * p.area.height, 0.0)
+    for y in 0..p.area.height {
+        let sum: [f32; 5] = [0.0; 5]
+        for x in 0..width {
+            let at = (y * width + x) * 4
+            let a = p.pixels[at + 3]
+            let bright = if a > 0.0 && glow > 0.0 { std.num.max(luminance(rgb_at(p.pixels, y * width + x)) / a - threshold, 0.0) / std.num.max(1.0 - threshold, 0.01) } else { 0.0 }
+            let weight = 1.0 + glow * bright * bright * 20.0
+            for k in 0..4u64 { sum[k] += p.pixels[at + k] * weight }
+            sum[4] += a
+            for k in 0..5u64 { sums[y * stride + (x + 1) * 5 + k] = sum[k] }
+        }
+    }
+    let total: f32 = 0.0
+    for row in iris.rows { total += std.num.max(row[1] - row[0], 0.0) }
+    let line: Vec<f32> = Vec.filled(inner.width * 5, 0.0)
+    for y in inner.y..inner.bottom() {
+        for value in mut line { value = 0.0 }
+        for n in 0..iris.rows.len() {
+            let row = iris.rows[n]
+            if row[1] <= row[0] { continue }
+            let from = (y + n.to_i64() - iris.reach - p.area.y).to_u64() * stride
+            let first = inner.x - p.area.x
+            let (start, end) = (std.f32.floor(row[0] + 0.5), std.f32.floor(row[1] + 0.5))
+            let (part, rest) = (row[0] + 0.5 - start, row[1] + 0.5 - end)
+            let one = from + (first + start.to_i64()).to_u64() * 5
+            let two = from + (first + end.to_i64()).to_u64() * 5
+            let (left, right) = (sums.view_of()[one..one + inner.width * 5 + 5], sums.view_of()[two..two + inner.width * 5 + 5])
+            for i in 0..inner.width * 5 { line[i] += right[i] + (right[i + 5] - right[i]) * rest - left[i] - (left[i + 5] - left[i]) * part }
+        }
+        let to = p.area.index(inner.x, y) * 4
+        for i in 0..inner.width {
+            let a = unit(line[i * 5 + 4] / total)
+            let weighted = line[i * 5 + 3]
+            for k in 0..3u64 { p.pixels[to + i * 4 + k] = if weighted > 0.0001 { unit(line[i * 5 + k] / weighted) * a } else { 0.0 } }
+            p.pixels[to + i * 4 + 3] = if weighted > 0.0001 { a } else { 0.0 }
+        }
+    }
+}
+
+/// Blurs each pixel by a share of `radius`, which `amount` gives for its place.
+@inline(always)
+fn Picture.blur_by(mut p: Picture, inner: Area, radius: f32, amount: (f64, f64) -> f32) {
+    if radius <= 0.05 { return }
+    // Each level is twice as soft as the one before, from about a pixel on. A mix of levels that are
+    // further apart would show both.
+    let levels: Vec<Picture> = [p.clone()]
+    let radii: Vec<f32> = [radius]
+    while radii[radii.len() - 1] > 1.5 { radii.push(radii[radii.len() - 1] * 0.5) }
+    radii.push(0.0)
+    radii.reverse()
+    for level in 1..radii.len() {
+        let soft = p.clone()
+        soft.blur(radii[level])
+        levels.push(move soft)
+    }
+    p.redraw(inner) { i, x, y =>
+        let needed = unit(amount(x.to_f64() + 0.5, y.to_f64() + 0.5)) * radius
+        let level: u64 = 0
+        while level + 2 < radii.len() && needed > radii[level + 1] { level += 1 }
+        let t = (needed - radii[level]) / (radii[level + 1] - radii[level])
+        let (a, b) = (levels[level].pixels.view_of(), levels[level + 1].pixels.view_of())
+        [a[i * 4] + (b[i * 4] - a[i * 4]) * t, a[i * 4 + 1] + (b[i * 4 + 1] - a[i * 4 + 1]) * t, a[i * 4 + 2] + (b[i * 4 + 2] - a[i * 4 + 2]) * t, a[i * 4 + 3] + (b[i * 4 + 3] - a[i * 4 + 3]) * t]
+    }
+}
+
+/// Only a band across the picture stays sharp. Sizes are in percent of the height.
+fn Picture.tilt_shift(mut p: Picture, frame: shape.Bounds, inner: Area, radius: f32, position: f32, angle: f32, size: f32, fade: f32) {
+    let middle = place_in_frame(frame, 50.0, position)
+    let (sin, cos) = std.f64.sin_cos(angle.to_f64() * std.f64.PI / 180.0)
+    let (half, way) = (frame.height() * size.to_f64() / 200.0, std.num.max(frame.height() * fade.to_f64() / 100.0, 1.0))
+    p.blur_by(inner, radius) { x, y => ((std.f64.abs((y - middle.y) * cos + (x - middle.x) * sin) - half) / way).to_f32() }
+}
+
+/// Only an ellipse stays sharp. Its size is in percent of the frame.
+fn Picture.iris_blur(mut p: Picture, frame: shape.Bounds, inner: Area, radius: f32, center: shape.Point, width: f32, height: f32, fade: f32) {
+    let (across, down) = (std.num.max(frame.width() * width.to_f64() / 200.0, 1.0), std.num.max(frame.height() * height.to_f64() / 200.0, 1.0))
+    let way = std.num.max(fade.to_f64() / 100.0, 0.01)
+    p.blur_by(inner, radius) { x, y => ((shape.at((x - center.x) / across, (y - center.y) / down).length() - 1.0) / way).to_f32() }
+}
+
+/// The blur changes from one place to another. `from` and `to` are its radii there.
+fn Picture.field_blur(mut p: Picture, inner: Area, start: shape.Point, from: f32, end: shape.Point, to: f32) {
+    let radius = std.num.max(from, to)
+    if radius <= 0.05 { return }
+    let way = end.minus(start)
+    let square = std.num.max(way.dot(way), 0.000001)
+    p.blur_by(inner, radius) { x, y => (from + (to - from) * unit((shape.at(x, y).minus(start).dot(way) / square).to_f32())) / radius }
+}

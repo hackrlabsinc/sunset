@@ -285,8 +285,16 @@ pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
         _ => n.bounds()?
     }
     let extra = n.props.effects.reach()
-    for live in n.props.filters { if live.is_on { extra += live.filter.reach().to_f64() } }
-    .Some(base.grown(extra + 2.0))
+    .Some(base.grown(extra + n.filter_reach() + 2.0))
+}
+
+/// How far the filters of the node can move a change.
+fn Node.filter_reach(n: Node) -> f64 {
+    if n.props.filters.is_empty() { return 0.0 }
+    let frame = n.bounds() ?? shape.Bounds.nothing()
+    let out: f64 = 0.0
+    for live in n.props.filters { if live.is_on { out += live.filter.reach(frame).to_f64() } }
+    out
 }
 
 /// A picture of it for people who can't see it, and for tooltips.

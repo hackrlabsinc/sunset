@@ -245,12 +245,12 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
         return
     }
     let extra = if has_effects { props.effects.reach() } else { 0.0 }
+    let bounds = scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), s.scale)
     let filter_reach: f64 = 0.0
-    for live in props.filters { if live.is_on { filter_reach += live.filter.scaled(s.scale.to_f32()).reach().to_f64() } }
+    for live in props.filters { if live.is_on { filter_reach += live.filter.scaled(s.scale.to_f32()).reach(bounds).to_f64() } }
     let effects_area = below.area.grown(std.f64.ceil(extra * s.scale).to_u64())
     let area = effects_area.grown(std.f64.ceil(filter_reach).to_u64())
     let content = s.content(node, area)
-    let bounds = scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), s.scale)
     if !props.filters.is_empty() {
         s.filter(props.filters, bounds, mut content)
         content = content.part(effects_area)
