@@ -157,3 +157,13 @@ test "text wraps, and carets are where letters start" {
         assert t.runs.len() == 2 && t.runs[0].length == 3 && t.runs[1].length == 6
     }
 }
+
+test "a gradient fill layer goes across the document" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(100, 10)
+        d.nodes.push(Node { id: 1, content: .Fill(.Gradient(paint.Gradient { has_dither: false })) })
+        let p = render_all(d)
+        assert std.f32.abs(p.at(0, 5)[0] - 0.005) < 0.002 && std.f32.abs(p.at(50, 5)[0] - 0.505) < 0.002 && p.at(99, 5)[0] > 0.99
+        assert std.f32.abs(render_part(d, paint.Area { width: 50, height: 5 }, 0.5).at(25, 2)[0] - 0.51) < 0.002
+    }
+}

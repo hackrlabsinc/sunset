@@ -143,13 +143,13 @@ priv fn add_marks(lines: [shape.Polyline], rule: shape.FillRule, bounds: shape.B
 }
 
 /// What the parts of one drawing share.
-struct Scene { cache: view Cache, patterns: view Vec<Pattern>, scale: f64 }
+struct Scene { cache: view Cache, patterns: view Vec<Pattern>, scale: f64, page: shape.Bounds }
 
 /// Draws a part of a prepared document. `area` is in pixels of the screen, where the document has
 /// `scale` times its size.
 pub fn Cache.render(c: Cache, d: Document, area: paint.Area, scale: f64) -> paint.Picture {
     let out = paint.Picture.clear(area)
-    Scene { cache: c, patterns: d.patterns, scale }.compose(d.nodes, mut out)
+    Scene { cache: c, patterns: d.patterns, scale, page: d.bounds() }.compose(d.nodes, mut out)
     out
 }
 
@@ -180,7 +180,7 @@ pub fn render_node(d: Document, id: u64, area: paint.Area) -> paint.Picture need
     let cache = Cache {}
     let .Some(node) = d.find(id) else { return move out }
     cache.prepare_node(node, 1.0)
-    Scene { cache, patterns: d.patterns, scale: 1.0 }.draw_with(node, Props { opacity: 1.0, blend: .Normal, ..node.props.clone() }, [], mut out)
+    Scene { cache, patterns: d.patterns, scale: 1.0, page: d.bounds() }.draw_with(node, Props { opacity: 1.0, blend: .Normal, ..node.props.clone() }, [], mut out)
     out
 }
 
@@ -340,8 +340,7 @@ priv fn Scene.content(s: Scene, node: Node, area: paint.Area) -> paint.Picture {
             out
         }
         .Fill(ink) => {
-            let whole = shape.Bounds.nothing()
-            Canvas { scale: s.scale.to_f32(), bounds: whole, patterns: s.patterns }.draw_ink(ink, area)
+            Canvas { scale: s.scale.to_f32(), bounds: scaled_bounds(s.page, s.scale), patterns: s.patterns }.draw_ink(ink, area)
         }
         .Adjustment(_) => paint.Picture.clear(area)
         .Placed(placed) => {
@@ -376,7 +375,7 @@ priv fn Scene.fill(s: Scene, ready: Ready, mut on: paint.Picture) {
     on.blend_part(layer, ready.blend, ready.opacity)
 }
 
-/// Fills an area with an ink. Without bounds, a gradient goes across the area's document.
+/// Fills an area with an ink.
 fn Canvas.draw_ink(c: Canvas, ink: Ink, area: paint.Area) -> paint.Picture {
     match ink {
         .None => paint.Picture.clear(area)
