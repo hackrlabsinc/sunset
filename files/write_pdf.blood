@@ -1,0 +1,437 @@
+/// Saves documents as PDF files.
+namespace files
+
+/// How to write a PDF file.
+@derive(Eq, Show, std.Json)
+pub struct PdfOptions {
+    /// Whether every artboard becomes a page. Without artboards, the document is the only page.
+    pub has_artboards: bool = true
+    /// The color behind everything.
+    pub background: Option<paint.Color> = .None
+    /// How many pixels in each direction stand for one of the document, where something has to
+    /// become pixels.
+    pub detail: f64 = 2.0
+    /// From 1 to 100 for smaller files, where opaque pictures become JPEG. 0 keeps all pixels.
+    pub quality: u64 = 0
+}
+
+/// Objects are numbered from 1. All parts of the file share one list of what they use, and all of
+/// them are in the space of the document.
+priv struct PdfWriter {
+    objects: Vec<Vec<u8>> = []
+    body: str = ""
+    forms: str = ""
+    states: str = ""
+    patterns: str = ""
+    layers: str = ""
+    layer_ids: Vec<(u64, bool)> = []
+    images: Map<u64, u64> = Map.new()
+    options: PdfOptions
+    page: shape.Bounds
+}
+
+priv const PDF_CATALOG: u64 = 1
+priv const PDF_PAGES: u64 = 2
+priv const PDF_RESOURCES: u64 = 3
+priv const PDF_INFO: u64 = 4
+
+/// The document as a PDF file. What the format doesn't have, such as adjustments, becomes pixels.
+pub fn export_pdf(d: document.Document, options: PdfOptions) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let pages: Vec<shape.Bounds> = if options.has_artboards { [board.bounds for board in d.setup.artboards] } else { [] }
+    if pages.is_empty() { pages.push(d.bounds()) }
+    export_pdf_pages(d, pages, options)?
+}
+
+/// A file with a page for each of these parts of the document.
+pub fn export_pdf_pages(d: document.Document, pages: [shape.Bounds], options: PdfOptions) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let every = shape.Bounds.nothing()
+    for page in pages { every = every.with(page) }
+    let w = PdfWriter { options: options.clone(), page: every }
+    for _ in 0..PDF_INFO { w.objects.push([]) }
+    if options.background is .Some(color) { w.body.push("${pdf_color(color)} rg ${w.box(every)} re f\n") }
+    w.nodes(d, d.nodes, true)?
+    let body = std.mem.take(mut w.body)
+    let whole = w.form(body, false)
+    let by = 72.0 / std.num.max(d.resolution, 1.0)
+    let kids = ""
+    for page in pages {
+        let id = w.stream("", std.bytes.of_str("q ${w.number(by)} 0 0 ${w.number(-by)} ${w.number(-page.left * by)} ${w.number(page.bottom * by)} cm /X$whole Do Q\n"), true)
+        let size = "/MediaBox [0 0 ${w.number(page.width() * by)} ${w.number(page.height() * by)}]"
+        kids.push("${w.object("<< /Type /Page /Parent $PDF_PAGES 0 R $size /Resources $PDF_RESOURCES 0 R /Contents $id 0 R >>")} 0 R ")
+    }
+    w.set(PDF_PAGES, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] >>")
+    w.set(PDF_RESOURCES, "<< /XObject << ${w.forms}>> /ExtGState << ${w.states}>> /Pattern << ${w.patterns}>> /Properties << ${w.layers}>> >>")
+    w.set(PDF_INFO, "<< /Title ${pdf_text(d.name)} /Producer (Sunset) >>")
+    let (all, hidden) = ("", "")
+    for (id, is_shown) in w.layer_ids { all.push("$id 0 R "); if !is_shown { hidden.push("$id 0 R ") } }
+    // The first in the order is on top.
+    let order = ""
+    for i in 0..w.layer_ids.len() { order.push("${w.layer_ids[w.layer_ids.len() - 1 - i].0} 0 R ") }
+    let layers = if all.is_empty() { "" } else { " /OCProperties << /OCGs [$all] /D << /Order [$order] /OFF [$hidden] >> >>" }
+    w.set(PDF_CATALOG, "<< /Type /Catalog /Pages $PDF_PAGES 0 R$layers >>")
+    w.finish()
+}
+
+priv fn PdfWriter.finish(w: PdfWriter) -> Vec<u8> {
+    let out: Vec<u8> = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec()
+    let table = "xref\n0 ${w.objects.len() + 1}\n0000000000 65535 f \n"
+    for i in 0..w.objects.len() {
+        let place = "${out.len()}"
+        for _ in place.len()..10 { table.push("0") }
+        table.push("$place 00000 n \n")
+        out.push_bytes(std.bytes.of_str("${i + 1} 0 obj\n"))
+        out.push_bytes(w.objects[i])
+        out.push_bytes(b"\nendobj\n")
+    }
+    let start = out.len()
+    out.push_bytes(std.bytes.of_str(table))
+    out.push_bytes(std.bytes.of_str("trailer\n<< /Size ${w.objects.len() + 1} /Root $PDF_CATALOG 0 R /Info $PDF_INFO 0 R >>\nstartxref\n$start\n%%EOF\n"))
+    out
+}
+
+priv fn PdfWriter.object(mut w: PdfWriter, text: str) -> u64 { w.objects.push(std.bytes.of_str(text)); w.objects.len() }
+priv fn PdfWriter.set(mut w: PdfWriter, id: u64, text: str) { w.objects[id - 1] = std.bytes.of_str(text) }
+
+/// An object with bytes. `items` are the rest of what is known about them.
+priv fn PdfWriter.stream(mut w: PdfWriter, items: str, bytes: [u8], packs: bool) -> u64 needs { Native, std.tasks.Tasks } {
+    let packed = if packs { pack_zlib(bytes) } else { bytes.to_vec() }
+    let out = std.bytes.of_str("<< $items${if packs { " /Filter /FlateDecode" } else { "" }} /Length ${packed.len()} >>\nstream\n")
+    out.push_bytes(packed)
+    out.push_bytes(b"\nendstream")
+    w.objects.push(move out)
+    w.objects.len()
+}
+
+priv fn PdfWriter.number(w: PdfWriter, x: f64) -> str { short_number(x, 4) }
+priv fn PdfWriter.box(w: PdfWriter, b: shape.Bounds) -> str { "${w.number(b.left)} ${w.number(b.top)} ${w.number(b.width())} ${w.number(b.height())}" }
+priv fn pdf_share(x: f32) -> str { short_number(std.num.clamp(x, 0.0, 1.0).to_f64(), 5) }
+priv fn pdf_color(c: paint.Color) -> str { "${pdf_share(c.r)} ${pdf_share(c.g)} ${pdf_share(c.b)}" }
+
+priv fn pdf_text(text: str) -> str {
+    let wide: Vec<u8> = [0xfe, 0xff]
+    push_wide(mut wide, text)
+    let out = "<"
+    for byte in wide { out.push_scalar(std.enc.hex_digit_lower((byte >> 4).to_u64()).to_u32()); out.push_scalar(std.enc.hex_digit_lower((byte & 15).to_u64()).to_u32()) }
+    out.push(">")
+    out
+}
+
+/// Something that is drawn as one. A group is mixed on its own before it goes on the page.
+priv fn PdfWriter.form(mut w: PdfWriter, body: str, is_group: bool) -> u64 needs { Native, std.tasks.Tasks } {
+    let group = if is_group { " /Group << /S /Transparency /I true /CS /DeviceRGB >>" } else { "" }
+    let id = w.stream("/Type /XObject /Subtype /Form /BBox [${w.number(w.page.left)} ${w.number(w.page.top)} ${w.number(w.page.right)} ${w.number(w.page.bottom)}] /Resources $PDF_RESOURCES 0 R$group", std.bytes.of_str(body), true)
+    w.forms.push("/X$id $id 0 R ")
+    id
+}
+
+/// The operator for an opacity, a blend mode, and a form whose brightness is a mask.
+priv fn PdfWriter.state(mut w: PdfWriter, opacity: f32, blend: paint.Blend, mask: Option<u64>) -> str {
+    let items = ""
+    if opacity < 1.0 { items.push(" /ca ${pdf_share(opacity)} /CA ${pdf_share(opacity)}") }
+    if blend_name(blend) is .Some(name) && blend != .Normal { items.push(" /BM /${pdf_blend(name)}") }
+    if mask is .Some(form) { items.push(" /SMask << /Type /Mask /S /Luminosity /G $form 0 R >>") }
+    if items.is_empty() { return "" }
+    let id = w.object("<< /Type /ExtGState$items >>")
+    w.states.push("/G$id $id 0 R ")
+    "/G$id gs "
+}
+
+/// `ColorDodge` for `color-dodge`.
+priv fn pdf_blend(name: str) -> str {
+    let out = ""
+    for word in name.split("-") {
+        out.push(std.text.ascii_upper_str(word[0..1].clone()))
+        out.push(word[1..word.len()].clone())
+    }
+    out
+}
+
+priv fn PdfWriter.path(w: PdfWriter, path: shape.Path) -> str {
+    let out = ""
+    for contour in path.contours {
+        if contour.anchors.is_empty() { continue }
+        let start = contour.anchors[0].point
+        out.push("${w.number(start.x)} ${w.number(start.y)} m ")
+        for i in 0..contour.len() {
+            let q = contour.curve(i)
+            if q.is_straight() {
+                if !contour.is_closed || i + 1 < contour.len() { out.push("${w.number(q.d.x)} ${w.number(q.d.y)} l ") }
+            } else { out.push("${w.number(q.b.x)} ${w.number(q.b.y)} ${w.number(q.c.x)} ${w.number(q.c.y)} ${w.number(q.d.x)} ${w.number(q.d.y)} c ") }
+        }
+        if contour.is_closed { out.push("h ") }
+    }
+    out
+}
+
+priv fn PdfWriter.clip(w: PdfWriter, path: shape.Path, is_inverted: bool) -> str {
+    // The page with a hole.
+    if is_inverted { "${w.path(path)}${w.box(w.page.grown(1000.0))} re W* n " } else if path.is_empty() { "0 0 0 0 re W n " } else { "${w.path(path)}W n " }
+}
+
+/// Nodes from the bottom to the top. If one needs the pixels below it, all up to it become one
+/// picture. Those at the top of the tree become layers that readers can hide.
+priv fn PdfWriter.nodes(mut w: PdfWriter, d: document.Document, nodes: [document.Node], has_layers: bool) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let start: u64 = 0
+    for i in 0..nodes.len() { if !nodes[i].props.is_clipped && needs_pixels_below(nodes[i]) { start = i + 1 } }
+    while start > 0 && start < nodes.len() && nodes[start].props.is_clipped { start += 1 }
+    if start > 0 { w.picture(with_nodes(d, nodes[0..start].to_vec()))? }
+    while start < nodes.len() {
+        let end = start + 1
+        while end < nodes.len() && nodes[end].props.is_clipped { end += 1 }
+        let node = nodes[start].clone()
+        let is_visible = node.props.is_visible
+        node.props.is_visible = true
+        if has_layers {
+            let id = w.object("<< /Type /OCG /Name ${pdf_text(node.props.name)} >>")
+            w.layers.push("/L$id $id 0 R ")
+            w.layer_ids.push((id, is_visible))
+            w.body.push("/OC /L$id BDC\n")
+            w.node(d, node, nodes[start + 1..end])?
+            w.body.push("EMC\n")
+        } else if is_visible { w.node(d, node, nodes[start + 1..end])? }
+        start = end
+    }
+}
+
+/// Whether only what is around the content has effects, so that they can be a picture below it.
+priv fn has_effects_below(e: document.Effects) -> bool {
+    let shadows = e.drop_shadows.all { shadow => shadow.blend == .Normal || (shadow.blend == .Multiply && shadow.color.r + shadow.color.g + shadow.color.b == 0.0) }
+    shadows && (document.Effects { drop_shadows: e.drop_shadows.clone() }) == e
+}
+
+/// Whether a node has a form in PDF files, without what is in it.
+priv fn fits_pdf(node: document.Node) -> bool {
+    if !has_effects_below(node.props.effects) || (node.props.filters.any { live => live.is_on }) { return false }
+    if !node.props.effects.is_empty() && node.props.fill < 1.0 { return false }
+    match node.content {
+        .Pixels(pixels) => pixels.lift is .None
+        .Shape(drawing) => drawing.marks.all { mark => has_svg_ink(mark.ink) && blend_name(mark.blend) is .Some(_) }
+        .Text(text) => text.marks.all { mark => has_svg_ink(mark.ink) && blend_name(mark.blend) is .Some(_) }
+        .Fill(ink) => has_svg_ink(ink)
+        _ => true
+    }
+}
+
+/// Writes a node and those that are clipped to it.
+priv fn PdfWriter.node(mut w: PdfWriter, d: document.Document, node: document.Node, clipped: [document.Node]) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    if node.content is .Adjustment(_) { return }
+    let props = node.props.clone()
+    let blend = if props.blend == .PassThrough { paint.Blend.Normal } else { props.blend }
+    let edge: Option<shape.Path> = .None
+    if !clipped.is_empty() { edge = clip_edge(node) }
+    let is_whole = clipped.is_empty() || (edge is .Some(_) && clipped.all { other => !needs_pixels_below(other) })
+    if !fits_pdf(node) || !is_whole {
+        // The picture has everything but the blend mode.
+        let all: Vec<document.Node> = [visible_copy(node)]
+        for other in clipped { all.push(other.clone()) }
+        w.body.push("q ${w.state(1.0, blend, .None)}")
+        w.picture(with_nodes(d, move all))?
+        w.body.push("Q\n")
+        return
+    }
+    let outer = std.mem.take(mut w.body)
+    if !props.effects.is_empty() {
+        let shadow = visible_copy(node)
+        shadow.props.fill = 0.0
+        shadow.props.opacity = 1.0
+        shadow.props.vector_mask = .None
+        shadow.mask = .None
+        w.picture(with_nodes(d, [move shadow]))?
+    }
+    w.content(d, node)?
+    if !clipped.is_empty() {
+        w.body.push("q ${w.clip(edge ?? shape.Path {}, false)}\n")
+        w.nodes(d, clipped, false)?
+        w.body.push("Q\n")
+    }
+    let inner = std.mem.replace(mut w.body, move outer)
+    let opacity = props.opacity * props.fill
+    let mask = w.soft_mask(d, node)?
+    let clip = if props.vector_mask is .Some(own) && own.is_on && own.feather <= 0.0 { w.clip(own.path, own.is_inverted) } else { "" }
+    let is_apart = has_own_blends(node)
+    if opacity < 1.0 || blend != .Normal || mask is .Some(_) || is_apart {
+        let id = w.form(inner, true)
+        w.body.push("q $clip${w.state(opacity, blend, mask)}/X$id Do Q\n")
+    } else if clip.is_empty() { w.body.push(inner) } else { w.body.push("q $clip\n${inner}Q\n") }
+}
+
+/// A form for the masks of a node that aren't sharp paths.
+priv fn PdfWriter.soft_mask(mut w: PdfWriter, d: document.Document, node: document.Node) -> Option<u64> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let white = document.Node { id: 1, content: .Fill(.Solid(paint.WHITE)) }
+    let is_needed = false
+    if node.mask is .Some(mask) && mask.is_on { white.mask = .Some(mask.clone()); is_needed = true }
+    if node.props.vector_mask is .Some(own) && own.is_on && own.feather > 0.0 { white.props.vector_mask = .Some(own.clone()); is_needed = true }
+    if !is_needed { return .None }
+    let area = scaled_area(w.page, 1.0)
+    check_size(area.width, area.height)?
+    let f = flatten(document.render_part(with_nodes(d, [move white]), area, 1.0), false, .None)
+    let image = w.plane(f)
+    .Some(w.gray_form("${w.image_place(area.bounds())} /X$image Do"))
+}
+
+priv fn PdfWriter.gray_form(mut w: PdfWriter, body: str) -> u64 needs { Native, std.tasks.Tasks } {
+    w.stream("/Type /XObject /Subtype /Form /BBox [${w.number(w.page.left)} ${w.number(w.page.top)} ${w.number(w.page.right)} ${w.number(w.page.bottom)}] /Resources $PDF_RESOURCES 0 R /Group << /S /Transparency /I true /CS /DeviceGray >>", std.bytes.of_str(body), true)
+}
+
+/// Pictures are 1 by 1 in size, with their top at 1.
+priv fn PdfWriter.image_place(w: PdfWriter, b: shape.Bounds) -> str { "${w.number(b.width())} 0 0 ${w.number(-b.height())} ${w.number(b.left)} ${w.number(b.bottom)} cm" }
+
+/// The alpha of a picture as a gray one.
+priv fn PdfWriter.plane(mut w: PdfWriter, f: Flat) -> u64 needs { Native, std.tasks.Tasks } {
+    let id = w.stream("/Type /XObject /Subtype /Image /Width ${f.width} /Height ${f.height} /ColorSpace /DeviceGray /BitsPerComponent 8 /DecodeParms << /Predictor 15 /Columns ${f.width} >>", png_plane(f, 3), true)
+    w.forms.push("/X$id $id 0 R ")
+    id
+}
+
+priv fn PdfWriter.image(mut w: PdfWriter, p: paint.Picture) -> u64 needs { Native, std.tasks.Tasks } fails { Error } {
+    let f = flatten(p, false, .None)
+    let mask = if f.is_opaque { "" } else { " /SMask ${w.plane(f)} 0 R" }
+    let sizes = "/Type /XObject /Subtype /Image /Width ${f.width} /Height ${f.height} /ColorSpace /DeviceRGB /BitsPerComponent 8$mask"
+    let id = if w.options.quality > 0 {
+        f.is_opaque = true
+        w.stream("$sizes /Filter /DCTDecode", write_jpeg(f, w.options.quality, false, false, 72.0)?, false)
+    } else {
+        f.is_opaque = true
+        w.stream("$sizes /DecodeParms << /Predictor 15 /Colors 3 /Columns ${f.width} >>", png_rows(f), true)
+    }
+    w.forms.push("/X$id $id 0 R ")
+    id
+}
+
+/// Draws a document, and writes the part of the page that shows anything.
+priv fn PdfWriter.picture(mut w: PdfWriter, d: document.Document) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let reach = shape.Bounds.nothing()
+    for node in d.nodes { reach = reach.with(node.reach() ?? w.page) }
+    let used = draw_preview_of(d, reach.common(w.page))
+    if used.is_empty() { return }
+    let detail = if w.options.detail > 0.0 { w.options.detail } else { 1.0 }
+    let area = scaled_area(used.bounds(), detail)
+    check_size(area.width, area.height)?
+    let id = w.image(document.render_part(d, area, detail))?
+    w.body.push("q ${w.image_place(used.bounds())} /X$id Do Q\n")
+}
+
+priv fn PdfWriter.content(mut w: PdfWriter, d: document.Document, node: document.Node) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    match node.content {
+        .Group => w.nodes(d, node.children, false)?
+        .Shape(drawing) => w.drawing(d, drawing)?
+        .Text(text) => { for drawing in text_drawings(text) { w.drawing(d, drawing)? } }
+        .Fill(ink) => {
+            let bounds = d.bounds()
+            let brush = w.ink(d, ink, bounds, 1.0, .Normal, false)?
+            if !brush.is_empty() { w.body.push("q $brush${w.box(bounds.with(w.page))} re f Q\n") }
+        }
+        .Pixels(pixels) => {
+            let area = pixels.tiles.used_area()
+            if area.is_empty() { return }
+            let id = w.image(pixels.tiles.read(area))?
+            w.body.push("q ${w.image_place(area.moved(pixels.x, pixels.y).bounds())} /X$id Do Q\n")
+        }
+        .Placed(placed) => {
+            let source = placed.source.view()
+            let id = w.images.get(placed.version) ?? 0
+            if id == 0 { id = w.image(document.render_all(source))?; w.images.insert(placed.version, id) }
+            let m = placed.matrix
+            w.body.push("q ${short_number(m.a, 6)} ${short_number(m.b, 6)} ${short_number(m.c, 6)} ${short_number(m.d, 6)} ${w.number(m.e)} ${w.number(m.f)} cm ${w.image_place(source.bounds())} /X$id Do Q\n")
+        }
+        .Adjustment(_) => {}
+    }
+}
+
+priv fn PdfWriter.drawing(mut w: PdfWriter, d: document.Document, drawing: document.Drawing) needs { Native, std.tasks.Tasks } fails { Error } {
+    let bounds = drawing.path.bounds()
+    let path = w.path(drawing.path)
+    for mark in drawing.marks {
+        if !mark.is_visible { continue }
+        let .Stroke(s) = mark.kind else {
+            let brush = w.ink(d, mark.ink, bounds, mark.opacity, mark.blend, false)?
+            if !brush.is_empty() { w.body.push("q $brush$path${if drawing.rule == .EvenOdd { "f*" } else { "f" }} Q\n") }
+            continue
+        }
+        let around = bounds.grown(s.width * 0.5)
+        // A line on one side is one with twice the width of which only that side shows.
+        let has_side = s.side != .Center && is_closed(drawing.path)
+        let by = if has_side { 2.0 } else { 1.0 }
+        let clip = if has_side { w.clip(as_union(drawing.path, drawing.rule), s.side == .Outside) } else { "" }
+        let is_line = is_plain_stroke(s)
+        let brush = w.ink(d, mark.ink, around, mark.opacity, mark.blend, is_line)?
+        if brush.is_empty() { continue }
+        if is_line { w.body.push("q $clip$brush${w.stroke(s, by)}${path}S Q\n"); continue }
+        let lines = shape.Stroke { width: s.width * by, ..s.clone() }.outline(drawing.path.flatten(shape.Matrix {}, 0.05), 0.05)
+        w.body.push("q $clip$brush${w.path(path_of_lines(lines))}f Q\n")
+    }
+}
+
+priv fn PdfWriter.stroke(w: PdfWriter, s: shape.Stroke, by: f64) -> str {
+    let (cap, join) = (match s.cap { .Butt => 0, .Round => 1, .Square => 2u64 }, match s.join { .Miter => 0, .Round => 1, .Bevel => 2u64 })
+    let out = "${w.number(s.width * by)} w $cap J $join j ${w.number(std.num.max(s.miter_limit, 1.0))} M "
+    if !s.dashes.is_empty() {
+        out.push("[")
+        for dash in s.dashes { out.push("${w.number(dash)} ") }
+        out.push("] ${w.number(s.dash_offset)} d ")
+    }
+    out
+}
+
+/// The operators that set an ink, or nothing if it doesn't draw. `bounds` are what its shares are of.
+priv fn PdfWriter.ink(mut w: PdfWriter, d: document.Document, ink: document.Ink, bounds: shape.Bounds, opacity: f32, blend: paint.Blend, is_stroke: bool) -> str needs { Native, std.tasks.Tasks } fails { Error } {
+    let (space, set) = if is_stroke { ("/Pattern CS", "SCN") } else { ("/Pattern cs", "scn") }
+    match ink {
+        .None => ""
+        .Solid(color) => "${w.state(opacity * color.a, blend, .None)}${pdf_color(color)} ${if is_stroke { "RG" } else { "rg" }} "
+        .Gradient(gradient) => {
+            let whole = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), bounds)
+            let g = plain_gradient(gradient)
+            if g.stops.is_empty() { return "" }
+            let (from, to) = (whole.apply(g.from), whole.apply(g.to))
+            let place = if g.kind == .Radial { "/ShadingType 3 /Coords [${w.number(from.x)} ${w.number(from.y)} 0 ${w.number(from.x)} ${w.number(from.y)} ${w.number(from.distance(to))}]" } else {
+                "/ShadingType 2 /Coords [${w.number(from.x)} ${w.number(from.y)} ${w.number(to.x)} ${w.number(to.y)}]"
+            }
+            let mask: Option<u64> = .None
+            if (g.stops.any { stop => stop.color.a < 1.0 }) {
+                let id = w.object("<< /PatternType 2 /Shading << $place /ColorSpace /DeviceGray /Extend [true true] /Function ${stop_function(g.stops, true)} >> >>")
+                w.patterns.push("/P$id $id 0 R ")
+                mask = .Some(w.gray_form("/Pattern cs /P$id scn ${w.box(w.page.grown(1.0))} re f"))
+            }
+            let id = w.object("<< /PatternType 2 /Shading << $place /ColorSpace /DeviceRGB /Extend [true true] /Function ${stop_function(g.stops, false)} >> >>")
+            w.patterns.push("/P$id $id 0 R ")
+            "${w.state(opacity, blend, mask)}$space /P$id $set "
+        }
+        .Pattern { id: pattern, scale, angle } => {
+            for known in d.patterns {
+                if known.id != pattern { continue }
+                let picture = known.tiles.read(paint.Area { width: known.width, height: known.height })
+                let image = w.image(picture)?
+                let m = shape.Matrix.scaling(scale, scale).then(shape.Matrix.turning(angle * std.f64.PI / 180.0))
+                let matrix = "[${short_number(m.a, 6)} ${short_number(m.b, 6)} ${short_number(m.c, 6)} ${short_number(m.d, 6)} 0 0]"
+                let id = w.stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 ${known.width} ${known.height}] /XStep ${known.width} /YStep ${known.height} /Matrix $matrix /Resources $PDF_RESOURCES 0 R", std.bytes.of_str("${w.image_place(picture.area.bounds())} /X$image Do"), true)
+                w.patterns.push("/P$id $id 0 R ")
+                return "${w.state(opacity, blend, .None)}$space /P$id $set "
+            }
+            ""
+        }
+    }
+}
+
+/// How a gradient goes from 0 to 1, as a function for each pair of stops. `is_alpha` is for their
+/// opacity instead of their colors.
+priv fn stop_function(stops: [paint.Stop], is_alpha: bool) -> str {
+    let all: Vec<paint.Stop> = if stops[0].at > 0.0 { [paint.Stop { at: 0.0, color: stops[0].color }] } else { [] }
+    for stop in stops { all.push(stop) }
+    let last = all[all.len() - 1]
+    if last.at < 1.0 || all.len() == 1 { all.push(paint.Stop { at: 1.0, color: last.color }) }
+    let (parts, ends, ways) = ("", "", "")
+    let before: f64 = 0.0
+    for i in 0..all.len() - 1 {
+        let (a, b) = (all[i].color, all[i + 1].color)
+        let (from, to) = if is_alpha { (pdf_share(a.a), pdf_share(b.a)) } else { (pdf_color(a), pdf_color(b)) }
+        parts.push("<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [$from] /C1 [$to] >> ")
+        ways.push("0 1 ")
+        if i + 2 < all.len() {
+            // Places have to grow, also where two colors meet.
+            before = std.num.max(all[i + 1].at.to_f64(), before + 0.00001)
+            ends.push("${short_number(before, 6)} ")
+        }
+    }
+    "<< /FunctionType 3 /Domain [0 1] /Functions [$parts] /Bounds [$ends] /Encode [$ways] >>"
+}

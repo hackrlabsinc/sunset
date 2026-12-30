@@ -77,7 +77,7 @@ priv fn draw_flat(d: document.Document, bounds: shape.Bounds, e: Export) -> Flat
 }
 
 /// Edges go to the nearest pixel, so that parts that touch don't overlap.
-priv fn scaled_area(b: shape.Bounds, scale: f64) -> paint.Area {
+fn scaled_area(b: shape.Bounds, scale: f64) -> paint.Area {
     let (left, top) = (std.f64.round(b.left * scale), std.f64.round(b.top * scale))
     let (right, bottom) = (std.f64.round(b.right * scale), std.f64.round(b.bottom * scale))
     paint.Area.between(left.to_i64(), top.to_i64(), std.num.max(right, left + 1.0).to_i64(), std.num.max(bottom, top + 1.0).to_i64())
@@ -152,7 +152,7 @@ priv fn only_node(d: document.Document, id: u64) -> Option<document.Document> {
 }
 
 /// The pixels in `bounds` that show anything.
-priv fn draw_preview_of(d: document.Document, bounds: shape.Bounds) -> paint.Area needs { lettering.Native, std.tasks.Tasks } {
+fn draw_preview_of(d: document.Document, bounds: shape.Bounds) -> paint.Area needs { lettering.Native, std.tasks.Tasks } {
     if bounds.is_nothing() { return paint.Area {} }
     paint.Tiles.of(document.render_part(d, paint.Area.of_bounds(bounds), 1.0)).used_area()
 }

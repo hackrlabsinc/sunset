@@ -1,0 +1,65 @@
+namespace files
+
+/// Things that PDF files can keep without turning them into pixels.
+fn vector_document() -> document.Document needs { lettering.Native } {
+    let d = document.Document { name: "Größe (1)", width: 200, height: 160 }
+    d.patterns.push(document.Pattern { id: 77, name: "Dots", width: 8, height: 6, tiles: noisy_tiles(paint.Area { width: 8, height: 6 }, 9) })
+    let fade: Vec<paint.Stop> = [paint.Stop { at: 0.1, color: paint.Color { r: 1.0 } }, paint.Stop { at: 0.5, color: paint.Color { g: 1.0 }, middle: 0.3 }, paint.Stop { at: 0.9, color: paint.Color { b: 1.0 } }]
+    let clear: Vec<paint.Stop> = [paint.Stop { at: 0.0, color: paint.Color { r: 1.0, a: 0.0 } }, paint.Stop { at: 1.0, color: paint.Color { b: 1.0 } }]
+    let line = paint.Gradient { stops: move fade, from: shape.at(0.0, 0.0), to: shape.at(1.0, 1.0), has_dither: false }
+    let ball = paint.Gradient { kind: .Radial, stops: clear, from: shape.at(0.5, 0.5), to: shape.at(1.0, 0.5), has_dither: false }
+    let id: u64 = 1
+    let shapes: Vec<(str, document.Drawing)> = [
+        ("Line", document.Drawing { path: shape.rectangle(shape.Bounds.of(5.0, 5.0, 50.0, 40.0)), marks: [document.Mark { ink: .Gradient(line.clone()) }] })
+        ("Ball", document.Drawing { path: shape.ellipse(shape.Bounds.of(30.0, 20.0, 40.0, 40.0)), marks: [document.Mark { ink: .Gradient(ball), blend: .Multiply, opacity: 0.8 }] })
+        ("Mirror", document.Drawing { path: shape.rectangle(shape.Bounds.of(70.0, 5.0, 40.0, 20.0)), marks: [document.Mark { ink: .Gradient(paint.Gradient { kind: .Reflected, is_reversed: true, from: shape.at(0.5, 0.5), ..line.clone() }) }] })
+        ("Dots", document.Drawing { path: shape.star(shape.at(140.0, 25.0), 22.0, 0.5, 5, 0.0), marks: [document.Mark { ink: .Pattern { id: 77, scale: 1.5, angle: 20.0 } }, document.Mark.stroke(paint.BLACK, 1.0)] })
+        ("Sides", document.Drawing { path: shape.rounded_rectangle(shape.Bounds.of(75.0, 35.0, 30.0, 25.0), [6.0; 4]), marks: [
+            document.Mark { kind: .Stroke(shape.Stroke { width: 3.0, side: .Outside }), ink: .Solid(paint.Color { r: 1.0 }) }
+            document.Mark { kind: .Stroke(shape.Stroke { width: 3.0, side: .Inside, dashes: [5.0, 4.0], cap: .Round }), ink: .Solid(paint.Color { b: 1.0 }), opacity: 0.5 }
+        ] })
+        ("Arrow", document.Drawing { path: shape.line(shape.at(120.0, 60.0), shape.at(190.0, 50.0)), marks: [document.Mark { kind: .Stroke(shape.Stroke { width: 3.0, end: .Triangle }), ink: .Gradient(line) }] })
+    ]
+    for (name, drawing) in shapes { d.nodes.push(document.Node { id, props: document.Props { name: name.clone() }, content: .Shape(drawing.clone()) }); id += 1 }
+    let mask = document.LayerMask { tiles: paint.Tiles.of_mask(paint.Mask.filled(paint.Area { x: 5, y: 70, width: 30, height: 60 }, 1.0)), feather: 3.0, density: 0.8 }
+    let half: Vec<document.Node> = [
+        document.Node { id: 20, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 75.0, 40.0, 30.0)), marks: [document.Mark.fill(paint.Color { r: 1.0 })] }) }
+        document.Node { id: 21, props: document.Props { is_clipped: true }, content: .Shape(document.Drawing { path: shape.ellipse(shape.Bounds.of(30.0, 85.0, 40.0, 40.0)), marks: [document.Mark.fill(paint.Color { g: 1.0 })] }) }
+        document.Node { id: 22, props: document.Props { is_visible: false }, content: .Fill(.Solid(paint.BLACK)) }
+        document.Node { id: 23, props: document.Props { blend: .Difference }, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(20.0, 90.0, 60.0, 30.0)), marks: [document.Mark.fill(paint.Color { r: 1.0, b: 0.5 })] }) }
+    ]
+    d.nodes.push(document.Node { id: 10, props: document.Props { name: "Group", opacity: 0.7 }, mask: .Some(move mask), content: .Group, children: move half })
+    let words = document.Text { text: "Words\nhere", runs: [document.TextRun { length: 10, style: document.TextStyle { font: lettering.Type { size: 22.0 }, color: paint.Color { r: 0.2, g: 0.4, b: 0.8 } } }], matrix: shape.Matrix.moving(shape.at(100.0, 95.0)) }
+    d.nodes.push(document.Node { id: 11, props: document.Props { name: "Words", effects: document.Effects { drop_shadows: [document.Shadow { distance: 4.0, size: 4.0 }] } }, content: .Text((move words).measured()) })
+    let hole = document.VectorMask { path: shape.ellipse(shape.Bounds.of(150.0, 100.0, 20.0, 20.0)), is_inverted: true }
+    d.nodes.push(document.Node { id: 12, props: document.Props { name: "Noise", vector_mask: .Some(move hole), blend: .Screen }, content: .Pixels(document.Pixels { tiles: noisy_tiles(paint.Area { width: 50, height: 40 }, 5), x: 140, y: 90 }) })
+    d.nodes.push(document.Node { id: 13, props: document.Props { name: "Hidden", is_visible: false }, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(0.0, 0.0, 200.0, 160.0)), marks: [document.Mark.fill(paint.BLACK)] }) })
+    d.reserve_ids()
+    d
+}
+
+fn count_in(d: [u8], text: str) -> u64 { std.text.from_utf8_lossy(d).split(text).len() - 1 }
+
+test "pages, layers and pictures of a PDF" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = vector_document()
+        let whole = export_pdf(d, PdfOptions {})?
+        assert starts_with(whole, b"%PDF-1.7\n") && count_in(whole, "/Type /Page ") == 1 && count_in(whole, "/MediaBox [0 0 200 160]") == 1
+        // One layer is hidden. The pixels, the shadow, the pattern and one mask are pictures.
+        assert count_in(whole, "/Type /OCG ") == 10 && count_in(whole, "/BM /Screen") == 1 && count_in(whole, "/BM /Difference") == 1
+        assert count_in(whole, "/ColorSpace /DeviceRGB /BitsPerComponent 8") == 3 && count_in(whole, "/ShadingType 3") == 2
+        d.resolution = 144.0
+        d.setup.artboards = [document.Artboard { name: "A", bounds: shape.Bounds.of(0.0, 0.0, 100.0, 100.0) }, document.Artboard { name: "B", bounds: shape.Bounds.of(100.0, 20.0, 80.0, 60.0) }]
+        let boards = export_pdf(d, PdfOptions {})?
+        assert count_in(boards, "/MediaBox [0 0 50 50]") == 1 && count_in(boards, "/MediaBox [0 0 40 30]") == 1
+        // The drawing is only there once.
+        assert count_in(boards, "/Type /OCG ") == 10
+        // Places in the table are where the objects start.
+        let text = std.text.from_utf8_lossy(boards[boards.len() - 60..boards.len()])
+        let start = std.num.parse_u64(text.split("startxref\n")[1].split("\n")[0])?
+        assert std.bytes.eq(boards[start..start + 4], b"xref")
+        let row = start + 7 + "${count_in(boards, " 0 obj\n") + 1}\n".len() + 20
+        let first = std.num.parse_u64(narrow_to_text(boards[row..row + 10]))?
+        assert std.bytes.eq(boards[first..first + 7], b"1 0 obj")
+    }
+}

@@ -41,7 +41,8 @@ priv fn push_png_pixels(mut out: Vec<u8>, rows: [u8]) needs { Native, std.tasks.
     push_chunk(mut out, ['I', 'E', 'N', 'D'], [])
 }
 
-fn write_png(f: Flat, resolution: f64) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+/// Rows as differences to the pixels around, each after a byte that says which.
+fn png_rows(f: Flat) -> Vec<u8> needs { std.tasks.Tasks } {
     let step = f.step()
     let stride = f.width * step
     let rows: Vec<u8> = Vec.filled((stride + 1) * f.height, 0)
@@ -55,8 +56,24 @@ fn write_png(f: Flat, resolution: f64) -> Vec<u8> needs { Native, std.tasks.Task
             std.mem.swap(mut row, mut above)
         }
     }
+    rows
+}
+
+fn write_png(f: Flat, resolution: f64) -> Vec<u8> needs { Native, std.tasks.Tasks } {
     let out = png_front(f.width, f.height, if f.is_deep() { 16 } else { 8 }, if f.is_opaque { 2 } else { 6 }, resolution)
-    push_png_pixels(mut out, rows)
+    push_png_pixels(mut out, png_rows(f))
+    out
+}
+
+/// The same for one channel of a picture with 8 bits.
+fn png_plane(f: Flat, k: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled((f.width + 1) * f.height, 0)
+    let (row, above): (Vec<u8>, Vec<u8>) = (Vec.filled(f.width, 0), Vec.filled(f.width, 0))
+    for y in 0..f.height {
+        for x in 0..f.width { row[x] = f.bytes[(y * f.width + x) * 4 + k] }
+        filter_png_row(row, above, 1, mut out.view_of_mut(), y * (f.width + 1))
+        std.mem.swap(mut row, mut above)
+    }
     out
 }
 
