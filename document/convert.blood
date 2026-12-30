@@ -81,5 +81,5 @@ priv fn Document.bend_pixels(mut d: Document, id: u64, place: (shape.Point) -> s
     let grid = paint.BentGrid.of(box, paint.grid_steps(box.width()), paint.grid_steps(box.height())) { u, v => place(shape.at(box.left + u * box.width(), box.top + v * box.height())) }
     // What bends far out of the picture would only cost memory.
     let area = grid.area().common(d.area().with(picture.area).grown(std.num.max(d.width, d.height)))
-    d.change(.Content { id, content: .Pixels(Pixels.of(picture.warped(grid.place_map(area), .Bicubic))) })
+    d.change(.Content { id, content: .Pixels(Pixels { tiles: picture.warped_tiles(grid.place_map(area), .Bicubic) }) })
 }
