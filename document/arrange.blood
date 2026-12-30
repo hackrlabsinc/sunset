@@ -34,6 +34,50 @@ pub fn Document.transform(mut d: Document, ids: [u64], m: shape.Matrix, scales_s
     }
 }
 
+/// Takes back all but the first `kept` changes of the open step, and transforms nodes from there. For
+/// a drag, which does that again and again with the same nodes.
+pub fn Document.transform_again(mut d: Document, kept: u64, ids: [u64], m: shape.Matrix, scales_strokes: bool) needs { std.tasks.Tasks } {
+    if d.transform_shapes_again(kept, ids, m, scales_strokes) { return }
+    d.rewind_to(kept)
+    d.transform(ids, m, scales_strokes, false)
+    if move std.mem.take(mut d.history.open) is .Some(step) { let count = step.changes.len(); d.history.open = .Some(Step { transformed: .Some((ids.to_vec(), kept, count)), ..step }) }
+}
+
+/// Does it if all of them are shapes that the last time changed too. The step still has them as they
+/// were before, so nothing has to go back first.
+priv fn Document.transform_shapes_again(mut d: Document, kept: u64, ids: [u64], m: shape.Matrix, scales_strokes: bool) -> bool needs { std.tasks.Tasks } {
+    let .Some(step) = d.history.open else { return false }
+    let .Some((before, start, count)) = step.transformed else { return false }
+    if start != kept || before != ids || step.changes.len() != count || count <= kept { return false }
+    let originals = step.changes.view_of()[kept..step.changes.len()]
+    for change in originals { if !(change is .Content { content, .. } && content is .Shape(_)) { return false } }
+    let doc = d
+    let made = std.tasks.par_map_dynamic(originals, SHAPES) { change =>
+        let .Content { id, content } = change else { return (0u64, Option<Content>.None, Option<shape.Bounds>.None) }
+        let next: Option<Content> = if content is .Shape(drawing) { .Some(.Shape(drawing.transformed(m, scales_strokes))) } else { .None }
+        (id, move next, doc.reach(id))
+    }
+    d.turn += 1
+    let turn = d.turn
+    let moved: Vec<u64> = Vec.with_capacity(made.len())
+    for (id, next, reach) in move made {
+        d.damage.add(reach)
+        d.touched.push(Touch { id, layer: .Content, key: .None })
+        let _ = d.change_node(id) { mut node =>
+            if std.mem.take(mut next) is .Some(content) { node.content = move content }
+            node.revision = turn
+        }
+        moved.push(id)
+    }
+    let doc = d
+    let reaches = std.tasks.par_map_dynamic(moved, SHAPES) { id => doc.reach(id) }
+    for reach in reaches { d.damage.add(reach) }
+    true
+}
+
+/// So many shapes are changed by one task.
+priv const SHAPES: u64 = 64
+
 /// The ids with those of everything in them, each once.
 pub fn Document.with_children(d: Document, ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []

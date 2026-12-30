@@ -312,8 +312,7 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.ta
     match drag {
         .Move { ids, copies } => { let snaps = drag_move(mut app.tabs[i], mut app.tools.snap_lines, ids, copies, touch, app.tools.options.snaps); app.tools.snaps = move snaps }
         .Transform { handle, ids, frame } => {
-            app.tabs[i].document.rewind()
-            app.tabs[i].document.transform(ids, transform_of(handle, frame, touch, app.tabs[i].keeps_shape(ids)), app.tools.options.scales_strokes, false)
+            app.tabs[i].document.transform_again(0, ids, transform_of(handle, frame, touch, app.tabs[i].keeps_shape(ids)), app.tools.options.scales_strokes)
         }
         .Shape => app.drag_shape(touch)
         .Points { node } => drag_points(mut app.tabs[i], node, touch)

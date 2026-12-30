@@ -2,7 +2,7 @@ namespace document
 
 priv const WORDS: [str; 9] = ["sun", "sets", " ", "  ", "\n", "over the sea and rises", "f", "ö", "W. "]
 
-priv fn roll(mut state: u64, count: u64) -> u64 {
+fn roll(mut state: u64, count: u64) -> u64 {
     state = state.wrapping_add(0x9E3779B97F4A7C15)
     (std.hash.mix64(state) >> 8) % count
 }
@@ -17,7 +17,7 @@ priv fn some_place(mut state: u64, text: str) -> u64 {
 priv fn text_in(d: Document, id: u64) -> Text { if d.find(id) is .Some(node) && node.content is .Text(text) { text.clone() } else { Text {} } }
 
 /// Puts the parts of `next` that are in the damage over `shown`.
-priv fn patch(mut shown: paint.Picture, next: paint.Picture, damage: Damage) {
+fn patch(mut shown: paint.Picture, next: paint.Picture, damage: Damage) {
     if damage.is_all { shown = next.clone(); return }
     let part = damage.area.common(next.area)
     if !part.is_empty() { shown.replace(next.part(part)) }

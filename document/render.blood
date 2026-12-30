@@ -43,7 +43,8 @@ struct Shapes {
     /// That of a text, and the mask of any node. They change without a touch.
     matrix: Option<shape.Matrix> = .None
     masked_by: Option<VectorMask> = .None
-    /// For a text that changed, which can still use some of its lines.
+    /// The node changed. A text can still use some of its lines, and a worker that makes the new ones
+    /// frees these, which takes a while for many shapes.
     is_old: bool = false
     ready: Vec<Ready> = []
     mask: Option<shape.Edges> = .None
@@ -131,7 +132,7 @@ priv fn Cache.note_edits(mut c: Cache, d: Document) {
     for touch in d.touched {
         if touch.layer != .Content { continue }
         let .Some(key) = touch.key else {
-            if c.letters.contains(touch.id) { let _ = c.shapes.modify(touch.id) { mut old => old.is_old = true } } else { let _ = c.shapes.remove(touch.id) }
+            let _ = c.shapes.modify(touch.id) { mut old => old.is_old = true }
             let _ = c.solid.remove(touch.id)
             continue
         }
@@ -194,6 +195,11 @@ priv fn Node.reads_around(n: Node) -> bool {
 }
 
 priv fn Node.frame(n: Node, stamp: u64) -> Frame { Frame { stamp, bounds: n.bounds() ?? shape.Bounds.nothing(), reach: n.reach() } }
+
+/// `Node.bounds` without a look at all points, if the node was prepared.
+pub fn Cache.bounds_of(c: Cache, node: Node) -> Option<shape.Bounds> {
+    if c.frames.get_view(node.id) is .Some(kept) && kept.stamp == node.stamp() { .Some(kept.bounds) } else { node.bounds() }
+}
 
 /// The frame of a node, which `prepare` keeps.
 fn Scene.frame(s: Scene, node: Node) -> Frame { if s.cache.frames.get_cloned(node.id) is .Some(kept) { kept } else { node.frame(0) } }
@@ -373,10 +379,11 @@ priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], scale: f64) needs { le
     let wanted = [i for i in 0..nodes.len() if nodes[i].props.is_visible && !c.has_shapes(nodes[i], scale)]
     if wanted.len() < 2 { return }
     // Workers change what is known about the letters, so they get it for themselves.
-    let work: Vec<(u64, Option<Letters>, Option<Shapes>)> = [(i, c.letters.remove(nodes[i].id), c.shapes.remove(nodes[i].id)) for i in wanted]
-    std.tasks.par_for_chunks_mut(mut work, 4) { _, mut part =>
-        for (i, letters, shapes) in mut part {
+    let work: Vec<(u64, Option<Letters>, Option<Shapes>, Option<Frame>)> = [(i, c.letters.remove(nodes[i].id), c.shapes.remove(nodes[i].id), .None) for i in wanted]
+    std.tasks.par_for_chunks_mut(mut work, 16) { _, mut part =>
+        for (i, letters, shapes, frame) in mut part {
             let node = nodes[i]
+            if !node.is_group() { frame = .Some(node.frame(node.stamp())) }
             if node.content is .Text(text) {
                 let (next, made) = draw_letters(node, text, letters.take(), shapes.take(), scale)
                 letters = .Some(move next)
@@ -384,7 +391,8 @@ priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], scale: f64) needs { le
             } else { letters = .None; shapes = .Some(prepare_shapes(node, scale)) }
         }
     }
-    for (i, letters, shapes) in move work {
+    for (i, letters, shapes, frame) in move work {
+        if frame is .Some(one) { let _ = c.frames.put(nodes[i].id, one) }
         if move letters is .Some(one) { c.letters.insert(nodes[i].id, move one) }
         if move shapes is .Some(one) { c.shapes.insert(nodes[i].id, move one) }
     }

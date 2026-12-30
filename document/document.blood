@@ -103,6 +103,9 @@ struct Step {
     tag: u64
     /// No two steps have the same, also when others took the place of undone ones.
     number: u64 = 0
+    /// The nodes of the last `transform_again` in the open step, and how many changes there were
+    /// before and after it.
+    transformed: Option<(Vec<u64>, u64, u64)> = .None
 }
 
 pub struct History {
@@ -247,7 +250,7 @@ pub fn Document.is_inside(d: Document, id: u64, outer: u64) -> bool {
 }
 
 /// Calls `change` with a node, if there is one with that id.
-priv fn Document.change_node(mut d: Document, id: u64, change: (mut Node) -> ()) -> bool {
+fn Document.change_node(mut d: Document, id: u64, change: (mut Node) -> ()) -> bool {
     // From the node to the top level.
     let way: Vec<u64> = []
     let at = id

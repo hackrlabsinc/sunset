@@ -49,7 +49,7 @@ pub fn Tab.frame(tab: Tab) -> Option<shape.Bounds> {
 /// What several nodes cover together, like `Document.bounds_of`.
 priv fn Tab.bounds_of(tab: Tab, ids: [u64]) -> shape.Bounds {
     let out = shape.Bounds.nothing()
-    tab.visit(ids) { node => if node.bounds() is .Some(b) && !b.is_nothing() { out = out.with(b) } }
+    tab.visit(ids) { node => if tab.cache.bounds_of(node) is .Some(b) && !b.is_nothing() { out = out.with(b) } }
     out
 }
 
@@ -156,12 +156,13 @@ priv fn start_move(mut tab: Tab, touch: Touch) -> Drag {
 
 /// Moves nodes to follow the pointer, and returns the lines they snapped to. `kept` is how many
 /// changes of the open step came before the move.
-fn drag_move(mut tab: Tab, mut kept_lines: Option<SnapLines>, ids: [u64], kept: u64, touch: Touch, snaps: bool) -> Vec<document.Guide> {
-    tab.document.rewind_to(kept)
+fn drag_move(mut tab: Tab, mut kept_lines: Option<SnapLines>, ids: [u64], kept: u64, touch: Touch, snaps: bool) -> Vec<document.Guide> needs { std.tasks.Tasks } {
     let to = if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }
     let by = to.minus(touch.from)
     let lines: Vec<document.Guide> = []
     if snaps && !touch.mods.cmd {
+        // They are for the nodes before the move.
+        if kept_lines is .None { tab.document.rewind_to(kept) }
         let near = std.mem.take(mut kept_lines) ?? tab.snap_lines(ids)
         let (extra, found) = near.snap(near.moving.moved(by), 5.0 * touch.reach)
         kept_lines = .Some(move near)
@@ -170,7 +171,7 @@ fn drag_move(mut tab: Tab, mut kept_lines: Option<SnapLines>, ids: [u64], kept: 
     }
     // Once is enough, as rounding again changes nothing.
     for id in ids { let whole = tab.document.whole_if_pixels(id, by); if whole != by { by = whole; break } }
-    tab.document.transform(ids, shape.Matrix.moving(by), true, false)
+    tab.document.transform_again(kept, ids, shape.Matrix.moving(by), true)
     lines
 }
 

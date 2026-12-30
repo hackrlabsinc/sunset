@@ -70,3 +70,65 @@ test "turning the canvas turns the content and its size" {
     assert d.width == 20 && d.height == 40 && d.bounds_of([1]) == shape.Bounds.of(10.0, 0.0, 10.0, 10.0)
     assert d.undo() && d.width == 40 && d.bounds_of([1]) == shape.Bounds.of(0.0, 0.0, 10.0, 10.0)
 }
+
+/// Shapes, with groups between them that are empty or have one in it.
+priv fn some_shapes(has_shadow: bool) -> Document {
+    let d = Document.new(200, 200)
+    for k in 0..9u64 {
+        let content: Content = if k % 3 == 2 { .Group } else { .Shape(Drawing { path: shape.ellipse(shape.Bounds.of((k * 20).to_f64(), (k * 11).to_f64(), 30.0, 25.0)), marks: [Mark.fill(paint.Color { g: 1.0 }), Mark { kind: .Stroke(shape.Stroke { width: 3.0 }), ink: .Solid(paint.BLACK) }] }) }
+        let id = d.take_id()
+        d.nodes.push(Node { id, content: move content })
+    }
+    let child = d.take_id()
+    d.nodes[2].children.push(Node { id: child, content: box_at(90.0) })
+    // Effects of a group reach further than what moves in it.
+    if has_shadow { d.nodes[2].props.effects = Effects { drop_shadows: [Shadow { size: 5.0, distance: 9.0 }] } }
+    d
+}
+
+priv fn box_at(at: f64) -> Content { .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(at, at, 20.0, 20.0)), marks: [Mark.fill(paint.BLACK)] }) }
+
+test "a drag that goes on shows and keeps the same as one that starts again" (seed: u64) {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let state = seed.wrapping_mul(0x632BE59BD9B4E019)
+        let (fast, slow) = (some_shapes(seed % 2 == 0), some_shapes(seed % 2 == 0))
+        let start = render_all(fast)
+        let cache = Cache {}
+        cache.prepare(mut fast, 1.0)
+        let shown = cache.render(fast, fast.area(), 1.0)
+        let _ = fast.take_damage()
+        fast.begin("Move")
+        slow.begin("Move")
+        if seed % 3 == 0 {
+            fast.change(.Content { id: 8, content: box_at(1.0) })
+            slow.change(.Content { id: 8, content: box_at(1.0) })
+        }
+        let kept = fast.open_changes()
+        let ids: Vec<u64> = [1, 2, 3, 5]
+        for step in 0..8u64 {
+            let m = if roll(mut state, 3) == 0 { shape.Matrix.scaling(1.3, 0.8) } else { shape.Matrix.moving(shape.at(roll(mut state, 60).to_f64() * 0.5, roll(mut state, 60).to_f64())) }
+            let scales = roll(mut state, 2) == 0
+            // Other nodes, or another change on the way, have to start again.
+            if step == 4 { ids = [2, 8, 7] }
+            if step == 6 {
+                fast.change(.Content { id: 4, content: box_at(50.0) })
+                slow.change(.Content { id: 4, content: box_at(50.0) })
+            }
+            fast.transform_again(kept, ids, m, scales)
+            slow.rewind_to(kept)
+            slow.transform(ids, m, scales, false)
+            for i in 0..fast.nodes.len() { assert fast.nodes[i].bounds() == slow.nodes[i].bounds() }
+            cache.prepare(mut fast, 1.0)
+            let next = cache.render(fast, fast.area(), 1.0)
+            for node in fast.nodes { assert cache.bounds_of(node) == node.bounds() }
+            let wrong = ""
+            if difference(next, render_all(slow), paint.Area {}, 0.004) is .Some(place) { wrong = "step $step: other pixels $place" }
+            patch(mut shown, next, fast.take_damage())
+            if difference(shown, next, paint.Area {}, 0.004) is .Some(place) { wrong = "step $step: outside of the damage $place" }
+            assert wrong == ""
+        }
+        fast.commit()
+        assert fast.undo()
+        assert difference(render_all(fast), start, paint.Area {}, 0.0) is .None
+    }
+}
