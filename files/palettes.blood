@@ -1,0 +1,181 @@
+/// Colors with names, in ASE, ACO and GPL files.
+namespace files
+
+@derive(Eq, Show)
+pub struct Swatch {
+    pub name: str = ""
+    pub color: paint.Color
+    /// The group that it is in, or nothing. Only ASE files have groups.
+    pub group: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Palette { pub name: str = "", pub swatches: Vec<Swatch> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum PaletteKind { Ase, Aco, Gpl }
+
+/// Opens a palette of any kind. `name` is that of the file, for those that have none inside.
+pub fn open_palette(name: str, d: [u8]) -> Palette fails { Error } {
+    let swatches = if starts_with(d, b"ASEF") { read_ase(d)? } else if starts_with(d, b"GIMP Palette") { return read_gpl(name, d)? } else if starts_with(d, b"\0\x01") || starts_with(d, b"\0\x02") { read_aco(d)? } else { fail unsupported("opening this kind of palette") }
+    Palette { name: title_of(name), swatches: move swatches }
+}
+
+pub fn export_palette(p: Palette, kind: PaletteKind) -> Vec<u8> { match kind { .Ase => write_ase(p), .Aco => write_aco(p), .Gpl => write_gpl(p) } }
+
+priv const ASE_GROUP: u64 = 0xc001
+priv const ASE_GROUP_END: u64 = 0xc002
+
+priv fn read_ase(d: [u8]) -> Vec<Swatch> fails { Error } {
+    let c = Cursor { at: 8, end: d.len() }
+    let out: Vec<Swatch> = []
+    let group = ""
+    for _ in 0..c.word(d)? {
+        let kind = c.short(d)?
+        let size = c.word(d)?
+        let inside = c.part(size)?
+        if kind == ASE_GROUP { group = inside.short_text(d)? }
+        if kind == ASE_GROUP_END { group = "" }
+        if kind != 1 { continue }
+        let name = inside.short_text(d)?
+        out.push(Swatch { name: move name, color: inside.ase_color(d)?, group: group.clone() })
+    }
+    out
+}
+
+/// Text with a zero at the end that counts for its length.
+priv fn Cursor.short_text(mut c: Cursor, d: [u8]) -> str fails { Error } {
+    let count = c.short(d)?
+    wide_to_text(d, c.take(count * 2)?, count)
+}
+
+priv fn Cursor.ase_color(mut c: Cursor, d: [u8]) -> paint.Color fails { Error } {
+    let space = c.mark(d)?
+    let count: u64 = match space.clone() { "RGB " | "LAB " => 3, "CMYK" => 4, "Gray" => 1, _ => fail unsupported("reading colors of the kind $space") }
+    let n: [f32; 4] = [0.0; 4]
+    for i in 0..count { n[i] = c.single(d)?.to_f32() }
+    match space {
+        "RGB " => paint.Color { r: n[0], g: n[1], b: n[2] }
+        "LAB " => { let rgb = lab_to_rgb(n[0] * 100.0, n[1], n[2]); paint.Color { r: rgb[0], g: rgb[1], b: rgb[2] } }
+        "CMYK" => { let k = 1.0 - n[3]; paint.Color { r: (1.0 - n[0]) * k, g: (1.0 - n[1]) * k, b: (1.0 - n[2]) * k } }
+        _ => paint.Color { r: n[0], g: n[0], b: n[0] }
+    }
+}
+
+priv fn push_ase_text(mut out: Vec<u8>, text: str) {
+    out.push_u16_be((wide_length(text) + 1).to_u16())
+    push_wide(mut out, text)
+    out.push_u16_be(0)
+}
+
+priv fn write_ase(p: Palette) -> Vec<u8> {
+    let (blocks, count): (Vec<u8>, u32) = ([], 0)
+    let group = ""
+    for swatch in p.swatches {
+        if swatch.group != group {
+            if !group.is_empty() { push_ase_block(mut blocks, ASE_GROUP_END, []); count += 1 }
+            group = swatch.group.clone()
+            if !group.is_empty() {
+                let title: Vec<u8> = []
+                push_ase_text(mut title, short_name(group))
+                push_ase_block(mut blocks, ASE_GROUP, title)
+                count += 1
+            }
+        }
+        let inside: Vec<u8> = []
+        push_ase_text(mut inside, short_name(swatch.name))
+        inside.push_bytes(b"RGB ")
+        for x in [swatch.color.r, swatch.color.g, swatch.color.b] { inside.push_u32_be(x.to_bits()) }
+        // A color that is no ink of its own.
+        inside.push_u16_be(2)
+        push_ase_block(mut blocks, 1, inside)
+        count += 1
+    }
+    if !group.is_empty() { push_ase_block(mut blocks, ASE_GROUP_END, []); count += 1 }
+    let out: Vec<u8> = []
+    out.push_bytes(b"ASEF\0\x01\0\0")
+    out.push_u32_be(count)
+    out.push_bytes(blocks)
+    out
+}
+
+priv fn push_ase_block(mut out: Vec<u8>, kind: u64, inside: [u8]) {
+    out.push_u16_be(kind.to_u16())
+    out.push_u32_be(inside.len().to_u32())
+    out.push_bytes(inside)
+}
+
+priv const LONGEST_NAME: u64 = 1000
+
+/// Lengths of names have 16 bits.
+priv fn short_name(name: str) -> str {
+    let (out, count): (str, u64) = ("", 0)
+    for c in name.chars() { if count < LONGEST_NAME { out.push_scalar(c) }; count += 1 }
+    out
+}
+
+/// The colors come without names first, and once more with them in newer files.
+priv fn read_aco(d: [u8]) -> Vec<Swatch> fails { Error } {
+    let c = Cursor { end: d.len() }
+    let out: Vec<Swatch> = []
+    while c.left() >= 4 {
+        let version = c.short(d)?
+        if version != 1 && version != 2 { break }
+        out.clear()
+        for _ in 0..c.short(d)? {
+            let color = c.swatch_color(d)?
+            out.push(Swatch { name: if version == 2 { c.wide_text(d)? } else { "" }, color })
+        }
+    }
+    out
+}
+
+priv fn write_aco(p: Palette) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count = std.num.min(p.swatches.len(), 65535)
+    for version in [1u16, 2] {
+        out.push_u16_be(version)
+        out.push_u16_be(count.to_u16())
+        for i in 0..count {
+            push_swatch(mut out, p.swatches[i].color)
+            if version == 1 { continue }
+            out.push_u32_be((wide_length(p.swatches[i].name) + 1).to_u32())
+            push_wide(mut out, p.swatches[i].name)
+            out.push_u16_be(0)
+        }
+    }
+    out
+}
+
+priv fn read_gpl(name: str, d: [u8]) -> Palette fails { Error } {
+    let out = Palette { name: title_of(name) }
+    for raw in std.text.from_utf8_lossy(d).lines() {
+        let line = raw.trim()
+        if line.starts_with("Name:") { out.name = line[5..].trim().clone(); continue }
+        if line.is_empty() || line.starts_with("#") || line.starts_with("GIMP") || line.starts_with("Columns:") { continue }
+        let (rest, parts): (str, Vec<f32>) = (line.replace("\t", " "), [])
+        while parts.len() < 3 {
+            let end = rest.find(" ") ?? rest.len()
+            let x = std.num.parse_u8(rest[0..end]) ?? fail damaged("a color can't be read")
+            parts.push(x.to_f32() / 255.0)
+            rest = rest[end..].trim().clone()
+        }
+        out.swatches.push(Swatch { name: move rest, color: paint.Color { r: parts[0], g: parts[1], b: parts[2] } })
+    }
+    out
+}
+
+priv fn write_gpl(p: Palette) -> Vec<u8> {
+    let out = "GIMP Palette\nName: ${p.name.replace("\n", " ")}\nColumns: 0\n#\n"
+    for swatch in p.swatches {
+        for x in [swatch.color.r, swatch.color.g, swatch.color.b] {
+            let digits = "${(std.num.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8()}"
+            for _ in digits.len()..3u64 { out.push(" ") }
+            out.push(digits)
+            out.push(" ")
+        }
+        out.push(if swatch.name.is_empty() { "Untitled" } else { swatch.name.replace("\n", " ") })
+        out.push("\n")
+    }
+    std.bytes.of_str(out)
+}

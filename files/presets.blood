@@ -1,0 +1,193 @@
+/// Brushes, patterns and gradients in ABR, PAT and GRD files, and color tables in .cube files.
+namespace files
+
+@derive(Eq, Show)
+pub struct NamedBrush { pub name: str, pub brush: paint.Brush }
+
+@derive(Eq, Show)
+pub struct NamedGradient { pub name: str, pub gradient: paint.Gradient }
+
+/// The table of a .cube file.
+pub fn open_cube(d: [u8]) -> paint.ColorTable fails { Error } {
+    let .Ok(text) = try std.text.from_utf8(d.to_vec()) else { fail damaged("it isn't text") }
+    paint.parse_cube(text) ?? fail damaged("its table can't be read")
+}
+
+/// The tips of an ABR file, with their size, spacing, angle and roundness. What changes along a
+/// stroke isn't read.
+pub fn open_brushes(d: [u8]) -> Vec<NamedBrush> fails { Error } {
+    let c = Cursor { end: d.len() }
+    match c.short(d)? {
+        1 => read_old_brushes(d, mut c, false)?
+        2 => read_old_brushes(d, mut c, true)?
+        6 | 7 | 8 | 9 | 10 => read_new_brushes(d, mut c)?
+        other => fail unsupported("opening brushes of version $other")
+    }
+}
+
+priv fn brush_title(name: str, i: u64) -> str { if name.is_empty() { "Brush ${i + 1}" } else { name.clone() } }
+
+/// `has_names` is for the second version.
+priv fn read_old_brushes(d: [u8], mut c: Cursor, has_names: bool) -> Vec<NamedBrush> fails { Error } {
+    let out: Vec<NamedBrush> = []
+    for i in 0..c.short(d)? {
+        let kind = c.short(d)?
+        let size = c.word(d)?
+        let inside = c.part(size)?
+        let _ = inside.word(d)?
+        let brush = paint.Brush { spacing: inside.short(d)?.to_f32() / 100.0 }
+        let name = if has_names && kind == 2 { inside.wide_text(d)? } else { "" }
+        if kind == 1 {
+            brush.size = inside.short(d)?.to_f32()
+            brush.roundness = inside.short(d)?.to_f32() / 100.0
+            brush.angle = turn_of(inside.signed_short(d)?.to_f64())
+            brush.hardness = inside.short(d)?.to_f32() / 100.0
+        } else if kind == 2 {
+            // Whether edges are smooth, and the bounds with 16 bits, which come again with more.
+            let _ = inside.take(9)?
+            brush.set_tip(tip_picture(d, mut inside)?)
+        } else { continue }
+        out.push(NamedBrush { name: brush_title(name, i), brush: move brush })
+    }
+    out
+}
+
+/// Files count angles the other way around, in degrees.
+priv fn turn_of(degrees: f64) -> f32 { (-degrees * std.f64.PI / 180.0).to_f32() }
+
+priv fn paint.Brush.set_tip(mut b: paint.Brush, move picture: paint.TipPicture) {
+    b.size = std.num.max(picture.width, picture.height).to_f32()
+    b.tip = .Picture(move picture)
+}
+
+/// Bounds, the bits of each pixel, and rows that can be packed.
+priv fn tip_picture(d: [u8], mut c: Cursor) -> paint.TipPicture fails { Error } {
+    let area = c.area(d)?
+    let bits = c.short(d)?
+    let packing = c.byte(d)?
+    if area.is_empty() || (bits != 8 && bits != 16) || packing > 1 { fail damaged("the tip of a brush can't be read") }
+    check_size(area.width, area.height)?
+    let rows = unpack_rows(d, c, area.width, area.height, bits, packing, 2)
+    // The first byte of 16 bits is enough here.
+    let values: Vec<u8> = if bits == 8 { move rows } else { [rows[i * 2] for i in 0..area.pixels()] }
+    paint.TipPicture { width: area.width, height: area.height, values: move values }
+}
+
+/// Pictures of tips come first, and then the brushes that say which of them they use.
+priv fn read_new_brushes(d: [u8], mut c: Cursor) -> Vec<NamedBrush> fails { Error } {
+    let kind = c.short(d)?
+    let tips: Vec<(str, paint.TipPicture)> = []
+    let presets: Vec<Value> = []
+    while c.left() >= 12 {
+        let _ = c.mark(d)?
+        let key = c.mark(d)?
+        let size = c.word(d)?
+        let inside = c.part(size)?
+        if key == "samp" { read_tips(d, mut inside, kind, mut tips)? }
+        if key == "desc" { presets = inside.versioned_descriptor(d)?.list("Brsh") }
+        c.at = std.num.min(c.at + (4 - size % 4) % 4, c.end)
+    }
+    let out: Vec<NamedBrush> = []
+    for value in presets {
+        let .Object(preset) = value else { continue }
+        let .Some(own) = preset.object("Brsh") else { continue }
+        let brush = paint.Brush {}
+        if own.text("sampledData") is .Some(id) {
+            let picture: Option<paint.TipPicture> = .None
+            for (known, tip) in tips { if known == id { picture = .Some(tip.clone()) } }
+            let .Some(found) = move picture else { continue }
+            brush.set_tip(move found)
+        }
+        if own.number("Dmtr") is .Some(x) && x >= 1.0 { brush.size = x.to_f32() }
+        if own.number("Hrdn") is .Some(x) { brush.hardness = share_of(x) }
+        if own.number("Rndn") is .Some(x) { brush.roundness = std.num.max(share_of(x), 0.01) }
+        if own.number("Angl") is .Some(x) { brush.angle = turn_of(x) }
+        if own.number("Spcn") is .Some(x) { brush.spacing = std.num.clamp(x / 100.0, 0.01, 10.0).to_f32() }
+        out.push(NamedBrush { name: brush_title(preset.text("Nm") ?? "", out.len()), brush: move brush })
+    }
+    // Some programs only write the pictures.
+    if out.is_empty() { for (_, tip) in tips { let brush = paint.Brush {}; brush.set_tip(tip.clone()); out.push(NamedBrush { name: brush_title("", out.len()), brush: move brush }) } }
+    out
+}
+
+priv fn share_of(percent: f64) -> f32 { std.num.clamp(percent / 100.0, 0.0, 1.0).to_f32() }
+
+priv fn read_tips(d: [u8], mut c: Cursor, kind: u64, mut out: Vec<(str, paint.TipPicture)>) fails { Error } {
+    while c.left() >= 4 {
+        let size = c.word(d)?
+        let inside = c.part(size)?
+        c.at = std.num.min(c.at + (4 - size % 4) % 4, c.end)
+        let length = inside.byte(d)?
+        let name = narrow_to_text(inside.bytes(d, length)?)
+        // Numbers that nobody explains. The second kind has the picture in other sizes there.
+        let _ = inside.take(if kind == 1 { 10 } else { 264 })?
+        let .Ok(tip) = try tip_picture(d, mut inside) else { continue }
+        out.push((move name, move tip))
+    }
+}
+
+/// The patterns of a PAT file, of which there are two kinds. Their ids count up from `first_id`,
+/// so that they can go into a document.
+pub fn open_patterns(d: [u8], first_id: u64) -> Vec<document.Pattern> needs { Native, std.tasks.Tasks } fails { Error } {
+    let out: Vec<document.Pattern> = []
+    if d.len() > 24 && std.bytes.eq(d[20..24], b"GPAT") { return [read_plain_pattern(d, first_id)?] }
+    if !starts_with(d, b"8BPT\0\x01") { fail unsupported("opening this kind of pattern") }
+    let c = Cursor { at: 6, end: d.len() }
+    for _ in 0..c.word(d)? {
+        let (_, pattern) = read_pattern(d, mut c, first_id + out.len())?
+        out.push(move pattern)
+    }
+    out
+}
+
+/// One pattern, with a name and pixels that aren't packed.
+priv fn read_plain_pattern(d: [u8], id: u64) -> document.Pattern needs { Native, std.tasks.Tasks } fails { Error } {
+    let c = Cursor { end: d.len() }
+    let front = c.word(d)?
+    let _ = c.word(d)?
+    let (width, height) = (c.word(d)?, c.word(d)?)
+    let channels = c.word(d)?
+    check_size(width, height)?
+    if front < 24 || front > d.len() || channels == 0 || channels > 4 { fail damaged("its size makes no sense") }
+    let name = std.text.from_utf8_lossy(d[24..front]).replace("\0", "")
+    c.at = front
+    let samples = c.bytes(d, width * height * channels)?
+    let raster = Raster { width, height, inks: if channels < 3 { .Gray } else { .Rgb }, has_alpha: channels % 2 == 0, samples: .Bytes(move samples) }
+    document.Pattern { id, name: move name, width, height, tiles: raster.to_tiles() }
+}
+
+pub fn export_patterns(patterns: [document.Pattern]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = []
+    out.push_bytes(b"8BPT\0\x01")
+    out.push_u32_be(patterns.len().to_u32())
+    for i in 0..patterns.len() { push_pattern(mut out, patterns[i]) }
+    out
+}
+
+/// The gradients of a GRD file. Those made of noise are left out.
+pub fn open_gradients(d: [u8]) -> Vec<NamedGradient> fails { Error } {
+    if !starts_with(d, b"8BGR\0\x05") { fail unsupported("opening this kind of gradient") }
+    let c = Cursor { at: 6, end: d.len() }
+    let out: Vec<NamedGradient> = []
+    for value in c.versioned_descriptor(d)?.list("GrdL") {
+        let .Object(outer) = value else { continue }
+        let .Some(own) = outer.object("Grad") else { continue }
+        let stops = gradient_stops(own)
+        if stops.is_empty() || own.list("Clrs").is_empty() { continue }
+        out.push(NamedGradient { name: own.text("Nm") ?? "", gradient: paint.Gradient { stops: move stops } })
+    }
+    out
+}
+
+pub fn export_gradients(gradients: [NamedGradient]) -> Vec<u8> {
+    let list: Vec<Value> = []
+    for i in 0..gradients.len() {
+        let .Object(own) = gradient_value(gradients[i].gradient) else { continue }
+        for item in mut own.items { if item.0 == "Nm" { item.1 = .Text(gradients[i].name.clone()) } }
+        list.push(.Object(Descriptor { class: "Grdn", items: [("Grad", .Object(move own))] }))
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(b"8BGR\0\x05")
+    push_versioned(mut out, Descriptor { items: [("GrdL", .List(move list))] })
+    out
+}

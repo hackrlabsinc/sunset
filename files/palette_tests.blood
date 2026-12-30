@@ -1,0 +1,116 @@
+namespace files
+
+fn some_swatches() -> Palette {
+    Palette { name: "Sea", swatches: [
+        Swatch { name: "Größe", color: paint.Color { r: 1.0, g: 0.2, b: 0.4 } }
+        Swatch { name: "Deep blue", color: paint.Color { b: 0.6 }, group: "Water" }
+        Swatch { name: "Foam", color: paint.WHITE, group: "Water" }
+        Swatch { name: "Sand", color: paint.Color { r: 0.8, g: 0.6 }, group: "Shore" }
+    ] }
+}
+
+test "palettes keep their names and colors" {
+    let p = some_swatches()
+    assert open_palette("Sea.ase", export_palette(p, .Ase))? == p
+    for kind in [PaletteKind.Aco, .Gpl] {
+        let back = open_palette("Sea.x", export_palette(p, kind))?
+        assert back.name == "Sea" && back.swatches.len() == 4
+        for i in 0..4u64 {
+            let (a, b) = (p.swatches[i].color, back.swatches[i].color)
+            assert back.swatches[i].name == p.swatches[i].name && std.f32.abs(a.r - b.r) < 0.0001 && std.f32.abs(a.g - b.g) < 0.0001 && std.f32.abs(a.b - b.b) < 0.0001
+        }
+    }
+}
+
+test "palettes in other color spaces" {
+    // Magenta ink, half gray, and white as Lab.
+    let ase = b"ASEF\0\x01\0\0\0\0\0\x02\0\x01\0\0\0\x1a\0\x02\0M\0\0CMYK\0\0\0\0\x3f\x80\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x0e\0\x02\0H\0\0Gray\x3f\0\0\0"
+    let inks = open_palette("a.ase", ase)?
+    assert inks.swatches[0].name == "M" && inks.swatches[0].color == paint.Color { r: 1.0, b: 1.0 } && inks.swatches[1].color.g == 0.5
+    let old = open_palette("b.aco", b"\0\x01\0\x02\0\x08\x13\x88\0\0\0\0\0\0\0\x07\x27\x10\0\0\0\0\0\0")?
+    assert old.swatches[0].color.r == 0.5 && old.swatches[1].color.g > 0.99 && old.swatches[0].name == ""
+    let plain = open_palette("c.gpl", b"GIMP Palette\nName: Some\nColumns: 4\n# note\n255   0\t51 A name\n  0 0 0\n")?
+    assert plain.name == "Some" && plain.swatches.len() == 2 && plain.swatches[0].name == "A name" && plain.swatches[0].color.b == 0.2
+    assert (try open_palette("a.ase", ase[0..40])) is .Err(_)
+    assert (try open_palette("a.gpl", b"GIMP Palette\n1 2\n")) is .Err(_)
+}
+
+test "old brushes" {
+    let d: Vec<u8> = []
+    d.push_bytes(b"\0\x02\0\x02")
+    // A round one with 30 pixels, 50% as high, turned by 90 degrees, 80% hard, with 25% spacing.
+    d.push_bytes(b"\0\x01\0\0\0\x0e\0\0\0\0\0\x19\0\x1e\0\x32\0\x5a\0\x50")
+    // A picture with 3 by 2 pixels.
+    d.push_bytes(b"\0\x02\0\0\0\x32\0\0\0\0\0\x0a\0\0\0\x02\0T\0\0\x01\0\0\0\0\0\x02\0\x03\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\x03\0\x08\0")
+    d.push_bytes([0, 128, 255, 1, 2, 3, 0, 0, 0])
+    let found = open_brushes(d)?
+    assert found.len() == 2 && found[0].name == "Brush 1" && found[1].name == "T"
+    let round = found[0].brush.clone()
+    assert round.size == 30.0 && round.spacing == 0.25 && round.roundness == 0.5 && round.hardness == 0.8 && std.f32.abs(round.angle + 1.5707964) < 0.0001
+    assert found[1].brush.size == 3.0 && found[1].brush.spacing == 0.1 && found[1].brush.tip == .Picture(paint.TipPicture { width: 3, height: 2, values: [0, 128, 255, 1, 2, 3] })
+}
+
+/// A file with one picture of a tip and one brush that uses it.
+priv fn new_brush_file(kind: u16) -> Vec<u8> {
+    let tip: Vec<u8> = [3, 'a', 'b', 'c']
+    for _ in 0..if kind == 1 { 10u64 } else { 264 } { tip.push(0) }
+    for x in [0u32, 0, 2, 4] { tip.push_u32_be(x) }
+    // Two packed rows with the same byte four times, and four others.
+    tip.push_bytes(b"\0\x08\x01\0\x02\0\x05\xfd\xc8\x03\x01\x02\x03\x04")
+    let samples: Vec<u8> = []
+    samples.push_u32_be(tip.len().to_u32())
+    samples.push_bytes(tip)
+    while samples.len() % 4 != 0 { samples.push(0) }
+    let own = Descriptor { class: "sampledBrush", items: [("Dmtr", pixels(40.0)), ("Angl", degrees(-90.0)), ("Rndn", percent(50.0)), ("Spcn", percent(30.0)), ("sampledData", .Text("abc"))] }
+    let round = Descriptor { class: "computedBrush", items: [("Dmtr", pixels(12.0)), ("Hrdn", percent(0.0)), ("Spcn", percent(25.0))] }
+    let presets: Vec<Value> = [.Object(Descriptor { class: "brushPreset", items: [("Nm", .Text("Chalk")), ("Brsh", .Object(move own))] }), .Object(Descriptor { class: "brushPreset", items: [("Nm", .Text("Soft")), ("Brsh", .Object(move round))] })]
+    let list: Vec<u8> = []
+    push_versioned(mut list, Descriptor { items: [("Brsh", .List(move presets))] })
+    let out: Vec<u8> = [0, 6]
+    out.push_u16_be(kind)
+    for (key, inside) in [("samp", move samples), ("desc", move list)] {
+        out.push_bytes(std.bytes.of_str("8BIM$key"))
+        out.push_u32_be(inside.len().to_u32())
+        out.push_bytes(inside)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+test "new brushes find their tips" {
+    for kind in [1u16, 2] {
+        let d = new_brush_file(kind)
+        let found = open_brushes(d)?
+        assert found.len() == 2 && found[0].name == "Chalk" && found[1].name == "Soft"
+        let chalk = found[0].brush.clone()
+        assert chalk.size == 40.0 && chalk.roundness == 0.5 && chalk.spacing == 0.3 && chalk.angle > 1.57
+        assert chalk.tip == .Picture(paint.TipPicture { width: 4, height: 2, values: [200, 200, 200, 200, 1, 2, 3, 4] })
+        assert found[1].brush.tip == .Round && found[1].brush.hardness == 0.0
+        for size in 0..d.len() { let _ = try open_brushes(d[0..size]) }
+    }
+}
+
+test "patterns and gradients" {
+    provide { Native, std.tasks.PoolTasks } {
+        let area = paint.Area { width: 9, height: 7 }
+        let tiles = noisy_tiles(area, 4)
+        let bytes = export_patterns([document.Pattern { id: 5, name: "Näpfe", width: 9, height: 7, tiles: tiles.clone() }, document.Pattern { id: 6, name: "B", width: 9, height: 7, tiles: tiles.clone() }])
+        let back = open_patterns(bytes, 100)?
+        assert back.len() == 2 && back[0].name == "Näpfe" && back[1].id == 101 && back[0].width == 9 && back[0].height == 7
+        assert differences(back[1].tiles.read(area), tiles.read(area)).0 < 1.0
+        let plain = open_patterns(b"\0\0\0\x1a\0\0\0\x01\0\0\0\x02\0\0\0\x01\0\0\0\x03GPATx\0\xff\0\0\0\0\xff", 1)?
+        assert plain[0].name == "x" && plain[0].tiles.read(paint.Area { width: 2, height: 1 }).at(1, 0) == [0.0, 0.0, 1.0, 1.0]
+        assert (try open_patterns(bytes[0..60], 1)) is .Err(_)
+    }
+    let stops: Vec<paint.Stop> = [paint.Stop { at: 0.0, color: paint.Color { r: 1.0 } }, paint.Stop { at: 0.5, color: paint.Color { g: 1.0 }, middle: 0.25 }, paint.Stop { at: 1.0, color: paint.Color { b: 1.0 } }]
+    let found = open_gradients(export_gradients([NamedGradient { name: "Rain", gradient: paint.Gradient { stops: move stops } }]))?
+    assert found.len() == 1 && found[0].name == "Rain"
+    let g = found[0].gradient.clone()
+    assert g.color_at(0.0).r > 0.99 && g.color_at(0.5).g > 0.99 && std.f32.abs(g.color_at(0.625).b - 0.5) < 0.01
+}
+
+test "color tables open" {
+    let table = cube_of(.Invert)
+    assert open_cube(std.bytes.of_str(export_cube(table)))?.values.len() == table.values.len()
+    assert (try open_cube(b"LUT_3D_SIZE 2\n0 0 0\n")) is .Err(_)
+}
