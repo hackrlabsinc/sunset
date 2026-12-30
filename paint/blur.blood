@@ -165,23 +165,37 @@ priv fn boxes_reach(sizes: [u64]) -> u64 {
 fn Picture.box_part(p: Picture, area: Area, sizes: [u64]) -> Picture {
     let reach = boxes_reach(sizes)
     if reach == 0 || area.is_empty() { return p.part(area) }
-    let out = Picture.clear(area)
     let from = area.grown(reach).common(p.area)
-    if from.is_empty() { return move out }
+    if from.is_empty() { return Picture.clear(area) }
     let tall = p.box_part_columns(from, area, reach, sizes)
+    // The result goes over the start of what it is made from, if that is as wide.
+    let out: Vec<f32> = if from.width < area.width { Vec.filled(area.pixels() * 4, 0.0) } else { [] }
     let places = area.width + reach * 2
     let (line, spare): (Vec<f32>, Vec<f32>) = (Vec.filled(places * LANES, 0.0), Vec.filled(places * LANES, 0.0))
     let (stride, made, first) = (from.width * 4, area.width * 4, (from.x - area.x + reach.to_i64()).to_u64())
     let top: u64 = 0
     while top < area.height {
         let count = std.num.min(LANES / 4, area.height - top)
-        for value in mut line { value = 0.0 }
+        clear_ends(mut line, first, from.width, count * 4 < LANES)
         for row in 0..count { spread_row(tall.view_of()[(top + row) * stride..(top + row + 1) * stride], 4, 4, LANES, mut line.slice_mut(first * LANES + row * 4, line.len())) }
         box_lines(mut line, mut spare, places, sizes)
-        for row in 0..count { spread_row(line.view_of()[reach * LANES + row * 4..], 4, LANES, 4, mut out.pixels.slice_mut((top + row) * made, (top + row + 1) * made)) }
+        for row in 0..count {
+            let (start, end) = ((top + row) * made, (top + row + 1) * made)
+            let to = if out.is_empty() { tall.slice_mut(start, end) } else { out.slice_mut(start, end) }
+            spread_row(line.view_of()[reach * LANES + row * 4..], 4, LANES, 4, mut to)
+        }
         top += count
     }
-    out
+    if !out.is_empty() { return Picture { area, pixels: move out } }
+    tall.truncate(area.pixels() * 4)
+    Picture { area, pixels: move tall }
+}
+
+/// Clears the places before `first` and those after the next `count`, or all of them.
+priv fn clear_ends(mut line: [f32], first: u64, count: u64, is_all: bool) {
+    let (start, end) = if is_all { (line.len(), line.len()) } else { (first * LANES, (first + count) * LANES) }
+    for i in 0..start { line[i] = 0.0 }
+    for i in end..line.len() { line[i] = 0.0 }
 }
 
 /// The columns of `from` after the boxes, but only the rows of `area`.
@@ -196,7 +210,7 @@ priv fn Picture.box_part_columns(p: Picture, from: Area, area: Area, reach: u64,
     while left < stride {
         let count = std.num.min((stride - left + LANES - 1) / LANES, BANDS)
         let widths = [std.num.min(LANES, stride - left - std.num.min(k * LANES, stride - left)) for k in 0..count]
-        for k in 0..count { for value in mut bands[k] { value = 0.0 } }
+        for k in 0..count { clear_ends(mut bands[k], first, from.height, widths[k] < LANES) }
         for row in 0..from.height {
             let start = p.area.index(from.x, from.y + row.to_i64()) * 4 + left
             for k in 0..count { copy_lanes(p.pixels.view_of()[start + k * LANES..start + k * LANES + widths[k]], mut bands[k].slice_mut((first + row) * LANES, (first + row) * LANES + widths[k])) }

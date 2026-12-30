@@ -41,6 +41,16 @@ pub fn Mask.at(m: Mask, x: i64, y: i64) -> f32 { if m.area.contains(x, y) { m.va
 
 /// The part in `area`. What is outside of the picture is transparent.
 pub fn Picture.part(p: Picture, area: Area) -> Picture {
+    if !area.is_empty() && area.common(p.area) == area {
+        // Without filling it before, as that takes as long as the copy.
+        let pixels: Vec<f32> = Vec.with_capacity(area.pixels() * 4)
+        for y in area.y..area.bottom() {
+            let from = p.area.index(area.x, y) * 4
+            let row = p.pixels.slice(from, from + area.width * 4)
+            pixels.append_copy(row)
+        }
+        return Picture { area, pixels: move pixels }
+    }
     let out = Picture.clear(area)
     let shared = area.common(p.area)
     for y in shared.y..shared.bottom() {

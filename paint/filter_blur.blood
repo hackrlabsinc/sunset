@@ -334,6 +334,9 @@ priv fn Picture.blur_by(p: Picture, area: Area, radius: f32, amount: (f64, f64) 
         }
         for level in 0..count { parts[level] = parts[level].with(Area.between(spans[level].0, y, spans[level].1, y + 1)) }
     }
+    let used = [level for level in 0..count if !parts[level].is_empty()]
+    // Far from where the blur changes, one level is all there is.
+    if used.len() == 1 { return p.blurred(area, radii[used[0]]) }
     // Each level adds its share.
     out = Picture.clear(area)
     for level in 0..count {

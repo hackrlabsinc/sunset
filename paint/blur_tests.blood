@@ -137,3 +137,24 @@ test "distances and growing are right for any picture" {
         }
     }
 }
+
+test "a part of a picture has its pixels, and nothing outside of it" {
+    let p = Picture { area: Area { x: -3, y: 5, width: 21, height: 17 }, pixels: Vec.from_fn(21 * 17 * 4) { i => chance(i.to_i64(), 3) } }
+    for area in [p.area, Area { x: 0, y: 7, width: 9, height: 4 }, Area { x: -9, y: 1, width: 40, height: 30 }, Area { x: 90, y: 90, width: 3, height: 2 }, Area {}] {
+        let part = p.part(area)
+        assert part.area == area && part.pixels.len() == area.pixels() * 4
+        for y in area.y..area.bottom() { for x in area.x..area.right() { assert part.at(x, y) == p.at(x, y) } }
+    }
+}
+
+test "a blur sees nothing outside of the picture, also in areas that are wider" {
+    let p = Picture { area: Area { x: 4, y: -2, width: 19, height: 23 }, pixels: Vec.from_fn(19 * 23 * 4) { i => chance(i.to_i64(), 8) } }
+    let wide = p.part(p.area.grown(60))
+    for radius in [0.6f32, 2.0, 7.5] {
+        for area in [p.area, p.area.grown(9), Area { x: 6, y: 1, width: 5, height: 7 }, Area { x: 20, y: 18, width: 12, height: 3 }] {
+            let (one, other) = (p.blurred(area, radius), wide.blurred(area, radius))
+            assert one.pixels.len() == area.pixels() * 4
+            for i in 0..one.pixels.len() { assert std.f32.abs(one.pixels[i] - other.pixels[i]) < 0.00001 }
+        }
+    }
+}
