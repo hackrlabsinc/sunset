@@ -61,7 +61,11 @@ priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 priv fn draw_tools(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let strip = STRIP.frame(mut v, t)
     v.col("tools", strip) { mut v =>
-        bloodyui.tool_strip(mut v, t, "strip", "Tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
+        // It has many nodes and rarely changes.
+        if v.begin_memo("strip", ui.Stamp.stamp((app.is_dark, ui.Stamp.stamp(app.strip)))) is .Some(memo) {
+            bloodyui.tool_strip(mut v, t, "strip", "Tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
+            v.end_memo(move memo)
+        }
         bloodyui.color_swatch(mut v, t, "front", "Foreground color", app.colors.front.rgb(), bloodyui.ColorSwatchOptions {}) { anchor => .Panel(.OpenColor { slot: .Front, anchor }) }
         bloodyui.color_swatch(mut v, t, "back", "Background color", app.colors.back.rgb(), bloodyui.ColorSwatchOptions { size: 18.0 }) { anchor => .Panel(.OpenColor { slot: .Back, anchor }) }
     }
