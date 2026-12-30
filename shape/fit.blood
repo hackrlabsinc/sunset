@@ -121,11 +121,27 @@ fn fit_run(points: [Point], ahead: Point, back: Point, tolerance: f64, mut out: 
     if points.len() < 2 { return }
     if is_straight_run(points, ahead, back, tolerance * 0.05) { out.push(Cubic.line(points[0], points[points.len() - 1])); return }
     let fit = fit_curve(points, ahead, back, tolerance * 0.1, tolerance * 50.0)
-    if fit.error <= tolerance || points.len() < 4 { out.push(fit.curve); return }
+    // A curve can meet all points and still make a loop between them.
+    let is_wild = has_wild_handles(fit.curve, points)
+    if (fit.error <= tolerance && !is_wild) || points.len() < 4 { out.push(if is_wild { calm_curve(points, ahead, back) } else { fit.curve }); return }
     let middle = std.num.clamp(fit.worst, 1, points.len() - 2)
     let along = direction_at(points, middle, tolerance * 4.0, false)
     fit_run(points[0..middle + 1], ahead, along.times(-1.0), tolerance, mut out)
     fit_run(points[middle..points.len()], along, back, tolerance, mut out)
+}
+
+/// Whether a handle is longer than the whole line of points.
+priv fn has_wild_handles(q: Cubic, points: [Point]) -> bool {
+    let whole: f64 = 0.0
+    for i in 1..points.len() { whole += points[i - 1].distance(points[i]) }
+    std.num.max(q.a.distance(q.b), q.c.distance(q.d)) > whole
+}
+
+/// A curve with handles of a usual length, for too few points to say more.
+priv fn calm_curve(points: [Point], ahead: Point, back: Point) -> Cubic {
+    let (a, d) = (points[0], points[points.len() - 1])
+    let reach = a.distance(d) / 3.0
+    Cubic { a, b: a.plus(ahead.times(reach)), c: d.plus(back.times(reach)), d }
 }
 
 /// Whether a line goes through all points, and also leaves in the wanted directions.
