@@ -52,6 +52,8 @@ priv struct Cover {
 pub struct BrushStroke {
     line: DabLine
     ink: Ink
+    /// That of a touch.
+    curve: Vec<f32>
     gate: Option<ColorGate>
     gate_color: Option<Color> = .None
     opacity: f32
@@ -79,7 +81,7 @@ pub fn BrushStroke.start(brush: Brush, ink: Ink, pen: Pen, x: i64, y: i64, seed:
     let queue: Vec<Dab> = []
     let line = DabLine.start(brush, color, background, pen.moved(shape.at(-x.to_f64(), -y.to_f64())), seed, mut queue)
     BrushStroke {
-        line: move line, ink, gate: .None, opacity: std.num.clamp(brush.opacity, 0.0, 1.0), has_wet_edges: brush.has_wet_edges, has_noise: brush.has_noise
+        line: move line, ink, curve: if ink is .Touch(touch) { touch.curve() } else { [] }, gate: .None, opacity: std.num.clamp(brush.opacity, 0.0, 1.0), has_wet_edges: brush.has_wet_edges, has_noise: brush.has_noise
         has_colors: ink is .Paint { .. } && !brush.color.is_plain(), has_dual: brush.dual is .Some(_), x, y
         stamps: Stamps.of(brush.tip, brush.hardness, brush.is_pencil)
         dual_stamps: if brush.dual is .Some(dual) { Stamps.of(dual.tip, dual.hardness, false) } else { Stamps.of(.Round, 1.0, false) }
@@ -123,48 +125,70 @@ pub fn Dab.area(d: Dab) -> Area {
 /// Draws the dabs that wait. `selection` is in pixels of the document, and `source` in those of
 /// the layer. Every stroke needs its own `journal`, because it always starts again from the tiles
 /// that are kept there: this is why it never gets denser than the opacity of the brush.
-pub fn BrushStroke.draw(mut s: BrushStroke, mut tiles: Tiles, selection: Option<view Tiles>, source: Option<view Tiles>, mut journal: Vec<TileChange>) {
+pub fn BrushStroke.draw(mut s: BrushStroke, mut tiles: Tiles, selection: Option<view Tiles>, source: Option<view Tiles>, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
     s.touched = s.touched.with(s.area())
     for dab in std.mem.take(mut s.queue) { s.add(dab, tiles, journal) }
-    for key in s.covers.keys_view().to_vec() {
-        let dirty = if s.covers.get_view(key) is .Some(cover) { cover.dirty } else { Area {} }
-        if dirty.is_empty() { continue }
-        tiles.prepare(key, mut journal)
-        s.compose(mut tiles, key, dirty, selection, source, journal)
-        let _ = s.covers.modify(key) { mut cover => cover.dirty = Area {} }
-    }
+    let changed = [key for key in s.covers.keys_view() if s.covers.get_view(key) is .Some(cover) && !cover.dirty.is_empty()]
+    for key in changed { tiles.prepare(key, mut journal) }
+    // A blur needs what is around its pixels, so few rows would be more work.
+    let rows = if s.ink is .Touch(touch) && touch.reach() > 0 { SIDE / 2 } else { STROKE_ROWS }
+    tiles.change_wide(changed, rows, StrokeWork { stroke: s, selection, source, journal })
+    for key in changed { let _ = s.covers.modify(key) { mut cover => cover.dirty = Area {} } }
+}
+
+/// Rows of a tile that a thread draws at once.
+priv const STROKE_ROWS: u64 = 64
+
+@derive(Copy)
+priv struct StrokeWork { stroke: view BrushStroke, selection: Option<view Tiles>, source: Option<view Tiles>, journal: [TileChange] }
+
+impl TileWork for StrokeWork {
+    fn change(w: StrokeWork, tiles: Tiles, key: TileKey, part: Area, mut words: [u16]) { w.stroke.compose(tiles, key, part, mut words, w.selection, w.source, w.journal) }
 }
 
 /// Adds a dab to what the stroke covers.
-priv fn BrushStroke.add(mut s: BrushStroke, dab: Dab, tiles: Tiles, journal: [TileChange]) {
+priv fn BrushStroke.add(mut s: BrushStroke, dab: Dab, tiles: Tiles, journal: [TileChange]) needs { std.tasks.Tasks } {
     let (index, x, y) = if dab.is_dual { Stamps.prepare(mut s.dual_stamps, dab) } else { Stamps.prepare(mut s.stamps, dab) }
     let limits = if s.gate is .Some(gate) && !dab.is_dual { s.gate_limits(gate, dab, tiles, journal) } else { Mask {} }
     let stamp: view Stamp = if dab.is_dual { s.dual_stamps.kept[index].stamp } else { s.stamps.kept[index].stamp }
     let area = stamp.area.moved(x, y)
-    let line: Vec<f32> = Vec.filled(area.width, 0.0)
     let texture: view Option<GrainTile> = s.grain
-    let color = [dab.color.r, dab.color.g, dab.color.b]
+    // Taken out, so that each thread can change one of them.
+    let parts: Vec<CoverPart> = []
     for key in keys_in(area) {
-        if !s.covers.contains(key) {
-            s.covers.insert(key, Cover {
-                amounts: Vec.filled(SIDE * SIDE, 0.0), dual: if s.has_dual { Vec.filled(SIDE * SIDE, 0.0) } else { [] }
-                colors: if s.has_colors { Vec.filled(SIDE * SIDE * 3, 0.0) } else { [] }
-            })
+        let cover = s.covers.remove(key) ?? Cover {
+            amounts: Vec.filled(SIDE * SIDE, 0.0), dual: if s.has_dual { Vec.filled(SIDE * SIDE, 0.0) } else { [] }
+            colors: if s.has_colors { Vec.filled(SIDE * SIDE * 3, 0.0) } else { [] }
         }
-        let shared = key.area().common(area)
-        let _ = s.covers.modify(key) { mut cover =>
-            cover.dirty = cover.dirty.with(shared)
-            for row in shared.y..shared.bottom() {
-                let (from, to) = (area.index(shared.x, row), key.area().index(shared.x, row))
-                let amounts = line.slice_mut(0, shared.width)
-                for i in 0..shared.width { amounts[i] = stamp.values[from + i] }
-                if texture is .Some(grain) && !dab.is_dual { GrainTile.cut(grain, mut amounts, shared.x, row) }
-                if !limits.values.is_empty() { for i in 0..shared.width { amounts[i] *= limits.at(shared.x + i.to_i64(), row) } }
-                if !cover.colors.is_empty() && !dab.is_dual { mix_colors(mut cover.colors.slice_mut(to * 3, (to + shared.width) * 3), cover.amounts.view_of()[to..to + shared.width], amounts, dab.flow, color) }
-                let covered = if dab.is_dual { cover.dual.slice_mut(to, to + shared.width) } else { cover.amounts.slice_mut(to, to + shared.width) }
-                build_up(mut covered, amounts, dab.flow, dab.opacity)
-            }
-        }
+        parts.push(CoverPart { key, cover: move cover })
+    }
+    if area.pixels() < SMALL_DAB {
+        for part in mut parts { part.cover.add(part.key, dab, stamp, area, texture, limits) }
+    } else {
+        std.tasks.par_for_chunks_mut<CoverPart>(mut parts.view_of_mut(), 1) { _, mut part => let key = part[0].key; part[0].cover.add(key, dab, stamp, area, texture, limits) }
+    }
+    for part in move parts { let CoverPart { key, cover } = move part; s.covers.insert(key, move cover) }
+}
+
+/// Dabs with fewer pixels are quicker on one thread.
+priv const SMALL_DAB: u64 = 40000
+
+priv struct CoverPart { key: TileKey, cover: Cover }
+
+/// Adds the part of a dab that is in a tile. `area` is where the stamp goes.
+priv fn Cover.add(mut cover: Cover, key: TileKey, dab: Dab, stamp: Stamp, area: Area, texture: Option<GrainTile>, limits: Mask) {
+    let shared = key.area().common(area)
+    cover.dirty = cover.dirty.with(shared)
+    let color = [dab.color.r, dab.color.g, dab.color.b]
+    let amounts: Vec<f32> = Vec.filled(shared.width, 0.0)
+    for row in shared.y..shared.bottom() {
+        let (from, to) = (area.index(shared.x, row), key.area().index(shared.x, row))
+        for i in 0..shared.width { amounts[i] = stamp.values[from + i] }
+        if texture is .Some(grain) && !dab.is_dual { GrainTile.cut(grain, mut amounts.view_of_mut(), shared.x, row) }
+        if !limits.values.is_empty() { for i in 0..shared.width { amounts[i] *= limits.at(shared.x + i.to_i64(), row) } }
+        if !cover.colors.is_empty() && !dab.is_dual { mix_colors(mut cover.colors.slice_mut(to * 3, (to + shared.width) * 3), cover.amounts.view_of()[to..to + shared.width], amounts, dab.flow, color) }
+        let covered = if dab.is_dual { cover.dual.slice_mut(to, to + shared.width) } else { cover.amounts.slice_mut(to, to + shared.width) }
+        build_up(mut covered, amounts, dab.flow, dab.opacity)
     }
 }
 
@@ -242,8 +266,27 @@ pub fn Tiles.read_before(t: Tiles, journal: [TileChange], area: Area) -> Picture
     let out = Picture.clear(area)
     for key in keys_in(area) {
         if place_in_journal(journal, key) is .Some(i) {
-            if journal[i].tile is .Some(tile) { copy_tile(tile.view_of(), key, mut out) }
-        } else if t.by_key.get_view(key) is .Some(tile) { copy_tile(tile.view_of(), key, mut out) }
+            if journal[i].tile is .Some(tile) { copy_tile(tile.view_of(), key, area, mut out.pixels.view_of_mut()) }
+        } else if t.by_key.get_view(key) is .Some(tile) { copy_tile(tile.view_of(), key, area, mut out.pixels.view_of_mut()) }
+    }
+    out
+}
+
+/// `Tiles.read_before` with all threads, for large areas.
+fn Tiles.read_before_wide(t: Tiles, journal: [TileChange], area: Area) -> Picture needs { std.tasks.Tasks } {
+    let out = Picture.clear(area)
+    if area.is_empty() { return out }
+    let keys = keys_in(area)
+    // Looked for once, since a journal can be long.
+    let places = [place_in_journal(journal, key) for key in keys]
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), area.width * 4 * READ_ROWS) { i, mut made =>
+        let band = Area { y: area.y + (i * READ_ROWS).to_i64(), height: made.len() / (area.width * 4), ..area }
+        for k in 0..keys.len() {
+            if keys[k].area().common(band).is_empty() { continue }
+            if places[k] is .Some(place) {
+                if journal[place].tile is .Some(tile) { copy_tile(tile.view_of(), keys[k], band, mut made) }
+            } else if t.by_key.get_view(keys[k]) is .Some(tile) { copy_tile(tile.view_of(), keys[k], band, mut made) }
+        }
     }
     out
 }
@@ -254,22 +297,24 @@ fn place_in_journal(journal: [TileChange], key: TileKey) -> Option<u64> {
     .None
 }
 
-priv fn copy_tile(words: [u16], key: TileKey, mut out: Picture) {
-    let shared = key.area().common(out.area)
+priv fn copy_tile(words: [u16], key: TileKey, area: Area, mut out: [f32]) {
+    let shared = key.area().common(area)
     for y in shared.y..shared.bottom() {
-        let (from, to) = (key.area().index(shared.x, y) * 4, out.area.index(shared.x, y) * 4)
+        let (from, to) = (key.area().index(shared.x, y) * 4, area.index(shared.x, y) * 4)
         for i in 0..shared.width {
             let a = from_word(words[from + i * 4 + 3])
             if a == 0.0 { continue }
-            for k in 0..3u64 { out.pixels[to + i * 4 + k] = from_word(words[from + i * 4 + k]) * a }
-            out.pixels[to + i * 4 + 3] = a
+            for k in 0..3u64 { out[to + i * 4 + k] = from_word(words[from + i * 4 + k]) * a }
+            out[to + i * 4 + 3] = a
         }
     }
 }
 
-/// Draws a part of a tile again from the pixels before the stroke.
-priv fn BrushStroke.compose(s: BrushStroke, mut tiles: Tiles, key: TileKey, dirty: Area, selection: Option<view Tiles>, source: Option<view Tiles>, journal: [TileChange]) {
+/// Draws what changed in some rows of a tile again, from the pixels before the stroke.
+priv fn BrushStroke.compose(s: BrushStroke, tiles: Tiles, key: TileKey, part: Area, mut words: [u16], selection: Option<view Tiles>, source: Option<view Tiles>, journal: [TileChange]) {
     let .Some(cover) = s.covers.get_view(key) else { return }
+    let dirty = cover.dirty.common(part)
+    if dirty.is_empty() { return }
     let shares = s.shares(cover, key, dirty)
     if selection is .Some(chosen) {
         let limits = chosen.read_mask(dirty.moved(s.x, s.y))
@@ -281,32 +326,34 @@ priv fn BrushStroke.compose(s: BrushStroke, mut tiles: Tiles, key: TileKey, dirt
     let .Some(place) = place_in_journal(journal, key) else { return }
     let old: view Option<Vec<u16>> = journal[place].tile
     let blank: Vec<u16> = if old is .Some(_) { [] } else { Vec.filled(dirty.width * channels, tiles.empty) }
-    let plain: [f32; 3] = if s.ink is .Paint { color, .. } { [color.r, color.g, color.b] } else { [0.0; 3] }
-    let _ = tiles.by_key.modify(key) { mut tile =>
-        for y in dirty.y..dirty.bottom() {
-            let at = key.area().index(dirty.x, y)
-            let start = (y - dirty.y).to_u64() * dirty.width
-            let line = shares.view_of()[start..start + dirty.width]
-            let from: [u16] = if old is .Some(words) { words.view_of()[at * channels..(at + dirty.width) * channels] } else { blank }
-            let to = tile.slice_mut(at * channels, (at + dirty.width) * channels)
-            let colors: [f32] = if cover.colors.is_empty() { cover.colors } else { cover.colors.view_of()[at * 3..(at + dirty.width) * 3] }
-            if channels == 1 {
-                let value = if s.ink is .Paint { color, .. } { color.luminance() } else { 0.0 }
-                for i in 0..dirty.width { to[i] = to_word(from_word(from[i]) + (value - from_word(from[i])) * line[i]) }
-                continue
-            }
-            match s.ink {
-                .Paint { mode, keeps_alpha, .. } => paint_row(mut to, from, line, plain, colors, mode, keeps_alpha, dirty.x + s.x, y + s.y)
-                .Erase => for i in 0..dirty.width {
-                    for k in 0..3u64 { to[i * 4 + k] = from[i * 4 + k] }
-                    to[i * 4 + 3] = to_word(from_word(from[i * 4 + 3]) * (1.0 - line[i]))
-                }
-                .Copy { mode, .. } => copy_row(mut to, from, line, other.pixels.view_of()[start * 4..(start + dirty.width) * 4], mode)
-                .Restore | .Touch(_) => go_to_row(mut to, from, line, other.pixels.view_of()[start * 4..(start + dirty.width) * 4])
-            }
-        }
+    for y in dirty.y..dirty.bottom() {
+        let (at, shown) = (key.area().index(dirty.x, y), part.index(dirty.x, y))
+        let start = (y - dirty.y).to_u64() * dirty.width
+        let line = shares.view_of()[start..start + dirty.width]
+        let from: [u16] = if old is .Some(kept) { kept.view_of()[at * channels..(at + dirty.width) * channels] } else { blank }
+        let colors: [f32] = if cover.colors.is_empty() { cover.colors } else { cover.colors.view_of()[at * 3..(at + dirty.width) * 3] }
+        let above: [f32] = if other.pixels.is_empty() { other.pixels } else { other.pixels.view_of()[start * 4..(start + dirty.width) * 4] }
+        s.compose_row(mut words[shown * channels..(shown + dirty.width) * channels], from, line, colors, above, dirty.x, y)
     }
-    tiles.measure(key)
+}
+
+/// `other` has the pixels that an ink takes, if it does, and `colors` those of the dabs, if they differ.
+priv fn BrushStroke.compose_row(s: BrushStroke, mut to: [u16], from: [u16], shares: [f32], colors: [f32], other: [f32], x: i64, y: i64) {
+    if to.len() == shares.len() {
+        // A mask.
+        let value = if s.ink is .Paint { color, .. } { color.luminance() } else { 0.0 }
+        for i in 0..shares.len() { to[i] = to_word(from_word(from[i]) + (value - from_word(from[i])) * shares[i]) }
+        return
+    }
+    match s.ink {
+        .Paint { color, mode, keeps_alpha, .. } => paint_row(mut to, from, shares, [color.r, color.g, color.b], colors, mode, keeps_alpha, x + s.x, y + s.y)
+        .Erase => for i in 0..shares.len() {
+            for k in 0..3u64 { to[i * 4 + k] = from[i * 4 + k] }
+            to[i * 4 + 3] = to_word(from_word(from[i * 4 + 3]) * (1.0 - shares[i]))
+        }
+        .Copy { mode, .. } => copy_row(mut to, from, shares, other, mode)
+        .Restore | .Touch(_) => go_to_row(mut to, from, shares, other)
+    }
 }
 
 /// How much of the ink each pixel of an area gets.
@@ -348,7 +395,7 @@ fn BrushStroke.other_pixels(s: BrushStroke, tiles: Tiles, area: Area, source: Op
             if source is .Some(given) { given.read(from) } else { tiles.read_before(journal, from) }
         }
         .Restore => if source is .Some(given) { given.read(area) } else { tiles.read_before(journal, area) }
-        .Touch(touch) => touch.apply(tiles.read_before(journal, area.grown(touch.reach())), area)
+        .Touch(touch) => touch.apply(tiles.read_before(journal, area.grown(touch.reach())), area, s.curve)
     }
 }
 

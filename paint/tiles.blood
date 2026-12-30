@@ -91,7 +91,11 @@ fn Tiles.measure(mut t: Tiles, key: TileKey) {
 /// The part of a tile that isn't empty, from the outside in, so that full tiles are quick.
 priv fn Tiles.used_in(t: Tiles, key: TileKey) -> Area {
     let .Some(tile) = t.by_key.get_view(key) else { return Area {} }
-    let (words, step, last, empty) = (tile.view_of(), t.channels, t.channels - 1, t.empty)
+    used_in_words(tile.view_of(), key, t.channels, t.empty)
+}
+
+priv fn used_in_words(words: [u16], key: TileKey, step: u64, empty: u16) -> Area {
+    let last = step - 1
     let top = for y in 0..SIDE { if first_used(words, y, SIDE, step, last, empty) < SIDE { break y } } else { return Area {} }
     let bottom = SIDE
     while first_used(words, bottom - 1, SIDE, step, last, empty) == SIDE { bottom -= 1 }
@@ -194,7 +198,7 @@ pub fn Tiles.read_wide(t: Tiles, area: Area) -> Picture needs { std.tasks.Tasks 
     out
 }
 
-priv const READ_ROWS: u64 = 64
+const READ_ROWS: u64 = 64
 
 /// Pixels of a tile as those of a picture, whose colors are multiplied by their alpha.
 priv fn multiply_words(words: [u16], mut to: [f32]) {
@@ -227,24 +231,65 @@ pub fn Tiles.prepare(mut t: Tiles, key: TileKey, mut journal: Vec<TileChange>) {
     if !t.by_key.contains(key) { t.by_key.insert(key, Vec.filled(SIDE * SIDE * t.channels, t.empty)) }
 }
 
+/// What a thread does to some rows of a tile. `words` are the pixels of `part`, and `tiles` the others:
+/// those that change at the same time aren't in there.
+trait TileWork { fn change(work: Self, tiles: Tiles, key: TileKey, part: Area, mut words: [u16]) -> (); }
+
+/// Changes tiles on all threads, `rows` at a time. All of them must have gone through `prepare`.
+fn Tiles.change_wide<W: TileWork + std.Shareable>(mut t: Tiles, keys: [TileKey], rows: u64, work: W) needs { std.tasks.Tasks } {
+    let jobs: Vec<TileJob> = []
+    for key in keys { if t.by_key.remove(key) is .Some(words) { jobs.push(TileJob { key, words: move words }) } }
+    let tiles: view Tiles = t
+    std.tasks.par_for_chunks_mut<TileJob>(mut jobs.view_of_mut(), 1) { _, mut part =>
+        let key = part[0].key
+        std.tasks.par_for_chunks_mut<u16>(mut part[0].words.view_of_mut(), SIDE * tiles.channels * rows) { i, mut words =>
+            work.change(tiles, key, Area { y: key.area().y + (i * rows).to_i64(), height: words.len() / (SIDE * tiles.channels), ..key.area() }, mut words)
+        }
+        part[0].used = used_in_words(part[0].words, key, tiles.channels, tiles.empty)
+    }
+    for job in move jobs {
+        let TileJob { key, words, used } = move job
+        t.by_key.insert(key, move words)
+        let _ = t.used.put(key, used)
+    }
+}
+
+priv struct TileJob { key: TileKey, words: Vec<u16>, used: Area = Area {} }
+
+/// `Tiles.write` with all threads, for large areas.
+pub fn Tiles.write_wide(mut t: Tiles, p: Picture, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
+    let keys = keys_in(p.area)
+    for key in keys { t.prepare(key, mut journal) }
+    t.change_wide(keys, READ_ROWS, PictureToWrite { picture: p })
+}
+
+@derive(Copy)
+priv struct PictureToWrite { picture: view Picture }
+
+impl TileWork for PictureToWrite {
+    fn change(w: PictureToWrite, tiles: Tiles, key: TileKey, part: Area, mut words: [u16]) { write_part(w.picture, part, mut words) }
+}
+
+/// Puts the pixels of a picture into some rows of a tile.
+fn write_part(p: Picture, part: Area, mut words: [u16]) {
+    let shared = part.common(p.area)
+    for y in shared.y..shared.bottom() {
+        let (to, from) = (part.index(shared.x, y) * 4, p.area.index(shared.x, y) * 4)
+        for i in 0..shared.width {
+            let a = p.pixels[from + i * 4 + 3]
+            words[to + i * 4 + 3] = to_word(a)
+            // The color stays when all of it is erased, so that a mask of its alpha can't show black.
+            if a <= 0.0 { continue }
+            for k in 0..3u64 { words[to + i * 4 + k] = to_word(p.pixels[from + i * 4 + k] / a) }
+        }
+    }
+}
+
 /// Replaces what is in the area of `p`. `journal` gets every changed tile as it was before, once.
 pub fn Tiles.write(mut t: Tiles, p: Picture, mut journal: Vec<TileChange>) {
     for key in keys_in(p.area) {
         t.prepare(key, mut journal)
-        let shared = key.area().common(p.area)
-        let _ = t.by_key.modify(key) { mut tile =>
-            let words = tile.view_of_mut()
-            for y in shared.y..shared.bottom() {
-                let (to, from) = (key.area().index(shared.x, y) * 4, p.area.index(shared.x, y) * 4)
-                for i in 0..shared.width {
-                    let a = p.pixels[from + i * 4 + 3]
-                    words[to + i * 4 + 3] = to_word(a)
-                    // The color stays when all of it is erased, so that a mask of its alpha can't show black.
-                    if a <= 0.0 { continue }
-                    for k in 0..3u64 { words[to + i * 4 + k] = to_word(p.pixels[from + i * 4 + k] / a) }
-                }
-            }
-        }
+        let _ = t.by_key.modify(key) { mut tile => write_part(p, key.area(), mut tile.view_of_mut()) }
         t.measure(key)
     }
 }

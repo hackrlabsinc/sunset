@@ -7,7 +7,7 @@ fn halves() -> Tiles {
     Tiles.of(p)
 }
 
-fn smeared(mut t: Tiles, smear: Smear, from: f64, to: f64) {
+fn smeared(mut t: Tiles, smear: Smear, from: f64, to: f64) needs { std.tasks.Tasks } {
     let journal: Vec<TileChange> = []
     let stroke = SmearStroke.start(Brush { size: 20.0, spacing: 0.05, ..Brush {} }, smear, pen_at(from, 30.0), 0, 0, 1)
     stroke.extend(pen_at(to, 30.0))
@@ -15,51 +15,132 @@ fn smeared(mut t: Tiles, smear: Smear, from: f64, to: f64) {
 }
 
 test "smudging pulls a color along, and less with less strength" {
-    let (strong, weak) = (halves(), halves())
-    smeared(mut strong, .Smudge { strength: 0.9, paint: .None }, 30.0, 150.0)
-    smeared(mut weak, .Smudge { strength: 0.4, paint: .None }, 30.0, 150.0)
-    assert strong.color_at(80, 30).r > 0.4 && strong.color_at(80, 30).r > weak.color_at(80, 30).r + 0.2
-    assert strong.color_at(60, 50).r == 0.0 && strong.color_at(60, 30).a == 1.0
-    assert weak.color_at(55, 30).r > weak.color_at(100, 30).r + 0.1
+    provide { std.tasks.PoolTasks } {
+        let (strong, weak) = (halves(), halves())
+        smeared(mut strong, .Smudge { strength: 0.9, paint: .None }, 30.0, 150.0)
+        smeared(mut weak, .Smudge { strength: 0.4, paint: .None }, 30.0, 150.0)
+        assert strong.color_at(80, 30).r > 0.4 && strong.color_at(80, 30).r > weak.color_at(80, 30).r + 0.2
+        assert strong.color_at(60, 50).r == 0.0 && strong.color_at(60, 30).a == 1.0
+        assert weak.color_at(55, 30).r > weak.color_at(100, 30).r + 0.1
+    }
 }
 
 test "full strength drags the first pixels on forever" {
-    let t = halves()
-    smeared(mut t, .Smudge { strength: 1.0, paint: .None }, 30.0, 150.0)
-    assert t.color_at(140, 30).r > 0.99
+    provide { std.tasks.PoolTasks } {
+        let t = halves()
+        smeared(mut t, .Smudge { strength: 1.0, paint: .None }, 30.0, 150.0)
+        assert t.color_at(140, 30).r > 0.99
+    }
 }
 
 test "smudging one color changes nothing" {
-    let t = paper(100, 60, Color { r: 0.3, g: 0.6, b: 0.9 })
-    smeared(mut t, .Smudge { strength: 0.8, paint: .None }, 30.0, 70.0)
-    let c = t.color_at(50, 30)
-    assert is_almost(c.r, 0.3, 0.0001) && is_almost(c.g, 0.6, 0.0001) && c.a == 1.0
+    provide { std.tasks.PoolTasks } {
+        let t = paper(100, 60, Color { r: 0.3, g: 0.6, b: 0.9 })
+        smeared(mut t, .Smudge { strength: 0.8, paint: .None }, 30.0, 70.0)
+        let c = t.color_at(50, 30)
+        assert is_almost(c.r, 0.3, 0.0001) && is_almost(c.g, 0.6, 0.0001) && c.a == 1.0
+    }
 }
 
 test "a finger with paint leaves it at the start" {
-    let t = paper(200, 60, WHITE)
-    smeared(mut t, .Smudge { strength: 0.6, paint: .Some(BLACK) }, 30.0, 150.0)
-    assert t.color_at(30, 30).r < 0.5 && t.color_at(148, 30).r > 0.9
+    provide { std.tasks.PoolTasks } {
+        let t = paper(200, 60, WHITE)
+        smeared(mut t, .Smudge { strength: 0.6, paint: .Some(BLACK) }, 30.0, 150.0)
+        assert t.color_at(30, 30).r < 0.5 && t.color_at(148, 30).r > 0.9
+    }
 }
 
 test "a dry brush paints its own color until it runs out" {
-    let t = paper(200, 60, WHITE)
-    smeared(mut t, .Mixer(MixerBrush { color: Color { r: 1.0 }, wet: 0.0, load: 0.1, mix: 0.0 }), 20.0, 180.0)
-    let (start, end) = (t.color_at(20, 30), t.color_at(175, 30))
-    assert start.g < 0.01 && start.r > 0.99 && end.g > 0.99
+    provide { std.tasks.PoolTasks } {
+        let t = paper(200, 60, WHITE)
+        smeared(mut t, .Mixer(MixerBrush { color: Color { r: 1.0 }, wet: 0.0, load: 0.1, mix: 0.0 }), 20.0, 180.0)
+        let (start, end) = (t.color_at(20, 30), t.color_at(175, 30))
+        assert start.g < 0.01 && start.r > 0.99 && end.g > 0.99
+    }
 }
 
 test "a wet brush mixes its color with the one below" {
-    let t = paper(200, 60, Color { b: 1.0 })
-    smeared(mut t, .Mixer(MixerBrush { color: Color { r: 1.0 }, wet: 0.8, load: 1.0, mix: 0.7 }), 20.0, 180.0)
-    let c = t.color_at(100, 30)
-    assert c.r > 0.25 && c.b > 0.5 && is_almost(c.r + c.b, 1.0, 0.01) && c.a == 1.0
+    provide { std.tasks.PoolTasks } {
+        let t = paper(200, 60, Color { b: 1.0 })
+        smeared(mut t, .Mixer(MixerBrush { color: Color { r: 1.0 }, wet: 0.8, load: 1.0, mix: 0.7 }), 20.0, 180.0)
+        let c = t.color_at(100, 30)
+        assert c.r > 0.25 && c.b > 0.5 && is_almost(c.r + c.b, 1.0, 0.01) && c.a == 1.0
+    }
 }
 
 test "smudging works on a mask" {
-    let t = Tiles.mask(0.0)
-    let journal: Vec<TileChange> = []
-    t.write_mask(Mask.filled(Area { width: 50, height: 60 }, 1.0), mut journal)
-    smeared(mut t, .Smudge { strength: 0.95, paint: .None }, 30.0, 90.0)
-    assert t.value_at(60, 30) > 0.4 && t.value_at(60, 55) == 0.0
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.mask(0.0)
+        let journal: Vec<TileChange> = []
+        t.write_mask(Mask.filled(Area { width: 50, height: 60 }, 1.0), mut journal)
+        smeared(mut t, .Smudge { strength: 0.95, paint: .None }, 30.0, 90.0)
+        assert t.value_at(60, 30) > 0.4 && t.value_at(60, 55) == 0.0
+    }
+}
+
+test "large strokes are the same wherever the borders of tiles are" {
+    provide { std.tasks.PoolTasks } {
+        let p = noisy(420, 330)
+        for i in 0..p.area.pixels() { if i % 5 != 0 { let a = p.pixels[i * 4 + 3]; if a > 0.0 { for k in 0..4u64 { p.pixels[i * 4 + k] = p.pixels[i * 4 + k] / a } } } }
+        let brush = Brush { size: 260.0, hardness: 0.4, opacity: 0.8, ..Brush {} }
+        let inks = [Ink.color(BLACK), .Erase, .Touch(.Darken { tones: .Midtones, exposure: 0.5 }), .Copy { x: 30, y: -20, mode: .Normal }]
+        for case in 0..6u64 {
+            let first: Option<Picture> = .None
+            for (x, y) in [(0i64, 0i64), (-300, 101), (97, 230)] {
+                let t = Tiles.colors()
+                let journal: Vec<TileChange> = []
+                t.write(Picture { area: p.area.moved(x, y), pixels: p.pixels.clone() }, mut journal)
+                journal.clear()
+                let (start, end) = (pen_at((150 + x).to_f64(), (140 + y).to_f64()), pen_at((260 + x).to_f64(), (190 + y).to_f64()))
+                if case < 4 {
+                    let stroke = BrushStroke.start(brush, inks[case], start, 0, 0, 3)
+                    stroke.extend(end)
+                    stroke.finish()
+                    stroke.draw(mut t, .None, .None, mut journal)
+                } else {
+                    let smear: Smear = if case == 4 { .Smudge { strength: 0.7, paint: .None } } else { .Mixer(MixerBrush { color: WHITE }) }
+                    let stroke = SmearStroke.start(brush, smear, start, 0, 0, 3)
+                    stroke.extend(end)
+                    stroke.finish()
+                    stroke.draw(mut t, .None, mut journal)
+                }
+                let out = t.read(p.area.moved(x, y))
+                if first is .Some(other) { for i in 0..out.pixels.len() { assert is_almost(out.pixels[i], other.pixels[i], 0.0001) } } else {
+                    assert out.pixels != p.pixels
+                    first = .Some(move out)
+                }
+            }
+        }
+    }
+}
+
+test "reading and writing with all threads is the same as with one" {
+    provide { std.tasks.PoolTasks } {
+        let p = noisy(600, 300)
+        let area = Area { x: -40, y: 70, ..p.area }
+        p.area = area
+        let (one, many) = (Tiles.of(p), Tiles.colors())
+        let journal: Vec<TileChange> = []
+        many.write_wide(p, mut journal)
+        assert one.used_area() == many.used_area()
+        assert one.keys().len() == many.keys().len()
+        for key in one.keys() { assert many.get(key) is .Some(tile) && one.get(key) is .Some(other) && tile == other }
+        // Half of the tiles are only in the journal as they were.
+        let changes: Vec<TileChange> = []
+        many.write_wide(Picture.filled(Area { x: 0, y: 100, width: 200, height: 200 }, WHITE), mut changes)
+        let wide = area.grown(20)
+        assert many.read_before_wide(changes, wide).pixels == one.read(wide).pixels
+        assert many.read_before(changes, wide).pixels == one.read(wide).pixels
+    }
+}
+
+test "the curve of a touch gives the same as working it out" {
+    let p = noisy(80, 60)
+    for exposure in [0.1f32, 0.5, 1.0] {
+        for touch in [Touch.Lighten { tones: .Midtones, exposure }, .Darken { tones: .Midtones, exposure }] {
+            let from = Tiles.of(p).read(p.area)
+            let (quick, slow) = (touch.apply(from.clone(), p.area, touch.curve()), touch.apply(from.clone(), p.area, []))
+            for i in 0..quick.pixels.len() { assert is_almost(quick.pixels[i], slow.pixels[i], 0.000001) }
+        }
+    }
 }

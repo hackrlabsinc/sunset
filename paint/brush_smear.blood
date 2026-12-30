@@ -70,76 +70,113 @@ pub fn SmearStroke.area(s: SmearStroke) -> Area {
 }
 
 /// Draws the dabs that wait. `selection` is in pixels of the document.
-pub fn SmearStroke.draw(mut s: SmearStroke, mut tiles: Tiles, selection: Option<view Tiles>, mut journal: Vec<TileChange>) {
+pub fn SmearStroke.draw(mut s: SmearStroke, mut tiles: Tiles, selection: Option<view Tiles>, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
     s.touched = s.touched.with(s.area())
     for dab in std.mem.take(mut s.queue) {
         let (index, x, y) = Stamps.prepare(mut s.stamps, dab)
         let area = s.stamps.kept[index].stamp.area.moved(x, y)
-        let shares = [value * dab.flow * dab.opacity * s.opacity for value in s.stamps.kept[index].stamp.values]
-        if s.grain is .Some(grain) {
-            for row in 0..area.height { GrainTile.cut(grain, mut shares.slice_mut(row * area.width, (row + 1) * area.width), area.x, area.y + row.to_i64()) }
-        }
-        if selection is .Some(chosen) {
-            let limits = chosen.read_mask(area.moved(s.x, s.y))
-            for i in 0..shares.len() { shares[i] *= limits.values[i] }
-        }
-        let canvas = tiles.read_as_colors(area)
         s.gone += (s.last.distance(dab.point) / std.num.max(dab.size, 1.0).to_f64()).to_f32()
         s.last = dab.point
-        match s.smear {
-            .Smudge { strength, paint } => s.smudge(mut canvas, shares, x, y, strength, paint)
-            .Mixer(mixer) => {
-                let before = if tiles.channels == 4 { tiles.read_before(journal, area) } else { canvas.part(area) }
-                s.mix_paint(mut canvas, before, shares, x, y, mixer)
+        // Each thread takes some rows of the brush, and only needs little memory for them.
+        let whole = s.carried.area
+        let (before, stroke): (view Tiles, view SmearStroke) = (tiles, s)
+        let made = std.tasks.par_map_dynamic([k for k in 0..(whole.height + SMEAR_ROWS - 1) / SMEAR_ROWS], 1) { k =>
+            let band = Area { y: whole.y + (k * SMEAR_ROWS).to_i64(), height: SMEAR_ROWS, ..whole }.moved(x, y).common(area)
+            stroke.smear_rows(before, selection, journal, dab, index, area, band, x, y)
+        }
+        std.tasks.par_for_chunks_mut<f32>(mut s.carried.pixels.view_of_mut(), whole.width * 4 * SMEAR_ROWS) { k, mut rows =>
+            let from = made[k].carried
+            let count = from.area.width * 4
+            for row in 0..from.area.height {
+                let to = Area { y: whole.y + (k * SMEAR_ROWS).to_i64(), ..whole }.index(from.area.x, from.area.y + row.to_i64()) * 4
+                copy_values(from.pixels.view_of()[row * count..(row + 1) * count], mut rows[to..to + count])
             }
         }
         s.is_new = false
-        tiles.write_as_colors(canvas, mut journal)
+        let keys = keys_in(area)
+        for key in keys { tiles.prepare(key, mut journal) }
+        tiles.change_wide(keys, SIDE / 4, SmearToWrite { bands: made })
     }
 }
 
-priv fn SmearStroke.smudge(mut s: SmearStroke, mut canvas: Picture, shares: [f32], x: i64, y: i64, strength: f32, paint: Option<Color>) {
-    let carried = canvas.area.moved(-x, -y)
-    let start: [f32; 4] = if paint is .Some(color) { color.multiplied() } else { [0.0; 4] }
-    let i: u64 = 0
-    for row in carried.y..carried.bottom() {
-        for column in carried.x..carried.right() {
-            let at = s.carried.area.index(column, row) * 4
-            for k in 0..4u64 {
-                let here = canvas.pixels[i * 4 + k]
-                let old = if !s.is_new { s.carried.pixels[at + k] } else if paint is .Some(_) { start[k] } else { here }
-                let next = here + (old - here) * strength
-                s.carried.pixels[at + k] = next
-                canvas.pixels[i * 4 + k] = here + (next - here) * shares[i]
+/// Rows of a dab that a thread works on.
+priv const SMEAR_ROWS: u64 = 32
+
+/// Some rows after a dab: those of the layer, and the paint that the brush has there now.
+priv struct SmearBand { canvas: Picture, carried: Picture }
+
+@derive(Copy)
+priv struct SmearToWrite { bands: [SmearBand] }
+
+impl TileWork for SmearToWrite {
+    fn change(w: SmearToWrite, tiles: Tiles, key: TileKey, part: Area, mut words: [u16]) {
+        for band in w.bands {
+            if tiles.channels == 4 { write_part(band.canvas, part, mut words); continue }
+            // A mask gets how bright the colors are.
+            let p: view Picture = band.canvas
+            let shared = part.common(p.area)
+            for y in shared.y..shared.bottom() {
+                let (to, from) = (part.index(shared.x, y), p.area.index(shared.x, y) * 4)
+                for i in 0..shared.width { words[to + i] = to_word(luminance([p.pixels[from + i * 4], p.pixels[from + i * 4 + 1], p.pixels[from + i * 4 + 2]])) }
             }
-            i += 1
         }
     }
 }
 
-priv fn SmearStroke.mix_paint(mut s: SmearStroke, mut canvas: Picture, before: Picture, shares: [f32], x: i64, y: i64, mixer: MixerBrush) {
-    let carried = canvas.area.moved(-x, -y)
+/// Draws the rows in `band` of a dab that covers `area`, with the stamp at `index`.
+priv fn SmearStroke.smear_rows(s: SmearStroke, tiles: Tiles, selection: Option<view Tiles>, journal: [TileChange], dab: Dab, index: u64, area: Area, band: Area, x: i64, y: i64) -> SmearBand {
+    if band.is_empty() { return SmearBand { canvas: Picture {}, carried: Picture {} } }
+    let start = area.index(band.x, band.y)
+    let shares = [value * dab.flow * dab.opacity * s.opacity for value in s.stamps.kept[index].stamp.values.view_of()[start..start + band.pixels()]]
+    if s.grain is .Some(grain) {
+        for row in 0..band.height { GrainTile.cut(grain, mut shares.slice_mut(row * band.width, (row + 1) * band.width), band.x, band.y + row.to_i64()) }
+    }
+    if selection is .Some(chosen) {
+        let limits = chosen.read_mask(band.moved(s.x, s.y))
+        for i in 0..shares.len() { shares[i] *= limits.values[i] }
+    }
+    let canvas = tiles.read_as_colors(band)
+    let carried = s.carried.part(band.moved(-x, -y))
+    match s.smear {
+        .Smudge { strength, paint } => s.smudge(mut canvas, mut carried, shares, strength, paint)
+        .Mixer(mixer) => {
+            let before = if tiles.channels == 4 { tiles.read_before(journal, band) } else { canvas.clone() }
+            s.mix_paint(mut canvas, mut carried, before, shares, mixer)
+        }
+    }
+    SmearBand { canvas: move canvas, carried: move carried }
+}
+
+priv fn SmearStroke.smudge(s: SmearStroke, mut canvas: Picture, mut carried: Picture, shares: [f32], strength: f32, paint: Option<Color>) {
+    let start: [f32; 4] = if paint is .Some(color) { color.multiplied() } else { [0.0; 4] }
+    for i in 0..shares.len() {
+        for k in i * 4..i * 4 + 4 {
+            let here = canvas.pixels[k]
+            let old = if !s.is_new { carried.pixels[k] } else if paint is .Some(_) { start[k % 4] } else { here }
+            let next = here + (old - here) * strength
+            carried.pixels[k] = next
+            canvas.pixels[k] = here + (next - here) * shares[i]
+        }
+    }
+}
+
+priv fn SmearStroke.mix_paint(s: SmearStroke, mut canvas: Picture, mut carried: Picture, before: Picture, shares: [f32], mixer: MixerBrush) {
     let own = mixer.color.multiplied()
     let left = if mixer.load >= 1.0 { 1.0 } else { std.num.clamp(1.0 - s.gone / std.num.max(mixer.load * LOAD_REACH, 0.01), 0.0, 1.0) }
     let taken = if mixer.wet > 0.0 { mixer.mix } else { 0.0 }
     let (from_own, all) = ((1.0 - taken) * left, (1.0 - taken) * left + taken)
     if all <= 0.0 { return }
-    let i: u64 = 0
-    for row in carried.y..carried.bottom() {
-        for column in carried.x..carried.right() {
-            let at = s.carried.area.index(column, row) * 4
-            let share = shares[i] * all
-            // Where nothing was taken up yet, the paint of the layer shows.
-            let open = if s.is_new { 1.0 } else { 1.0 - s.carried.pixels[at + 3] }
-            for k in 0..4u64 {
-                let here = canvas.pixels[i * 4 + k]
-                let old = if s.is_new { 0.0 } else { s.carried.pixels[at + k] }
-                let ink = (own[k] * from_own + (old + here * open) * taken) / all
-                canvas.pixels[i * 4 + k] = here + (ink - here) * share
-                let found = before.pixels[i * 4 + k] * (1.0 - OWN_SHARE) + here * OWN_SHARE
-                s.carried.pixels[at + k] = if s.is_new { found } else { old + (found - old) * mixer.wet * 0.5 }
-            }
-            i += 1
+    for i in 0..shares.len() {
+        let share = shares[i] * all
+        // Where nothing was taken up yet, the paint of the layer shows.
+        let open = if s.is_new { 1.0 } else { 1.0 - carried.pixels[i * 4 + 3] }
+        for k in 0..4u64 {
+            let here = canvas.pixels[i * 4 + k]
+            let old = if s.is_new { 0.0 } else { carried.pixels[i * 4 + k] }
+            let ink = (own[k] * from_own + (old + here * open) * taken) / all
+            canvas.pixels[i * 4 + k] = here + (ink - here) * share
+            let found = before.pixels[i * 4 + k] * (1.0 - OWN_SHARE) + here * OWN_SHARE
+            carried.pixels[i * 4 + k] = if s.is_new { found } else { old + (found - old) * mixer.wet * 0.5 }
         }
     }
 }
@@ -151,10 +188,4 @@ fn Tiles.read_as_colors(t: Tiles, area: Area) -> Picture {
     let out = Picture.clear(area)
     for i in 0..mask.values.len() { for k in 0..4u64 { out.pixels[i * 4 + k] = if k == 3 { 1.0 } else { mask.values[i] } } }
     out
-}
-
-/// Writes colors, or how bright they are to a mask.
-fn Tiles.write_as_colors(mut t: Tiles, p: Picture, mut journal: Vec<TileChange>) {
-    if t.channels == 4 { return t.write(p, mut journal) }
-    t.write_mask(Mask { area: p.area, values: [luminance([p.pixels[i * 4], p.pixels[i * 4 + 1], p.pixels[i * 4 + 2]]) for i in 0..p.area.pixels()] }, mut journal)
 }

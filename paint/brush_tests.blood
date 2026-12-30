@@ -1,7 +1,7 @@
 namespace paint
 
 /// Draws a stroke through some points on a layer at the origin.
-fn stroked(mut t: Tiles, brush: Brush, ink: Ink, points: [shape.Point], selection: Option<view Tiles>) -> Vec<TileChange> {
+fn stroked(mut t: Tiles, brush: Brush, ink: Ink, points: [shape.Point], selection: Option<view Tiles>) -> Vec<TileChange> needs { std.tasks.Tasks } {
     let journal: Vec<TileChange> = []
     let stroke = BrushStroke.start(brush, ink, Pen { point: points[0] }, 0, 0, 1)
     stroke.draw(mut t, selection, .None, mut journal)
@@ -19,101 +19,125 @@ fn paper(width: u64, height: u64, color: Color) -> Tiles { Tiles.of(Picture.fill
 fn is_almost(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
 
 test "a stroke that crosses itself never covers more than its opacity" {
-    let t = Tiles.colors()
-    let brush = Brush { size: 30.0, opacity: 0.5, ..Brush {} }
-    let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(250.0, 50.0), shape.at(50.0, 50.0), shape.at(300.0, 50.0)], .None)
-    assert is_almost(t.color_at(100, 50).a, 0.5, 0.001) && is_almost(t.color_at(280, 50).a, 0.5, 0.001)
-    assert t.color_at(100, 70).a == 0.0
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let brush = Brush { size: 30.0, opacity: 0.5, ..Brush {} }
+        let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(250.0, 50.0), shape.at(50.0, 50.0), shape.at(300.0, 50.0)], .None)
+        assert is_almost(t.color_at(100, 50).a, 0.5, 0.001) && is_almost(t.color_at(280, 50).a, 0.5, 0.001)
+        assert t.color_at(100, 70).a == 0.0
+    }
 }
 
 test "two strokes cover more than one" {
-    let t = Tiles.colors()
-    let brush = Brush { size: 30.0, opacity: 0.5, ..Brush {} }
-    for _ in 0..2 { let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(90.0, 50.0)], .None) }
-    assert is_almost(t.color_at(70, 50).a, 0.75, 0.001)
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let brush = Brush { size: 30.0, opacity: 0.5, ..Brush {} }
+        for _ in 0..2 { let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(90.0, 50.0)], .None) }
+        assert is_almost(t.color_at(70, 50).a, 0.75, 0.001)
+    }
 }
 
 test "flow builds up inside of a stroke" {
-    let once = Tiles.colors()
-    let brush = Brush { size: 30.0, flow: 0.2, spacing: 0.5, ..Brush {} }
-    let _ = stroked(mut once, brush, Ink.color(BLACK), [shape.at(50.0, 50.0)], .None)
-    assert is_almost(once.color_at(50, 50).a, 0.2, 0.001)
-    let more = Tiles.colors()
-    let _ = stroked(mut more, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(110.0, 50.0)], .None)
-    assert is_almost(more.color_at(80, 50).a, 0.36, 0.001) || is_almost(more.color_at(80, 50).a, 0.488, 0.001)
+    provide { std.tasks.PoolTasks } {
+        let once = Tiles.colors()
+        let brush = Brush { size: 30.0, flow: 0.2, spacing: 0.5, ..Brush {} }
+        let _ = stroked(mut once, brush, Ink.color(BLACK), [shape.at(50.0, 50.0)], .None)
+        assert is_almost(once.color_at(50, 50).a, 0.2, 0.001)
+        let more = Tiles.colors()
+        let _ = stroked(mut more, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(110.0, 50.0)], .None)
+        assert is_almost(more.color_at(80, 50).a, 0.36, 0.001) || is_almost(more.color_at(80, 50).a, 0.488, 0.001)
+    }
 }
 
 test "a hard round dab covers the area of its circle" {
-    let t = Tiles.colors()
-    let _ = stroked(mut t, Brush { size: 41.0, ..Brush {} }, Ink.color(BLACK), [shape.at(100.3, 100.7)], .None)
-    let sum: f32 = 0.0
-    for value in t.read(Area { x: 60, y: 60, width: 80, height: 80 }).alpha().values { sum += value }
-    assert is_almost(sum, std.f32.PI * 20.5 * 20.5, 8.0)
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let _ = stroked(mut t, Brush { size: 41.0, ..Brush {} }, Ink.color(BLACK), [shape.at(100.3, 100.7)], .None)
+        let sum: f32 = 0.0
+        for value in t.read(Area { x: 60, y: 60, width: 80, height: 80 }).alpha().values { sum += value }
+        assert is_almost(sum, std.f32.PI * 20.5 * 20.5, 8.0)
+    }
 }
 
 test "a soft tip gets lighter towards its edge" {
-    let t = Tiles.colors()
-    let _ = stroked(mut t, Brush { size: 100.0, hardness: 0.0, ..Brush {} }, Ink.color(BLACK), [shape.at(100.5, 100.5)], .None)
-    assert t.color_at(100, 100).a > 0.99 && is_almost(t.color_at(125, 100).a, 0.5, 0.03) && t.color_at(145, 100).a < 0.05 && t.color_at(151, 100).a == 0.0
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let _ = stroked(mut t, Brush { size: 100.0, hardness: 0.0, ..Brush {} }, Ink.color(BLACK), [shape.at(100.5, 100.5)], .None)
+        assert t.color_at(100, 100).a > 0.99 && is_almost(t.color_at(125, 100).a, 0.5, 0.03) && t.color_at(145, 100).a < 0.05 && t.color_at(151, 100).a == 0.0
+    }
 }
 
 test "a pencil only paints whole pixels" {
-    for size in [1.0f32, 2.0, 3.0, 7.0] {
+    provide { std.tasks.PoolTasks } {
+        for size in [1.0f32, 2.0, 3.0, 7.0] {
+            let t = Tiles.colors()
+            let _ = stroked(mut t, Brush { size, is_pencil: true, ..Brush {} }, Ink.color(BLACK), [shape.at(10.2, 10.4), shape.at(40.7, 22.1)], .None)
+            for value in t.read(Area { width: 60, height: 60 }).alpha().values { assert value == 0.0 || value == 1.0 }
+            for x in 11..40i64 { assert (for y in 0..60i64 { if t.color_at(x, y).a > 0.0 { break true } } else { false }) }
+        }
         let t = Tiles.colors()
-        let _ = stroked(mut t, Brush { size, is_pencil: true, ..Brush {} }, Ink.color(BLACK), [shape.at(10.2, 10.4), shape.at(40.7, 22.1)], .None)
-        for value in t.read(Area { width: 60, height: 60 }).alpha().values { assert value == 0.0 || value == 1.0 }
-        for x in 11..40i64 { assert (for y in 0..60i64 { if t.color_at(x, y).a > 0.0 { break true } } else { false }) }
+        let _ = stroked(mut t, Brush { size: 1.0, is_pencil: true, ..Brush {} }, Ink.color(BLACK), [shape.at(10.2, 10.4)], .None)
+        assert t.used_area() == (Area { x: 10, y: 10, width: 1, height: 1 })
     }
-    let t = Tiles.colors()
-    let _ = stroked(mut t, Brush { size: 1.0, is_pencil: true, ..Brush {} }, Ink.color(BLACK), [shape.at(10.2, 10.4)], .None)
-    assert t.used_area() == (Area { x: 10, y: 10, width: 1, height: 1 })
 }
 
 test "a stroke stays inside of the selection" {
-    let t = Tiles.colors()
-    let chosen = Tiles.of_mask(Mask.filled(Area { x: 40, y: 0, width: 20, height: 100 }, 0.5))
-    let _ = stroked(mut t, Brush { size: 20.0, ..Brush {} }, Ink.color(BLACK), [shape.at(10.0, 50.0), shape.at(90.0, 50.0)], .Some(chosen))
-    assert t.color_at(39, 50).a == 0.0 && is_almost(t.color_at(50, 50).a, 0.5, 0.001) && t.color_at(60, 50).a == 0.0
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let chosen = Tiles.of_mask(Mask.filled(Area { x: 40, y: 0, width: 20, height: 100 }, 0.5))
+        let _ = stroked(mut t, Brush { size: 20.0, ..Brush {} }, Ink.color(BLACK), [shape.at(10.0, 50.0), shape.at(90.0, 50.0)], .Some(chosen))
+        assert t.color_at(39, 50).a == 0.0 && is_almost(t.color_at(50, 50).a, 0.5, 0.001) && t.color_at(60, 50).a == 0.0
+    }
 }
 
 test "the layer's place moves the stroke and the selection" {
-    let t = Tiles.colors()
-    let chosen = Tiles.of_mask(Mask.filled(Area { x: 100, y: 100, width: 10, height: 10 }, 1.0))
-    let journal: Vec<TileChange> = []
-    let stroke = BrushStroke.start(Brush { size: 30.0, ..Brush {} }, Ink.color(BLACK), pen_at(105.0, 105.0), 60, 70, 1)
-    assert stroke.area().contains(105, 105) && !stroke.area().contains(45, 35)
-    stroke.draw(mut t, .Some(chosen), .None, mut journal)
-    assert t.used_area() == (Area { x: 40, y: 30, width: 10, height: 10 })
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let chosen = Tiles.of_mask(Mask.filled(Area { x: 100, y: 100, width: 10, height: 10 }, 1.0))
+        let journal: Vec<TileChange> = []
+        let stroke = BrushStroke.start(Brush { size: 30.0, ..Brush {} }, Ink.color(BLACK), pen_at(105.0, 105.0), 60, 70, 1)
+        assert stroke.area().contains(105, 105) && !stroke.area().contains(45, 35)
+        stroke.draw(mut t, .Some(chosen), .None, mut journal)
+        assert t.used_area() == (Area { x: 40, y: 30, width: 10, height: 10 })
+    }
 }
 
 test "erasing leaves the color, and locked alpha keeps what is transparent" {
-    let t = paper(60, 60, Color { r: 1.0 })
-    let _ = stroked(mut t, Brush { size: 20.0, opacity: 0.5, ..Brush {} }, .Erase, [shape.at(30.0, 30.0)], .None)
-    assert is_almost(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).r == 1.0
-    let ink = Ink.Paint { color: Color { b: 1.0 }, background: WHITE, mode: .Normal, keeps_alpha: true }
-    let _ = stroked(mut t, Brush { size: 30.0, ..Brush {} }, ink, [shape.at(30.0, 30.0), shape.at(80.0, 30.0)], .None)
-    assert is_almost(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).b == 1.0 && t.color_at(70, 30).a == 0.0
+    provide { std.tasks.PoolTasks } {
+        let t = paper(60, 60, Color { r: 1.0 })
+        let _ = stroked(mut t, Brush { size: 20.0, opacity: 0.5, ..Brush {} }, .Erase, [shape.at(30.0, 30.0)], .None)
+        assert is_almost(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).r == 1.0
+        let ink = Ink.Paint { color: Color { b: 1.0 }, background: WHITE, mode: .Normal, keeps_alpha: true }
+        let _ = stroked(mut t, Brush { size: 30.0, ..Brush {} }, ink, [shape.at(30.0, 30.0), shape.at(80.0, 30.0)], .None)
+        assert is_almost(t.color_at(30, 30).a, 0.5, 0.001) && t.color_at(30, 30).b == 1.0 && t.color_at(70, 30).a == 0.0
+    }
 }
 
 test "a stroke multiplies only once where it overlaps" {
-    let t = paper(100, 100, Color { r: 0.5, g: 0.5, b: 0.5 })
-    let ink = Ink.Paint { color: Color { r: 0.5, g: 1.0, b: 0.0 }, background: WHITE, mode: .Multiply, keeps_alpha: false }
-    let _ = stroked(mut t, Brush { size: 20.0, ..Brush {} }, ink, [shape.at(20.0, 50.0), shape.at(80.0, 50.0), shape.at(20.0, 50.0)], .None)
-    let c = t.color_at(50, 50)
-    assert is_almost(c.r, 0.25, 0.001) && is_almost(c.g, 0.5, 0.001) && c.b == 0.0 && c.a == 1.0
+    provide { std.tasks.PoolTasks } {
+        let t = paper(100, 100, Color { r: 0.5, g: 0.5, b: 0.5 })
+        let ink = Ink.Paint { color: Color { r: 0.5, g: 1.0, b: 0.0 }, background: WHITE, mode: .Multiply, keeps_alpha: false }
+        let _ = stroked(mut t, Brush { size: 20.0, ..Brush {} }, ink, [shape.at(20.0, 50.0), shape.at(80.0, 50.0), shape.at(20.0, 50.0)], .None)
+        let c = t.color_at(50, 50)
+        assert is_almost(c.r, 0.25, 0.001) && is_almost(c.g, 0.5, 0.001) && c.b == 0.0 && c.a == 1.0
+    }
 }
 
 test "a mask gets the gray of the color" {
-    let t = Tiles.mask(1.0)
-    let _ = stroked(mut t, Brush { size: 20.0, opacity: 0.5, ..Brush {} }, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(60.0, 50.0), shape.at(50.0, 50.0)], .None)
-    assert is_almost(t.value_at(55, 50), 0.5, 0.001) && t.value_at(100, 50) == 1.0
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.mask(1.0)
+        let _ = stroked(mut t, Brush { size: 20.0, opacity: 0.5, ..Brush {} }, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(60.0, 50.0), shape.at(50.0, 50.0)], .None)
+        assert is_almost(t.value_at(55, 50), 0.5, 0.001) && t.value_at(100, 50) == 1.0
+    }
 }
 
 test "undoing the journal brings back the pixels" {
-    let t = paper(300, 100, WHITE)
-    for change in move stroked(mut t, Brush { size: 40.0, hardness: 0.0, ..Brush {} }, Ink.color(BLACK), [shape.at(20.0, 50.0), shape.at(400.0, 50.0)], .None) { let _ = t.swap(move change) }
-    assert t.used_area() == (Area { width: 300, height: 100 })
-    for value in t.read(Area { width: 300, height: 100 }).pixels { assert value == 1.0 }
+    provide { std.tasks.PoolTasks } {
+        let t = paper(300, 100, WHITE)
+        for change in move stroked(mut t, Brush { size: 40.0, hardness: 0.0, ..Brush {} }, Ink.color(BLACK), [shape.at(20.0, 50.0), shape.at(400.0, 50.0)], .None) { let _ = t.swap(move change) }
+        assert t.used_area() == (Area { width: 300, height: 100 })
+        for value in t.read(Area { width: 300, height: 100 }).pixels { assert value == 1.0 }
+    }
 }
 
 test "pressure changes the size, and dabs are as far apart as the spacing" {
@@ -159,13 +183,15 @@ test "averaging makes a shaky line calmer, and catches up at the end" {
 }
 
 test "an airbrush goes on while it rests, and others don't" {
-    for is_airbrush in [true, false] {
-        let t = Tiles.colors()
-        let journal: Vec<TileChange> = []
-        let stroke = BrushStroke.start(Brush { flow: 0.1, is_airbrush, ..Brush {} }, Ink.color(BLACK), pen_at(30.0, 30.0), 0, 0, 1)
-        stroke.wait(1.0)
-        stroke.draw(mut t, .None, .None, mut journal)
-        assert is_almost(t.color_at(30, 30).a, if is_airbrush { 1.0 - std.f32.pow(0.9, 31.0) } else { 0.1 }, 0.002)
+    provide { std.tasks.PoolTasks } {
+        for is_airbrush in [true, false] {
+            let t = Tiles.colors()
+            let journal: Vec<TileChange> = []
+            let stroke = BrushStroke.start(Brush { flow: 0.1, is_airbrush, ..Brush {} }, Ink.color(BLACK), pen_at(30.0, 30.0), 0, 0, 1)
+            stroke.wait(1.0)
+            stroke.draw(mut t, .None, .None, mut journal)
+            assert is_almost(t.color_at(30, 30).a, if is_airbrush { 1.0 - std.f32.pow(0.9, 31.0) } else { 0.1 }, 0.002)
+        }
     }
 }
 
@@ -177,75 +203,89 @@ test "a color goes to its hue and back" {
 }
 
 test "every dab can have its own color" {
-    let t = Tiles.colors()
-    let brush = Brush { size: 10.0, spacing: 2.0, color: ColorVariation { hue: 1.0 }, ..Brush {} }
-    let _ = stroked(mut t, brush, Ink.color(Color { r: 1.0 }), [shape.at(20.0, 20.0), shape.at(100.0, 20.0)], .None)
-    let (a, b) = (t.color_at(20, 20), t.color_at(40, 20))
-    assert a.a == 1.0 && b.a == 1.0 && a != b
-    assert is_almost(HueColor.of(a).saturation, 1.0, 0.001) && is_almost(HueColor.of(b).value, 1.0, 0.001)
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let brush = Brush { size: 10.0, spacing: 2.0, color: ColorVariation { hue: 1.0 }, ..Brush {} }
+        let _ = stroked(mut t, brush, Ink.color(Color { r: 1.0 }), [shape.at(20.0, 20.0), shape.at(100.0, 20.0)], .None)
+        let (a, b) = (t.color_at(20, 20), t.color_at(40, 20))
+        assert a.a == 1.0 && b.a == 1.0 && a != b
+        assert is_almost(HueColor.of(a).saturation, 1.0, 0.001) && is_almost(HueColor.of(b).value, 1.0, 0.001)
+    }
 }
 
 test "a texture takes paint away in the same places every time" {
-    let brush = Brush { size: 60.0, texture: .Some(BrushTexture { grain: .Noise, depth: 1.0 }), ..Brush {} }
-    let (one, two) = (Tiles.colors(), Tiles.colors())
-    let _ = stroked(mut one, brush, Ink.color(BLACK), [shape.at(50.0, 50.0)], .None)
-    let _ = stroked(mut two, brush, Ink.color(BLACK), [shape.at(60.0, 50.0)], .None)
-    let (low, high): (f32, f32) = (1.0, 0.0)
-    for x in 40..70i64 {
-        assert one.color_at(x, 50) == two.color_at(x, 50)
-        low = std.num.min(low, one.color_at(x, 50).a)
-        high = std.num.max(high, one.color_at(x, 50).a)
+    provide { std.tasks.PoolTasks } {
+        let brush = Brush { size: 60.0, texture: .Some(BrushTexture { grain: .Noise, depth: 1.0 }), ..Brush {} }
+        let (one, two) = (Tiles.colors(), Tiles.colors())
+        let _ = stroked(mut one, brush, Ink.color(BLACK), [shape.at(50.0, 50.0)], .None)
+        let _ = stroked(mut two, brush, Ink.color(BLACK), [shape.at(60.0, 50.0)], .None)
+        let (low, high): (f32, f32) = (1.0, 0.0)
+        for x in 40..70i64 {
+            assert one.color_at(x, 50) == two.color_at(x, 50)
+            low = std.num.min(low, one.color_at(x, 50).a)
+            high = std.num.max(high, one.color_at(x, 50).a)
+        }
+        assert low < 0.35 && high > 0.65
     }
-    assert low < 0.35 && high > 0.65
 }
 
 test "a second tip only leaves paint where both are" {
-    let t = Tiles.colors()
-    let brush = Brush { size: 60.0, dual: .Some(DualTip { size: 0.2, spacing: 1.0, scatter: Scatter { distance: 2.0 } }), ..Brush {} }
-    let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(150.0, 50.0)], .None)
-    let covered: u64 = 0
-    for value in t.read(Area { x: 50, y: 25, width: 100, height: 50 }).alpha().values { if value > 0.5 { covered += 1 } }
-    assert covered > 300 && covered < 4000
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let brush = Brush { size: 60.0, dual: .Some(DualTip { size: 0.2, spacing: 1.0, scatter: Scatter { distance: 2.0 } }), ..Brush {} }
+        let _ = stroked(mut t, brush, Ink.color(BLACK), [shape.at(50.0, 50.0), shape.at(150.0, 50.0)], .None)
+        let covered: u64 = 0
+        for value in t.read(Area { x: 50, y: 25, width: 100, height: 50 }).alpha().values { if value > 0.5 { covered += 1 } }
+        assert covered > 300 && covered < 4000
+    }
 }
 
 test "wet edges are darker than the middle" {
-    let t = Tiles.colors()
-    let _ = stroked(mut t, Brush { size: 100.0, hardness: 0.3, has_wet_edges: true, ..Brush {} }, Ink.color(BLACK), [shape.at(100.0, 100.0)], .None)
-    let (middle, edge) = (t.color_at(100, 100).a, t.color_at(130, 100).a)
-    assert is_almost(middle, 0.6, 0.01) && edge > middle + 0.08
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.colors()
+        let _ = stroked(mut t, Brush { size: 100.0, hardness: 0.3, has_wet_edges: true, ..Brush {} }, Ink.color(BLACK), [shape.at(100.0, 100.0)], .None)
+        let (middle, edge) = (t.color_at(100, 100).a, t.color_at(130, 100).a)
+        assert is_almost(middle, 0.6, 0.01) && edge > middle + 0.08
+    }
 }
 
 test "a picture tip keeps its shape, and turns" {
-    let picture = TipPicture { width: 40, height: 10, values: Vec.filled(400, 255u8) }
-    for (angle, across, down) in [(0.0f32, 40u64, 10u64), (std.f32.HALF_PI, 10u64, 40u64)] {
-        let t = Tiles.colors()
-        let _ = stroked(mut t, Brush { tip: .Picture(picture.clone()), size: 40.0, angle, ..Brush {} }, Ink.color(BLACK), [shape.at(60.0, 60.0)], .None)
-        let area = t.used_area()
-        assert area.width >= across && area.width <= across + 2 && area.height >= down && area.height <= down + 2
-        assert t.color_at(60, 60).a == 1.0
+    provide { std.tasks.PoolTasks } {
+        let picture = TipPicture { width: 40, height: 10, values: Vec.filled(400, 255u8) }
+        for (angle, across, down) in [(0.0f32, 40u64, 10u64), (std.f32.HALF_PI, 10u64, 40u64)] {
+            let t = Tiles.colors()
+            let _ = stroked(mut t, Brush { tip: .Picture(picture.clone()), size: 40.0, angle, ..Brush {} }, Ink.color(BLACK), [shape.at(60.0, 60.0)], .None)
+            let area = t.used_area()
+            assert area.width >= across && area.width <= across + 2 && area.height >= down && area.height <= down + 2
+            assert t.color_at(60, 60).a == 1.0
+        }
     }
 }
 
 test "restoring brings back other pixels under the brush" {
-    let before = paper(100, 100, Color { r: 1.0 })
-    let t = paper(100, 100, BLACK)
-    let journal: Vec<TileChange> = []
-    let stroke = BrushStroke.start(Brush { size: 20.0, ..Brush {} }, .Restore, pen_at(50.0, 50.0), 0, 0, 1)
-    stroke.draw(mut t, .None, .Some(before), mut journal)
-    assert t.color_at(50, 50).r == 1.0 && t.color_at(80, 50).r == 0.0
+    provide { std.tasks.PoolTasks } {
+        let before = paper(100, 100, Color { r: 1.0 })
+        let t = paper(100, 100, BLACK)
+        let journal: Vec<TileChange> = []
+        let stroke = BrushStroke.start(Brush { size: 20.0, ..Brush {} }, .Restore, pen_at(50.0, 50.0), 0, 0, 1)
+        stroke.draw(mut t, .None, .Some(before), mut journal)
+        assert t.color_at(50, 50).r == 1.0 && t.color_at(80, 50).r == 0.0
+    }
 }
 
 test "every preset paints, stays within its opacity, and can be saved" {
-    let presets = brush_presets()
-    assert presets.len() >= 15
-    let names: Set<str> = Set.new()
-    for preset in presets {
-        assert names.insert(preset.name.clone())
-        let t = Tiles.colors()
-        let _ = stroked(mut t, preset.brush, Ink.color(Color { r: 0.8, g: 0.2, b: 0.1 }), [shape.at(100.0, 100.0), shape.at(300.0, 140.0), shape.at(150.0, 180.0)], .None)
-        let (covered, highest): (u64, f32) = (0, 0.0)
-        for value in t.read(t.used_area()).alpha().values { if value > 0.02 { covered += 1 }; highest = std.num.max(highest, value) }
-        assert covered > 100 && highest > 0.15 && highest <= preset.brush.opacity + 0.001
-        assert std.json.decode<Brush>(std.json.encode(preset.brush))? == preset.brush
+    provide { std.tasks.PoolTasks } {
+        let presets = brush_presets()
+        assert presets.len() >= 15
+        let names: Set<str> = Set.new()
+        for preset in presets {
+            assert names.insert(preset.name.clone())
+            let t = Tiles.colors()
+            let _ = stroked(mut t, preset.brush, Ink.color(Color { r: 0.8, g: 0.2, b: 0.1 }), [shape.at(100.0, 100.0), shape.at(300.0, 140.0), shape.at(150.0, 180.0)], .None)
+            let (covered, highest): (u64, f32) = (0, 0.0)
+            for value in t.read(t.used_area()).alpha().values { if value > 0.02 { covered += 1 }; highest = std.num.max(highest, value) }
+            assert covered > 100 && highest > 0.15 && highest <= preset.brush.opacity + 0.001
+            assert std.json.decode<Brush>(std.json.encode(preset.brush))? == preset.brush
+        }
     }
 }

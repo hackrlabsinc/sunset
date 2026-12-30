@@ -34,7 +34,7 @@ priv fn Tab.add_pixels(mut tab: Tab) -> (u64, document.Layer, i64, i64) {
     (id, .Content, 0, 0)
 }
 
-fn App.press_brush(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag {
+fn App.press_brush(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { std.tasks.Tasks } {
     let i = app.current
     let tool = app.tools.tool
     if touch.mods.opt {
@@ -96,13 +96,13 @@ priv fn App.extend_stroke(mut app: App, to: shape.Point) {
     app.tools.stroke = .Some(ActiveStroke { node, layer, kind: move next, heals })
 }
 
-fn App.drag_brush(mut app: App, touch: Touch) {
+fn App.drag_brush(mut app: App, touch: Touch) needs { std.tasks.Tasks } {
     app.extend_stroke(touch.at)
     app.tabs[app.current].draw_stroke(mut app.tools.stroke)
 }
 
 /// Draws what the stroke still has to.
-priv fn Tab.draw_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) {
+priv fn Tab.draw_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) needs { std.tasks.Tasks } {
     let .Some(active) = std.mem.take(mut slot) else { return }
     let ActiveStroke { node, layer, kind, heals } = move active
     // Taken out, because the document can't be read while its tiles change.

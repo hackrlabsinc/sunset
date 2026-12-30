@@ -30,8 +30,18 @@ pub fn Touch.reach(t: Touch) -> u64 {
     }
 }
 
-/// Changes a picture that has `reach` more pixels on each side than `area`, which it returns.
-pub fn Touch.apply(t: Touch, move from: Picture, area: Area) -> Picture {
+/// What a touch makes of each value that a tile can have, if that is slow to find out, or nothing.
+fn Touch.curve(t: Touch) -> Vec<f32> {
+    match t {
+        .Lighten { tones: .Midtones, exposure } => [lighten(from_word(i.to_u16()), .Midtones, exposure) for i in 0..65536u64]
+        .Darken { tones: .Midtones, exposure } => [darken(from_word(i.to_u16()), .Midtones, exposure) for i in 0..65536u64]
+        _ => []
+    }
+}
+
+/// Changes a picture that has `reach` more pixels on each side than `area`, which it returns. `curve`
+/// is that of the touch.
+fn Touch.apply(t: Touch, move from: Picture, area: Area, curve: [f32]) -> Picture {
     match t {
         .Blur { radius } => { soften(mut from.pixels, from.area.width, 4, radius); return from.part(area) }
         .Sharpen { amount } => {
@@ -54,6 +64,14 @@ pub fn Touch.apply(t: Touch, move from: Picture, area: Area) -> Picture {
         let a = out.pixels[i * 4 + 3]
         if a <= 0.0 { continue }
         let c = [out.pixels[i * 4] / a, out.pixels[i * 4 + 1] / a, out.pixels[i * 4 + 2] / a]
+        if !curve.is_empty() {
+            let words = [to_word(c[0]), to_word(c[1]), to_word(c[2])]
+            // Without alpha, all of them come straight from a tile.
+            if from_word(words[0]) == c[0] && from_word(words[1]) == c[1] && from_word(words[2]) == c[2] {
+                for k in 0..3u64 { out.pixels[i * 4 + k] = unit(curve[words[k].to_u64()]) * a }
+                continue
+            }
+        }
         let changed = match t {
             .Lighten { tones, exposure } => [lighten(c[0], tones, exposure), lighten(c[1], tones, exposure), lighten(c[2], tones, exposure)]
             .Darken { tones, exposure } => [darken(c[0], tones, exposure), darken(c[1], tones, exposure), darken(c[2], tones, exposure)]
