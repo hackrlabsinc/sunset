@@ -1,0 +1,42 @@
+/// Tests of the lines over the document.
+namespace sunset
+
+priv fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// How far a place is from the edge between two pixels of the screen.
+priv fn gap(place: f32, corner: f32, pixels: f32) -> f32 {
+    let p = (place + corner) * pixels
+    std.f32.abs(p - std.f32.round(p))
+}
+
+test "level and upright lines cover whole pixels at every scale and place" {
+    for pixels in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+        for k in 0..23u64 {
+            let place = 40.0 + k.to_f32() * 0.137
+            let m = Marks { size: ui.Size { w: 500.0, h: 500.0 }, pixels, corner: at(48.0, 71.3) }
+            m.line(at(place, 10.0), at(place, 90.0), thin(ACCENT))
+            m.line(at(10.0, place), at(90.0, place), ui.canvas.StrokeStyle { width: 2.5, ink: DARK })
+            m.box([at(place, place), at(place + 80.0, place), at(place + 80.0, place + 50.0), at(place, place + 50.0)], thin(ACCENT))
+            m.knob(at(place, place), 8.0, LIGHT)
+            for (a, b, style) in m.lines {
+                let half = style.width * 0.5
+                if a.x == b.x { assert(gap(a.x - half, 48.0, pixels) < 0.01 && gap(a.x + half, 48.0, pixels) < 0.01) }
+                else { assert(a.y == b.y && gap(a.y - half, 71.3, pixels) < 0.01 && gap(a.y + half, 71.3, pixels) < 0.01) }
+            }
+            // Nothing moves by more than half a pixel, and boxes stay closed.
+            assert(std.f32.abs(m.lines[0].0.x - place) * pixels < 0.51)
+            for i in 0..4 { let (end, start) = (m.lines[2 + i].1, m.lines[2 + (i + 1) % 4].0); assert(end.x == start.x && end.y == start.y) }
+            // The handle is in the middle of the corner.
+            let (left, right, _) = m.lines[6]
+            assert(std.f32.abs((left.x + right.x) * 0.5 - m.lines[2].0.x) < 0.001 && left.y == m.lines[2].0.y)
+        }
+    }
+}
+
+test "slanted lines and wide ones stay where they are" {
+    let m = Marks { size: ui.Size { w: 500.0, h: 500.0 } }
+    m.line(at(10.3, 10.3), at(60.7, 42.1), thin(ACCENT))
+    m.line(at(10.3, 20.3), at(60.7, 20.3), ui.canvas.StrokeStyle { width: 18.4, ink: ACCENT })
+    assert(m.lines[0].0.x == 10.3 && m.lines[0].1.y == 42.1 && m.lines[0].2.width == 1.0)
+    assert(m.lines[1].0.y == 20.3 && m.lines[1].2.width == 18.4)
+}

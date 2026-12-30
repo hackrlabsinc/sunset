@@ -11,9 +11,57 @@ const LIGHT: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
 struct Marks {
     lines: Vec<(ui.canvas.Pt, ui.canvas.Pt, ui.canvas.StrokeStyle)> = []
     size: ui.Size
+    /// Pixels of the screen in a point.
+    pixels: f32 = 1.0
+    /// Where the viewer is in the window, as its lines have to fit the pixels of the screen.
+    corner: ui.canvas.Pt = ui.canvas.Pt { x: 0.0, y: 0.0 }
 }
 
-fn Marks.line(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) {
+/// Level and upright lines cover whole pixels. Between two pixels, both would get half of a line.
+fn Marks.line(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) { m.strip([a, b], false, style) }
+
+/// Lines from each point to the next one. Points between two such lines move with them.
+fn Marks.strip(mut m: Marks, points: [ui.canvas.Pt], is_closed: bool, style: ui.canvas.StrokeStyle) {
+    let count = points.len()
+    if count < 2 { return }
+    let lines = if is_closed { count } else { count - 1 }
+    let is_thin = style.width <= MOST_SHARP
+    let sharp = points.to_vec()
+    if is_thin {
+        for i in 0..lines {
+            let (a, b, next) = (points[i], points[(i + 1) % count], (i + 1) % count)
+            if is_same(a.x, b.x) { let x = m.sharp(a.x, m.corner.x); sharp[i].x = x; sharp[next].x = x }
+            if is_same(a.y, b.y) { let y = m.sharp(a.y, m.corner.y); sharp[i].y = y; sharp[next].y = y }
+        }
+    }
+    for i in 0..lines {
+        let next = (i + 1) % count
+        let is_straight = is_same(points[i].x, points[next].x) || is_same(points[i].y, points[next].y)
+        m.add(sharp[i], sharp[next], if is_thin && is_straight { ui.canvas.StrokeStyle { width: m.sharp_width(style.width), ..style } } else { style })
+    }
+}
+
+/// Wider ones are areas, such as selected text, which have to end where others start.
+priv const MOST_SHARP: f32 = 4.0
+
+priv fn is_same(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+/// How many pixels a line of one point takes.
+priv fn Marks.thin_pixels(m: Marks) -> f32 { std.num.max(std.f32.round(m.pixels), 1.0) }
+
+/// The closest middle for a thin line that covers whole pixels.
+priv fn Marks.sharp(m: Marks, at: f32, corner: f32) -> f32 {
+    let half = m.thin_pixels() * 0.5
+    (std.f32.floor((at + corner) * m.pixels - half + 0.5) + half) / m.pixels - corner
+}
+
+/// The closest width that covers whole pixels around the same middle as a thin line.
+priv fn Marks.sharp_width(m: Marks, width: f32) -> f32 {
+    let thin = m.thin_pixels()
+    (thin + 2.0 * std.f32.round(std.num.max(width * m.pixels - thin, 0.0) * 0.5)) / m.pixels
+}
+
+priv fn Marks.add(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) {
     let is_out = (a.x < -20.0 && b.x < -20.0) || (a.y < -20.0 && b.y < -20.0) || (a.x > m.size.w + 20.0 && b.x > m.size.w + 20.0) || (a.y > m.size.h + 20.0 && b.y > m.size.h + 20.0)
     if !is_out { m.lines.push((a, b, style)) }
 }
@@ -27,13 +75,17 @@ priv fn Marks.outlined(mut m: Marks, a: ui.canvas.Pt, b: ui.canvas.Pt) {
 }
 
 fn Marks.box(mut m: Marks, corners: [ui.canvas.Pt], style: ui.canvas.StrokeStyle) {
-    for i in 0..corners.len() { m.line(corners[i], corners[(i + 1) % corners.len()], style) }
+    m.strip(corners, true, style)
 }
 
 /// A small square around a place, filled with `fill`.
 fn Marks.knob(mut m: Marks, p: ui.canvas.Pt, side: f32, fill: ui.Color) {
-    m.line(ui.canvas.Pt { x: p.x - side * 0.5, y: p.y }, ui.canvas.Pt { x: p.x + side * 0.5, y: p.y }, ui.canvas.StrokeStyle { width: side, ink: ACCENT })
-    m.line(ui.canvas.Pt { x: p.x - side * 0.5 + 1.0, y: p.y }, ui.canvas.Pt { x: p.x + side * 0.5 - 1.0, y: p.y }, ui.canvas.StrokeStyle { width: side - 2.0, ink: fill })
+    // In the middle of the lines that meet there.
+    let (x, y) = (m.sharp(p.x, m.corner.x), m.sharp(p.y, m.corner.y))
+    let width = m.sharp_width(side)
+    for (size, ink) in [(width, ACCENT), (width - 2.0 * m.sharp_width(1.0), fill)] {
+        m.add(ui.canvas.Pt { x: x - size * 0.5, y }, ui.canvas.Pt { x: x + size * 0.5, y }, ui.canvas.StrokeStyle { width: size, ink })
+    }
 }
 
 priv const LINES_IN_CANVAS: u64 = 250
@@ -57,7 +109,7 @@ priv fn corners_of(space: bloodyui.ViewerSpace, b: shape.Bounds) -> Vec<ui.canva
 
 /// Everything over the open document.
 fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs {} {
-    let m = Marks { size: space.size }
+    let m = Marks { size: space.size, pixels: std.num.max(app.scale, 0.1), corner: tab.viewer.corner() }
     if space.scale <= 0.0 { return move m }
     if app.shell.has_grid { m.grid(space, tab.document.setup.grid) }
     if tab.document.setup.perspective is .Some(grid) { m.perspective(space, grid) }
@@ -112,10 +164,7 @@ priv fn Marks.perspective(mut m: Marks, space: bloodyui.ViewerSpace, grid: shape
 fn Marks.path(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, style: ui.canvas.StrokeStyle) {
     let scale = space.scale.to_f64()
     for line in path.flatten(shape.Matrix { a: scale, d: scale, e: space.rect.x.to_f64(), f: space.rect.y.to_f64() }, 0.3) {
-        for i in 1..line.points.len() + if line.is_closed { 1 } else { 0 } {
-            let (a, b) = (line.points[i - 1], line.points[i % line.points.len()])
-            m.line(ui.canvas.Pt { x: a.x.to_f32(), y: a.y.to_f32() }, ui.canvas.Pt { x: b.x.to_f32(), y: b.y.to_f32() }, style)
-        }
+        m.strip([ui.canvas.Pt { x: p.x.to_f32(), y: p.y.to_f32() } for p in line.points], line.is_closed, style)
     }
 }
 
