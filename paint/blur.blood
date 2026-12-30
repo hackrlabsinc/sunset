@@ -89,6 +89,8 @@ pub fn Mask.blur(mut m: Mask, radius: f32) { blur_values(mut m.values, m.area.wi
 pub fn Picture.blur(mut p: Picture, radius: f32) { blur_values(mut p.pixels, p.area.width, 4, radius, radius) }
 
 priv const FAR: f32 = 1.0e12
+/// Less than any alpha that a tile can keep. A blur leaves such values where there is nothing.
+priv const LEAST: f32 = 0.00001
 
 /// The squared distances along one line, from those of its pixels alone.
 priv fn distance_line(f: [f32], mut out: [f32], mut places: [u64], mut borders: [f32]) {
@@ -126,7 +128,7 @@ pub fn Mask.distance(m: Mask) -> Mask {
     let squares: Vec<f32> = []
     for value in m.values {
         let gap = unit(1.0 - value)
-        squares.push(if value <= 0.0 { FAR } else { gap * gap })
+        squares.push(if value < LEAST { FAR } else { gap * gap })
     }
     let longest = std.num.max(width, height)
     let line: Vec<f32> = Vec.filled(longest, 0.0)
