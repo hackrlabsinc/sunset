@@ -1,0 +1,65 @@
+namespace paint
+
+/// A layer that is red on the left of x = 50 and blue on the right.
+fn halves() -> Tiles {
+    let p = Picture.filled(Area { width: 200, height: 60 }, Color { b: 1.0 })
+    for y in 0..60u64 { for x in 0..50u64 { p.pixels[(y * 200 + x) * 4] = 1.0; p.pixels[(y * 200 + x) * 4 + 2] = 0.0 } }
+    Tiles.of(p)
+}
+
+fn smeared(mut t: Tiles, smear: Smear, from: f64, to: f64) {
+    let journal: Vec<TileChange> = []
+    let stroke = SmearStroke.start(Brush { size: 20.0, spacing: 0.05, ..Brush {} }, smear, pen_at(from, 30.0), 0, 0, 1)
+    stroke.extend(pen_at(to, 30.0))
+    stroke.draw(mut t, .None, mut journal)
+}
+
+test "smudging pulls a color along, and less with less strength" {
+    let (strong, weak) = (halves(), halves())
+    smeared(mut strong, .Smudge { strength: 0.9, paint: .None }, 30.0, 150.0)
+    smeared(mut weak, .Smudge { strength: 0.4, paint: .None }, 30.0, 150.0)
+    assert strong.color_at(80, 30).r > 0.4 && strong.color_at(80, 30).r > weak.color_at(80, 30).r + 0.2
+    assert strong.color_at(60, 50).r == 0.0 && strong.color_at(60, 30).a == 1.0
+    assert weak.color_at(55, 30).r > weak.color_at(100, 30).r + 0.1
+}
+
+test "full strength drags the first pixels on forever" {
+    let t = halves()
+    smeared(mut t, .Smudge { strength: 1.0, paint: .None }, 30.0, 150.0)
+    assert t.color_at(140, 30).r > 0.99
+}
+
+test "smudging one color changes nothing" {
+    let t = paper(100, 60, Color { r: 0.3, g: 0.6, b: 0.9 })
+    smeared(mut t, .Smudge { strength: 0.8, paint: .None }, 30.0, 70.0)
+    let c = t.color_at(50, 30)
+    assert is_near(c.r, 0.3, 0.0001) && is_near(c.g, 0.6, 0.0001) && c.a == 1.0
+}
+
+test "a finger with paint leaves it at the start" {
+    let t = paper(200, 60, WHITE)
+    smeared(mut t, .Smudge { strength: 0.6, paint: .Some(BLACK) }, 30.0, 150.0)
+    assert t.color_at(30, 30).r < 0.5 && t.color_at(148, 30).r > 0.9
+}
+
+test "a dry brush paints its own color until it runs out" {
+    let t = paper(200, 60, WHITE)
+    smeared(mut t, .Mixer(MixerBrush { color: Color { r: 1.0 }, wet: 0.0, load: 0.1, mix: 0.0 }), 20.0, 180.0)
+    let (start, end) = (t.color_at(20, 30), t.color_at(175, 30))
+    assert start.g < 0.01 && start.r > 0.99 && end.g > 0.99
+}
+
+test "a wet brush mixes its color with the one below" {
+    let t = paper(200, 60, Color { b: 1.0 })
+    smeared(mut t, .Mixer(MixerBrush { color: Color { r: 1.0 }, wet: 0.8, load: 1.0, mix: 0.7 }), 20.0, 180.0)
+    let c = t.color_at(100, 30)
+    assert c.r > 0.25 && c.b > 0.5 && is_near(c.r + c.b, 1.0, 0.01) && c.a == 1.0
+}
+
+test "smudging works on a mask" {
+    let t = Tiles.mask(0.0)
+    let journal: Vec<TileChange> = []
+    t.write_mask(Mask.filled(Area { width: 50, height: 60 }, 1.0), mut journal)
+    smeared(mut t, .Smudge { strength: 0.95, paint: .None }, 30.0, 90.0)
+    assert t.value_at(60, 30) > 0.4 && t.value_at(60, 55) == 0.0
+}
