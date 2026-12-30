@@ -245,3 +245,14 @@ test "what undo leaves counts as a change" {
         assert d.history.position != saved && d.turn > seen
     }
 }
+
+test "a kept selection comes back in its place" {
+    let d = Document.new(10, 10)
+    for id in 1..4u64 { d.make("Keep selection", [.Keep { id, selection: .Some(KeptSelection { id, name: "$id", tiles: paint.Tiles.mask(1.0) }) }]) }
+    d.make("Forget selection", [.Keep { id: 1, selection: .None }])
+    assert [one.id for one in d.kept] == [2, 3]
+    assert d.undo() && [one.id for one in d.kept] == [1, 2, 3]
+    d.make("Rename selection", [.Keep { id: 2, selection: .Some(KeptSelection { id: 2, name: "Two", tiles: paint.Tiles.mask(1.0) }) }])
+    assert [one.name.clone() for one in d.kept] == ["1", "Two", "3"]
+    assert d.undo() && [one.name.clone() for one in d.kept] == ["1", "2", "3"]
+}

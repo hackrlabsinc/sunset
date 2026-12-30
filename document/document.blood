@@ -437,8 +437,13 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
         .Keep { id, selection } => {
             let old: Option<KeptSelection> = .None
             let others: Vec<KeptSelection> = []
-            for one in move std.mem.take(mut d.kept) { if one.id == id { old = .Some(move one) } else { others.push(move one) } }
-            if move selection is .Some(added) { others.push(move added) }
+            let next = move selection
+            // They are in the order of their numbers, so one that comes back gets its place again.
+            for one in move std.mem.take(mut d.kept) {
+                if one.id >= id && std.mem.take(mut next) is .Some(added) { others.push(move added) }
+                if one.id == id { old = .Some(move one) } else { others.push(move one) }
+            }
+            if move next is .Some(added) { others.push(move added) }
             d.kept = move others
             .Some(.Keep { id, selection: move old })
         }
