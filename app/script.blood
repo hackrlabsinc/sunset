@@ -6,6 +6,8 @@
 /// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
 /// - `glide X Y X2 Y2 FRAMES EVENTS` moves there with that many pointer events in each frame, and
 ///   prints how long the frames took
+/// - `repeat COUNT STEP` does a step such as `scroll` or `key` that many times with a frame after each,
+///   and prints how long they took. The step `rest` does nothing, to see what an idle window costs.
 /// - `right X Y` clicks there with the right button
 /// - `scroll X Y DY` turns the wheel there
 /// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
@@ -35,6 +37,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
             }
             "nodes" => print_nodes(scene, rest)
             "glide" => if !glide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "repeat" => if !repeat(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             "right" => if !right_click(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             _ => if !act(mut scene, mut app, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
         }
@@ -99,10 +102,43 @@ priv fn glide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Sce
         drawing += end - prepared
         times.push(end - start)
     }
+    print_times("glide", move times, input, before, drawing)
+    true
+}
+
+/// Does a step again and again without waiting between frames.
+priv fn repeat(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+} {
+    if words.len() < 3 { return false }
+    let count = std.num.max(std.num.parse_u64(words[1]) ?? return false, 1)
+    let step = words[2..words.len()].to_vec()
+    let rest = std.text.join(words[3..words.len()].to_vec(), " ")
+    let (input, before, drawing): (u64, u64, u64) = (0, 0, 0)
+    let times: Vec<u64> = []
+    for _ in 0..count {
+        let start = std.perf.now_ns()
+        if step[0] == "rest" { send(mut scene, mut app, .Tick { now_ns: start }) } else if !act(mut scene, mut app, step, rest) { return false }
+        let handled = std.perf.now_ns()
+        if before_frame(mut app, mut window) { scene.invalidate() }
+        let prepared = std.perf.now_ns()
+        turns.draw_frame(mut window, mut scene, app, draw)
+        let end = std.perf.now_ns()
+        input += handled - start
+        before += prepared - handled
+        drawing += end - prepared
+        times.push(end - start)
+    }
+    print_times("repeat ${std.text.join(step, " ")}", move times, input, before, drawing)
+    true
+}
+
+/// Prints the middle and the slowest of `times`, and the average share of each part of a frame.
+priv fn print_times(name: str, move times: Vec<u64>, input: u64, before: u64, drawing: u64) needs { std.sys.Stdio } {
+    let frames = times.len()
     times.sort()
     let ms: fn(u64) -> str = { ns => "${(ns / 10_000).to_f64() / 100.0}" }
-    std.sys.Stdio.eprintln("glide: ${ms(times[frames / 2])} ms per frame, slowest ${ms(times[frames - 1])} (events ${ms(input / frames)}, before ${ms(before / frames)}, draw ${ms(drawing / frames)})")
-    true
+    std.sys.Stdio.eprintln("$name: ${ms(times[frames / 2])} ms per frame, slowest ${ms(times[frames - 1])} (events ${ms(input / frames)}, before ${ms(before / frames)}, draw ${ms(drawing / frames)})")
 }
 
 /// The other steps can't say which button they press.
