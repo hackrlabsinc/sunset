@@ -29,6 +29,8 @@ struct Look {
     children: u64
     x: i64
     y: i64
+    /// Where the masks of the filters are, which can move alone.
+    masks: Vec<(i64, i64, Option<shape.Matrix>)>
 }
 
 /// What a node covers, as `Node.bounds` and `Node.reach` tell. Paths with many points take a while.
@@ -220,7 +222,7 @@ priv fn Cache.prepare_filters(mut c: Cache, d: Document, node: Node, scale: f64)
 }
 
 priv fn Node.look(n: Node) -> Look {
-    let out = Look { filters: n.props.filters.clone(), matrix: .None, children: 0, x: 0, y: 0 }
+    let out = Look { filters: n.props.filters.clone(), matrix: .None, children: 0, x: 0, y: 0, masks: [(part.mask.x, part.mask.y, part.mask.lift) for part in n.filter_masks] }
     for child in n.children { out.children = out.children.wrapping_mul(1_000_003).wrapping_add(child.stamp()) }
     match n.content {
         .Pixels(pixels) => { out.matrix = pixels.lift; out.x = pixels.x; out.y = pixels.y }

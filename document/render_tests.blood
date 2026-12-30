@@ -183,3 +183,14 @@ test "changes of a copy never look like those before it" {
     let _ = other.apply(.Shift { id: 20, x: 1, y: 0 })
     assert other.find(20) is .Some(moved) && moved.revision > 50
 }
+
+test "a filter mask that moves alone shows" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = mixed(Props {})
+        let mask = LayerMask { tiles: paint.Tiles.of_mask(paint.Mask.filled(paint.Area { width: 40, height: 40 }, 1.0)), x: 160, y: 70 }
+        let _ = d.apply(.FilterMask { id: 3, mask_id: 9, mask: .Some(move mask) })
+        let _ = d.apply(.Props { id: 3, props: Props { filters: [LiveFilter { filter: .GaussianBlur { radius: 30.0 }, mask: 9 }] } })
+        check_change(d, 1.0, .Shift { id: 3, x: 40, y: 20 })
+        check_change(d, 1.0, .Lift { id: 3, lift: .Some(shape.Matrix.moving(shape.at(20.5, 10.0))) })
+    }
+}
