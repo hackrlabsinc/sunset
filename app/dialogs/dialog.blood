@@ -264,6 +264,7 @@ pub fn App.close_tab(mut app: App, index: u64) {
     if index >= app.tabs.len() { return }
     if index == app.current { app.finish_typing(); app.cancel_drag() }
     if app.tabs[index].has_changes() {
+        if index != app.current { app.finish_typing(); app.cancel_drag() }
         app.current = index
         app.dialogs.kind = .Unsaved { tab: app.tabs[index].key }
     } else { app.close_now(index) }

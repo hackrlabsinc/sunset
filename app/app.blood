@@ -243,6 +243,7 @@ priv fn picked_in(path: shape.Path, points: [PointRef]) -> Vec<Vec<bool>> {
 
 /// Shows a document in a new tab.
 pub fn App.open_document(mut app: App, move d: document.Document, path: str) {
+    app.finish_typing()
     d.reserve_ids()
     let first: Vec<u64> = if d.nodes.is_empty() { [] } else { [d.nodes[d.nodes.len() - 1].id] }
     let position = d.history.position

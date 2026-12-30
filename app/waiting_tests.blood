@@ -133,3 +133,20 @@ test "a mirror is played with the line that it was recorded with" {
         assert(is_like(app.tabs[1], copy.tabs[0]))
     }
 }
+
+test "typing ends when another document shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        for way in 0..2u64 {
+            let app = two_tabs()
+            app.tabs[0].saved_at = 77
+            app.set_tool(.Text)
+            let cmds = ui.Cmds.new<Msg>()
+            app.release_text(Touch { at: shape.at(10.0, 40.0), from: shape.at(10.0, 40.0), mods: ui.Mods {}, clicks: 1, reach: 1.0 }, mut cmds)
+            assert(app.current == 1 && app.tools.typing is .Some(_))
+            if way == 0 { cmds = on(mut app, .CloseTab(0), move cmds) } else { app.dialogs.kind = .New; cmds = on(mut app, .Dialog(.Confirm), move cmds) }
+            assert(app.current != 1 && app.tools.typing is .None)
+            // Without letters, the text goes away.
+            assert(app.tabs[1].document.nodes.len() == 4)
+        }
+    }
+}
