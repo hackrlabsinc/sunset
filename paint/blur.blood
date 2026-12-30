@@ -31,7 +31,7 @@ priv fn box_rows(from: [f32], mut to: [f32], width: u64, channels: u64, size: u6
         let line = from[row * stride..(row + 1) * stride]
         for c in 0..channels {
             let (first, last) = (line[c], line[(width - 1) * channels + c])
-            let sum = first * (half + 1).to_f32()
+            let sum = first * half.to_f32()
             for i in 0..half { sum += if i < width { line[i * channels + c] } else { last } }
             for x in 0..width {
                 sum += if x + half < width { line[(x + half) * channels + c] } else { last }
@@ -48,7 +48,7 @@ priv fn box_columns(from: [f32], mut to: [f32], stride: u64, size: u64) {
     let share = 1.0 / size.to_f32()
     let height = from.len() / stride
     let last = (height - 1) * stride
-    let sums: Vec<f32> = [from[i] * (half + 1).to_f32() for i in 0..stride]
+    let sums: Vec<f32> = [from[i] * half.to_f32() for i in 0..stride]
     for y in 0..half {
         let at = if y < height { y * stride } else { last }
         for i in 0..stride { sums[i] += from[at + i] }

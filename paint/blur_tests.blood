@@ -11,6 +11,12 @@ test "a blur keeps the sum and spreads evenly" {
     assert m.at(20, 20) > m.at(18, 20) && m.at(18, 20) > m.at(14, 20)
 }
 
+test "a blur keeps an even mask as it is up to its edges" {
+    let m = Mask.filled(Area { width: 30, height: 20 }, 0.75)
+    m.blur(4.0)
+    for value in m.values { assert std.f32.abs(value - 0.75) < 0.00001 }
+}
+
 test "distances are those to the nearest covered pixel" {
     let m = Mask.filled(Area { width: 20, height: 20 }, 0.0)
     m.values[5 * 20 + 5] = 1.0
