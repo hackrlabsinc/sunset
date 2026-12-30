@@ -64,6 +64,8 @@ pub fn Stroke.outline(s: Stroke, lines: [Polyline], tolerance: f64) -> Vec<Polyl
             continue
         }
         let total = clean.length()
+        // A straight line has to follow the profile between its ends too.
+        if !s.profile.is_empty() { clean = in_steps(clean, total / 128.0) }
         if s.dashes.is_empty() || !has_length(s.dashes) { s.outline_line(clean, 0.0, total, tolerance, mut out) } else {
             for (dash, from) in cut_dashes(clean, s.dashes, s.dash_offset) { s.outline_line(dash, from, total, tolerance, mut out) }
         }
@@ -72,7 +74,7 @@ pub fn Stroke.outline(s: Stroke, lines: [Polyline], tolerance: f64) -> Vec<Polyl
     out
 }
 
-priv fn has_length(dashes: [f64]) -> bool {
+fn has_length(dashes: [f64]) -> bool {
     let sum: f64 = 0.0
     for dash in dashes { sum += dash }
     sum > 0.0001
@@ -92,6 +94,20 @@ priv fn without_repeats(line: Polyline) -> Polyline {
     Polyline { points: move points, is_closed }
 }
 
+/// The same line with more points, so that none of its parts is longer than `longest`.
+priv fn in_steps(line: Polyline, longest: f64) -> Polyline {
+    let points: Vec<Point> = []
+    let count = line.points.len()
+    for i in 0..count {
+        let (from, to) = (line.points[i], line.points[(i + 1) % count])
+        points.push(from)
+        if i + 1 == count && !line.is_closed { break }
+        let steps = std.num.clamp(std.f64.ceil(from.distance(to) / longest), 1.0, 256.0).to_u64()
+        for step in 1..steps { points.push(from.mix(to, step.to_f64() / steps.to_f64())) }
+    }
+    Polyline { points: move points, is_closed: line.is_closed }
+}
+
 /// The dashes of a line, each with how far along the line it starts.
 priv fn cut_dashes(line: Polyline, dashes: [f64], offset: f64) -> Vec<(Polyline, f64)> {
     let period: f64 = 0.0
@@ -102,6 +118,7 @@ priv fn cut_dashes(line: Polyline, dashes: [f64], offset: f64) -> Vec<(Polyline,
     let out: Vec<(Polyline, f64)> = []
     let index: u64 = 0
     let at = offset - std.f64.floor(offset / period) * period
+    if at == 0.0 && dashes[0] <= 0.0 { out.push((dot_towards(line.points[0], line.points[1]), 0.0)) }
     while at >= std.num.max(dashes[index % dashes.len()], 0.0) {
         at -= std.num.max(dashes[index % dashes.len()], 0.0)
         index = (index + 1) % count
@@ -126,7 +143,7 @@ priv fn cut_dashes(line: Polyline, dashes: [f64], offset: f64) -> Vec<(Polyline,
             left = std.num.max(dashes[index % dashes.len()], 0.0)
             // Dots have no length, but would never end the loop.
             if left == 0.0 && index % 2 == 0 {
-                out.push((Polyline { points: [here, here.plus(points[i].minus(from).unit().times(0.0001))] }, travelled + done))
+                out.push((dot_towards(here, points[i]), travelled + done))
                 current = []
                 index = (index + 1) % count
                 left = std.num.max(dashes[index % dashes.len()], 0.01)
@@ -140,8 +157,11 @@ priv fn cut_dashes(line: Polyline, dashes: [f64], offset: f64) -> Vec<(Polyline,
     out
 }
 
+/// A dash without a length, which still has a direction.
+priv fn dot_towards(from: Point, to: Point) -> Polyline { Polyline { points: [from, from.plus(to.minus(from).unit().times(0.0001))] } }
+
 /// Half of the width on both sides, at a share of the whole path.
-priv fn Stroke.halves(s: Stroke, share: f64) -> (f64, f64) {
+fn Stroke.halves(s: Stroke, share: f64) -> (f64, f64) {
     let half = s.width * 0.5
     if s.profile.is_empty() { return (half, half) }
     let before = s.profile[0]
@@ -268,18 +288,23 @@ priv fn Stroke.add_arrow(s: Stroke, arrow: Arrow, end: Point, ahead: Point, tole
     let side = ahead.turned()
     // From a head at the origin that points to the right.
     let m = Matrix { a: ahead.x * size, b: ahead.y * size, c: side.x * size, d: side.y * size, e: end.x, f: end.y }
+    if arrow == .Circle { return out.push(Polyline { points: circle_points(end, 1.8 * size, tolerance), is_closed: true }) }
+    for part in arrow_parts(arrow) { push_placed(m, part, mut out) }
+}
+
+/// The polygons of an arrowhead at the origin that points to the right. A circle has none.
+fn arrow_parts(arrow: Arrow) -> Vec<Vec<Point>> {
     match arrow {
-        .None => ()
-        .Triangle => push_placed(m, [at(3.0, 0.0), at(-1.0, 2.0), at(-1.0, -2.0)], mut out)
-        .Stealth => push_placed(m, [at(3.0, 0.0), at(-1.5, 2.0), at(-0.5, 0.0), at(-1.5, -2.0)], mut out)
-        .Open => {
-            push_placed(m, [at(1.4, 0.0), at(0.0, 0.0), at(-2.0, 2.0), at(-1.3, 2.7)], mut out)
-            push_placed(m, [at(1.4, 0.0), at(0.0, 0.0), at(-2.0, -2.0), at(-1.3, -2.7)], mut out)
-        }
-        .Circle => out.push(Polyline { points: circle_points(end, 1.8 * size, tolerance), is_closed: true })
-        .Square => push_placed(m, [at(-1.6, -1.6), at(1.6, -1.6), at(1.6, 1.6), at(-1.6, 1.6)], mut out)
-        .Diamond => push_placed(m, [at(2.2, 0.0), at(0.0, 2.2), at(-2.2, 0.0), at(0.0, -2.2)], mut out)
-        .Bar => push_placed(m, [at(0.0, -2.2), at(1.0, -2.2), at(1.0, 2.2), at(0.0, 2.2)], mut out)
+        .None | .Circle => []
+        .Triangle => [[at(3.0, 0.0), at(-1.0, 2.0), at(-1.0, -2.0)]]
+        .Stealth => [[at(3.0, 0.0), at(-1.5, 2.0), at(-0.5, 0.0), at(-1.5, -2.0)]]
+        .Open => [
+            [at(1.4, 0.0), at(0.0, 0.0), at(-2.0, 2.0), at(-1.3, 2.7)]
+            [at(1.4, 0.0), at(0.0, 0.0), at(-2.0, -2.0), at(-1.3, -2.7)]
+        ]
+        .Square => [[at(-1.6, -1.6), at(1.6, -1.6), at(1.6, 1.6), at(-1.6, 1.6)]]
+        .Diamond => [[at(2.2, 0.0), at(0.0, 2.2), at(-2.2, 0.0), at(0.0, -2.2)]]
+        .Bar => [[at(0.0, -2.2), at(1.0, -2.2), at(1.0, 2.2), at(0.0, 2.2)]]
     }
 }
 
