@@ -352,3 +352,24 @@ test "parts also fit with strong filters" {
     for pattern in HALFTONE_SHAPES { check_parts(.HalftonePattern { size: 9.0, contrast: 20.0, pattern, ink: BLACK, paper: WHITE }, layer) }
     for texture in TEXTURES { check_parts(.Texturizer { texture, size: 70.0, relief: 100.0, angle: 45.0 }, layer) }
 }
+
+test "a row of clouds is the same as each of its pixels" {
+    for (left, y, size) in [(-37i64, 12.5f64, 40.0f64), (1000, -3.5, 7.3), (-5, 0.5, 1.0), (3, 700.5, 512.0)] {
+        let line: Vec<f32> = Vec.filled(150, 0.0)
+        cloud_row(left, y, size, 9, mut line.view_of_mut())
+        for i in 0..line.len() { assert line[i] == cloud_at((left + i.to_i64()).to_f64() + 0.5, y, size, 9) }
+    }
+}
+
+test "parts of a wave and of a halftone fit together" {
+    let p = Picture.clear(Area { width: 90, height: 70 })
+    for i in 0..p.pixels.len() { p.pixels[i] = if i % 4 == 3 { 1.0 } else { chance((i / 4 % 90 / 6).to_i64(), (i / 360 / 5 * 4 + i % 4).to_i64()) } }
+    let wave = Filter.Wave { count: 4.0, shortest: 9.0, longest: 50.0, height: 14.0, across: 100.0, down: 60.0, form: .Triangle, seed: 3.0, outside: .Wrap }
+    for f in [wave, Filter.ColorHalftone { size: 7.0, cyan: 15.0, magenta: 75.0, yellow: 0.0, black: 45.0 }] {
+        let all = on(f, p)
+        assert all.pixels != p.pixels
+        let part = Area { x: 31, y: 18, width: 40, height: 33 }
+        let one = filtered(f, p, part)
+        for y in part.y..part.bottom() { for x in part.x..part.right() { for k in 0..4u64 { assert is_close(one.at(x, y)[k], all.at(x, y)[k], 0.00001) } } }
+    }
+}

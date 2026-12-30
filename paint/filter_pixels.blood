@@ -197,9 +197,47 @@ fn noise_at(x: f64, y: f64, seed: u32) -> f32 {
 priv const DIRECTIONS: [[f32; 2]; 8] = [[1.0, 0.0], [0.7071, 0.7071], [0.0, 1.0], [-0.7071, 0.7071], [-1.0, 0.0], [-0.7071, -0.7071], [0.0, -1.0], [0.7071, -0.7071]]
 
 @inline(always)
+priv fn noise_direction(column: i64, row: i64, seed: u32) -> [f32; 2] { DIRECTIONS[std.num.min((chance_of(column, row, seed) * 8.0).to_u64(), 7)] }
+
+@inline(always)
 priv fn noise_slope(column: i64, row: i64, seed: u32, x: f32, y: f32) -> f32 {
-    let direction = DIRECTIONS[std.num.min((chance_of(column, row, seed) * 8.0).to_u64(), 7)]
+    let direction = noise_direction(column, row, seed)
     direction[0] * x + direction[1] * y
+}
+
+/// `cloud_at` for the middles of a row of pixels that starts at `left`. The corners of a cell stay the same
+/// for many pixels.
+fn cloud_row(left: i64, y: f64, size: f64, seed: u32, mut to: [f32]) {
+    for value in mut to { value = 0.0 }
+    let (share, cell): (f32, f64) = (0.5, std.num.max(size, 1.0))
+    let octave: u32 = 0
+    while cell >= 1.0 && octave < 10 {
+        let number = seed + octave * 101
+        let top = std.f64.floor(y / cell)
+        let (row, ty) = (top.to_i64(), (y / cell - top).to_f32())
+        let sy = ty * ty * ty * (ty * (ty * 6.0 - 15.0) + 10.0)
+        let i: u64 = 0
+        while i < to.len() {
+            let start = std.f64.floor(((left + i.to_i64()).to_f64() + 0.5) / cell)
+            let column = start.to_i64()
+            let (a, b) = (noise_direction(column, row, number), noise_direction(column + 1, row, number))
+            let (c, d) = (noise_direction(column, row + 1, number), noise_direction(column + 1, row + 1, number))
+            while i < to.len() {
+                let place = ((left + i.to_i64()).to_f64() + 0.5) / cell - start
+                if place >= 1.0 { break }
+                let tx = place.to_f32()
+                let sx = tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0)
+                let (one, two) = (a[0] * tx + a[1] * ty, b[0] * (tx - 1.0) + b[1] * ty)
+                let (three, four) = (c[0] * tx + c[1] * (ty - 1.0), d[0] * (tx - 1.0) + d[1] * (ty - 1.0))
+                let (above, below) = (one + (two - one) * sx, three + (four - three) * sx)
+                to[i] += (above + (below - above) * sy) * 1.5 * share
+                i += 1
+            }
+        }
+        share *= 0.5
+        cell *= 0.5
+        octave += 1
+    }
 }
 
 /// Noise with finer and finer details, down to those of one pixel. `size` is that of the largest.

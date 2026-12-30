@@ -5,9 +5,13 @@ namespace paint
 fn Picture.clouds(area: Area, frame: shape.Bounds, size: f32, seed: f32, dark: Color, light: Color) -> Picture {
     let out = Picture.clear(area)
     let inside = if frame.is_nothing() { area } else { Area.of_bounds(frame).common(area) }
-    out.redraw(inside) { _, x, y =>
-        let c = mix_rgb(dark.parts(), light.parts(), unit(0.5 + 0.9 * cloud_at(x.to_f64() + 0.5, y.to_f64() + 0.5, size.to_f64(), seed.to_u32())))
-        [c[0], c[1], c[2], 1.0]
+    let line: Vec<f32> = Vec.filled(inside.width, 0.0)
+    for row in inside.y..inside.bottom() {
+        cloud_row(inside.x, row.to_f64() + 0.5, size.to_f64(), seed.to_u32(), mut line.view_of_mut())
+        out.redraw(Area { y: row, height: 1, ..inside }) { _, x, _ =>
+            let c = mix_rgb(dark.parts(), light.parts(), unit(0.5 + 0.9 * line[(x - inside.x).to_u64()]))
+            [c[0], c[1], c[2], 1.0]
+        }
     }
     out
 }
