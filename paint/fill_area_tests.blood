@@ -57,7 +57,7 @@ test "a removed spot takes the light of its surroundings" {
         let p = Picture.filled(Area { width: 120, height: 100 }, WHITE)
         for i in 0..120 * 100u64 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.2 + (i % 120).to_f32() / 200.0 } }
         let hole = block(p.area, Area { x: 50, y: 40, width: 18, height: 18 })
-        let (largest, _) = gaps(remove_spot(spoiled(p, hole), hole, .None, 1), p, hole)
+        let (largest, _) = gaps(fill_content(spoiled(p, hole), hole, .None, 1), p, hole)
         assert largest < 0.03
     }
 }

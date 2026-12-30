@@ -56,7 +56,7 @@ test "a fill doesn't copy from what isn't usable" {
         let p = Picture.filled(Area { width: 160, height: 80 }, Color { r: 1.0 })
         for i in 0..160 * 80u64 { if i % 160 >= 80 { p.pixels[i * 4] = 0.0; p.pixels[i * 4 + 1] = 1.0 } }
         let hole = block(p.area, Area { x: 66, y: 26, width: 28, height: 28 })
-        let filled = fill_content(p, hole, .Some(block(p.area, Area { width: 66, height: 80 })), 1)
+        let filled = fill_content(p.clone(), hole, .Some(block(p.area, Area { width: 66, height: 80 })), 1)
         for y in 28..52i64 { for x in 68..92i64 { assert filled.at(x, y)[0] > 0.95 && filled.at(x, y)[1] < 0.05 } }
     }
 }
@@ -80,7 +80,7 @@ fn roughness(p: Picture, area: Area) -> f32 {
 test "a large hole gets the same texture as what is around it" {
     provide { std.tasks.PoolTasks } {
         let inside = Area { x: 300, y: 300, width: 200, height: 200 }
-        let area = content_area(inside)
+        let area = content_area(inside, 200)
         let p = Picture.filled(area, WHITE)
         for i in 0..area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = grain_noise((i % area.width).to_f32() / 1250.0, (i / area.width).to_f32() / 1250.0, 160, 1) } }
         let hole = block(area, inside)
@@ -97,23 +97,27 @@ test "looking for better patches finds the same whether or not it asks neighbors
         let is_hole = Vec.from_fn(width * height) { i => i % width >= 20 && i % width < 42 && i / width >= 15 && i / width < 36 }
         let wanted = Vec.from_fn(is_hole.len()) { i => i % width >= 17 && i % width < 45 && i / width >= 12 && i / width < 39 }
         let usable = Vec.from_fn(is_hole.len()) { i => !wanted[i] && i % width >= 3 && i % width < width - 3 && i / width >= 3 && i / width < height - 3 }
-        let choices = [i.to_u32() for i in 0..usable.len() if usable[i]]
         let level = FillLevel.of(width, height, move pixels, move is_hole)
-        let quick = level.improve(start_places(wanted, width, usable, choices, .None, 1, 5), true, usable, choices, 1)
-        let full = level.improve(start_places(wanted, width, usable, choices, .None, 1, 5), true, usable, choices, 1)
+        let quick = start_places(MarkedPixels.of(wanted, width), width, usable, .None, 1, 5)
+        level.improve(mut quick, true, usable, EVERYWHERE, 1)
+        let full = start_places(MarkedPixels.of(wanted, width), width, usable, .None, 1, 5)
+        level.improve(mut full, true, usable, EVERYWHERE, 1)
         let stayed: u64 = 0
         for pass in 2..7u64 {
-            quick = level.improve(quick, false, usable, choices, pass)
-            full = level.improve(full, true, usable, choices, pass)
-            assert quick.from == full.from
-            assert quick.cost == full.cost
-            for i in 0..wanted.len() { if wanted[i] && !quick.is_new[i] { stayed += 1 } }
+            level.improve(mut quick, false, usable, EVERYWHERE, pass)
+            level.improve(mut full, true, usable, EVERYWHERE, pass)
+            for i in quick.targets.places { assert quick.now[i.to_u64()].from == full.now[i.to_u64()].from && quick.now[i.to_u64()].cost == full.now[i.to_u64()].cost }
+            for i in 0..wanted.len() { if wanted[i] && !quick.now[i].is_new { stayed += 1 } }
         }
         assert stayed > 100
     }
 }
 
 test "comparing patches only stops early for those that are worse" {
+    provide { std.tasks.PoolTasks } { check_comparing() }
+}
+
+fn check_comparing() needs { std.tasks.Tasks } {
     let (width, height) = (40u64, 30u64)
     let level = FillLevel.of(width, height, Vec.from_fn(width * height * 4) { i => ((i * 7919 + i / 4 * 31) % 97).to_f32() / 97.0 }, Vec.from_fn(width * height) { i => i % width >= 8 && i % width < 30 && i / width >= 6 && i / width < 24 })
     // The first one is deep in the hole, where little is trusted.
@@ -128,4 +132,42 @@ test "comparing patches only stops early for those that are worse" {
         }
     }
     assert level.trust_around(2 * width + 9) == 0.0
+}
+
+test "tiny values of a mask next to a hole don't belong to it" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 140, height: 120 }, WHITE)
+        for i in 0..140 * 120u64 { if i % 140 % 12 < 6 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.1 } } }
+        let hole = block(p.area, Area { x: 50, y: 40, width: 40, height: 20 })
+        let rough = hole.part(hole.area)
+        for value in mut rough.values { value = std.num.max(value, 0.0000001) }
+        assert fill_content(p.clone(), rough, .None, 1).pixels == fill_content(p.clone(), hole, .None, 1).pixels
+    }
+}
+
+test "every pixel that patches near a hole are compared by is trusted" {
+    provide { std.tasks.PoolTasks } {
+        let (width, height) = (70u64, 60u64)
+        // A slanted line, which goes over the side.
+        let is_hole = Vec.from_fn(width * height) { i => let (x, y) = (i % width, i / width); x + 12 >= y * 2 && x < y * 2 }
+        let near = near_marked(is_hole, width)
+        let level = FillLevel.of(width, height, Vec.filled(width * height * 4, 0.5), is_hole.clone())
+        for i in 0..near.len() {
+            if !near[i] { continue }
+            for y in (i / width).saturating_sub(3)..std.num.min(i / width + 4, height) {
+                for at in y * width + (i % width).saturating_sub(3)..y * width + std.num.min(i % width + 4, width) {
+                    assert if is_hole[at] { level.trust[at * 4 + 3] >= 0.05 && level.trust[at * 4 + 3] < 1.0 } else { level.trust[at * 4 + 3] == 1.0 }
+                }
+            }
+        }
+    }
+}
+
+test "a spot in the corner of a picture is filled" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 90, height: 80 }, Color { r: 0.3, g: 0.6, b: 0.4 })
+        let hole = block(p.area, Area { width: 30, height: 25 })
+        let (largest, _) = gaps(fill_content(spoiled(p, hole), hole, .None, 1), p, hole)
+        assert largest < 0.001
+    }
 }

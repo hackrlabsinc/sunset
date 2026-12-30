@@ -180,10 +180,10 @@ priv fn App.line_mask(app: App, points: [shape.Point], area: paint.Area) -> pain
 }
 
 /// What the pixels of a layer look like in an area of the document.
-fn Tab.layer_picture(tab: Tab, id: u64, area: paint.Area) -> paint.Picture {
+fn Tab.layer_picture(tab: Tab, id: u64, area: paint.Area) -> paint.Picture needs { std.tasks.Tasks } {
     let .Some(node) = tab.document.find(id) else { return paint.Picture.clear(area) }
     let .Pixels(pixels) = node.content else { return paint.Picture.clear(area) }
-    let out = pixels.tiles.read(area.moved(-pixels.x, -pixels.y))
+    let out = pixels.tiles.read_wide(area.moved(-pixels.x, -pixels.y))
     out.area = area
     out
 }
@@ -193,21 +193,23 @@ fn App.release_spot(mut app: App, points: [shape.Point], mut cmds: ui.Cmds<Msg>)
     let i = app.current
     let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
     let covered = bounds_around(points).grown(app.tools.brush.size.to_f64() * 0.5 + 1.0)
-    let hole = paint.Area.of_bounds(covered).common(app.tabs[i].document.area())
+    let all = app.tabs[i].document.area()
+    let hole = paint.Area.of_bounds(covered).common(all)
     if hole.is_empty() { return }
-    let mask = app.line_mask(points, paint.content_area(hole))
-    app.tabs[i].replace_content("Spot healing", id, mask, app.tools.turn)
+    // There is nothing to copy outside of the document.
+    let mask = app.line_mask(points, paint.content_area(hole, app.tools.brush.size.to_u64()).common(all))
+    app.tabs[i].replace_content("Spot healing", id, mask, hole, app.tools.turn)
 }
 
-/// Fills what a mask covers in a layer from around it.
-priv fn Tab.replace_content(mut tab: Tab, name: str, id: u64, mask: paint.Mask, seed: u64) needs { std.tasks.Tasks } {
+/// Fills what a mask covers in a layer from around it. All of that is in `hole`.
+priv fn Tab.replace_content(mut tab: Tab, name: str, id: u64, mask: paint.Mask, hole: paint.Area, seed: u64) needs { std.tasks.Tasks } {
     let picture = tab.layer_picture(id, mask.area)
-    let result = paint.remove_spot(picture, mask, .None, seed)
+    let result = paint.fill_content(move picture, mask, .None, seed)
     tab.document.begin(name)
-    tab.document.edit_tiles(id, .Content, mask.area) { mut tiles, x, y, mut journal =>
-        let moved = result.part(result.area)
-        moved.area = mask.area.moved(-x, -y)
-        tiles.write(moved, mut journal)
+    tab.document.edit_tiles(id, .Content, hole) { mut tiles, x, y, mut journal =>
+        let moved = result.part(hole)
+        moved.area = hole.moved(-x, -y)
+        tiles.write_wide(moved, mut journal)
     }
     tab.document.commit()
 }
@@ -216,9 +218,14 @@ priv fn Tab.replace_content(mut tab: Tab, name: str, id: u64, mask: paint.Mask, 
 fn App.fill_from_around(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
     let i = app.current
     let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
-    let mask = if app.tabs[i].document.selection is .Some(tiles) { tiles.read_mask(paint.content_area(tiles.used_area())) } else { return app.tell(.Neutral, "Select what to fill first", mut cmds) }
+    let (mask, hole) = if app.tabs[i].document.selection is .Some(tiles) {
+        let all = app.tabs[i].document.area()
+        let hole = tiles.used_area().common(all)
+        if hole.is_empty() { return }
+        (tiles.read_mask(paint.content_area(hole, std.num.max(hole.width, hole.height)).common(all)), hole)
+    } else { return app.tell(.Neutral, "Select what to fill first", mut cmds) }
     app.tools.turn += 1
-    app.tabs[i].replace_content("Fill from surroundings", id, mask, app.tools.turn)
+    app.tabs[i].replace_content("Fill from surroundings", id, mask, hole, app.tools.turn)
 }
 
 /// The selection, or everything without one.

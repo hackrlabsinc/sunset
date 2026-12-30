@@ -5,7 +5,8 @@ namespace paint
 /// How far a patch goes from its middle.
 priv const PATCH_REACH: i64 = 3
 priv const PATCH_SIDE: u64 = 7
-priv const NO_PLACE: u32 = 0xffffffff
+/// No patch fits around the first pixel.
+priv const NO_PLACE: u32 = 0
 
 /// A picture at one size, while its hole fills up.
 struct FillLevel {
@@ -13,95 +14,159 @@ struct FillLevel {
     height: u64
     pixels: Vec<f32>
     is_hole: Vec<bool>
+    hole: MarkedPixels
     /// How much the four numbers of a pixel count when patches are compared. Pixels in the middle
-    /// of the hole are only guesses at first.
+    /// of the hole are only guesses at first. It is 0 far from the hole, where nobody asks.
     trust: Vec<f32>
 }
 
-/// The pixel that each pixel near the hole takes its patch from, and how different the two are.
-struct FillPlaces {
-    from: Vec<u32>
-    cost: Vec<f32>
-    /// Which ones `improve` changed the last time.
-    is_new: Vec<bool>
+/// The pixel that a pixel takes its patch from, and how different the two are.
+@derive(Copy, Eq)
+struct FillPlace {
+    from: u32 = NO_PLACE
+    cost: f32 = 0.0
+    /// Whether `improve` changed it the last time.
+    is_new: bool = false
 }
 
-/// How much to read around a hole for `fill_content`.
-pub fn content_area(hole: Area) -> Area { hole.grown(std.num.clamp(std.num.max(hole.width, hole.height) * 3 / 4, 40, 600)) }
+/// The places of all pixels near the hole.
+struct FillPlaces {
+    targets: MarkedPixels
+    now: Vec<FillPlace>
+    /// Room for `improve` to write to.
+    next: Vec<FillPlace>
+}
+
+/// How much to read around a hole for `fill_content`. A long and thin one only needs what is close, by its
+/// `thickness`.
+pub fn content_area(hole: Area, thickness: u64) -> Area { hole.grown(std.num.clamp(thickness * 3 / 4, 40, 600)) }
+
+/// Less than this can't be seen. The mask of a shape has tiny values from rounding next to it, sometimes on
+/// more pixels than the shape has.
+priv const LEAST_COVER: f32 = 0.002
 
 /// Fills what `hole` covers with what is around it in `p`, which has the same area. Pixels where
 /// `usable` is 0 aren't copied from. The same seed gives the same result.
-pub fn fill_content(p: Picture, hole: Mask, usable: Option<view Mask>, seed: u64) -> Picture needs { std.tasks.Tasks } {
-    let (width, height) = (p.area.width, p.area.height)
-    let is_hole = [value > 0.0 for value in hole.values]
-    if !is_hole.contains(true) { return p.part(p.area) }
-    let is_known = Vec.from_fn(is_hole.len()) { i => !is_hole[i] && if usable is .Some(m) { m.values[i] >= 0.5 } else { true } }
-    let levels: Vec<FillLevel> = [FillLevel.of(width, height, p.pixels.clone(), is_hole.clone())]
+///
+/// Most pixels are far from a thin hole. Large arrays start with zeros, which take no time or memory until
+/// something else is written, and only pixels close to the hole get something else.
+pub fn fill_content(move p: Picture, hole: Mask, usable: Option<view Mask>, seed: u64) -> Picture needs { std.tasks.Tasks } {
+    let area = p.area
+    let is_hole: Vec<bool> = Vec.filled(hole.values.len(), false)
+    std.tasks.par_for_chunks_mut<bool>(mut is_hole.view_of_mut(), PIXELS_AT_ONCE) { part, mut out => for i in 0..out.len() { out[i] = hole.values[part * PIXELS_AT_ONCE + i] >= LEAST_COVER } }
+    if !is_hole.contains(true) { return p }
+    let is_known: Vec<bool> = Vec.filled(is_hole.len(), false)
+    std.tasks.par_for_chunks_mut<bool>(mut is_known.view_of_mut(), PIXELS_AT_ONCE) { part, mut out =>
+        for i in 0..out.len() {
+            let at = part * PIXELS_AT_ONCE + i
+            out[i] = !is_hole[at] && if usable is .Some(m) { m.values[at] >= 0.5 } else { true }
+        }
+    }
+    let levels: Vec<FillLevel> = [FillLevel.of(area.width, area.height, move p.pixels, move is_hole)]
+    let old = [std.simd.f32x4.load_slice(levels[0].pixels, i.to_u64() * 4) for i in levels[0].hole.places]
     let known: Vec<Vec<bool>> = [move is_known]
     while std.num.min(levels[levels.len() - 1].width, levels[levels.len() - 1].height) > 32 {
         let last = levels.len() - 1
         known.push(halved_known(known[last], levels[last].width))
         levels.push(levels[last].halved())
     }
-    if !fill_levels(mut levels, known, seed) { return fill_smoothly(p, hole) }
-    let filled = Picture { area: p.area, pixels: std.mem.take(mut levels[0].pixels) }
-    let out = p.part(p.area)
-    out.mix(filled, 1.0, .Some(hole))
+    let is_filled = fill_levels(mut levels, known, seed)
+    let out = Picture { area, pixels: std.mem.take(mut levels[0].pixels) }
+    for k in 0..old.len() {
+        let i = levels[0].hole.places[k].to_u64()
+        let new = if is_filled { std.simd.f32x4.load_slice(out.pixels, i * 4) } else { old[k] }
+        std.simd.f32x4.store_slice(old[k] + (new - old[k]) * std.simd.f32x4.splat(hole.values[i]), mut out.pixels, i * 4)
+    }
+    if is_filled { out } else { fill_smoothly(out, hole) }
+}
+
+/// Some pixels in order, and where each row starts in them.
+struct MarkedPixels {
+    places: Vec<u32>
+    /// The last one is where the last row ends.
+    starts: Vec<u32>
+}
+
+fn MarkedPixels.of(marked: [bool], width: u64) -> MarkedPixels needs { std.tasks.Tasks } {
+    let rows = std.tasks.par_map_dynamic([y for y in 0..marked.len() / width], ROWS) { y => [i.to_u32() for i in y * width..(y + 1) * width if marked[i]] }
+    let out = MarkedPixels { places: [], starts: [0] }
+    for row in rows {
+        for i in row { out.places.push(i) }
+        out.starts.push(out.places.len().to_u32())
+    }
     out
 }
 
-fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Vec<bool>) -> FillLevel {
-    let trust: Vec<f32> = Vec.with_capacity(is_hole.len() * 4)
-    for hole in is_hole { for _ in 0..4 { trust.push(if hole { 0.0 } else { 1.0 }) } }
+/// From how far away a pixel can be compared with one in the hole: a patch around a patch.
+priv const TRUST_REACH: u64 = 6
+
+fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Vec<bool>) -> FillLevel needs { std.tasks.Tasks } {
+    let hole = MarkedPixels.of(is_hole, width)
+    let trust: Vec<f32> = Vec.filled(is_hole.len() * 4, 0.0)
     // Goes inwards from the rim, a ring at a time.
     let queue: Vec<u64> = []
-    for i in 0..is_hole.len() { if !is_hole[i] && touches_hole(is_hole, width, i) { queue.push(i) } }
+    for at in hole.places {
+        let i = at.to_u64()
+        if !touches_known(is_hole, width, i) { continue }
+        for y in (i / width).saturating_sub(TRUST_REACH)..std.num.min(i / width + TRUST_REACH + 1, height) {
+            for near in y * width + (i % width).saturating_sub(TRUST_REACH)..y * width + std.num.min(i % width + TRUST_REACH + 1, width) {
+                if !is_hole[near] { for k in 0..4u64 { trust[near * 4 + k] = 1.0 } }
+            }
+        }
+        for k in 0..4u64 { trust[i * 4 + k] = 0.88 }
+        queue.push(i)
+    }
     let next: u64 = 0
     while next < queue.len() {
         let i = queue[next]
         next += 1
         let value = std.num.max(trust[i * 4] * 0.88, 0.05)
         for (exists, other) in [(i % width > 0, i.wrapping_sub(1)), (i % width + 1 < width, i + 1), (i >= width, i.wrapping_sub(width)), (i + width < is_hole.len(), i + width)] {
-            if !exists || trust[other * 4] > 0.0 { continue }
+            if !exists || !is_hole[other] || trust[other * 4] > 0.0 { continue }
             for k in 0..4u64 { trust[other * 4 + k] = value }
             queue.push(other)
         }
     }
-    FillLevel { width, height, pixels: move pixels, is_hole: move is_hole, trust: move trust }
+    FillLevel { width, height, pixels: move pixels, is_hole: move is_hole, hole: move hole, trust: move trust }
 }
 
-priv fn touches_hole(is_hole: [bool], width: u64, i: u64) -> bool {
-    (i % width > 0 && is_hole[i - 1]) || (i % width + 1 < width && is_hole[i + 1]) || (i >= width && is_hole[i - width]) || (i + width < is_hole.len() && is_hole[i + width])
+priv fn touches_known(is_hole: [bool], width: u64, i: u64) -> bool {
+    (i % width > 0 && !is_hole[i - 1]) || (i % width + 1 < width && !is_hole[i + 1]) || (i >= width && !is_hole[i - width]) || (i + width < is_hole.len() && !is_hole[i + width])
 }
 
 /// A pixel of the half size is only outside of the hole if all of its pixels are.
-priv fn FillLevel.halved(level: FillLevel) -> FillLevel {
+priv fn FillLevel.halved(level: FillLevel) -> FillLevel needs { std.tasks.Tasks } {
     let (width, height) = ((level.width + 1) / 2, (level.height + 1) / 2)
     let pixels: Vec<f32> = Vec.filled(width * height * 4, 0.0)
-    let is_hole: Vec<bool> = Vec.filled(width * height, false)
-    for i in 0..width * height {
-        let known: f32 = 0.0
-        for y in i / width * 2..std.num.min(i / width * 2 + 2, level.height) {
-            for x in i % width * 2..std.num.min(i % width * 2 + 2, level.width) {
-                let from = y * level.width + x
-                if level.is_hole[from] { is_hole[i] = true; continue }
-                known += 1.0
-                for k in 0..4u64 { pixels[i * 4 + k] += level.pixels[from * 4 + k] }
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 4 * ROWS) { part, mut out =>
+        for i in 0..out.len() / 4 {
+            let (left, top) = (i % width * 2, (part * ROWS + i / width) * 2)
+            let (sum, known) = (std.simd.f32x4.splat(0.0), 0.0f32)
+            for y in top..std.num.min(top + 2, level.height) {
+                for from in y * level.width + left..y * level.width + std.num.min(left + 2, level.width) {
+                    if !level.is_hole[from] { sum = sum + std.simd.f32x4.load_slice(level.pixels, from * 4); known += 1.0 }
+                }
             }
+            if known > 0.0 { std.simd.f32x4.store_slice(sum / std.simd.f32x4.splat(known), mut out, i * 4) }
         }
-        if known > 0.0 { for k in 0..4u64 { pixels[i * 4 + k] /= known } }
     }
+    let is_hole: Vec<bool> = Vec.filled(width * height, false)
+    for at in level.hole.places { is_hole[at.to_u64() / level.width / 2 * width + at.to_u64() % level.width / 2] = true }
     FillLevel.of(width, height, move pixels, move is_hole)
 }
 
-priv fn halved_known(known: [bool], width: u64) -> Vec<bool> {
+priv fn halved_known(known: [bool], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
     let height = known.len() / width
     let half = (width + 1) / 2
-    Vec.from_fn(half * ((height + 1) / 2)) { i =>
-        let (x, y) = (i % half * 2, i / half * 2)
-        let (right, below) = (std.num.min(x + 1, width - 1), std.num.min(y + 1, height - 1))
-        known[y * width + x] && known[y * width + right] && known[below * width + x] && known[below * width + right]
+    let out: Vec<bool> = Vec.filled(half * ((height + 1) / 2), false)
+    std.tasks.par_for_chunks_mut<bool>(mut out.view_of_mut(), half * ROWS) { part, mut made =>
+        for i in 0..made.len() {
+            let (x, y) = (i % half * 2, (part * ROWS + i / half) * 2)
+            let (right, below) = (std.num.min(x + 1, width - 1), std.num.min(y + 1, height - 1))
+            made[i] = known[y * width + x] && known[y * width + right] && known[below * width + x] && known[below * width + right]
+        }
     }
+    out
 }
 
 /// Fills the hole at every size, from the smallest to the first. False if there is too little to
@@ -117,28 +182,50 @@ priv fn fill_levels(mut levels: Vec<FillLevel>, known: [Vec<bool>], seed: u64) -
             let hole = Mask { area: Area { width, height }, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in levels[index].is_hole] }
             levels[index].pixels = fill_smoothly(Picture { area: hole.area, pixels: std.mem.take(mut levels[index].pixels) }, hole).pixels
         }
-        let wanted = near_marked(levels[index].is_hole, width)
-        let unknown = near_marked([!is_in for is_in in known[index]], width)
-        let usable: Vec<bool> = Vec.filled(unknown.len(), false)
-        let reach = PATCH_REACH.to_u64()
-        for y in reach..height.saturating_sub(reach) { for i in y * width + reach..(y * width + width).saturating_sub(reach) { usable[i] = !unknown[i] } }
-        let choices = [i.to_u32() for i in 0..usable.len() if usable[i]]
+        let usable = middles_of(known[index], width)
         // A tiny size may have no whole patch outside of the hole, and a larger one still can.
-        if choices.len() < 16 { continue }
-        let places = start_places(wanted, width, usable, choices, coarse, if index + 1 < levels.len() { levels[index + 1].width } else { 1 }, seed)
+        if !has_many(usable) { continue }
+        let places = start_places(MarkedPixels.of(near_marked(levels[index].is_hole, width), width), width, usable, coarse, if index + 1 < levels.len() { levels[index + 1].width } else { 1 }, seed)
         if !is_first { levels[index].vote(places, false) }
-        let rounds: u64 = if is_first { 16 } else if width * height > 300000 { 2 } else { 5 }
+        let rounds: u64 = if is_first { 16 } else if levels[index].hole.places.len() <= LARGE_HOLE { 5 } else if index > 0 { 2 } else { 1 }
         for round in 0..rounds {
-            for pass in 0..3u64 { places = levels[index].improve(places, pass == 0, usable, choices, seed + (index * 1000 + round * 4 + pass) * 7919) }
+            for pass in 0..3u64 { levels[index].improve(mut places, pass == 0, usable, if is_first { EVERYWHERE } else { NEARBY }, seed + (index * 1000 + round * 4 + pass) * 7919) }
             levels[index].vote(places, index == 0 && round + 1 == rounds)
         }
         coarse = .Some(move places)
     }
     coarse is .Some(_)
 }
+/// A hole with more pixels than this is slow, and starts with places from the smaller size that are good.
+priv const LARGE_HOLE: u64 = 100000
+
+/// How far from the best place so far to look for a better one. The smallest size looks at all of the
+/// picture, and the others start with what it found.
+const EVERYWHERE: i64 = 0x100000000
+priv const NEARBY: i64 = 32
+
+/// Which pixels have a patch around them that is marked in full.
+priv fn middles_of(marked: [bool], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
+    let (height, reach) = (marked.len() / width, PATCH_REACH.to_u64())
+    let missing: Vec<bool> = Vec.filled(marked.len(), false)
+    std.tasks.par_for_chunks_mut<bool>(mut missing.view_of_mut(), PIXELS_AT_ONCE) { part, mut out => for i in 0..out.len() { out[i] = !marked[part * PIXELS_AT_ONCE + i] } }
+    let near = near_marked(missing, width)
+    let out: Vec<bool> = Vec.filled(marked.len(), false)
+    std.tasks.par_for_chunks_mut<bool>(mut out.view_of_mut(), width) { y, mut line =>
+        if y >= reach && y + reach < height { for x in reach..width.saturating_sub(reach) { line[x] = !near[y * width + x] } }
+    }
+    out
+}
+
+/// Whether enough are marked to choose from.
+priv fn has_many(marked: [bool]) -> bool {
+    let count: u64 = 0
+    for is_in in marked { if is_in { count += 1; if count == 16 { return true } } }
+    false
+}
 
 /// Which pixels have a marked one in the patch around them.
-priv fn near_marked(marked: [bool], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
+fn near_marked(marked: [bool], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
     let height = marked.len() / width
     let reach = PATCH_REACH.to_u64()
     let rows: Vec<bool> = Vec.filled(marked.len(), false)
@@ -164,19 +251,32 @@ priv fn stirred(seed: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A usable place by chance. There has to be one.
+priv fn any_place(usable: [bool], dice: u64) -> u64 {
+    let place = dice % usable.len()
+    for turn in 0..64u64 {
+        if usable[place] { return place }
+        place = stirred(dice + turn + 1) % usable.len()
+    }
+    while !usable[place] { place = (place + 1) % usable.len() }
+    place
+}
+
 /// Takes the places of the size half as large, or any.
-fn start_places(wanted: [bool], width: u64, usable: [bool], choices: [u32], coarse: Option<FillPlaces>, coarse_width: u64, seed: u64) -> FillPlaces needs { std.tasks.Tasks } {
-    let out = FillPlaces { from: Vec.filled(wanted.len(), NO_PLACE), cost: Vec.filled(wanted.len(), 0.0), is_new: Vec.filled(wanted.len(), true) }
-    std.tasks.par_for_chunks_mut<u32>(mut out.from.view_of_mut(), width) { y, mut line =>
-        for x in 0..line.len() {
-            let i = y * width + x
-            if !wanted[i] { continue }
-            line[x] = choices[stirred(seed + i + 1) % choices.len()]
-            let .Some(known) = coarse else { continue }
-            let from = known.from[y / 2 * coarse_width + x / 2]
-            if from == NO_PLACE { continue }
-            let place = (from.to_u64() / coarse_width * 2 + y % 2) * width + from.to_u64() % coarse_width * 2 + x % 2
-            if place < usable.len() && usable[place] { line[x] = place.to_u32() }
+fn start_places(move targets: MarkedPixels, width: u64, usable: [bool], coarse: Option<FillPlaces>, coarse_width: u64, seed: u64) -> FillPlaces needs { std.tasks.Tasks } {
+    let out = FillPlaces { targets: move targets, now: Vec.filled(usable.len(), FillPlace {}), next: Vec.filled(usable.len(), FillPlace {}) }
+    let targets: view MarkedPixels = out.targets
+    std.tasks.par_for_chunks_mut<FillPlace>(mut out.now.view_of_mut(), width) { y, mut line =>
+        for target in targets.places.view_of()[targets.starts[y].to_u64()..targets.starts[y + 1].to_u64()] {
+            let i = target.to_u64()
+            let x = i - y * width
+            line[x].is_new = true
+            if coarse is .Some(known) {
+                let from = known.now[y / 2 * coarse_width + x / 2].from
+                let place = (from.to_u64() / coarse_width * 2 + y % 2) * width + from.to_u64() % coarse_width * 2 + x % 2
+                if from != NO_PLACE && place < usable.len() && usable[place] { line[x].from = place.to_u32(); continue }
+            }
+            line[x].from = any_place(usable, stirred(seed + i + 1)).to_u32()
         }
     }
     out
@@ -247,86 +347,100 @@ fn FillLevel.difference_at_side(level: FillLevel, target: u64, from: u64) -> f32
 /// Looks for better places: those next to where the neighbors copy from, and random ones closer and
 /// closer to the best so far. If the pixels didn't change since the last time, a neighbor that didn't
 /// change either has nothing better to offer than it had then.
-fn FillLevel.improve(level: FillLevel, places: FillPlaces, has_new_pixels: bool, usable: [bool], choices: [u32], seed: u64) -> FillPlaces needs { std.tasks.Tasks } {
+fn FillLevel.improve(level: FillLevel, mut places: FillPlaces, has_new_pixels: bool, usable: [bool], farthest: i64, seed: u64) needs { std.tasks.Tasks } {
+    let (targets, starts, old, width) = (places.targets.places.view_of(), places.targets.starts.view_of(), places.now.view_of(), level.width)
+    std.tasks.par_for_chunks_mut<FillPlace>(mut places.next.view_of_mut(), width * ROWS_AT_ONCE) { part, mut out =>
+        let first = part * ROWS_AT_ONCE
+        for at in targets[starts[first].to_u64()..starts[std.num.min(first + ROWS_AT_ONCE, level.height)].to_u64()] {
+            let target = at.to_u64()
+            out[target - first * width] = level.better_place(old, target, has_new_pixels, usable, farthest, seed)
+        }
+    }
+    std.mem.swap(mut places.now, mut places.next)
+}
+
+/// How many rows a thread looks for places at once.
+priv const ROWS_AT_ONCE: u64 = 4
+
+/// How many pixels a thread works on at once.
+priv const PIXELS_AT_ONCE: u64 = 256
+
+/// Where the parts of a list start that threads take.
+priv fn part_starts(count: u64) -> Vec<u64> { [i * PIXELS_AT_ONCE for i in 0..(count + PIXELS_AT_ONCE - 1) / PIXELS_AT_ONCE] }
+
+/// The best place that `improve` finds for a pixel, and how different the two are.
+@inline(always)
+priv fn FillLevel.better_place(level: FillLevel, places: [FillPlace], target: u64, has_new_pixels: bool, usable: [bool], farthest: i64, seed: u64) -> FillPlace {
     let (width, height) = (level.width.to_i64(), level.height.to_i64())
-    let lines = std.tasks.par_map_dynamic([y for y in 0..level.height], 4) { row =>
-        let line: Vec<(u32, f32)> = Vec.with_capacity(level.width)
-        for column in 0..level.width {
-            let target = row * level.width + column
-            let best = places.from[target]
-            if best == NO_PLACE { line.push((best, 0.0)); continue }
-            let weight = level.trust_around(target)
-            let cost = if has_new_pixels { level.difference(target, weight, best.to_u64(), std.f32.MAX) } else { places.cost[target] }
-            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-4, 0), (4, 0), (0, -4), (0, 4)] {
-                let (x, y) = (column.to_i64() + dx, row.to_i64() + dy)
-                if x < 0 || y < 0 || x >= width || y >= height { continue }
-                let beside = (y * width + x).to_u64()
-                let other = places.from[beside]
-                if other == NO_PLACE || (!has_new_pixels && !places.is_new[beside]) { continue }
-                let place = other.to_i64() - dy * width - dx
-                if place < 0 || place >= width * height || place == best.to_i64() || !usable[place.to_u64()] { continue }
-                let found = level.difference(target, weight, place.to_u64(), cost)
-                if found < cost { cost = found; best = place.to_u32() }
-            }
-            let dice = stirred(seed + target)
-            let reach = std.num.max(width, height) / 2
-            while reach >= 1 {
-                dice = stirred(dice + 1)
-                let span = (reach * 2 + 1).to_u64()
-                let (x, y) = (best.to_i64() % width + (dice % span).to_i64() - reach, best.to_i64() / width + (dice / span % span).to_i64() - reach)
-                reach /= 2
-                if x < 0 || y < 0 || x >= width || y >= height || !usable[(y * width + x).to_u64()] { continue }
-                let found = level.difference(target, weight, (y * width + x).to_u64(), cost)
-                if found < cost { cost = found; best = (y * width + x).to_u32() }
-            }
-            let anywhere = choices[stirred(dice + 1) % choices.len()]
-            let found = level.difference(target, weight, anywhere.to_u64(), cost)
-            if found < cost { cost = found; best = anywhere }
-            line.push((best, cost))
-        }
-        line
+    let (column, row) = ((target % level.width).to_i64(), (target / level.width).to_i64())
+    let old = places[target]
+    let best = old.from
+    let weight = level.trust_around(target)
+    let cost = if has_new_pixels { level.difference(target, weight, best.to_u64(), std.f32.MAX) } else { old.cost }
+    for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-4, 0), (4, 0), (0, -4), (0, 4)] {
+        let (x, y) = (column + dx, row + dy)
+        if x < 0 || y < 0 || x >= width || y >= height { continue }
+        let beside = (y * width + x).to_u64()
+        let other = places[beside]
+        if other.from == NO_PLACE || (!has_new_pixels && !other.is_new) { continue }
+        let place = other.from.to_i64() - dy * width - dx
+        if place < 0 || place >= width * height || place == best.to_i64() || !usable[place.to_u64()] { continue }
+        let found = level.difference(target, weight, place.to_u64(), cost)
+        if found < cost { cost = found; best = place.to_u32() }
     }
-    let out = FillPlaces { from: Vec.with_capacity(places.from.len()), cost: Vec.with_capacity(places.from.len()), is_new: Vec.with_capacity(places.from.len()) }
-    for line in lines {
-        for (from, cost) in line {
-            out.is_new.push(from != places.from[out.from.len()])
-            out.from.push(from)
-            out.cost.push(cost)
-        }
+    let dice = stirred(seed + target)
+    let reach = std.num.min(std.num.max(width, height) / 2, farthest)
+    while reach >= 1 {
+        dice = stirred(dice + 1)
+        let span = (reach * 2 + 1).to_u64()
+        let (x, y) = (best.to_i64() % width + (dice % span).to_i64() - reach, best.to_i64() / width + (dice / span % span).to_i64() - reach)
+        reach /= 2
+        if x < 0 || y < 0 || x >= width || y >= height || !usable[(y * width + x).to_u64()] { continue }
+        let found = level.difference(target, weight, (y * width + x).to_u64(), cost)
+        if found < cost { cost = found; best = (y * width + x).to_u32() }
     }
-    out
+    if farthest >= std.num.max(width, height) / 2 {
+        let anywhere = any_place(usable, stirred(dice + 1))
+        let found = level.difference(target, weight, anywhere, cost)
+        if found < cost { cost = found; best = anywhere.to_u32() }
+    }
+    FillPlace { from: best, cost, is_new: best != old.from }
 }
 
 /// Gives each pixel in the hole the mean of what the patches over it have there. Close matches
 /// count more. The last vote mostly takes the patch in the middle, which keeps textures sharp.
 priv fn FillLevel.vote(mut level: FillLevel, places: FillPlaces, is_last: bool) needs { std.tasks.Tasks } {
-    let (width, height) = (level.width.to_i64(), level.height.to_i64())
-    let next = level.pixels.clone()
     let from: view FillLevel = level
-    std.tasks.par_for_chunks_mut<f32>(mut next.view_of_mut(), level.width * 4) { row, mut out =>
-        for column in 0..from.width {
-            if !from.is_hole[row * from.width + column] { continue }
-            let sum = std.simd.f32x4.splat(0.0)
-            let total: f32 = 0.0
-            for dy in std.num.max(-PATCH_REACH, -row.to_i64())..=std.num.min(PATCH_REACH, height - 1 - row.to_i64()) {
-                for dx in std.num.max(-PATCH_REACH, -column.to_i64())..=std.num.min(PATCH_REACH, width - 1 - column.to_i64()) {
-                    let at = ((row.to_i64() + dy) * width + column.to_i64() + dx).to_u64()
-                    if places.from[at] == NO_PLACE { continue }
-                    let nearness = 1.0 / (1 + dx * dx + dy * dy).to_f32()
-                    let weight = from.trust[at * 4] / (places.cost[at] + 0.0002) * if is_last { nearness * nearness * nearness } else { nearness }
-                    let place = (places.from[at].to_i64() - dy * width - dx).to_u64()
-                    sum = sum + std.simd.f32x4.load_slice(from.pixels, place * 4) * std.simd.f32x4.splat(weight)
-                    total += weight
-                }
-            }
-            if total > 0.0 { std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(1.0 / total), mut out, column * 4) }
+    let parts = std.tasks.par_map_dynamic(part_starts(from.hole.places.len()), 1) { part =>
+        [from.voted(places, i.to_u64(), is_last) for i in from.hole.places.view_of()[part..std.num.min(part + PIXELS_AT_ONCE, from.hole.places.len())]]
+    }
+    let next: u64 = 0
+    for part in parts {
+        for color in part {
+            std.simd.f32x4.store_slice(color, mut level.pixels, level.hole.places[next].to_u64() * 4)
+            next += 1
         }
     }
-    level.pixels = move next
 }
 
-/// Takes away what `hole` covers: fills it with pieces of its surroundings, and fits their light
-/// and color in. All have the same area, for example that of `content_area`.
-pub fn remove_spot(p: Picture, hole: Mask, usable: Option<view Mask>, seed: u64) -> Picture needs { std.tasks.Tasks } {
-    heal(p, fill_content(p, hole, usable, seed), hole)
+/// What the patches over a pixel have there.
+@inline(always)
+priv fn FillLevel.voted(level: FillLevel, places: FillPlaces, i: u64, is_last: bool) -> simd<f32, 4> {
+    let (width, height) = (level.width.to_i64(), level.height.to_i64())
+    let (column, row) = ((i % level.width).to_i64(), (i / level.width).to_i64())
+    let sum = std.simd.f32x4.splat(0.0)
+    let total: f32 = 0.0
+    for dy in std.num.max(-PATCH_REACH, -row)..=std.num.min(PATCH_REACH, height - 1 - row) {
+        for dx in std.num.max(-PATCH_REACH, -column)..=std.num.min(PATCH_REACH, width - 1 - column) {
+            let at = ((row + dy) * width + column + dx).to_u64()
+            let known = places.now[at]
+            if known.from == NO_PLACE { continue }
+            let nearness = 1.0 / (1 + dx * dx + dy * dy).to_f32()
+            let weight = level.trust[at * 4] / (known.cost + 0.0002) * if is_last { nearness * nearness * nearness } else { nearness }
+            let place = (known.from.to_i64() - dy * width - dx).to_u64()
+            sum = sum + std.simd.f32x4.load_slice(level.pixels, place * 4) * std.simd.f32x4.splat(weight)
+            total += weight
+        }
+    }
+    if total > 0.0 { sum * std.simd.f32x4.splat(1.0 / total) } else { std.simd.f32x4.load_slice(level.pixels, i * 4) }
 }

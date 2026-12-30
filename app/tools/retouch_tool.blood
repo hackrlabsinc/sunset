@@ -50,7 +50,7 @@ fn App.release_patch(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) needs {
     app.tabs[i].document.commit()
 }
 
-fn App.press_red_eye(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) {
+fn App.press_red_eye(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
     let i = app.current
     let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
     let (x, y) = (std.f64.floor(touch.at.x).to_i64(), std.f64.floor(touch.at.y).to_i64())
