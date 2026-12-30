@@ -57,6 +57,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
         ActionMenu { title: "File", actions: file_actions(has) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
         ActionMenu { title: "Object", actions: object_actions(has, has_nodes) }
+        ActionMenu { title: "Path", actions: path_actions(has_nodes) }
         ActionMenu { title: "Select", actions: select_actions(app, has, has_nodes) }
         ActionMenu { title: "Adjust", actions: [Action { label: a.title(), msg: .Some(.AddAdjustment(a.clone())), is_disabled: !has } for a in paint.adjustments()] }
         ActionMenu { title: "Filter", actions: filter_actions(has_nodes) }
@@ -97,6 +98,18 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
         command("Bring forward", .Reorder(.Forward), letter(']', CTRL), has_nodes)
         command("Send backward", .Reorder(.Backward), letter('[', CTRL), has_nodes)
         command("Send to back", .Reorder(.ToBack), letter('[', CTRL_SHIFT), has_nodes)
+        grouped(Action { label: "Align", actions: [
+            command("Left edges", .Align(.Left), .None, has_nodes)
+            command("Centers", .Align(.Center), .None, has_nodes)
+            command("Right edges", .Align(.Right), .None, has_nodes)
+            grouped(command("Top edges", .Align(.Top), .None, has_nodes))
+            command("Middles", .Align(.Middle), .None, has_nodes)
+            command("Bottom edges", .Align(.Bottom), .None, has_nodes)
+        ] })
+        Action { label: "Distribute", actions: [
+            command("Across", .Distribute { is_across: true }, .None, has_nodes)
+            command("Down", .Distribute { is_across: false }, .None, has_nodes)
+        ] }
         grouped(command("Merge layers", .Merge, letter('e', CTRL), has_nodes))
         command("Flatten image", .Flatten, .None, has)
         command("Convert to smart object", .MakeSmart, .None, has_nodes)

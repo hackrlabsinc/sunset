@@ -12,6 +12,9 @@ pub enum Command {
     Nudge { x: f64, y: f64 }
     Escape, Finish
     Select(SelectCommand)
+    Path(PathCommand)
+    Align(document.Edge)
+    Distribute { is_across: bool }
     FillFront, FillBack, FillAround
     SwapColors, ResetColors
     BrushLarger, BrushSmaller
@@ -134,6 +137,13 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .MakeSmart => if app.tabs[i].document.make_smart(picked) is .Some(id) { app.tabs[i].pick([id]) }
         .Reorder(order) => app.tabs[i].document.reorder(picked, order)
         .Nudge { x, y } => app.tabs[i].nudge(shape.at(x, y))
+        .Path(what) => app.run_path(what, mut cmds)
+        .Align(edge) => {
+            // One thing lines up with the canvas, and several with each other.
+            let frame = if picked.len() > 1 { app.tabs[i].document.bounds_of(picked) } else { app.tabs[i].document.bounds() }
+            app.tabs[i].document.align(picked, edge, frame)
+        }
+        .Distribute { is_across } => app.tabs[i].document.distribute(picked, is_across)
         .Select(what) => app.run_select(what)
         .FillFront | .FillBack => {
             let mask = app.tabs[i].selected_mask()
