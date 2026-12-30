@@ -3,6 +3,9 @@ namespace files
 
 /// Handles are pointers, which only this package makes and frees.
 pub shareable extern service Native {
+    /// Gives freed memory back to the system.
+    pub fn trim() = "sunset_files_trim"
+
     priv fn blob_length(blob: u64) -> u64 = "sunset_files_blob_length"
     priv fn blob_take(blob: u64, mut out: [u8]) = "sunset_files_blob_take"
     priv fn pack(data: [u8], level: u32, is_last: u32) -> u64 = "sunset_files_pack"

@@ -64,9 +64,13 @@ pub fn main() -> u8 {
 }
 
 /// What happens between frames. Returns whether the window has to draw again.
-pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
+pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, files.Native, std.tasks.Tasks } {
     app.scale = bloodyui.pixels_per_point(window)
-    while app.closing.try_pop() is .Some(tab) { tab.tiles.release(mut window) }
+    if !app.closing.is_empty() {
+        while app.closing.try_pop() is .Some(tab) { tab.tiles.release(mut window) }
+        // Large documents leave gigabytes behind otherwise.
+        files.Native.trim()
+    }
     for i in 0..app.tabs.len() { if i != app.current { app.tabs[i].tiles.release(mut window) } }
     if !app.has_tab() { return false }
     app.update_tones()
