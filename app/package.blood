@@ -9,8 +9,8 @@ Package {
         Dep { name: "lettering", allow_ffi: true }
         Dep { name: "document", allow_ffi: true }
         Dep { name: "files", allow_ffi: true }
-        // BloodyUI v1.3.0.
-        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "24b0004329e90ca6ba076f4f5f41f8826bb92579", path: "lib" }, caps: [.Clock], allow_ffi: true }
+        // BloodyUI v1.4.0.
+        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "1627fa59737d3418d41a4e16eb04ac6f01d1a22b", path: "lib" }, caps: [.Clock], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }
