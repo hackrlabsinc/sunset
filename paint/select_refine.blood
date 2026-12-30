@@ -18,23 +18,31 @@ pub struct EdgeSettings {
 /// Refines the edge of a selection of a picture with the same area.
 pub fn refine_edge(m: Mask, p: Picture, settings: EdgeSettings) -> Mask needs { std.tasks.Tasks } {
     let out = m.part(m.area)
-    if settings.radius > 0.0 {
+    if settings.radius > 0.0 && !m.area.is_empty() {
         let reach = std.num.max(std.f32.round(settings.radius), 1.0).to_u64()
         // The second time, the edge is already close, so that it gets sharper.
         let found = follow_edges(follow_edges(m, p, reach, 0.00001), p, std.num.max(reach / 2, 1), 0.00001)
         // What is far from the edge stays as it is.
         let near = m.values.clone()
         mean_everywhere(mut near, m.area.width, 1, reach)
-        for i in 0..near.len() { if near[i] > 0.001 && near[i] < 0.999 { out.values[i] = std.num.clamp((found.values[i] - 0.1) / 0.8, 0.0, 1.0) } }
+        let part_size = m.area.width * ROWS
+        std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), part_size) { part, mut made =>
+            for i in 0..made.len() {
+                let at = part * part_size + i
+                if near[at] > 0.001 && near[at] < 0.999 { made[i] = unit((found.values[at] - 0.1) / 0.8) }
+            }
+        }
     }
     out.smooth(settings.smooth)
     out.feather(settings.feather)
     let steep = 1.0 / std.num.max(1.0 - std.num.clamp(settings.contrast, 0.0, 1.0), 0.02)
     let power = std.f32.exp2(-2.0 * std.num.clamp(settings.shift, -1.0, 1.0))
     if steep > 1.0 || power != 1.0 {
-        for value in mut out.values {
-            if value <= 0.0 || value >= 1.0 { continue }
-            value = std.num.clamp((std.f32.pow(value, power) - 0.5) * steep + 0.5, 0.0, 1.0)
+        std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), std.num.max(m.area.width * ROWS, 1)) { _, mut made =>
+            for value in mut made {
+                if value <= 0.0 || value >= 1.0 { continue }
+                value = unit((std.f32.pow(value, power) - 0.5) * steep + 0.5)
+            }
         }
     }
     out
@@ -47,8 +55,9 @@ priv const EDGE_BLOCK: u64 = 256
 /// al.). A small `calm` follows weaker edges.
 fn follow_edges(m: Mask, p: Picture, reach: u64, calm: f32) -> Mask needs { std.tasks.Tasks } {
     let blocks: Vec<Area> = []
+    let columns = (m.area.width + EDGE_BLOCK - 1) / EDGE_BLOCK
     for y in 0..(m.area.height + EDGE_BLOCK - 1) / EDGE_BLOCK {
-        for x in 0..(m.area.width + EDGE_BLOCK - 1) / EDGE_BLOCK {
+        for x in 0..columns {
             blocks.push(Area { x: m.area.x + (x * EDGE_BLOCK).to_i64(), y: m.area.y + (y * EDGE_BLOCK).to_i64(), width: EDGE_BLOCK, height: EDGE_BLOCK }.common(m.area))
         }
     }
@@ -57,10 +66,13 @@ fn follow_edges(m: Mask, p: Picture, reach: u64, calm: f32) -> Mask needs { std.
         if m.is_even(block.grown(reach * 2).common(m.area)) { m.part(block) } else { follow_part(m, p, block, reach, calm) }
     }
     let out = Mask.filled(m.area, 0.0)
-    for part in parts {
-        for y in part.area.y..part.area.bottom() {
-            let (from, to) = (part.area.index(part.area.x, y), m.area.index(part.area.x, y))
-            for i in 0..part.area.width { out.values[to + i] = part.values[from + i] }
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), std.num.max(m.area.width, 1) * EDGE_BLOCK) { row, mut made =>
+        for part in parts.view_of()[row * columns..(row + 1) * columns] {
+            let left = (part.area.x - m.area.x).to_u64()
+            for y in 0..part.area.height {
+                let to = y * m.area.width + left
+                copy_values(part.values.view_of()[y * part.area.width..(y + 1) * part.area.width], mut made[to..to + part.area.width])
+            }
         }
     }
     out

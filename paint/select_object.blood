@@ -217,7 +217,7 @@ priv fn Scene.enlarge(s: Scene, inside: [bool], p: Picture, area: Area) -> Mask 
     }
     let wide = follow_edges(out, p, step * 2 + 1, 0.0004)
     let fine = follow_edges(wide, p, step + 1, 0.0001)
-    for value in mut fine.values { value = std.f32.smoothstep(0.12, 0.88, value) }
+    std.tasks.par_for_chunks_mut<f32>(mut fine.values.view_of_mut(), area.width) { _, mut line => for value in mut line { value = std.f32.smoothstep(0.12, 0.88, value) } }
     fine
 }
 
