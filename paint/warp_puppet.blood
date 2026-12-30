@@ -12,11 +12,13 @@ pub struct Puppet {
     left: f64
     top: f64
     columns: u64
-    /// The node at each crossing of the net, or `NO_NODE`.
+    /// The node at each crossing of the net, or `NO_NODE`. They are numbered row by row.
     nodes: Vec<u32>
     rest: Vec<shape.Point>
     /// The nodes around each one: four to the sides, and four across.
     around: Vec<[u32; 8]>
+    /// Nodes one after another that all have eight others around them, as the first one and how many.
+    runs: Vec<(u64, u64)>
     /// Which piece of the picture each node is on.
     piece: Vec<u64>
     /// The nodes of each square, from the top left clockwise.
@@ -42,8 +44,9 @@ pub fn Puppet.of(alpha: Mask, spacing: f64) -> Puppet {
             is_used[((y.to_f64() + 0.5 - top) / size).to_u64() * columns + ((x.to_f64() + 0.5 - left) / size).to_u64()] = true
         }
     }
-    let out = Puppet { spacing: size, left, top, columns, nodes: Vec.filled((columns + 1) * (rows + 1), NO_NODE), rest: [], around: [], piece: [], squares: [], points: [] }
+    let out = Puppet { spacing: size, left, top, columns, nodes: Vec.filled((columns + 1) * (rows + 1), NO_NODE), rest: [], around: [], runs: [], piece: [], squares: [], points: [] }
     if used.is_empty() { return out }
+    let places: Vec<(u64, u64)> = []
     for i in 0..columns * rows {
         // One more square around the picture, so that soft edges aren't cut.
         let (x, y) = (i % columns, i / columns)
@@ -51,8 +54,11 @@ pub fn Puppet.of(alpha: Mask, spacing: f64) -> Puppet {
             if (for column in x.saturating_sub(1)..std.num.min(x + 2, columns) { if is_used[row * columns + column] { break true } } else { false }) { break true }
         } else { false }
         if !is_near { continue }
-        out.squares.push([out.node_at(x, y), out.node_at(x + 1, y), out.node_at(x + 1, y + 1), out.node_at(x, y + 1)])
+        places.push((x, y))
+        for (column, row) in [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)] { out.nodes[row * (columns + 1) + column] = 0 }
     }
+    out.number_nodes()
+    for (x, y) in places { out.squares.push([out.node_at(x, y), out.node_at(x + 1, y), out.node_at(x + 1, y + 1), out.node_at(x, y + 1)]) }
     out.around = Vec.filled(out.rest.len(), [NO_NODE; 8])
     for square in out.squares.clone() {
         let (a, b, c, d) = (square[0], square[1], square[2], square[3])
@@ -63,23 +69,42 @@ pub fn Puppet.of(alpha: Mask, spacing: f64) -> Puppet {
         out.join(a, c, 4, 5)
         out.join(b, d, 6, 7)
     }
+    out.find_runs()
     out.find_pieces()
     out.points = out.rest.clone()
     out
 }
 
-priv fn Puppet.node_at(mut p: Puppet, x: u64, y: u64) -> u32 {
-    let i = y * (p.columns + 1) + x
-    if p.nodes[i] == NO_NODE {
+/// Gives a number to each crossing that isn't `NO_NODE`.
+priv fn Puppet.number_nodes(mut p: Puppet) {
+    let stride = p.columns + 1
+    for i in 0..p.nodes.len() {
+        if p.nodes[i] == NO_NODE { continue }
         p.nodes[i] = p.rest.len().to_u32()
-        p.rest.push(shape.at(p.left + x.to_f64() * p.spacing, p.top + y.to_f64() * p.spacing))
+        p.rest.push(shape.at(p.left + (i % stride).to_f64() * p.spacing, p.top + (i / stride).to_f64() * p.spacing))
     }
-    p.nodes[i]
 }
+
+priv fn Puppet.node_at(p: Puppet, x: u64, y: u64) -> u32 { p.nodes[y * (p.columns + 1) + x] }
 
 priv fn Puppet.join(mut p: Puppet, a: u32, b: u32, there: u64, back: u64) {
     p.around[a.to_u64()][there] = b
     p.around[b.to_u64()][back] = a
+}
+
+priv fn Puppet.find_runs(mut p: Puppet) {
+    let i: u64 = 0
+    while i < p.around.len() {
+        let first = i
+        while i < p.around.len() && p.goes_on(first, i) { i += 1 }
+        if i > first { p.runs.push((first, i - first)) } else { i += 1 }
+    }
+}
+
+/// Whether node `i` has the same nodes around it as `first`, as many places further on.
+priv fn Puppet.goes_on(p: Puppet, first: u64, i: u64) -> bool {
+    for k in 0..8u64 { if p.around[i][k] == NO_NODE || p.around[i][k].to_u64() != p.around[first][k].to_u64() + i - first { return false } }
+    true
 }
 
 priv fn Puppet.find_pieces(mut p: Puppet) {
@@ -148,10 +173,16 @@ pub fn Puppet.moved(p: Puppet, place: shape.Point) -> shape.Point {
 @inline(always)
 priv fn bond(k: u64) -> f64 { if k < 4 { 1.0 } else { 0.5 } }
 
+/// Each pin, the nodes around it, and how much it holds each of them.
+fn Puppet.holds(p: Puppet) -> Vec<(Pin, [u32; 4], [f64; 4])> {
+    let out: Vec<(Pin, [u32; 4], [f64; 4])> = []
+    for pin in p.pins { if p.square_of(pin.from) is .Some((corners, shares)) { out.push((pin, corners, shares)) } }
+    out
+}
+
 /// Finds the form that the pins give. Call it after they changed. About 8 rounds are enough.
 pub fn Puppet.solve(mut p: Puppet, rounds: u64) {
-    let holds: Vec<(Pin, [u32; 4], [f64; 4])> = []
-    for pin in p.pins { if p.square_of(pin.from) is .Some((corners, shares)) { holds.push((pin, corners, shares)) } }
+    let holds = p.holds()
     p.points = [p.first_guess(i, holds) for i in 0..p.rest.len()]
     if holds.is_empty() { return }
     let turns: Vec<shape.Point> = Vec.filled(p.rest.len(), shape.at(1.0, 0.0))
@@ -217,47 +248,153 @@ priv fn Puppet.first_guess(p: Puppet, i: u64, holds: [(Pin, [u32; 4], [f64; 4])]
 priv fn square_length(p: shape.Point) -> f64 { p.dot(p) }
 
 /// How strongly each node is pulled, for a form of the net.
-priv fn Puppet.pull(p: Puppet, points: [shape.Point], holds: [(Pin, [u32; 4], [f64; 4])], mut out: Vec<shape.Point>) {
+fn Puppet.pull(p: Puppet, points: [shape.Point], holds: [(Pin, [u32; 4], [f64; 4])]) -> Vec<shape.Point> {
+    let out: Vec<shape.Point> = Vec.with_capacity(points.len())
     for i in 0..points.len() {
         let sum = shape.Point {}
         for k in 0..8u64 { if p.around[i][k] != NO_NODE { sum = sum.plus(points[i].minus(points[p.around[i][k].to_u64()]).times(bond(k))) } }
-        out[i] = sum
+        out.push(sum)
     }
     for (_, corners, shares) in holds {
         let sum = shape.Point {}
         for k in 0..4u64 { sum = sum.plus(points[corners[k].to_u64()].times(shares[k])) }
         for k in 0..4u64 { out[corners[k].to_u64()] = out[corners[k].to_u64()].plus(sum.times(shares[k] * PIN_WEIGHT)) }
     }
+    out
 }
 
-/// Moves the nodes until the pull is what is wanted, with conjugate gradients.
+/// Moves the nodes until the pull is what is wanted, with conjugate gradients. It only looks for the
+/// moves, which are small enough to be exact with half as many bits.
 priv fn Puppet.settle(mut p: Puppet, wanted: [shape.Point], holds: [(Pin, [u32; 4], [f64; 4])]) {
     let count = wanted.len()
     let scale: Vec<f64> = Vec.filled(count, 0.0)
     for i in 0..count { for k in 0..8u64 { if p.around[i][k] != NO_NODE { scale[i] += bond(k) } } }
     for (_, corners, shares) in holds { for k in 0..4u64 { scale[corners[k].to_u64()] += shares[k] * shares[k] * PIN_WEIGHT } }
-    let pulled: Vec<shape.Point> = Vec.filled(count, shape.Point {})
-    p.pull(p.points, holds, mut pulled)
-    let rest = [wanted[i].minus(pulled[i]) for i in 0..count]
-    let way = [rest[i].times(1.0 / scale[i]) for i in 0..count]
+    // Two numbers for each node, and some more so that vectors can go over the end.
+    let size = (count * 2 + 7) / 8 * 8
+    let empty: Vec<f32> = Vec.filled(size, 0.0)
+    let (parts, rest, way, moves, pulled) = (empty.clone(), empty.clone(), empty.clone(), empty.clone(), move empty)
+    let now = p.pull(p.points, holds)
     let left: f64 = 0.0
-    for i in 0..count { left += rest[i].dot(way[i]) }
+    for i in 0..count {
+        let gap = wanted[i].minus(now[i])
+        left += gap.dot(gap) / scale[i]
+        for (k, value) in [(0u64, gap.x), (1u64, gap.y)] {
+            parts[i * 2 + k] = (1.0 / scale[i]).to_f32()
+            rest[i * 2 + k] = value.to_f32()
+            way[i * 2 + k] = (value / scale[i]).to_f32()
+        }
+    }
     let enough = 0.000001 * count.to_f64()
     for _ in 0..200 {
         if left <= enough { break }
-        p.pull(way, holds, mut pulled)
-        let against: f64 = 0.0
-        for i in 0..count { against += way[i].dot(pulled[i]) }
+        p.pull_moves(way, holds, mut pulled.view_of_mut())
+        let against = product(way, pulled)
         if against <= 0.0 { break }
-        let step = left / against
-        let next: f64 = 0.0
-        for i in 0..count {
-            p.points[i] = p.points[i].plus(way[i].times(step))
-            rest[i] = rest[i].minus(pulled[i].times(step))
-            next += rest[i].dot(rest[i]) / scale[i]
-        }
-        for i in 0..count { way[i] = rest[i].times(1.0 / scale[i]).plus(way[i].times(next / left)) }
+        let next = take_step(mut moves.view_of_mut(), mut rest.view_of_mut(), way, pulled, parts, (left / against).to_f32())
+        turn_way(mut way.view_of_mut(), rest, parts, (next / left).to_f32())
         left = next
+    }
+    for i in 0..count { p.points[i] = p.points[i].plus(shape.at(moves[i * 2].to_f64(), moves[i * 2 + 1].to_f64())) }
+}
+
+/// The same as `Puppet.pull`, with two numbers for each node.
+fn Puppet.pull_moves(p: Puppet, moves: [f32], holds: [(Pin, [u32; 4], [f64; 4])], mut out: [f32]) {
+    let next: u64 = 0
+    for (first, count) in p.runs {
+        for i in next..first { p.pull_node(moves, i, mut out) }
+        p.pull_run(moves, first, count, mut out)
+        next = first + count
+    }
+    for i in next..p.around.len() { p.pull_node(moves, i, mut out) }
+    for (_, corners, shares) in holds {
+        for side in 0..2u64 {
+            let sum: f32 = 0.0
+            for k in 0..4u64 { sum += moves[corners[k].to_u64() * 2 + side] * shares[k].to_f32() }
+            for k in 0..4u64 { out[corners[k].to_u64() * 2 + side] += sum * (shares[k] * PIN_WEIGHT).to_f32() }
+        }
+    }
+}
+
+priv fn Puppet.pull_node(p: Puppet, moves: [f32], i: u64, mut out: [f32]) {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for k in 0..8u64 {
+        if p.around[i][k] == NO_NODE { continue }
+        let (j, by) = (p.around[i][k].to_u64(), bond(k).to_f32())
+        x += (moves[i * 2] - moves[j * 2]) * by
+        y += (moves[i * 2 + 1] - moves[j * 2 + 1]) * by
+    }
+    out[i * 2] = x
+    out[i * 2 + 1] = y
+}
+
+@inline(always)
+priv fn moves_from(moves: [f32], node: u32, size: u64) -> [f32] { moves[node.to_u64() * 2..node.to_u64() * 2 + size] }
+
+/// Pulls four nodes at once.
+priv fn Puppet.pull_run(p: Puppet, moves: [f32], first: u64, count: u64, mut out: [f32]) {
+    let whole = count / 4 * 4
+    let size = whole * 2
+    let a = p.around[first]
+    let (right, left, below, above) = (moves_from(moves, a[0], size), moves_from(moves, a[1], size), moves_from(moves, a[2], size), moves_from(moves, a[3], size))
+    let (e, f, g, h) = (moves_from(moves, a[4], size), moves_from(moves, a[5], size), moves_from(moves, a[6], size), moves_from(moves, a[7], size))
+    let own = moves[first * 2..first * 2 + size]
+    // All bonds of a node together.
+    let (all, half) = (std.simd.f32x8.splat(6.0), std.simd.f32x8.splat(0.5))
+    let i: u64 = 0
+    while i < size {
+        let beside = std.simd.f32x8.load_slice(right, i) + std.simd.f32x8.load_slice(left, i) + std.simd.f32x8.load_slice(below, i) + std.simd.f32x8.load_slice(above, i)
+        let across = std.simd.f32x8.load_slice(e, i) + std.simd.f32x8.load_slice(f, i) + std.simd.f32x8.load_slice(g, i) + std.simd.f32x8.load_slice(h, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(own, i) * all - beside - across * half, mut out, first * 2 + i)
+        i += 8
+    }
+    for k in first + whole..first + count { p.pull_node(moves, k, mut out) }
+}
+
+/// How many numbers are added up before the sum gets more bits.
+priv const SUM_PART: u64 = 1024
+
+priv fn product(a: [f32], b: [f32]) -> f64 {
+    let (total, start): (f64, u64) = (0.0, 0)
+    while start < a.len() {
+        let end = std.num.min(start + SUM_PART, a.len())
+        let sum = std.simd.f32x8.splat(0.0)
+        let i = start
+        while i < end { sum = sum + std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i); i += 8 }
+        total += std.simd.f32x8.reduce_add(sum).to_f64()
+        start = end
+    }
+    total
+}
+
+/// Goes along `way`, and returns how much is left.
+priv fn take_step(mut moves: [f32], mut rest: [f32], way: [f32], pulled: [f32], parts: [f32], step: f32) -> f64 {
+    let by = std.simd.f32x8.splat(step)
+    let (total, start): (f64, u64) = (0.0, 0)
+    while start < way.len() {
+        let end = std.num.min(start + SUM_PART, way.len())
+        let sum = std.simd.f32x8.splat(0.0)
+        let i = start
+        while i < end {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(moves, i) + std.simd.f32x8.load_slice(way, i) * by, mut moves, i)
+            let gap = std.simd.f32x8.load_slice(rest, i) - std.simd.f32x8.load_slice(pulled, i) * by
+            std.simd.f32x8.store_slice(gap, mut rest, i)
+            sum = sum + gap * gap * std.simd.f32x8.load_slice(parts, i)
+            i += 8
+        }
+        total += std.simd.f32x8.reduce_add(sum).to_f64()
+        start = end
+    }
+    total
+}
+
+/// The next way goes where most is left, without undoing the last one.
+priv fn turn_way(mut way: [f32], rest: [f32], parts: [f32], keep: f32) {
+    let by = std.simd.f32x8.splat(keep)
+    let i: u64 = 0
+    while i < way.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(rest, i) * std.simd.f32x8.load_slice(parts, i) + std.simd.f32x8.load_slice(way, i) * by, mut way, i)
+        i += 8
     }
 }
 
@@ -275,7 +412,7 @@ pub fn Puppet.tiles(p: Puppet, picture: Picture, area: Area) -> Tiles needs { st
 /// good for drawing.
 pub fn Puppet.reduced(p: Puppet, corner: shape.Point, size: f64) -> Puppet {
     Puppet {
-        spacing: p.spacing / size, left: 0.0, top: 0.0, columns: 0, nodes: [], around: [], piece: [], squares: p.squares.clone()
+        spacing: p.spacing / size, left: 0.0, top: 0.0, columns: 0, nodes: [], around: [], runs: [], piece: [], squares: p.squares.clone()
         rest: [place.minus(corner).times(1.0 / size) for place in p.rest], points: [place.times(1.0 / size) for place in p.points]
     }
 }

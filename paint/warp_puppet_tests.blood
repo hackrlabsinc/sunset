@@ -42,3 +42,19 @@ test "pieces without a pin stay" {
     p.solve(3)
     assert p.moved(shape.at(180.0, 40.0)) == shape.at(180.0, 40.0) && p.moved(shape.at(60.0, 40.0)).distance(shape.at(60.0, 90.0)) < 0.01
 }
+
+test "many nodes at once are pulled like single ones, also around a hole" {
+    let m = bar()
+    for y in 30..50i64 { for x in 90..150i64 { m.values[m.area.index(x, y)] = 0.0 } }
+    let p = Puppet.of(m, 3.0)
+    let _ = p.add_pin(shape.at(50.0, 40.0))
+    let points = [shape.at(chance(i.to_i64(), 1).to_f64() * 9.0, chance(i.to_i64(), 2).to_f64() * 9.0) for i in 0..p.piece.len()]
+    let moves: Vec<f32> = []
+    for point in points { moves.push(point.x.to_f32()); moves.push(point.y.to_f32()) }
+    let holds = p.holds()
+    let one = p.pull(points, holds)
+    let out: Vec<f32> = Vec.filled(moves.len(), 0.0)
+    p.pull_moves(moves, holds, mut out.view_of_mut())
+    assert holds.len() == 1 && p.runs.len() > 10
+    for i in 0..one.len() { assert is_almost(out[i * 2], one[i].x.to_f32(), 0.001 + std.f32.abs(out[i * 2]) * 0.00001) && is_almost(out[i * 2 + 1], one[i].y.to_f32(), 0.001 + std.f32.abs(out[i * 2 + 1]) * 0.00001) }
+}
