@@ -40,10 +40,12 @@ fn NodePlan.is_made(p: NodePlan) -> bool { p.makes_filters || p.makes_effects }
 
 fn Node.plan(n: Node, scale: f64) -> NodePlan {
     let out = NodePlan {}
-    let has_effects = !n.props.effects.is_empty()
-    for live in n.props.filters { if live.is_on { out.makes_filters = true } }
+    // Those only have masks.
+    let is_adjustment = n.content is .Adjustment(_)
+    let has_effects = !is_adjustment && !n.props.effects.is_empty()
+    for live in n.props.filters { if live.is_on && !is_adjustment { out.makes_filters = true } }
     if out.makes_filters && !n.has_easy_filters() { out.makes_filters = false; out.has_filters = true }
-    if has_effects { out.makes_effects = n.props.effects.are_easy(scale) }
+    if has_effects { out.makes_effects = n.props.effects.are_easy(scale, n.has_soft_edges()) }
     if has_effects && !out.makes_effects { return NodePlan { has_content: true, has_filters: true, is_whole: true } }
     let is_drawn = match n.content { .Shape(_) | .Text(_) => true, .Fill(ink) => !(ink is .Solid(_) | .Gradient(_)), _ => false }
     out.has_content = out.has_filters || is_drawn

@@ -440,7 +440,7 @@ priv fn GpuView.draw_node(
     if node.content is .Adjustment(adjustment) { return g.adjust(s, node, adjustment, shown, area, mut out) }
     if s.shown_part(node) is .Some(part) && !part.overlaps(shown) { return true }
     let plan = node.plan(s.scale)
-    if node.is_group() && blend == .PassThrough && !plan.has_content && !plan.is_made() && clipped.is_empty() {
+    if node.is_group() && blend == .PassThrough && node.props.effects.is_empty() && node.props.filters.is_empty() && clipped.is_empty() {
         if opacity == 1.0 && node.props.fill == 1.0 && !node.has_masks() { return g.compose(s, node.children, shown, area, mut out) }
         if !g.push(2, mut out) || !g.compose(s, node.children, shown, area, mut out) { return false }
         g.pop(mut out)

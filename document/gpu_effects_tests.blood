@@ -8,7 +8,7 @@ priv fn easy_effects() -> Vec<(str, Effects)> {
     let far = Shadow { color: BLUE, blend: .Normal, opacity: 0.8, angle: 33.0, distance: 21.3, spread: 0.4, size: 17.0 }
     [
         ("shadow", Effects { drop_shadows: [Shadow {}] })
-        ("shadows", Effects { drop_shadows: [Shadow { size: 0.0, distance: 5.5 }, far, Shadow { is_on: false }, Shadow { blend: .Dissolve, distance: 0.0, size: 30.0 }] })
+        ("shadows", Effects { drop_shadows: [Shadow { size: 0.0, distance: 5.5 }, far, Shadow { is_on: false }, Shadow { blend: .Dissolve, distance: 3.0, size: 30.0 }] })
         ("solid shadow", Effects { drop_shadows: [Shadow { spread: 1.0, size: 11.0 }] })
         ("inner shadow", Effects { inner_shadows: [Shadow {}, far] })
         ("outer glow", Effects { outer_glow: .Some(Glow {}) })
@@ -31,12 +31,14 @@ priv fn easy_effects() -> Vec<(str, Effects)> {
 priv fn check_effects() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
     let .Some(g) = open_view() else { return }
     for (name, effects) in easy_effects() {
-        assert problem(effects.are_easy(1.0), name) == ""
+        assert problem(effects.are_easy(1.0, false), name) == ""
         let marked = square(2, shape.Bounds.of(50.0, 40.0, 180.0, 150.0), [Mark.fill(BLUE)])
         marked.props = Props { effects: effects.clone(), fill: 0.4, opacity: 0.8 }
         // Parts that are half there, a mask and a filter that comes before it.
         let soft = colorful(3, 90, 80, 2)
-        soft.props = Props { effects: effects.clone(), filters: [LiveFilter { filter: .GaussianBlur { radius: 3.0 } }] }
+        soft.props = Props { effects: effects.clone() }
+        // What grows after a blur is for the CPU.
+        if effects.are_easy(1.0, true) { soft.props.filters = [LiveFilter { filter: .GaussianBlur { radius: 3.0 } }] }
         soft.mask = .Some(LayerMask { tiles: soft_mask_tiles(4), x: 100, y: 90 })
         g.owner = 0
         check_same(mut g, name, [colorful(1, 0, 0, 1), move marked, move soft])

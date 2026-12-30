@@ -42,8 +42,6 @@ fn index_of(p: vec2<i32>) -> u32 { return u32(p.y * op.size.x + p.x); }
 /// One pixel at a time, from some planes to another.
 priv const MIX_CODE: str = r#"
 const FAR: f32 = 1.0e12;
-// Less than this is what sums leave behind, like `LEAST` in `paint`.
-const LEAST: f32 = 0.00001;
 
 // Whether to look at what isn't covered instead.
 fn value_of(p: vec2<i32>) -> f32 {

@@ -3,7 +3,7 @@ Package {
     name: "document"
     version: "0.1.0"
     caps: []
-    test_caps: [.Scheduler]
+    test_caps: [.Scheduler, .Env, .Stdio]
     deps: [
         Dep { name: "shape" }
         Dep { name: "graphics", allow_ffi: true }

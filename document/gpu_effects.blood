@@ -59,8 +59,18 @@ fn Node.easy_filter_reach(n: Node, scale: f64) -> u64 {
     out
 }
 
-/// Whether the graphics card can draw the effects.
-fn Effects.are_easy(e: Effects, scale: f64) -> bool {
+/// Whether the alpha fades out somewhere. Growing it starts from everything above almost nothing, so
+/// there the last bits would tell where an outline goes, and those aren't the same as on the CPU.
+fn Node.has_soft_edges(n: Node) -> bool {
+    for live in n.props.filters { if live.is_on { return true } }
+    if n.mask is .Some(mask) && mask.is_on && mask.feather > 0.0 { return true }
+    if n.props.vector_mask is .Some(path) && path.is_on && path.feather > 0.0 { return true }
+    for child in n.children { if child.props.is_visible && (!child.props.effects.is_empty() || child.has_soft_edges()) { return true } }
+    false
+}
+
+/// Whether the graphics card can draw the effects of a node.
+fn Effects.are_easy(e: Effects, scale: f64, has_soft_edges: bool) -> bool {
     if e.bevel is .Some(bevel) && bevel.is_on { return false }
     let growth: f32 = 0.0
     for shadow in e.drop_shadows { if shadow.is_on { growth = std.num.max(growth, shadow.spread * shadow.size) } }
@@ -77,7 +87,7 @@ fn Effects.are_easy(e: Effects, scale: f64) -> bool {
         if !outline.ink.is_easy() { return false }
         growth = std.num.max(growth, outline.size)
     }
-    growth.to_f64() * scale <= MAX_GROWTH
+    growth.to_f64() * scale <= (if has_soft_edges { 0.0 } else { MAX_GROWTH })
 }
 
 priv fn Ink.is_easy(ink: Ink) -> bool { match ink { .None | .Solid(_) | .Gradient(_) => true, _ => false } }
@@ -114,7 +124,7 @@ fn GpuView.make_nodes(mut g: GpuView, s: Scene, nodes: [Node], area: paint.Area)
 
 priv fn GpuView.make_node(mut g: GpuView, s: Scene, node: Node, plan: NodePlan, shown: paint.Area) -> bool needs { graphics.Native } {
     if !g.made.contains(node.id) {
-        let origin = PictureOrigin { scale: s.scale, stamp: node.stamp(), plan, look: node.picture_look(plan.makes_effects, plan.makes_filters) }
+        let origin = PictureOrigin { scale: s.scale, stamp: node.stamp(), plan, look: node.picture_look(plan.makes_effects, plan.has_filters || plan.makes_filters) }
         g.made.insert(node.id, MadePictures { origin: move origin, blends: if plan.makes_effects { node.props.effects.blends_behind() } else { [] } })
     }
     let .Some(known) = g.made.get_view(node.id) else { return false }
@@ -443,7 +453,7 @@ fn GpuView.follow_made(mut g: GpuView, id: u64, d: Document, damage: Damage, sca
     let kept: Kept = .Nothing
     if d.find(id) is .Some(node) {
         let plan = node.plan(scale)
-        if plan.is_made() { kept = made.origin.follow(node, plan, node.picture_look(plan.makes_effects, plan.makes_filters), scale, is_edited, damage) }
+        if plan.is_made() { kept = made.origin.follow(node, plan, node.picture_look(plan.makes_effects, plan.has_filters || plan.makes_filters), scale, is_edited, damage) }
     }
     if kept == .Nothing { g.store.forget_all() { key => key.id == id && key.kind is .Made { .. } }; return }
     if kept == .Some {
@@ -454,7 +464,6 @@ fn GpuView.follow_made(mut g: GpuView, id: u64, d: Document, damage: Damage, sca
             // The node may not reach this tile any more, and then nothing makes it again.
             for place in 0..made.blends.len() + 1 { g.store.forget(made_key(id, place, key)) }
         }
-        if d.find(id) is .Some(node) && node.plan(scale).makes_effects { made.blends = node.props.effects.blends_behind() }
     }
     g.made.insert(id, move made)
 }

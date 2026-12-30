@@ -79,8 +79,9 @@ priv fn Effects.can_move(e: Effects) -> bool {
     true
 }
 
-/// Whether the filter only looks at the pixels around each one, and not at where they are.
-priv fn paint.Filter.is_same_everywhere(f: paint.Filter) -> bool { match f { .GaussianBlur { .. } | .BoxBlur { .. } | .MotionBlur { .. } => true, _ => false } }
+/// Whether the filter only looks at the pixels around each one, and not at where they are. The lines
+/// of a motion blur start at the edge of the document.
+priv fn paint.Filter.is_same_everywhere(f: paint.Filter) -> bool { match f { .GaussianBlur { .. } | .BoxBlur { .. } => true, _ => false } }
 
 /// How far a node moved in the document, if that is all that changed.
 fn PictureLook.moved_to(old: PictureLook, new: PictureLook) -> Option<shape.Point> {
@@ -162,7 +163,8 @@ fn PictureOrigin.follow(mut o: PictureOrigin, node: Node, plan: NodePlan, move l
     if o.stamp == stamp { return .All }
     let way: Option<(i64, i64)> = if o.look.moved_to(look) is .Some(by) { whole_pixels(by, scale) } else { .None }
     let .Some((x, y)) = way else {
-        if damage.is_all || o.x != 0 || o.y != 0 { return .Nothing }
+        // Other effects can need another number of pictures.
+        if damage.is_all || o.x != 0 || o.y != 0 || o.look.effects != look.effects { return .Nothing }
         o.stamp = stamp
         o.look = move look
         return .Some

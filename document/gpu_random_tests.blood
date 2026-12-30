@@ -1,0 +1,458 @@
+/// Random documents and random changes. The graphics card, which only draws what changed, has to
+/// show what the CPU draws from nothing. A seed always gives the same document and changes.
+namespace document
+
+priv struct GpuDice { state: u64 }
+
+/// A number below `count`.
+priv fn GpuDice.roll(mut d: GpuDice, count: u64) -> u64 {
+    d.state = d.state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = d.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    (z ^ (z >> 31)) % count
+}
+
+priv fn GpuDice.between(mut d: GpuDice, low: f64, high: f64) -> f64 { low + (high - low) * d.roll(10_000).to_f64() / 10_000.0 }
+priv fn GpuDice.share(mut d: GpuDice, low: f64) -> f32 { d.between(low, 1.0).to_f32() }
+priv fn GpuDice.whole(mut d: GpuDice, low: i64, high: i64) -> i64 { low + d.roll((high - low).to_u64()).to_i64() }
+/// True once in `count` times.
+priv fn GpuDice.is_one_in(mut d: GpuDice, count: u64) -> bool { d.roll(count) == 0 }
+
+priv fn GpuDice.color(mut d: GpuDice) -> paint.Color { paint.Color { r: d.share(0.0), g: d.share(0.0), b: d.share(0.0), a: if d.is_one_in(3) { d.share(0.2) } else { 1.0 } } }
+
+priv fn GpuDice.ink(mut d: GpuDice) -> Ink {
+    if !d.is_one_in(3) { return .Solid(d.color()) }
+    let kind = [paint.GradientKind.Linear, .Radial, .Reflected, .Diamond][d.roll(4)]
+    .Gradient(paint.Gradient { kind, from: shape.at(d.between(0.0, 0.5), 0.1), to: shape.at(0.9, d.between(0.3, 1.0)), ..paint.Gradient.between(d.color(), d.color()) })
+}
+
+priv fn GpuDice.bounds(mut d: GpuDice) -> shape.Bounds { shape.Bounds.of(d.between(-40.0, 300.0), d.between(-40.0, 240.0), d.between(20.0, 200.0), d.between(20.0, 160.0)) }
+
+priv fn GpuDice.path(mut d: GpuDice) -> shape.Path { let b = d.bounds(); if d.is_one_in(2) { shape.ellipse(b) } else { shape.rectangle(b) } }
+
+priv fn GpuDice.matrix(mut d: GpuDice) -> shape.Matrix {
+    let turn = shape.Matrix.turning(d.between(-0.6, 0.6)).then(shape.Matrix.scaling(d.between(0.4, 1.6), d.between(0.4, 1.6)))
+    turn.then(shape.Matrix.moving(shape.at(d.between(-20.0, 90.0), d.between(-20.0, 90.0))))
+}
+
+/// Soft spots with holes, of any size.
+priv fn GpuDice.pixels(mut d: GpuDice) -> paint.Picture {
+    let area = paint.Area { width: 20 + d.roll(300), height: 20 + d.roll(260) }
+    let (seed, coarse, c) = (d.roll(1000).to_i64(), 1 + d.roll(20).to_i64(), d.color())
+    let is_solid = d.is_one_in(3)
+    let p = paint.Picture.clear(area)
+    for i in 0..area.pixels() {
+        let (x, y) = ((i % area.width).to_i64() / coarse, (i / area.width).to_i64() / coarse)
+        let a: f32 = if is_solid { 1.0 } else { std.num.clamp(paint.chance(x + seed, y) * 2.0 - 0.6, 0.0, 1.0) }
+        p.pixels[i * 4] = paint.chance(x, y + seed) * a
+        p.pixels[i * 4 + 1] = c.g * a
+        p.pixels[i * 4 + 2] = (c.b + paint.chance(x + 7, y + seed)) * 0.5 * a
+        p.pixels[i * 4 + 3] = a
+    }
+    p
+}
+
+priv fn GpuDice.mask(mut d: GpuDice) -> LayerMask {
+    let empty: f32 = if d.is_one_in(2) { 0.0 } else { 1.0 }
+    let tiles = paint.Tiles.mask(empty)
+    let journal: Vec<paint.TileChange> = []
+    tiles.write_mask(d.pixels().alpha(), mut journal)
+    let feather: f32 = if d.is_one_in(3) { d.share(0.1) * 12.0 } else { 0.0 }
+    LayerMask {
+        tiles, x: d.whole(-30, 150), y: d.whole(-30, 120), feather, density: if d.is_one_in(4) { d.share(0.2) } else { 1.0 }
+        is_on: !d.is_one_in(8), is_linked: !d.is_one_in(4), lift: if d.is_one_in(8) { .Some(d.matrix()) } else { .None }
+    }
+}
+
+priv fn GpuDice.shadow(mut d: GpuDice) -> Shadow {
+    Shadow { is_on: !d.is_one_in(6), color: d.color(), blend: d.blend(), opacity: d.share(0.2), angle: d.share(0.0) * 360.0, distance: d.share(0.0) * 25.0, spread: if d.is_one_in(2) { d.share(0.0) } else { 0.0 }, size: d.share(0.0) * 25.0 }
+}
+
+priv fn GpuDice.glow(mut d: GpuDice) -> Glow {
+    Glow { ink: d.ink(), blend: d.blend(), opacity: d.share(0.2), spread: if d.is_one_in(2) { d.share(0.0) * 0.6 } else { 0.0 }, size: d.share(0.0) * 25.0, is_from_center: d.is_one_in(3) }
+}
+
+priv fn GpuDice.effects(mut d: GpuDice) -> Effects {
+    let out = Effects { is_on: !d.is_one_in(8) }
+    for _ in 0..1 + d.roll(2) {
+        match d.roll(9) {
+            0 | 1 => out.drop_shadows.push(d.shadow())
+            2 => out.inner_shadows.push(d.shadow())
+            3 => out.outer_glow = .Some(d.glow())
+            4 => out.inner_glow = .Some(d.glow())
+            5 => out.satin = .Some(Satin { color: d.color(), blend: d.blend(), angle: d.share(0.0) * 360.0, distance: d.share(0.0) * 20.0, size: d.share(0.0) * 20.0, is_inverted: d.is_one_in(2) })
+            6 => out.overlays.push(Overlay { ink: d.ink(), blend: d.blend(), opacity: d.share(0.2) })
+            7 => out.bevel = .Some(Bevel { size: 1.0 + d.share(0.0) * 9.0 })
+            _ => out.outlines.push(Outline { ink: d.ink(), size: 0.5 + d.share(0.0) * 9.0, side: [shape.StrokeSide.Outside, .Inside, .Center][d.roll(3)], blend: d.blend(), opacity: d.share(0.2) })
+        }
+    }
+    out
+}
+
+/// Without hard mix, which only has steps between colors. There the smallest difference shows.
+priv fn GpuDice.blend(mut d: GpuDice) -> paint.Blend {
+    let picked = paint.BLENDS[d.roll(6)][d.roll(7)]
+    if d.is_one_in(2) || picked == .HardMix || picked == .DarkerColor || picked == .LighterColor || picked == .Dissolve { .Normal } else { picked }
+}
+
+/// `masks` is how many filter masks the node has.
+priv fn GpuDice.filters(mut d: GpuDice, masks: [FilterMask]) -> Vec<LiveFilter> {
+    let out: Vec<LiveFilter> = []
+    for _ in 0..1 + d.roll(2) {
+        let filter: paint.Filter = match d.roll(10) {
+            8 => .Median { radius: 1.0 + d.share(0.0) * 4.0 }
+            9 => .UnsharpMask { amount: 80.0, radius: d.share(0.1) * 8.0, threshold: 0.0 }
+            0 => .BoxBlur { radius: d.share(0.1) * 10.0 }
+            1 => .MotionBlur { angle: d.share(0.0) * 180.0, distance: d.share(0.0) * 30.0 }
+            2 => .Offset { x: d.share(0.0) * 60.0, y: d.share(0.0) * 60.0, outside: .Wrap }
+            _ => .GaussianBlur { radius: d.share(0.0) * (if d.is_one_in(4) { 50.0 } else { 9.0 }) }
+        }
+        out.push(LiveFilter { filter, is_on: !d.is_one_in(6), blend: if d.is_one_in(3) { d.blend() } else { .Normal }, opacity: if d.is_one_in(3) { d.share(0.2) } else { 1.0 }, mask: if !masks.is_empty() && d.is_one_in(2) { masks[0].id } else { 0 } })
+    }
+    out
+}
+
+/// Mostly plain, as with everything at once little would show.
+priv fn GpuDice.props(mut d: GpuDice, is_group: bool) -> Props {
+    let out = Props { is_visible: !d.is_one_in(10), is_clipped: d.is_one_in(5), blend: if is_group && d.is_one_in(2) { .PassThrough } else { d.blend() } }
+    if d.is_one_in(2) { out.opacity = if d.is_one_in(12) { 0.0 } else { d.share(0.1) } }
+    if d.is_one_in(4) { out.fill = d.share(0.0) }
+    if d.is_one_in(3) { out.effects = d.effects() }
+    if d.is_one_in(4) { out.filters = d.filters([]) }
+    if d.is_one_in(6) { out.vector_mask = .Some(VectorMask { path: d.path(), is_inverted: d.is_one_in(3), is_on: !d.is_one_in(8), feather: if d.is_one_in(3) { d.share(0.0) * 9.0 } else { 0.0 } }) }
+    out
+}
+
+/// Without those that have steps too.
+priv fn GpuDice.adjustment(mut d: GpuDice) -> paint.Adjustment {
+    loop {
+        let all = strong_adjustments()
+        let picked = all[d.roll(all.len())].clone()
+        if !(picked is .Posterize { .. } | .Threshold { .. }) { return picked }
+    }
+}
+
+priv fn GpuDice.marks(mut d: GpuDice) -> Vec<Mark> {
+    let out: Vec<Mark> = [Mark.fill(d.color())]
+    out[0].ink = d.ink()
+    if d.is_one_in(2) { out.push(Mark.stroke(d.color(), d.between(0.5, 14.0))) }
+    out
+}
+
+/// A node with others in it for as long as `depth` allows.
+priv fn GpuDice.node(mut d: GpuDice, mut next: u64, depth: u64) -> Node needs { lettering.Native } {
+    next += 1
+    let id = next
+    let kind = d.roll(if depth > 0 { 12 } else { 9 })
+    let content: Content = match kind {
+        0 | 1 | 2 => .Pixels(Pixels { tiles: paint.Tiles.of(d.pixels()), x: d.whole(-60, 260), y: d.whole(-60, 200), lift: if d.is_one_in(6) { .Some(d.matrix()) } else { .None } })
+        3 | 4 => .Shape(Drawing { path: d.path(), marks: d.marks() })
+        5 => {
+            let text = Text { text: "Text", runs: [TextRun { length: 4, style: TextStyle { color: d.color(), font: lettering.Type { size: d.between(12.0, 90.0) } } }], matrix: d.matrix().then(shape.Matrix.moving(shape.at(60.0, 110.0))) }
+            .Text(text.measured())
+        }
+        6 => .Fill(d.ink())
+        7 => .Adjustment(d.adjustment())
+        8 => {
+            let inner = Document.new(120, 90)
+            let _ = inner.apply(.Insert { parent: 0, index: 0, node: Node { id: 1, content: .Pixels(Pixels { tiles: paint.Tiles.of(d.pixels()) }) } })
+            next += 1
+            .Placed(Placed { source: Box.new(move inner), version: next, matrix: d.matrix() })
+        }
+        _ => .Group
+    }
+    let props = d.props(kind > 8)
+    let out = Node { id, props, content: move content }
+    if kind > 8 { for _ in 0..1 + d.roll(3) { out.children.push(d.node(mut next, depth - 1)) } }
+    if d.is_one_in(4) { out.mask = .Some(d.mask()) }
+    if d.is_one_in(6) { out.filter_masks.push(FilterMask { id: 100_000 + id, mask: d.mask() }); out.props.filters = d.filters(out.filter_masks) }
+    out
+}
+
+priv fn note_all(nodes: [Node], mut out: Vec<u64>) { for node in nodes { out.push(node.id); note_all(node.children, mut out) } }
+
+/// Makes one change, and tells what it did.
+priv fn GpuDice.change(mut d: GpuDice, mut doc: Document, mut next: u64) -> str needs { lettering.Native } {
+    let ids: Vec<u64> = []
+    note_all(doc.nodes, mut ids)
+    if ids.is_empty() || d.is_one_in(14) {
+        let node = d.node(mut next, 2)
+        let what = "Insert ${node.id}"
+        doc.make("Insert", [.Insert { parent: 0, index: d.roll(doc.nodes.len() + 1), node: move node }])
+        return what
+    }
+    let id = ids[d.roll(ids.len())]
+    let .Some(node) = doc.find(id) else { return "" }
+    let (props, is_group, is_pixels, is_fill) = (node.props.clone(), node.is_group(), node.content is .Pixels(_), node.content is .Fill(_))
+    // Only until the end of a transform, and nobody paints on it before that.
+    let is_lifted = (node.content is .Pixels(pixels) && pixels.lift is .Some(_)) || (node.mask is .Some(mask) && mask.lift is .Some(_))
+    let (is_shape, has_mask) = (node.content is .Shape(_), node.mask is .Some(_))
+    let masks = node.filter_masks.clone()
+    match d.roll(20) {
+        18 => {
+            if !is_pixels { return "" }
+            // Each step of a drag shows fewer pixels, which are larger by a whole number.
+            let is_final = d.is_one_in(2)
+            doc.begin("Warp")
+            for _ in 0..1 + d.roll(3) {
+                doc.rewind()
+                let size = (1 + d.roll(4)).to_f64()
+                doc.change(.Content { id, content: .Pixels(Pixels { tiles: paint.Tiles.of(d.pixels()), lift: if size > 1.0 { .Some(shape.Matrix.scaling(size, size)) } else { .None } }) })
+            }
+            if is_final { doc.rewind(); doc.change(.Content { id, content: .Pixels(Pixels { tiles: paint.Tiles.of(d.pixels()) }) }) }
+            doc.commit()
+            "Warp $id $is_final"
+        }
+        19 => {
+            if !is_pixels || is_lifted { return "" }
+            let fresh = paint.Tiles.of(d.pixels())
+            doc.make("Liquify", [.Tiles { id, layer: .Content, tiles: [fresh.swap(paint.TileChange { key, tile: .None }) for key in fresh.keys().to_vec() if !d.is_one_in(3)] }])
+            "Liquify $id"
+        }
+        17 => { if !masks.is_empty() { doc.make("Filter mask", [.FilterMask { id, mask_id: masks[0].id, mask: .Some(d.mask()) }]) }; "Filter mask $id" }
+        0 => { props.opacity = d.share(0.0); doc.adjust("Opacity", 1, .Props { id, props: move props }); "Opacity $id" }
+        1 => { props.blend = d.blend(); doc.make("Blend", [.Props { id, props: move props }]); "Blend $id" }
+        2 => { props.is_visible = !props.is_visible; doc.make("Show", [.Props { id, props: move props }]); "Show $id" }
+        3 => { doc.make("Props", [.Props { id, props: d.props(is_group) }]); "Props $id" }
+        4 => { props.effects = d.effects(); doc.make("Effects", [.Props { id, props: move props }]); "Effects $id" }
+        5 => { props.filters = d.filters(masks); doc.make("Filters", [.Props { id, props: move props }]); "Filters $id" }
+        6 | 7 => {
+            doc.begin("Move")
+            // A drag starts from the same place for every step.
+            for _ in 0..1 + d.roll(2) {
+                doc.rewind()
+                doc.transform([id], shape.Matrix.moving(shape.at(d.whole(-40, 40).to_f64(), d.whole(-40, 40).to_f64())), false, false)
+            }
+            doc.commit()
+            "Move $id"
+        }
+        8 => {
+            let is_final = d.is_one_in(2)
+            let m = if d.is_one_in(2) { d.matrix() } else { shape.Matrix.moving(shape.at(d.between(-30.0, 30.0), d.between(-30.0, 30.0))) }
+            doc.begin("Transform")
+            doc.transform([id], m, true, is_final)
+            doc.commit()
+            "Transform $id $is_final"
+        }
+        9 => { doc.make("Remove", [.Remove { id }]); "Remove $id" }
+        10 => {
+            let parent = if d.is_one_in(2) { 0 } else { ids[d.roll(ids.len())] }
+            let is_fine = parent == 0 || (parent != id && (doc.find(parent) is .Some(outer) && outer.is_group()) && !doc.is_inside(parent, id))
+            doc.make("Order", [.Move { id, parent: if is_fine { parent } else { 0 }, index: d.roll(4) }])
+            "Order $id"
+        }
+        11 => { let mask: Option<LayerMask> = if d.is_one_in(3) { .None } else { .Some(d.mask()) }; doc.make("Mask", [.Mask { id, mask: move mask }]); "Mask $id" }
+        12 | 13 => {
+            let layer: Layer = if has_mask && (!is_pixels || d.is_one_in(2)) { .Mask } else { .Content }
+            if (layer == .Content && !is_pixels) || is_lifted { return "" }
+            let area = paint.Area { x: d.whole(-20, 300), y: d.whole(-20, 220), width: 1 + d.roll(90), height: 1 + d.roll(90) }
+            let (color, value) = (d.color(), d.share(0.0))
+            let is_erased = d.is_one_in(4)
+            doc.begin("Paint")
+            doc.edit_tiles(id, layer, area) { mut tiles, x, y, mut journal =>
+                let place = area.moved(-x, -y)
+                if layer == .Mask { tiles.write_mask(paint.Mask.filled(place, value), mut journal) } else { tiles.write(if is_erased { paint.Picture.clear(place) } else { paint.Picture.filled(place, color) }, mut journal) }
+            }
+            doc.commit()
+            "Paint $id $layer $is_erased"
+        }
+        14 => {
+            if is_fill { doc.make("Ink", [.Content { id, content: .Fill(d.ink()) }]) } else if is_shape { doc.make("Shape", [.Content { id, content: .Shape(Drawing { path: d.path(), marks: d.marks() }) }]) }
+            "Content $id"
+        }
+        15 => { let _ = doc.group([id], "Group"); next = std.num.max(next, doc.next_id); "Group $id" }
+        _ => { props.is_clipped = !props.is_clipped; doc.make("Clip", [.Props { id, props: move props }]); "Clip $id" }
+    }
+}
+
+/// Growing a soft edge starts at everything above almost nothing. The last bits tell where that is, so
+/// it isn't even the same on the CPU when another part is drawn. This takes out what grows them.
+priv fn tame(mut doc: Document) {
+    let ids: Vec<u64> = []
+    note_all(doc.nodes, mut ids)
+    for id in ids {
+        let .Some(node) = doc.find(id) else { continue }
+        if !node.has_soft_edges() { continue }
+        let props = node.props.clone()
+        let effects = props.effects.clone()
+        effects.bevel = .None
+        effects.outlines = []
+        for shadow in mut effects.drop_shadows { shadow.spread = 0.0 }
+        for shadow in mut effects.inner_shadows { shadow.spread = 0.0 }
+        if std.mem.take(mut effects.outer_glow) is .Some(glow) { glow.spread = 0.0; effects.outer_glow = .Some(move glow) }
+        if std.mem.take(mut effects.inner_glow) is .Some(glow) { glow.spread = 0.0; effects.inner_glow = .Some(move glow) }
+        if effects == props.effects { continue }
+        props.effects = move effects
+        let _ = doc.apply(.Props { id, props: move props })
+    }
+}
+
+/// A part of the screen that the graphics card keeps up to date, like the tiles of the app.
+priv struct Watch { owner: u64, cache: Cache, texture: graphics.Texture, area: paint.Area, scale: f64, is_new: bool = true, before: Option<paint.Picture> = .None, missed: u64 = 0 }
+
+/// How far the graphics card is from the CPU: the largest difference in steps of 8 bits, and how many
+/// values are more than 1 apart.
+priv fn Watch.compare(mut w: Watch, mut view: GpuView, mut d: Document) -> (u64, u64) needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let damage = d.take_damage()
+    view.follow(w.owner, d, damage, w.scale)
+    w.cache.prepare(mut d, w.scale)
+    let stale = if w.is_new || damage.is_all { w.area } else if damage.area.is_empty() { paint.Area {} } else { damage.on_screen(w.scale).common(w.area) }
+    w.is_new = false
+    let paper = Paper { canvas: d.area(), right: 0.0, bottom: 0.0, has_boards: true }
+    if !stale.is_empty() && view.draw(w.cache, d, [GpuTarget { texture: w.texture, area: w.area, stale }], w.scale, paper) != .Done { return (999, 0) }
+    let .Some(shown) = view.gpu.read(w.texture) else { return (998, 0) }
+    let wanted = render_part(d, w.area, w.scale)
+    // Pixels that changed outside of the damage stay wrong on the CPU too.
+    w.missed = if stale != w.area && w.before is .Some(old) { changes_outside(old, wanted, stale) } else { 0 }
+    let result = distance_of(shown, wanted)
+    w.before = .Some(move wanted)
+    result
+}
+
+priv fn changes_outside(a: paint.Picture, b: paint.Picture, stale: paint.Area) -> u64 {
+    let out: u64 = 0
+    for i in 0..a.pixels.len() {
+        let at = i / 4
+        let (x, y) = (a.area.x + (at % a.area.width).to_i64(), a.area.y + (at / a.area.width).to_i64())
+        if std.f32.abs(a.pixels[i] - b.pixels[i]) > 0.002 && !stale.contains(x, y) { out += 1 }
+    }
+    out
+}
+
+priv fn distance_of(shown: [u8], p: paint.Picture) -> (u64, u64) {
+    let (most, count): (u64, u64) = (0, 0)
+    for i in 0..p.area.pixels() {
+        let alpha = p.pixels[i * 4 + 3]
+        for k in 0..4u64 {
+            // Colors are compared as they show, on black.
+            let value = p.pixels[i * 4 + k]
+            let other = shown[i * 4 + k].to_f32() / 255.0
+            if k < 3 { other *= shown[i * 4 + 3].to_f32() / 255.0 }
+            let away = std.f32.abs(std.num.clamp(value, 0.0, 1.0) - other) * 255.0
+            if k == 3 { away = std.f32.abs(std.num.clamp(alpha, 0.0, 1.0) - other) * 255.0 }
+            most = std.num.max(most, away.to_u64())
+            if away >= 2.0 { count += 1 }
+        }
+    }
+    (most, count)
+}
+
+priv const SHOWN_WIDTH: u64 = 200
+priv const SHOWN_HEIGHT: u64 = 150
+
+/// Returns what went wrong first, or nothing.
+priv fn play(mut view: GpuView, seed: u64, steps: u64) -> str needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let d = GpuDice { state: seed * 7919 }
+    let doc = Document.new(420, 340)
+    let next: u64 = 0
+    for i in 0..2 + d.roll(5) { let _ = doc.apply(.Insert { parent: 0, index: i, node: d.node(mut next, 2) }) }
+    doc.reserve_ids()
+    let .Some(texture) = view.gpu.texture(SHOWN_WIDTH, SHOWN_HEIGHT) else { return "No texture" }
+    defer texture.release()
+    let watch = Watch { owner: seed, cache: Cache { has_gpu: true }, texture, area: paint.Area { width: SHOWN_WIDTH, height: SHOWN_HEIGHT }, scale: 0.5 }
+    let out: str = ""
+    for step in 0..steps {
+        let what = match d.roll(12) {
+            _ if step == 0 => "Open"
+            0 | 1 => "Undo ${doc.undo()}"
+            2 => "Redo ${doc.redo()}"
+            3 => { watch.scale = [0.2f64, 0.37, 0.5, 0.71, 1.0, 1.0, 1.37, 2.0][d.roll(8)]; watch.is_new = true; "Zoom" }
+            4 => { watch.area = watch.area.moved(d.whole(-90, 160), d.whole(-90, 130)); watch.is_new = true; "Scroll" }
+            _ => d.change(mut doc, mut next)
+        }
+        if what == "Zoom" { watch.area = paint.Area { x: d.whole(-20, 200), y: d.whole(-20, 150), width: SHOWN_WIDTH, height: SHOWN_HEIGHT } }
+        doc.reserve_ids()
+        next = std.num.max(next, doc.next_id)
+        tame(mut doc)
+        let (most, count) = watch.compare(mut view, mut doc)
+        let missed = watch.missed
+        if most <= 1 && missed == 0 { continue }
+        // The same without anything from before tells whether something old was kept.
+        view.owner = 0
+        watch.is_new = true
+        let (fresh, fresh_count) = watch.compare(mut view, mut doc)
+        out = "seed $seed step $step: $what at ${watch.scale}, ${watch.area.x} ${watch.area.y}: $most, $count, outside of the damage $missed, from nothing $fresh, $fresh_count"
+        if fresh <= 1 { tell_tree(doc.nodes, 0, mut out) }
+        if fresh > 1 { out.push(simplest(mut view, doc, watch.area, watch.scale)) }
+        break
+    }
+    out
+}
+
+/// With `megabytes`, all of them only have that much memory on the graphics card.
+priv fn play_all(from: u64, to: u64, steps: u64, megabytes: Option<u64>) -> Vec<str> needs { graphics.Native, lettering.Native, std.tasks.Tasks, std.sys.Stdio } {
+    let out: Vec<str> = []
+    let .Some(view) = open_view() else { return move out }
+    for seed in from..to {
+        let problem = play(mut view, seed, steps)
+        if !problem.is_empty() { std.sys.Stdio.eprintln(problem); out.push(move problem) }
+    }
+    out
+}
+
+/// More of them: `SUNSET_SEEDS=100-900 blood test document -k "random changes"`. `SUNSET_SEEDS=100-900-48`
+/// is for 48 MB of memory.
+test "random changes show the same on the graphics card as on the CPU" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let range = (std.sys.Env.var("SUNSET_SEEDS") ?? "1-9").split("-")
+        let (from, to) = (std.num.parse_u64(range[0]) ?? 1, std.num.parse_u64(range[1]) ?? 9)
+        assert play_all(from, to, 40, if range.len() > 2 { .Some(std.num.parse_u64(range[2]) ?? 48) } else { .None }) == []
+    }
+}
+
+/// Leaves out everything that isn't needed for a difference, and tells what is left.
+priv fn simplest(mut view: GpuView, doc: Document, area: paint.Area, scale: f64) -> str needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(texture) = view.gpu.texture(area.width, area.height) else { return "" }
+    defer texture.release()
+    let best = doc.copied()
+    let has_change = true
+    while has_change {
+        has_change = false
+        let ids: Vec<u64> = []
+        note_all(best.nodes, mut ids)
+        for id in ids {
+            for part in 0..13u64 {
+                let next = best.copied()
+                let .Some(node) = next.find(id) else { continue }
+                let props = node.props.clone()
+                let plain = Props {}
+                let change: Change = match part {
+                    0 => .Remove { id }
+                    1 => { if props.effects == plain.effects { continue }; .Props { id, props: Props { effects: Effects {}, ..props } } }
+                    2 => { if props.filters.is_empty() { continue }; .Props { id, props: Props { filters: [], ..props } } }
+                    3 => { if node.mask is .None { continue }; .Mask { id, mask: .None } }
+                    4 => { if props.vector_mask is .None { continue }; .Props { id, props: Props { vector_mask: .None, ..props } } }
+                    5 => { if props.opacity == 1.0 { continue }; .Props { id, props: Props { opacity: 1.0, ..props } } }
+                    6 => { if props.fill == 1.0 { continue }; .Props { id, props: Props { fill: 1.0, ..props } } }
+                    7 => { if props.blend == .Normal { continue }; .Props { id, props: Props { blend: .Normal, ..props } } }
+                    8 => { if !props.is_clipped { continue }; .Props { id, props: Props { is_clipped: false, ..props } } }
+                    9 => { if props.effects.drop_shadows.is_empty() || props.effects == (Effects { drop_shadows: props.effects.drop_shadows.clone() }) { continue }; props.effects.drop_shadows = []; .Props { id, props: move props } }
+                    10 => { if props.effects.outlines.is_empty() || props.effects == (Effects { outlines: props.effects.outlines.clone() }) { continue }; props.effects.outlines = []; .Props { id, props: move props } }
+                    11 => { if props.filters.len() < 2 { continue }; let _ = props.filters.try_remove(0); .Props { id, props: move props } }
+                    _ => { if props.filters.len() < 2 { continue }; let _ = props.filters.try_pop(); .Props { id, props: move props } }
+                }
+                let _ = next.apply(move change)
+                view.owner = 0
+                let w = Watch { owner: 1, cache: Cache { has_gpu: true }, texture, area, scale }
+                if w.compare(mut view, mut next).0 > 1 { best = move next; has_change = true }
+            }
+        }
+    }
+    let out: str = ""
+    tell_tree(best.nodes, 0, mut out)
+    out
+}
+
+priv fn tell_tree(nodes: [Node], depth: u64, mut out: str) {
+    for n in nodes {
+        let kind = match n.content { .Group => "group", .Pixels(p) => "pixels ${p.x} ${p.y} lift ${p.lift}", .Shape(s) => "shape ${s.marks}", .Text(_) => "text", .Fill(ink) => "fill $ink", .Adjustment(a) => "adjustment $a", .Placed(p) => "placed ${p.matrix}" }
+        let p = n.props
+        out.push("\n    seed tree $depth ${n.id} $kind; ${p.blend} ${p.opacity} fill ${p.fill} clip ${p.is_clipped} mask ${n.mask is .Some(_)}")
+        if n.mask is .Some(m) { out.push(" f${m.feather} d${m.density} l${m.lift is .Some(_)}") }
+        if p.vector_mask is .Some(m) { out.push(" vector f${m.feather} i${m.is_inverted}") }
+        if p.effects != (Effects {}) { out.push(" effects ${p.effects}") }
+        if !p.filters.is_empty() { out.push(" filters ${p.filters}") }
+        tell_tree(n.children, depth + 1, mut out)
+    }
+}

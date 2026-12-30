@@ -224,6 +224,9 @@ fn mixed(mode: u32, below: vec3<f32>, above: vec3<f32>) -> vec3<f32> {
     }
 }
 
+// Colors divided by a smaller alpha aren't numbers any more. It is `LEAST` in `paint`.
+const LEAST: f32 = 0.5 / 65535.0;
+
 fn blended(under: vec4<f32>, over: vec4<f32>, mode: u32, opacity: f32, keeps_alpha: bool, p: vec2<i32>) -> vec4<f32> {
     if (mode == 2u) {
         if (over.a <= 0.0 || chance(p) >= over.a * opacity) { return under; }
@@ -232,11 +235,11 @@ fn blended(under: vec4<f32>, over: vec4<f32>, mode: u32, opacity: f32, keeps_alp
     }
     if (mode <= 1u && !keeps_alpha) { return under * (1.0 - over.a * opacity) + over * opacity; }
     let share = over.a * opacity;
-    if (share <= 0.0) { return under; }
+    if (over.a < LEAST) { return under; }
     let above = over.rgb / over.a;
     var below = vec3<f32>(0.0);
     var color = above;
-    if (under.a > 0.0) {
+    if (under.a >= LEAST) {
         below = under.rgb / under.a;
         color = mixed(mode, below, above);
     }
@@ -510,7 +513,7 @@ fn run(start: u32, p: vec2<i32>, place: vec2<i32>) -> vec4<f32> {
             case 11u: { below += (above - below) * share * number(own); }
             case 12u: {
                 above = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-                if (below.a > 0.0) { above = vec4<f32>(clamp(adjusted(words[own], below.rgb / below.a, place), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
+                if (below.a >= LEAST) { above = vec4<f32>(clamp(adjusted(words[own], below.rgb / below.a, place), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
                 share = 1.0;
             }
             case 13u: {
