@@ -61,3 +61,25 @@ priv fn check_groups() needs { graphics.Native, lettering.Native, std.tasks.Task
 test "groups and clipped layers with effects are the same on the graphics card" {
     provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_groups() }
 }
+
+priv fn check_blurred() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(g) = open_view() else { return }
+    let filters: Vec<Vec<LiveFilter>> = [
+        [LiveFilter { filter: .GaussianBlur { radius: 0.4 } }]
+        [LiveFilter { filter: .GaussianBlur { radius: 40.0 } }]
+        [LiveFilter { filter: .GaussianBlur { radius: 6.0 }, opacity: 0.5 }]
+        [LiveFilter { filter: .GaussianBlur { radius: 6.0 }, opacity: 0.8, blend: .Multiply }, LiveFilter { filter: .GaussianBlur { radius: 2.0 } }, LiveFilter { filter: .GaussianBlur { radius: 9.0 }, is_on: false }]
+        [LiveFilter { filter: .GaussianBlur { radius: 0.01 }, opacity: 0.8, blend: .Screen }]
+    ]
+    for i in 0..filters.len() {
+        let above = colorful(2, 40, 30, 7)
+        above.props = Props { filters: filters[i].clone(), opacity: 0.8 }
+        above.mask = .Some(LayerMask { tiles: soft_mask_tiles(4), x: 60, y: 50 })
+        g.owner = 0
+        check_same(mut g, "Filters $i", [colorful(1, 0, 0, 1), move above])
+    }
+}
+
+test "blurred layers are the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_blurred() }
+}

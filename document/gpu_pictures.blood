@@ -120,6 +120,7 @@ fn Scene.around(s: Scene, node: Node, plan: NodePlan, area: paint.Area, x: i64, 
     for key in paint.keys_in(area.moved(-x, -y)) { whole = whole.with(key.area().moved(x, y)) }
     let extra: u64 = 2
     if plan.makes_effects { extra += std.f64.ceil(node.props.effects.reach() * s.scale).to_u64() }
+    if plan.makes_filters { extra += node.easy_filter_reach(s.scale) }
     whole.grown(extra)
 }
 

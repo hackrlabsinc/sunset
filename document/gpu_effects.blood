@@ -49,8 +49,14 @@ priv const MAX_GROWTH: f64 = 64.0
 
 /// Whether the graphics card can do all filters of a node.
 fn Node.has_easy_filters(n: Node) -> bool {
-    for live in n.props.filters { if live.is_on { return false } }
+    for live in n.props.filters { if live.is_on && !(live.filter is .GaussianBlur { .. } && live.mask == 0) { return false } }
     true
+}
+
+fn Node.easy_filter_reach(n: Node, scale: f64) -> u64 {
+    let out: u64 = 0
+    for live in n.props.filters { if live.is_on && live.filter is .GaussianBlur { radius } { out += paint.blur_reach(radius * scale.to_f32()) } }
+    out
 }
 
 /// Whether the graphics card can draw the effects.
@@ -159,6 +165,10 @@ priv fn GpuView.make_tiles(mut g: GpuView, s: Scene, node: Node, plan: NodePlan,
     g.scratch_size = std.num.max(g.scratch_size, w.pixels * PLANES * 4)
     if !g.add_layer(s, node, plan, w) { return false }
     let content: u64 = 0
+    if plan.makes_filters {
+        content = g.add_filters(s, node, w)
+        if plan.makes_effects && node.has_masks() && !g.add_masks(s, node, w, content) { return false }
+    }
     if plan.makes_effects { g.add_effects(s, node, w, content, keys, places, x, y) }
     g.add_stores(w, content, keys, places.view_of()[(count - 1) * keys.len()..places.len()], x, y)
     true
@@ -175,6 +185,17 @@ priv fn GpuView.add_layer(mut g: GpuView, s: Scene, node: Node, plan: NodePlan, 
         put(.Normal, 1.0, false, mut steps)
     }
     g.add_layer_task(w, 0, mut steps)
+    true
+}
+
+/// Fades a plane by the masks of a node.
+priv fn GpuView.add_masks(mut g: GpuView, s: Scene, node: Node, w: Workplace, plane: u64) -> bool needs { graphics.Native } {
+    g.depth = 0
+    let steps = Steps { words: [] }
+    steps.add(15, [])
+    if !g.mask(s, node, w.area, w.area, mut steps) { return false }
+    put(.Normal, 1.0, false, mut steps)
+    g.add_layer_task(w, plane, mut steps)
     true
 }
 
@@ -227,6 +248,25 @@ priv fn GpuView.add_blur(mut g: GpuView, w: Workplace, channels: u64, radius: f3
         }
     }
     plane
+}
+
+/// Runs the filters of a node on the first picture. Returns the plane of the result.
+priv fn GpuView.add_filters(mut g: GpuView, s: Scene, node: Node, w: Workplace) -> u64 {
+    let (content, a, b) = (0u64, w.pixels * 4, w.pixels * 8)
+    for live in node.props.filters {
+        let .GaussianBlur { radius } = live.filter else { continue }
+        if !live.is_on { continue }
+        let wide = radius * s.scale.to_f32()
+        if live.blend == .Normal && live.opacity == 1.0 {
+            let done = g.add_blur(w, 4, wide, content, a, content)
+            if done == a { a = content; content = done }
+            continue
+        }
+        let done = g.add_blur(w, 4, wide, content, a, b)
+        // Without a change, there is still something to mix.
+        g.add_mix(w, MixOp { kind: 6, how: if live.blend == .Normal { 0 } else { 1 }, source: done, to: content, x: blend_number(live.blend).to_i64(), numbers: [live.opacity, 0.0, 0.0] })
+    }
+    content
 }
 
 /// The planes for masks while effects are drawn.

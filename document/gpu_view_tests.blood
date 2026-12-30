@@ -317,7 +317,7 @@ test "every kind of change reaches the graphics card" {
                     let changes = every_change(props)
                     for i in 0..changes.len() {
                         let kept = d.copied()
-                        let cache = Cache {}
+                        let cache = Cache { has_gpu: true }
                         let area = paint.Area { width: (400.0 * scale).to_u64(), height: (300.0 * scale).to_u64() }
                         g.owner = 0
                         let (before, _) = gpu_difference(mut g, mut kept, mut cache, area, scale)
@@ -336,7 +336,7 @@ test "pictures are whole where they come into view later" {
         if open_view() is .Some(g) {
             for props in [shadowed(), blurred(30.0)] {
                 let d = mixed(props)
-                let cache = Cache {}
+                let cache = Cache { has_gpu: true }
                 g.owner = 0
                 for y in 0..6i64 {
                     for x in 0..5i64 {

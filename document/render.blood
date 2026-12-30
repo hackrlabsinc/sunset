@@ -74,6 +74,8 @@ pub struct Cache {
     /// Whether some of the nodes need more than the pixels in an area to draw it, such as for a blur.
     /// Then many small areas take longer than a few large ones.
     pub reads_around: bool = false
+    /// Whether a graphics card draws the filters that it can.
+    pub has_gpu: bool = false
 }
 
 /// Curves are at most this far from their true place, in pixels of the screen.
@@ -210,6 +212,7 @@ priv const MAX_FILTERED: u64 = 24_000_000
 priv fn Cache.prepare_filters(mut c: Cache, d: Document, node: Node, scale: f64) needs { std.tasks.Tasks } {
     let old = c.filtered.remove(node.id)
     if node.props.filters.is_empty() || node.filter_reach() * scale < FAR { return }
+    if c.has_gpu && node.plan(scale).makes_filters { return }
     let scene = Scene { cache: c, patterns: d.patterns, scale, page: d.bounds() }
     let frame = scene.frame(node)
     let .Some(reach) = frame.reach else { return }

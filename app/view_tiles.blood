@@ -56,6 +56,7 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
     let damage = tab.document.take_damage()
     if ratio != tab.tiles.ratio { tab.tiles.start_zoom(ratio, mut window) } else { tab.tiles.mark(damage, ratio) }
     for g in mut gpu { g.follow(tab.key, tab.document, damage, ratio) }
+    tab.cache.has_gpu = !gpu.is_empty()
     tab.cache.prepare(mut tab.document, ratio)
     let wanted = wanted_tiles(ratio, part)
     tab.tiles.drop_far(wanted, mut window)
