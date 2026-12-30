@@ -67,6 +67,7 @@ fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs
     m.drag(space, app)
     if app.tools.crop is .Some(frame) { m.crop(space, frame) }
     m.corners(space, app)
+    m.brush(space, app)
     m.typed(space, app.typed)
     m
 }
@@ -128,6 +129,7 @@ priv fn Marks.drag(mut m: Marks, space: bloodyui.ViewerSpace, app: App) {
             m.path(space, if app.tools.tool == .EllipseSelect { shape.ellipse(b) } else { shape.rectangle(b) }, ui.canvas.StrokeStyle { width: 2.5, ink: DARK })
             m.path(space, if app.tools.tool == .EllipseSelect { shape.ellipse(b) } else { shape.rectangle(b) }, thin(LIGHT))
         }
+        .Gradient => m.outlined(place(space, touch.from), place(space, if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }))
         .Freehand { points, .. } => for i in 1..points.len() { m.outlined(place(space, points[i - 1]), place(space, points[i])) }
         _ => ()
     }
@@ -203,6 +205,20 @@ fn typed_marks(app: App) -> TypedMarks needs { lettering.Native } {
         out.caret = .Some((turn.apply(shape.at(x, row.baseline - row.ascent)), turn.apply(shape.at(x, row.baseline + row.descent))))
     }
     out
+}
+
+/// The size of the brush around the pointer, and where a clone copies from.
+priv fn Marks.brush(mut m: Marks, space: bloodyui.ViewerSpace, app: App) {
+    if !app.tools.is_over || !app.tools.tool.has_brush() { return }
+    let radius = app.tools.brush.size.to_f64() * 0.5
+    let ring = shape.ellipse(shape.Bounds { left: app.tools.at.x - radius, top: app.tools.at.y - radius, right: app.tools.at.x + radius, bottom: app.tools.at.y + radius })
+    m.path(space, ring, ui.canvas.StrokeStyle { width: 2.5, ink: DARK })
+    m.path(space, ring, thin(LIGHT))
+    if app.tools.tool is .Clone | .Heal && app.tools.source is .Some(source) {
+        let at = place(space, source.place)
+        m.outlined(ui.canvas.Pt { x: at.x - 6.0, y: at.y }, ui.canvas.Pt { x: at.x + 6.0, y: at.y })
+        m.outlined(ui.canvas.Pt { x: at.x, y: at.y - 6.0 }, ui.canvas.Pt { x: at.x, y: at.y + 6.0 })
+    }
 }
 
 priv fn Marks.typed(mut m: Marks, space: bloodyui.ViewerSpace, typed: TypedMarks) {

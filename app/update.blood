@@ -11,6 +11,10 @@ pub enum Command {
     Reorder(document.Order)
     Nudge { x: f64, y: f64 }
     Escape, Finish
+    Select(SelectCommand)
+    FillFront, FillBack, FillAround
+    SwapColors, ResetColors
+    BrushLarger, BrushSmaller
     ToggleTheme
 }
 
@@ -60,6 +64,10 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
     match command {
         .New => { app.open_document(document.Document.new(1200, 800), ""); return }
         .ToggleTheme => { app.is_dark = !app.is_dark; return }
+        .SwapColors => { let front = app.colors.front; app.colors.front = app.colors.back; app.colors.back = front; return }
+        .ResetColors => { app.colors.front = paint.BLACK; app.colors.back = paint.WHITE; return }
+        .BrushLarger => return app.size_brush(1.2)
+        .BrushSmaller => return app.size_brush(1.0 / 1.2)
         _ => ()
     }
     if !app.has_tab() { return }
@@ -82,7 +90,7 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
             app.tabs[i].document.commit()
             app.tabs[i].pick(ids)
         }
-        .Delete => if !app.tabs[i].delete_points() {
+        .Delete => if !app.tabs[i].delete_points() && !app.tabs[i].clear_selected() {
             app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
         }
         .PickAll => { let ids = [node.id for node in app.tabs[i].document.nodes]; app.tabs[i].pick(ids) }
@@ -93,7 +101,13 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .MakeSmart => if app.tabs[i].document.make_smart(picked) is .Some(id) { app.tabs[i].pick([id]) }
         .Reorder(order) => app.tabs[i].document.reorder(picked, order)
         .Nudge { x, y } => app.tabs[i].nudge(shape.at(x, y))
-        .New | .Close | .Escape | .Finish | .ToggleTheme => ()
+        .Select(what) => app.run_select(what)
+        .FillFront | .FillBack => {
+            let mask = app.tabs[i].selected_mask()
+            app.tabs[i].fill_mask("Fill", mask, if command == .FillFront { app.colors.front } else { app.colors.back })
+        }
+        .FillAround => app.fill_from_around(mut cmds)
+        .New | .Close | .Escape | .Finish | .ToggleTheme | .SwapColors | .ResetColors | .BrushLarger | .BrushSmaller => ()
     }
     app.tabs[i].tidy()
 }

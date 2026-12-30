@@ -50,10 +50,19 @@ priv fn draw_tools(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let strip = STRIP.frame(mut v, t)
     v.col("tools", strip) { mut v =>
         for tool in TOOLS {
+            if !app.shows_in_strip(tool) { continue }
             let options = bloodyui.ToolbarButtonOptions { is_pressed: app.tools.tool == tool, shortcut: if tool.shortcut() is .Some(ch) { std.text.upper(std.text.from_scalar(ch)) } else { "" } }
-            bloodyui.toolbar_button(mut v, t, "$tool", tool.title(), tool.icon(), options, .Tool(tool))
+            bloodyui.toolbar_button(mut v, t, "$tool", tool.title(), tool.icon(), options, .Tool(if app.tools.tool == tool && tool.shortcut() is .Some(key) { app.next_tool(tool, key) } else { tool }))
         }
     }
+}
+
+/// Tools with the same key share a place, which shows the one in use or else the first.
+priv fn App.shows_in_strip(app: App, tool: Tool) -> bool {
+    let .Some(key) = tool.shortcut() else { return true }
+    if app.tools.tool.shortcut() == .Some(key) { return tool == app.tools.tool }
+    for other in TOOLS { if other.shortcut() == .Some(key) { return other == tool } }
+    true
 }
 
 priv fn draw_side(mut v: ui.View<Msg>, t: bloodyui.Theme) {

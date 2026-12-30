@@ -10,25 +10,17 @@ pub enum Tool {
     Pen, FreePen
     Text
     Rectangle, Ellipse, Polygon, Star, Line, Spiral
+    Object, QuickSelect, Wand
+    Brush, Mixer, Eraser, Clone, Heal, SpotHeal
+    Blur, Sharpen, Smudge, Lighten, Darken, Sponge
+    Gradient, Bucket
     Hand, Zoom
 }
 
-/// The tools in the order of the strip. Those of a group share a button.
-pub const TOOL_GROUPS: [[Tool; 6]; 9] = [
-    [.Move, .Points, .Move, .Move, .Move, .Move]
-    [.RectSelect, .EllipseSelect, .RectSelect, .RectSelect, .RectSelect, .RectSelect]
-    [.Lasso, .PolygonLasso, .Lasso, .Lasso, .Lasso, .Lasso]
-    [.Crop, .Crop, .Crop, .Crop, .Crop, .Crop]
-    [.Eyedropper, .Eyedropper, .Eyedropper, .Eyedropper, .Eyedropper, .Eyedropper]
-    [.Pen, .FreePen, .Pen, .Pen, .Pen, .Pen]
-    [.Text, .Text, .Text, .Text, .Text, .Text]
-    [.Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral]
-    [.Hand, .Zoom, .Hand, .Hand, .Hand, .Hand]
-]
-
-pub const TOOLS: [Tool; 18] = [
-    .Move, .Points, .RectSelect, .EllipseSelect, .Lasso, .PolygonLasso, .Crop, .Eyedropper, .Pen, .FreePen, .Text
-    .Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral, .Hand
+/// The tools in the order of the strip.
+pub const TOOLS: [Tool; 36] = [
+    .Move, .Points, .RectSelect, .EllipseSelect, .Lasso, .PolygonLasso, .Object, .QuickSelect, .Wand, .Crop, .Eyedropper, .SpotHeal, .Heal, .Brush, .Mixer, .Clone, .Eraser
+    .Gradient, .Bucket, .Blur, .Sharpen, .Smudge, .Lighten, .Darken, .Sponge, .Pen, .FreePen, .Text, .Rectangle, .Ellipse, .Polygon, .Star, .Line, .Spiral, .Hand, .Zoom
 ]
 
 pub fn Tool.title(tool: Tool) -> str {
@@ -36,6 +28,9 @@ pub fn Tool.title(tool: Tool) -> str {
         .Move => "Move", .Points => "Edit points", .RectSelect => "Select a rectangle", .EllipseSelect => "Select an ellipse", .Lasso => "Lasso"
         .PolygonLasso => "Polygon lasso", .Crop => "Crop", .Eyedropper => "Eyedropper", .Pen => "Pen", .FreePen => "Free pen", .Text => "Text"
         .Rectangle => "Rectangle", .Ellipse => "Ellipse", .Polygon => "Polygon", .Star => "Star", .Line => "Line", .Spiral => "Spiral", .Hand => "Hand", .Zoom => "Zoom"
+        .Object => "Select an object", .QuickSelect => "Quick selection", .Wand => "Magic wand", .Brush => "Brush", .Mixer => "Mixer brush", .Eraser => "Eraser"
+        .Clone => "Clone", .Heal => "Healing brush", .SpotHeal => "Spot healing", .Blur => "Blur", .Sharpen => "Sharpen", .Smudge => "Smudge"
+        .Lighten => "Dodge", .Darken => "Burn", .Sponge => "Sponge", .Gradient => "Gradient", .Bucket => "Paint bucket"
     }
 }
 
@@ -44,6 +39,9 @@ pub fn Tool.icon(tool: Tool) -> bloodyui.Icon {
         .Move => .MousePointer2, .Points => .SplinePointer, .RectSelect => .SquareDashed, .EllipseSelect => .CircleDashed, .Lasso => .Lasso, .PolygonLasso => .LassoSelect
         .Crop => .Crop, .Eyedropper => .Pipette, .Pen => .PenTool, .FreePen => .Spline, .Text => .Type, .Rectangle => .Square, .Ellipse => .Circle, .Polygon => .Hexagon
         .Star => .Star, .Line => .Slash, .Spiral => .Shell, .Hand => .Hand, .Zoom => .ZoomIn
+        .Object => .Scan, .QuickSelect => .WandSparkles, .Wand => .Wand, .Brush => .Brush, .Mixer => .Paintbrush, .Eraser => .Eraser
+        .Clone => .Stamp, .Heal => .Bandage, .SpotHeal => .Sparkles, .Blur => .Droplet, .Sharpen => .Triangle, .Smudge => .Pointer
+        .Lighten => .Sun, .Darken => .Moon, .Sponge => .Droplets, .Gradient => .Blend, .Bucket => .PaintBucket
     }
 }
 
@@ -51,7 +49,8 @@ pub fn Tool.shortcut(tool: Tool) -> Option<u32> {
     match tool {
         .Move => .Some('v'), .Points => .Some('a'), .RectSelect | .EllipseSelect => .Some('m'), .Lasso | .PolygonLasso => .Some('l'), .Crop => .Some('c')
         .Eyedropper => .Some('i'), .Pen | .FreePen => .Some('p'), .Text => .Some('t'), .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => .Some('u')
-        .Hand => .Some('h'), .Zoom => .Some('z')
+        .Hand => .Some('h'), .Zoom => .Some('z'), .Object | .QuickSelect | .Wand => .Some('w'), .Brush | .Mixer => .Some('b'), .Eraser => .Some('e'), .Clone => .Some('s')
+        .SpotHeal | .Heal => .Some('j'), .Lighten | .Darken | .Sponge => .Some('o'), .Gradient | .Bucket => .Some('g'), .Blur | .Sharpen | .Smudge => .None
     }
 }
 
@@ -79,6 +78,8 @@ pub enum Drag {
     PenHandle { point: PointRef }
     Crop { handle: Handle, frame: shape.Bounds }
     TextBox
+    Paint
+    Gradient
     Letters { node: u64 }
 }
 
@@ -122,6 +123,13 @@ pub struct ToolState {
     /// The node that a drag is drawing.
     pub made: Option<u64> = .None
     pub typing: Option<Typing> = .None
+    pub stroke: Option<ActiveStroke> = .None
+    /// The end of the last stroke.
+    pub last: Option<shape.Point> = .None
+    pub source: Option<paint.CloneSource> = .None
+    pub brush: paint.Brush = paint.Brush { size: 30.0, hardness: 0.8, spacing: 0.08 }
+    /// Counts strokes, so that no two get the same random numbers.
+    pub turn: u64 = 0
     pub options: ToolOptions = ToolOptions {}
 }
 
@@ -142,7 +150,7 @@ pub struct ToolOptions {
 const GRAB: f64 = 7.0
 
 /// Uses the tool. `ratio` is how many points one pixel of the document takes.
-pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
+pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
     if !app.has_tab() { return }
     let i = app.current
     let scale = app.tabs[i].viewer.ratio() / app.scale
@@ -161,7 +169,7 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
             app.tools.drag = app.press(Touch { from: touch.at, ..touch }, mut cmds)
         }
         .Move => {
-            if !app.tools.has_moved && touch.at.distance(touch.from) < 3.0 * touch.reach { return }
+            if !app.tools.has_moved && !(app.tools.drag is .Paint) && touch.at.distance(touch.from) < 3.0 * touch.reach { return }
             app.tools.has_moved = true
             app.drag_to(touch)
         }
@@ -179,10 +187,11 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
 pub fn App.cancel_drag(mut app: App) {
     if app.has_tab() { app.tabs[app.current].document.cancel() }
     app.tools.drag = .None
+    app.tools.stroke = .None
     app.tools.snaps.clear()
 }
 
-priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native } {
+priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native, std.tasks.Tasks } {
     let i = app.current
     let tool = app.tools.tool
     if tool != .Text { app.finish_typing() }
@@ -198,12 +207,18 @@ priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
         .FreePen => .Freehand { points: [touch.at], how: .New }
         .Text => app.press_text(touch, mut cmds)
         .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => { app.tabs[i].document.begin("Add ${std.text.lower(tool.title())}"); .Shape }
+        .Object => .Select(how_of(touch.mods))
+        .QuickSelect | .SpotHeal => .Freehand { points: [touch.at], how: how_of(touch.mods) }
+        .Wand => { let mask = app.tabs[i].wand(touch.at); app.tabs[i].select_mask("Magic wand", mask, how_of(touch.mods)); .None }
+        .Bucket => { app.press_bucket(touch); .None }
+        .Gradient => .Gradient
+        .Brush | .Mixer | .Eraser | .Clone | .Heal | .Blur | .Sharpen | .Smudge | .Lighten | .Darken | .Sponge => app.press_brush(touch, mut cmds)
         .Hand => .None
         .Zoom => { app.zoom_at_pointer(touch); .None }
     }
 }
 
-priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native } {
+priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
     let i = app.current
     // Taken out, because most drags change the rest of the state.
     let drag = std.mem.replace(mut app.tools.drag, .None)
@@ -220,7 +235,8 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native } {
         .PenHandle { point } => drag_pen_handle(mut app.tabs[i], point, touch)
         .Crop { handle, frame } => app.tools.crop = .Some(dragged_frame(handle, frame, touch))
         .Letters { node } => app.select_letters(node, touch)
-        .Idle => if app.tools.tool == .Eyedropper { app.pick_color(touch) }
+        .Paint => app.drag_brush(touch)
+        .Idle => if app.tools.tool == .Eyedropper || app.tools.tool.has_brush() { app.pick_color(touch) }
         _ => ()
     }
     app.tools.drag = match move drag {
@@ -229,7 +245,7 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native } {
     }
 }
 
-priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
+priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
     let i = app.current
     let has_moved = app.tools.has_moved
     match move drag {
@@ -245,8 +261,10 @@ priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cm
             app.tabs[i].document.commit()
             if std.mem.take(mut app.tools.made) is .Some(id) { app.tabs[i].pick([id]) }
         }
-        .Select(how) => app.release_select(how, touch)
-        .Freehand { points, how } => app.release_freehand(points, how, touch)
+        .Select(how) => if app.tools.tool == .Object && has_moved { app.release_object(touch, how) } else { app.release_select(how, touch) }
+        .Freehand { points, how } => if app.tools.tool == .QuickSelect { app.release_quick(points, how) } else if app.tools.tool == .SpotHeal { app.release_spot(points, mut cmds) } else { app.release_freehand(points, how, touch) }
+        .Paint => app.release_brush(touch)
+        .Gradient => if has_moved { app.release_gradient(touch) }
         .TextBox => app.release_text(touch, mut cmds)
     }
 }
@@ -294,7 +312,7 @@ priv fn App.zoom_at_pointer(mut app: App, touch: Touch) {
     app.tabs[i].viewer.zoom_by(if touch.mods.opt { 0.5 } else { 2.0 }, options)
 }
 
-priv fn App.pick_color(mut app: App, touch: Touch) {
+fn App.pick_color(mut app: App, touch: Touch) {
     let color = app.tabs[app.current].color_at(touch.at)
     if color.a <= 0.0 { return }
     if touch.mods.opt { app.colors.back = color.with_alpha(1.0) } else { app.colors.front = color.with_alpha(1.0) }

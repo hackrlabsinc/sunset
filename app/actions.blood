@@ -57,6 +57,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
         ActionMenu { title: "File", actions: file_actions(has) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
         ActionMenu { title: "Object", actions: object_actions(has, has_nodes) }
+        ActionMenu { title: "Select", actions: select_actions(app, has, has_nodes) }
         ActionMenu { title: "Adjust", actions: [Action { label: a.title(), msg: .Some(.AddAdjustment(a.clone())), is_disabled: !has } for a in paint.adjustments()] }
         ActionMenu { title: "Filter", actions: filter_actions(has_nodes) }
         ActionMenu { title: "View", actions: view_actions(app, has) }
@@ -78,6 +79,11 @@ priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         command(if redo is .Some(name) { "Redo ${std.text.lower(name)}" } else { "Redo" }, .Redo, letter('z', CTRL_SHIFT), redo is .Some(_))
         grouped(command("Duplicate", .Duplicate, letter('j', CTRL), has_nodes))
         command("Delete", .Delete, special(.Delete, PLAIN), has_nodes)
+        grouped(command("Fill with foreground", .FillFront, special(.Backspace, ALT), has))
+        command("Fill with background", .FillBack, special(.Backspace, CTRL), has)
+        command("Fill from surroundings", .FillAround, special(.Backspace, SHIFT), has)
+        grouped(command("Swap colors", .SwapColors, letter('x', PLAIN), true))
+        command("Reset colors", .ResetColors, letter('d', PLAIN), true)
         grouped(command("Select all layers", .PickAll, letter('a', CTRL_ALT), has))
     ]
 }
@@ -95,6 +101,28 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
         command("Flatten image", .Flatten, .None, has)
         command("Convert to smart object", .MakeSmart, .None, has_nodes)
     ]
+}
+
+priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
+    let has_selection = has && app.tabs[app.current].document.selection is .Some(_)
+    [
+        command("All", .Select(.All), letter('a', CTRL), has)
+        command("Deselect", .Select(.Nothing), letter('d', CTRL), has_selection)
+        command("Invert selection", .Select(.Inverse), letter('i', CTRL_SHIFT), has)
+        grouped(command("Subject", .Select(.Subject), .None, has))
+        command("Layer pixels", .Select(.Pixels), .None, has_nodes)
+        grouped(by_amount("Expand", { by => .Expand(by) }, has_selection))
+        by_amount("Contract", { by => .Contract(by) }, has_selection)
+        by_amount("Feather", { by => .Feather(by) }, has_selection)
+        by_amount("Smooth", { by => .Smooth(by) }, has_selection)
+        by_amount("Border", { by => .Border(by) }, has_selection)
+    ]
+}
+
+/// A menu with some widths to choose from.
+priv fn by_amount(title: str, does: fn(f32) -> SelectCommand, is_on: bool) -> Action {
+    let widths: [f32; 6] = [1.0, 2.0, 5.0, 10.0, 25.0, 50.0]
+    Action { label: title.clone(), actions: [command("$title by ${by.to_i64()} px", .Select(does(by)), .None, is_on) for by in widths] }
 }
 
 priv fn filter_actions(has_nodes: bool) -> Vec<Action> {
@@ -139,6 +167,8 @@ pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
     for action in app.enabled_actions() { if action.keys is .Some(keys) && action.msg is .Some(msg) { v.key(keys.key, keys.mods, msg.clone()) } }
     v.key(.Backspace, PLAIN, .Do(.Delete))
     for tool in TOOLS { if tool.shortcut() is .Some(ch) { v.key(.Char { ch }, PLAIN, .Tool(app.next_tool(tool, ch))) } }
+    v.key(.Char { ch: ']' }, PLAIN, .Do(.BrushLarger))
+    v.key(.Char { ch: '[' }, PLAIN, .Do(.BrushSmaller))
     v.key(.Escape, PLAIN, .Do(.Escape))
     v.key(.Enter, PLAIN, .Do(.Finish))
     for (key, x, y) in [(ui.KeyIn.Left, -1.0f64, 0.0f64), (ui.KeyIn.Right, 1.0, 0.0), (ui.KeyIn.Up, 0.0, -1.0), (ui.KeyIn.Down, 0.0, 1.0)] {

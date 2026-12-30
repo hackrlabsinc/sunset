@@ -1,0 +1,332 @@
+/// Tools that change pixels with strokes, and those that fill.
+namespace sunset
+
+/// A stroke that goes on until the release.
+pub struct ActiveStroke {
+    node: u64
+    layer: document.Layer
+    kind: StrokeKind
+    /// Whether the copied pixels are fitted in at the end.
+    heals: bool = false
+}
+
+pub enum StrokeKind { Brush(paint.BrushStroke), Smear(paint.SmearStroke) }
+
+pub fn Tool.has_brush(tool: Tool) -> bool {
+    tool is .Brush | .Eraser | .Smudge | .Mixer | .Blur | .Sharpen | .Lighten | .Darken | .Sponge | .Clone | .Heal | .SpotHeal | .QuickSelect
+}
+
+/// The layer that a tool changes, with where its pixels start: the active one, if it has pixels.
+priv fn Tab.pixel_target(tab: Tab) -> Option<(u64, document.Layer, i64, i64)> {
+    let node = tab.document.find(tab.active())?
+    if node.props.is_locked { return .None }
+    if tab.edits_mask && node.mask is .Some(mask) { return .Some((node.id, document.Layer.Mask, mask.x, mask.y)) }
+    if node.content is .Pixels(pixels) { return .Some((node.id, document.Layer.Content, pixels.x, pixels.y)) }
+    .None
+}
+
+/// Adds an empty layer in the open step, for paint that has nowhere to go.
+priv fn Tab.add_pixels(mut tab: Tab) -> (u64, document.Layer, i64, i64) {
+    let id = tab.document.take_id()
+    let (parent, index) = tab.document.place_above(.Some(tab.active()))
+    tab.document.change(.Insert { parent, index, node: document.Node { id, props: document.Props { name: "Layer" }, content: .Pixels(document.Pixels { tiles: paint.Tiles.colors() }) } })
+    tab.pick([id])
+    (id, .Content, 0, 0)
+}
+
+fn App.press_brush(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag {
+    let i = app.current
+    let tool = app.tools.tool
+    if touch.mods.opt {
+        if tool is .Clone | .Heal { app.tools.source = .Some(paint.CloneSource.at(touch.at, true)); return .None }
+        app.pick_color(touch)
+        return .Idle
+    }
+    if tool is .Clone | .Heal && app.tools.source is .None { app.tell(.Neutral, "Hold Alt and click to set what to copy from", mut cmds); return .None }
+    let found = app.tabs[i].pixel_target()
+    // Paint can go on a new layer. The other tools need pixels to change.
+    if found is .None && tool != .Brush { app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds); return .None }
+    app.tabs[i].document.begin(tool.title())
+    let (node, layer, x, y) = if found is .Some(target) { target } else { app.tabs[i].add_pixels() }
+    let brush = app.tools.brush.clone()
+    // Shift goes on from the end of the last stroke in a straight line.
+    let start = if touch.mods.shift && app.tools.last is .Some(last) { last } else { touch.at }
+    let pen = paint.pen_at(start.x, start.y)
+    app.tools.turn += 1
+    let seed = app.tools.turn
+    let kind: StrokeKind = match tool {
+        .Smudge => .Smear(paint.SmearStroke.start(brush, .Smudge { strength: 0.7, paint: .None }, pen, x, y, seed))
+        .Mixer => .Smear(paint.SmearStroke.start(brush, .Mixer(paint.MixerBrush { color: app.colors.front }), pen, x, y, seed))
+        _ => {
+            let keeps_alpha = if app.tabs[i].document.find(node) is .Some(target) { target.props.locks_alpha } else { false }
+            let ink: paint.Ink = match tool {
+                .Eraser => .Erase
+                .Blur => .Touch(.Blur { radius: 3.0 })
+                .Sharpen => .Touch(.Sharpen { amount: 0.5 })
+                .Lighten => .Touch(.Lighten { tones: .Midtones, exposure: 0.3 })
+                .Darken => .Touch(.Darken { tones: .Midtones, exposure: 0.3 })
+                .Sponge => .Touch(.Saturate { amount: if touch.mods.cmd { 0.5 } else { -0.5 } })
+                .Clone | .Heal => app.clone_ink(start)
+                _ => .Paint { color: app.colors.front, background: app.colors.back, mode: .Normal, keeps_alpha }
+            }
+            .Brush(paint.BrushStroke.start(brush, ink, pen, x, y, seed))
+        }
+    }
+    app.tools.stroke = .Some(ActiveStroke { node, layer, kind: move kind, heals: tool == .Heal })
+    if start != touch.at { app.extend_stroke(touch.at) }
+    app.tabs[i].draw_stroke(mut app.tools.stroke)
+    .Paint
+}
+
+priv fn App.clone_ink(mut app: App, start: shape.Point) -> paint.Ink {
+    let .Some(source) = std.mem.take(mut app.tools.source) else { return .Erase }
+    let ink = source.start(start, .Normal)
+    app.tools.source = .Some(move source)
+    ink
+}
+
+priv fn App.extend_stroke(mut app: App, to: shape.Point) {
+    let .Some(active) = std.mem.take(mut app.tools.stroke) else { return }
+    let ActiveStroke { node, layer, kind, heals } = move active
+    let pen = paint.pen_at(to.x, to.y)
+    let next: StrokeKind = match move kind {
+        .Brush(stroke) => { stroke.extend(pen); .Brush(move stroke) }
+        .Smear(stroke) => { stroke.extend(pen); .Smear(move stroke) }
+    }
+    app.tools.stroke = .Some(ActiveStroke { node, layer, kind: move next, heals })
+}
+
+fn App.drag_brush(mut app: App, touch: Touch) {
+    app.extend_stroke(touch.at)
+    app.tabs[app.current].draw_stroke(mut app.tools.stroke)
+}
+
+/// Draws what the stroke still has to.
+priv fn Tab.draw_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) {
+    let .Some(active) = std.mem.take(mut slot) else { return }
+    let ActiveStroke { node, layer, kind, heals } = move active
+    // Taken out, because the document can't be read while its tiles change.
+    let chosen = std.mem.take(mut tab.document.selection)
+    let next: StrokeKind = match move kind {
+        .Brush(stroke) => {
+            let area = stroke.area()
+            if !area.is_empty() {
+                tab.document.edit_tiles(node, layer, area) { mut tiles, _, _, mut journal =>
+                    if chosen is .Some(some) { stroke.draw(mut tiles, .Some(some), .None, mut journal) } else { stroke.draw(mut tiles, .None, .None, mut journal) }
+                }
+            }
+            .Brush(move stroke)
+        }
+        .Smear(stroke) => {
+            let area = stroke.area()
+            if !area.is_empty() {
+                tab.document.edit_tiles(node, layer, area) { mut tiles, _, _, mut journal =>
+                    if chosen is .Some(some) { stroke.draw(mut tiles, .Some(some), mut journal) } else { stroke.draw(mut tiles, .None, mut journal) }
+                }
+            }
+            .Smear(move stroke)
+        }
+    }
+    tab.document.selection = move chosen
+    slot = .Some(ActiveStroke { node, layer, kind: move next, heals })
+}
+
+fn App.release_brush(mut app: App, touch: Touch) {
+    let i = app.current
+    let .Some(active) = std.mem.take(mut app.tools.stroke) else { return }
+    let ActiveStroke { node, layer, kind, heals } = move active
+    let last: StrokeKind = match move kind {
+        .Brush(stroke) => { stroke.finish(); .Brush(move stroke) }
+        .Smear(stroke) => { stroke.finish(); .Smear(move stroke) }
+    }
+    app.tools.stroke = .Some(ActiveStroke { node, layer, kind: move last, heals })
+    app.tabs[i].draw_stroke(mut app.tools.stroke)
+    if heals { app.tabs[i].heal_stroke(mut app.tools.stroke) }
+    app.tools.stroke = .None
+    app.tools.last = .Some(touch.at)
+    app.tabs[i].document.commit()
+}
+
+priv fn Tab.heal_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) {
+    let .Some(active) = std.mem.take(mut slot) else { return }
+    let .Brush(stroke) = active.kind else { return }
+    let chosen = std.mem.take(mut tab.document.selection)
+    tab.document.edit_tiles(active.node, active.layer, paint.heal_area(stroke.touched)) { mut tiles, _, _, mut journal =>
+        if chosen is .Some(some) { stroke.heal(mut tiles, .Some(some), .None, mut journal) } else { stroke.heal(mut tiles, .None, .None, mut journal) }
+    }
+    tab.document.selection = move chosen
+}
+
+/// Makes the brush larger or smaller.
+pub fn App.size_brush(mut app: App, factor: f32) {
+    let size = std.f32.round(app.tools.brush.size * factor)
+    // Small sizes would round back to where they were.
+    app.tools.brush.size = std.num.clamp(if size == app.tools.brush.size { size + (if factor > 1.0 { 1.0 } else { -1.0 }) } else { size }, 1.0, 5000.0)
+}
+
+fn bounds_around(points: [shape.Point]) -> shape.Bounds {
+    let out = shape.Bounds.nothing()
+    for p in points { out = out.with_point(p) }
+    out
+}
+
+/// The mask that a freehand line covers with the size of the brush.
+priv fn App.line_mask(app: App, points: [shape.Point], area: paint.Area) -> paint.Mask {
+    let line = shape.Polyline { points: if points.len() == 1 { [points[0], points[0].plus(shape.at(0.01, 0.0))] } else { points.to_vec() }, is_closed: false }
+    let stroke = shape.Stroke { width: app.tools.brush.size.to_f64(), cap: .Round, join: .Round }
+    let out = paint.Mask.filled(area, 0.0)
+    shape.Edges.of(stroke.outline([line], 0.1)).cover(.NonZero, area.x, area.y, area.width, mut out.values.view_of_mut())
+    out
+}
+
+/// What the pixels of a layer look like in an area of the document.
+priv fn Tab.layer_picture(tab: Tab, id: u64, area: paint.Area) -> paint.Picture {
+    let .Some(node) = tab.document.find(id) else { return paint.Picture.clear(area) }
+    let .Pixels(pixels) = node.content else { return paint.Picture.clear(area) }
+    let out = pixels.tiles.read(area.moved(-pixels.x, -pixels.y))
+    out.area = area
+    out
+}
+
+/// Replaces the content that a spot covers with what is around it.
+fn App.release_spot(mut app: App, points: [shape.Point], mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
+    let i = app.current
+    let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
+    let covered = bounds_around(points).grown(app.tools.brush.size.to_f64() * 0.5 + 1.0)
+    let hole = paint.Area.of_bounds(covered).common(app.tabs[i].document.area())
+    if hole.is_empty() { return }
+    let mask = app.line_mask(points, paint.content_area(hole))
+    app.tabs[i].replace_content("Spot healing", id, mask, app.tools.turn)
+}
+
+/// Fills what a mask covers in a layer from around it.
+priv fn Tab.replace_content(mut tab: Tab, name: str, id: u64, mask: paint.Mask, seed: u64) needs { std.tasks.Tasks } {
+    let picture = tab.layer_picture(id, mask.area)
+    let result = paint.remove_spot(picture, mask, .None, seed)
+    tab.document.begin(name)
+    tab.document.edit_tiles(id, .Content, mask.area) { mut tiles, x, y, mut journal =>
+        let moved = result.part(result.area)
+        moved.area = mask.area.moved(-x, -y)
+        tiles.write(moved, mut journal)
+    }
+    tab.document.commit()
+}
+
+/// Fills the selection of the active layer from what is around it.
+fn App.fill_from_around(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
+    let i = app.current
+    let .Some((id, .Content, _, _)) = app.tabs[i].pixel_target() else { return app.tell(.Neutral, "Select an unlocked pixel layer first", mut cmds) }
+    let mask = if app.tabs[i].document.selection is .Some(tiles) { tiles.read_mask(paint.content_area(tiles.used_area())) } else { return app.tell(.Neutral, "Select what to fill first", mut cmds) }
+    app.tools.turn += 1
+    app.tabs[i].replace_content("Fill from surroundings", id, mask, app.tools.turn)
+}
+
+/// The selection, or everything without one.
+fn Tab.selected_mask(tab: Tab) -> paint.Mask {
+    if tab.document.selection is .Some(tiles) { tiles.read_mask(tiles.used_area()) } else { paint.Mask.filled(tab.document.area(), 1.0) }
+}
+
+/// Fills a mask of the document with a color, on a new layer if there is none to fill.
+fn Tab.fill_mask(mut tab: Tab, name: str, mask: paint.Mask, color: paint.Color) {
+    tab.document.begin(name)
+    let (id, layer, _, _) = if tab.pixel_target() is .Some(target) { target } else { tab.add_pixels() }
+    tab.document.edit_tiles(id, layer, mask.area) { mut tiles, x, y, mut journal =>
+        let moved = mask.part(mask.area)
+        moved.area = mask.area.moved(-x, -y)
+        tiles.fill(moved, color, paint.Coat {}, mut journal)
+    }
+    tab.document.commit()
+}
+
+/// Erases what is selected in the active layer. Returns whether there was something to erase.
+fn Tab.clear_selected(mut tab: Tab) -> bool {
+    if tab.document.selection is .None { return false }
+    let .Some((id, layer, _, _)) = tab.pixel_target() else { return false }
+    let mask = tab.selected_mask()
+    tab.document.begin("Clear")
+    tab.document.edit_tiles(id, layer, mask.area) { mut tiles, x, y, mut journal =>
+        let moved = mask.part(mask.area)
+        moved.area = mask.area.moved(-x, -y)
+        tiles.erase(moved, 1.0, mut journal)
+    }
+    tab.document.commit()
+    true
+}
+
+/// Fills what looks like the place that was pressed.
+fn App.press_bucket(mut app: App, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let mask = app.tabs[i].wand(touch.at)
+    if app.tabs[i].document.selection is .Some(tiles) { mask.combine(tiles.read_mask(mask.area), .Intersect) }
+    app.tabs[i].fill_mask("Fill", mask, app.colors.front)
+}
+
+/// Selects what looks like a place in the whole picture.
+fn Tab.wand(tab: Tab, at: shape.Point) -> paint.Mask needs { lettering.Native, std.tasks.Tasks } {
+    paint.Wand {}.select(document.render_all(tab.document), std.f64.floor(at.x).to_i64(), std.f64.floor(at.y).to_i64())
+}
+
+fn App.release_gradient(mut app: App, touch: Touch) {
+    let i = app.current
+    let to = if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }
+    let gradient = paint.Gradient.between(app.colors.front, app.colors.back)
+    app.tabs[i].document.begin("Gradient")
+    let (id, layer, _, _) = if app.tabs[i].pixel_target() is .Some(target) { target } else { app.tabs[i].add_pixels() }
+    let chosen = std.mem.take(mut app.tabs[i].document.selection)
+    let area = if chosen is .Some(tiles) { tiles.used_area() } else { app.tabs[i].document.area() }
+    app.tabs[i].document.edit_tiles(id, layer, area) { mut tiles, x, y, mut journal =>
+        let by = shape.at(-x.to_f64(), -y.to_f64())
+        if chosen is .Some(some) { tiles.fill_gradient(area.moved(-x, -y), gradient, touch.from.plus(by), to.plus(by), .Some(some), x, y, paint.Coat {}, mut journal) }
+        else { tiles.fill_gradient(area.moved(-x, -y), gradient, touch.from.plus(by), to.plus(by), .None, x, y, paint.Coat {}, mut journal) }
+    }
+    app.tabs[i].document.selection = move chosen
+    app.tabs[i].document.commit()
+}
+
+fn App.release_quick(mut app: App, points: [shape.Point], how: SelectHow) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let size = app.tools.brush.size
+    let covered = paint.Area.of_bounds(bounds_around(points).grown(size.to_f64() * 0.5 + 1.0))
+    let area = paint.quick_area(covered, size).common(app.tabs[i].document.area())
+    if area.is_empty() { return }
+    let is_adding = how != .Subtract
+    let before = if app.tabs[i].document.selection is .Some(tiles) { tiles.read_mask(area) } else { paint.Mask.filled(area, 0.0) }
+    let picture = document.render_part(app.tabs[i].document, area, 1.0)
+    let found = paint.quick_select(picture, before, app.line_mask(points, area), is_adding)
+    if is_adding { app.tabs[i].select_mask("Quick selection", found, .Add) } else {
+        for value in mut found.values { value = 1.0 - value }
+        app.tabs[i].select_mask("Quick selection", found, .Subtract)
+    }
+}
+
+fn App.release_object(mut app: App, touch: Touch, how: SelectHow) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let box = paint.Area.of_bounds(shape.Bounds.between(touch.from, touch.at))
+    let picture = document.render_all(app.tabs[i].document)
+    app.tabs[i].select_mask("Select object", paint.select_object(picture, box), how)
+}
+
+/// What the Select menu does.
+@derive(Copy, Eq, Show)
+pub enum SelectCommand { All, Nothing, Inverse, Subject, Pixels, Expand(f32), Contract(f32), Feather(f32), Smooth(f32), Border(f32) }
+
+fn App.run_select(mut app: App, command: SelectCommand) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let all = app.tabs[i].document.area()
+    let before = if app.tabs[i].document.selection is .Some(tiles) { tiles.read_mask(all) } else { paint.Mask.filled(all, 0.0) }
+    match command {
+        .All => app.tabs[i].select_mask("Select all", paint.Mask.filled(all, 1.0), .New)
+        .Nothing => if app.tabs[i].document.selection is .Some(_) { app.tabs[i].document.make("Deselect", [.Selection(.None)]) }
+        .Inverse => { before.invert(); app.tabs[i].select_mask("Invert selection", before, .New) }
+        .Subject => { let picture = document.render_all(app.tabs[i].document); app.tabs[i].select_mask("Select subject", paint.select_subject(picture), .New) }
+        .Pixels => {
+            let picture = document.render_node(app.tabs[i].document, app.tabs[i].active(), all)
+            app.tabs[i].select_mask("Select layer", paint.Mask { area: all, values: [picture.pixels[k * 4 + 3] for k in 0..all.pixels()] }, .New)
+        }
+        .Expand(by) => { before.expand(by); app.tabs[i].select_mask("Expand selection", before, .New) }
+        .Contract(by) => { before.contract(by, false); app.tabs[i].select_mask("Contract selection", before, .New) }
+        .Feather(by) => { before.feather(by); app.tabs[i].select_mask("Feather selection", before, .New) }
+        .Smooth(by) => { before.smooth(by); app.tabs[i].select_mask("Smooth selection", before, .New) }
+        .Border(by) => { before.border(by); app.tabs[i].select_mask("Select border", before, .New) }
+    }
+}
