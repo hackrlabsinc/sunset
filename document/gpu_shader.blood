@@ -164,7 +164,7 @@ fn with_luminance(c: vec3<f32>, light: f32) -> vec3<f32> {
 fn with_saturation(c: vec3<f32>, to: f32) -> vec3<f32> {
     let low = lowest(c);
     let range = highest(c) - low;
-    if (range <= 0.0) { return vec3<f32>(0.0); }
+    if (range <= 0.00001) { return vec3<f32>(0.0); }
     return (c - low) / range * to;
 }
 
