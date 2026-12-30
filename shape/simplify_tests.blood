@@ -1,0 +1,44 @@
+namespace shape
+
+test "a circle with too many anchors gets few again" {
+    let c = disc(50.0, 50.0, 40.0).contours[0].clone()
+    for _ in 0..3 { for i in 0..c.len() { c.insert(i * 2, 0.5) } }
+    assert c.anchors.len() == 32
+    let less = c.simplified(0.1)
+    assert less.anchors.len() <= 6 && less.is_closed && is_close(less.area(), c.area(), 10.0)
+    for curve in less.curves() { for t in [0.2f64, 0.5, 0.7] { assert is_close(curve.at(t).distance(at(50.0, 50.0)), 40.0, 0.12) } }
+}
+
+test "many short lines become a few curves" {
+    let points = [at(i.to_f64(), 20.0 * std.f64.sin(i.to_f64() * 0.05)) for i in 0..=200]
+    let c = Contour { anchors: [Anchor.corner(point) for point in points] }
+    let less = c.simplified(0.3)
+    assert less.anchors.len() <= 12 && farthest(points, less) <= 0.31
+    assert less.anchors[0].point == points[0] && less.anchors[less.anchors.len() - 1].point == points[200]
+}
+
+test "simplifying keeps corners and straight sides" {
+    let square = box(0.0, 0.0, 50.0, 50.0)
+    assert square.simplified(1.0) == square
+    let rounded = rounded_rectangle(Bounds.of(0.0, 0.0, 100.0, 60.0), [10.0, 10.0, 10.0, 10.0])
+    let less = rounded.simplified(0.5)
+    assert less.anchor_count() == 8 && is_close(less.area(), rounded.area(), 0.001)
+}
+
+test "smoothing takes bumps out and keeps the rest in place" {
+    let r = std.rand.seeded(9)
+    let points = [at(i.to_f64(), r.range_f64(-3.0, 3.0)) for i in 0..=200]
+    let c = Contour { anchors: [Anchor.corner(point) for point in points] }
+    let calm = c.smoothed(0.0, c.length(), 1.0, 0.5)
+    assert calm.anchors.len() < 40 && calm.bounds().height() < 3.0
+    assert calm.anchors[0].point.distance(points[0]) < 0.001 && calm.anchors[calm.anchors.len() - 1].point.distance(points[200]) < 0.001
+    // Only a part of it.
+    let half = c.length() * 0.5
+    let partly = c.smoothed(half, c.length(), 1.0, 0.5)
+    assert is_close(partly.between(0.0, half).bounds().height(), c.between(0.0, half).bounds().height(), 0.0001)
+    let round = disc(50.0, 50.0, 40.0).contours[0].clone()
+    let whole = round.smoothed(0.0, 1000.0, 0.2, 0.5)
+    assert whole.is_closed && whole.area() < round.area() && whole.area() > round.area() * 0.8
+    let part = round.smoothed(20.0, 90.0, 0.5, 0.2)
+    assert part.is_closed && part.length() < round.length() && is_close(part.length(), round.length(), 20.0)
+}

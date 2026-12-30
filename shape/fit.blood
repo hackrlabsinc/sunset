@@ -10,9 +10,10 @@ pub const CORNER: f64 = 0.7
 struct Fit { curve: Cubic, error: f64, worst: u64 }
 
 /// The best curve that starts and ends like the points do. `ahead` is the direction at the start,
-/// and `back` is the direction from the end to the inside. The method is from Philip Schneider's
+/// and `back` is the direction from the end to the inside. Stops at an error of `goal`, and gives up
+/// on one above `limit`. The method is from Philip Schneider's
 /// "An Algorithm for Automatically Fitting Digitized Curves".
-fn fit_curve(points: [Point], ahead: Point, back: Point, tolerance: f64) -> Fit {
+fn fit_curve(points: [Point], ahead: Point, back: Point, goal: f64, limit: f64) -> Fit {
     let last = points.len() - 1
     let (a, d) = (points[0], points[last])
     if last < 2 {
@@ -28,17 +29,48 @@ fn fit_curve(points: [Point], ahead: Point, back: Point, tolerance: f64) -> Fit 
     }
     if length > 0.0 { for place in mut places { place = place / length } }
     let best = measure_fit(points, places, solve_handles(points, places, ahead, back))
-    for _ in 0..12 {
-        if best.error <= tolerance * 0.1 || best.error > tolerance * 20.0 { break }
-        for i in 1..last { places[i] = best.curve.closer(points[i], places[i]) }
-        let next = measure_fit(points, places, solve_handles(points, places, ahead, back))
-        if next.error >= best.error * 0.98 {
-            if next.error < best.error { best = next }
-            break
-        }
-        best = next
+    let curve = best.curve
+    let slow: u64 = 0
+    for _ in 0..16 {
+        if best.error <= goal || best.error > limit || slow > 2 { break }
+        for i in 1..last { places[i] = curve.closer(points[i], places[i]) }
+        curve = nudge_handles(points, places, curve, ahead, back)
+        let next = measure_fit(points, places, curve)
+        slow = if next.error > best.error * 0.95 { slow + 1 } else { 0 }
+        if next.error < best.error { best = next }
     }
     best
+}
+
+/// Changes the handle lengths to bring the curve closer to the points, only counting distances
+/// across it. Points may slide along the curve, so this gets there in a few steps.
+priv fn nudge_handles(points: [Point], places: [f64], q: Cubic, ahead: Point, back: Point) -> Cubic {
+    let (c00, c01, c11, x0, x1): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for i in 1..points.len() - 1 {
+        let t = places[i]
+        let u = 1.0 - t
+        let across = q.velocity(t).unit().turned()
+        let off = points[i].minus(q.at(t)).dot(across)
+        let (first, second) = (3.0 * t * u * u * ahead.dot(across), 3.0 * t * t * u * back.dot(across))
+        c00 += first * first
+        c01 += first * second
+        c11 += second * second
+        x0 += off * first
+        x1 += off * second
+    }
+    // A little resistance keeps handles in place that don't matter.
+    c00 += 0.00000001
+    c11 += 0.00000001
+    let determinant = c00 * c11 - c01 * c01
+    let (before, after) = (q.b.minus(q.a).dot(ahead), q.c.minus(q.d).dot(back))
+    let (by_before, by_after) = ((x0 * c11 - x1 * c01) / determinant, (c00 * x1 - c01 * x0) / determinant)
+    // A handle never loses more than half of its length at once, so it can't turn around.
+    let share: f64 = 1.0
+    if before + by_before < before * 0.5 { share = std.num.min(share, -0.5 * before / by_before) }
+    if after + by_after < after * 0.5 { share = std.num.min(share, -0.5 * after / by_after) }
+    let reach = points[0].distance(points[points.len() - 1]) + before + after
+    share = std.num.min(share, reach / std.num.max(std.num.max(std.f64.abs(by_before), std.f64.abs(by_after)), 0.000000001))
+    Cubic { b: q.a.plus(ahead.times(before + by_before * share)), c: q.d.plus(back.times(after + by_after * share)), ..q }
 }
 
 /// The handle lengths with the smallest squared distances.
@@ -88,7 +120,7 @@ priv fn Cubic.closer(q: Cubic, p: Point, t: f64) -> f64 {
 fn fit_run(points: [Point], ahead: Point, back: Point, tolerance: f64, mut out: Vec<Cubic>) {
     if points.len() < 2 { return }
     if is_straight_run(points, ahead, back, tolerance * 0.05) { out.push(Cubic.line(points[0], points[points.len() - 1])); return }
-    let fit = fit_curve(points, ahead, back, tolerance)
+    let fit = fit_curve(points, ahead, back, tolerance * 0.1, tolerance * 50.0)
     if fit.error <= tolerance || points.len() < 4 { out.push(fit.curve); return }
     let middle = std.num.clamp(fit.worst, 1, points.len() - 2)
     let along = direction_at(points, middle, tolerance * 4.0, false)
@@ -106,7 +138,7 @@ priv fn is_straight_run(points: [Point], ahead: Point, back: Point, tolerance: f
 }
 
 /// The direction of a line of points at one of them, from those up to `reach` away.
-priv fn direction_at(points: [Point], index: u64, reach: f64, is_closed: bool) -> Point {
+fn direction_at(points: [Point], index: u64, reach: f64, is_closed: bool) -> Point {
     let count = points.len()
     let (before, after) = (index, index)
     for _ in 0..count {
@@ -237,7 +269,7 @@ fn fit_line(from: f64, to: f64, tolerance: f64, mut out: Vec<Cubic>, line: f64 -
             if first.0 != last.0 { out.push(Cubic.line(first.0, last.0)) }
             continue
         }
-        let fit = fit_curve(points, ahead, back, tolerance)
+        let fit = fit_curve(points, ahead, back, tolerance * 0.1, tolerance * 50.0)
         if fit.error <= tolerance || depth >= 12 { out.push(fit.curve); continue }
         let middle = (start + end) * 0.5
         waiting.push((middle, end, depth + 1))

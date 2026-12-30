@@ -44,7 +44,7 @@ struct Arrangement {
 }
 
 /// How close places have to be to count as the same one.
-priv fn nearness(bounds: Bounds) -> f64 {
+fn nearness(bounds: Bounds) -> f64 {
     if bounds.is_nothing() { return 0.000001 }
     let farthest = std.num.max(
         std.num.max(std.f64.abs(bounds.left), std.f64.abs(bounds.right)), std.num.max(std.f64.abs(bounds.top), std.f64.abs(bounds.bottom)),

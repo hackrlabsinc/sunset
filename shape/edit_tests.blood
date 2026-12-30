@@ -1,0 +1,104 @@
+namespace shape
+
+test "bending moves the place under the pointer" {
+    let c = line(at(0.0, 0.0), at(30.0, 0.0)).contours[0].clone()
+    c.bend(0, 0.4, at(12.0, 8.0))
+    let p = c.curve(0).at(0.4)
+    assert is_near(p.x, 12.0) && is_near(p.y, 8.0) && c.anchors[0].point == at(0.0, 0.0) && c.anchors[1].point == at(30.0, 0.0)
+    let round = disc(50.0, 50.0, 40.0).contours[0].clone()
+    round.bend(0, 0.5, at(90.0, 10.0))
+    let q = round.curve(0).at(0.5)
+    assert is_near(q.x, 90.0) && is_near(q.y, 10.0)
+    // The neighbors stay smooth.
+    let a = round.anchors[0]
+    assert a.is_smooth && is_near(a.after.minus(a.point).unit().cross(a.point.minus(a.before).unit()), 0.0)
+}
+
+test "handles move together as their link says" {
+    let a = Anchor { point: at(0.0, 0.0), before: at(-3.0, 0.0), after: at(6.0, 0.0), is_smooth: true }
+    let free = a
+    free.move_handle(true, at(0.0, 5.0), .Free)
+    assert free.before == at(-3.0, 0.0) && !free.is_smooth
+    let smooth = a
+    smooth.move_handle(true, at(0.0, 5.0), .Smooth)
+    assert smooth.before.distance(at(0.0, -3.0)) < 0.000001 && smooth.is_smooth
+    let mirrored = a
+    mirrored.move_handle(false, at(0.0, 5.0), .Mirrored)
+    assert mirrored.after == at(0.0, -5.0) && mirrored.before == at(0.0, 5.0)
+}
+
+test "a removed anchor leaves the curve it was on" {
+    let curve = Cubic { a: at(0.0, 0.0), b: at(20.0, 50.0), c: at(80.0, 50.0), d: at(100.0, 0.0) }
+    let c = Contour.from_curves([curve], false)
+    c.insert(0, 0.3)
+    c.remove_anchor(1)
+    assert c.anchors.len() == 2
+    for t in [0.2f64, 0.5, 0.9] { assert curve.nearest(c.curve(0).at(t)).1 < 0.02 }
+    let square = box(0.0, 0.0, 10.0, 10.0).contours[0].clone()
+    square.remove_anchor(2)
+    assert square.anchors.len() == 3 && is_near(square.area(), 50.0)
+}
+
+test "corners become smooth and sharp again" {
+    let c = box(0.0, 0.0, 30.0, 30.0).contours[0].clone()
+    c.make_smooth(0)
+    let a = c.anchors[0]
+    assert a.is_smooth && a.after != a.point && is_near(a.after.minus(a.point).cross(a.point.minus(a.before)), 0.0)
+    c.make_corner(0)
+    assert c == box(0.0, 0.0, 30.0, 30.0).contours[0]
+}
+
+test "scissors open a closed contour and split an open one" {
+    let square = box(0.0, 0.0, 10.0, 10.0)
+    square.cut(0, 1, 0.5)
+    assert square.contours.len() == 1 && !square.contours[0].is_closed && is_near(square.length(), 40.0)
+    assert square.contours[0].anchors[0].point == at(10.0, 5.0) && square.contours[0].anchors.len() == 6
+    square.cut(0, 2, 0.5)
+    assert square.contours.len() == 2 && is_near(square.length(), 40.0)
+    let parts = disc(50.0, 50.0, 40.0).contours[0].cut([(0, 0.0), (2, 0.0)])
+    assert parts.len() == 2 && is_close(parts[0].length(), parts[1].length(), 0.0001)
+}
+
+test "crossings of a line and a circle" {
+    let found = disc(50.0, 50.0, 40.0).crossings(line(at(0.0, 50.0), at(100.0, 50.0)))
+    assert found.len() == 2 && is_near(found[0].point.x, 90.0) && is_near(found[1].point.x, 10.0)
+    let along = line(at(0.0, 0.0), at(10.0, 0.0)).crossings(line(at(2.0, -5.0), at(2.0, 5.0)))
+    assert along.len() == 1 && is_near(line(at(0.0, 0.0), at(10.0, 0.0)).contours[0].curve(0).at(along[0].t).x, 2.0)
+}
+
+test "a knife cuts areas and lines" {
+    let blade = Contour { anchors: [Anchor.corner(at(-5.0, 5.0)), Anchor.corner(at(5.0, 6.0)), Anchor.corner(at(15.0, 5.0))] }
+    let parts = box(0.0, 0.0, 10.0, 10.0).sliced(.NonZero, blade)
+    assert parts.len() == 2 && is_near(parts[0].area() + parts[1].area(), 100.0) && parts[0].area() > 40.0 && parts[1].area() > 40.0
+    let lines = line(at(5.0, 0.0), at(5.0, 10.0)).sliced(.NonZero, blade)
+    assert lines.len() == 2 && is_near(lines[0].length(), 6.0) && is_near(lines[1].length(), 4.0)
+}
+
+test "an eraser leaves gaps" {
+    let across = Contour { anchors: [Anchor.corner(at(-5.0, 5.0)), Anchor.corner(at(15.0, 5.0))] }
+    let out = box(0.0, 0.0, 10.0, 10.0).erased(.NonZero, across, 4.0)
+    assert out.contours.len() == 2 && is_near(out.area(), 60.0)
+    let gap = line(at(5.0, 0.0), at(5.0, 10.0)).erased(.NonZero, across, 4.0)
+    assert gap.contours.len() == 2 && is_near(gap.length(), 6.0) && !gap.contours[0].is_closed
+}
+
+test "joining picks the closest ends" {
+    let a = line(at(0.0, 0.0), at(10.0, 0.0)).contours[0].clone()
+    let b = line(at(20.0, 0.0), at(10.5, 0.0)).contours[0].clone()
+    let one = a.joined(b, 1.0)
+    assert one.anchors.len() == 3 && one.anchors[1].point == at(10.25, 0.0) && one.anchors[2].point == at(20.0, 0.0)
+    assert a.joined(b, 0.1).anchors.len() == 4
+    let bow = Contour { anchors: [Anchor.corner(at(0.0, 0.0)), Anchor.corner(at(10.0, 0.0)), Anchor.corner(at(10.0, 10.0)), Anchor.corner(at(0.0, 0.2))] }
+    assert bow.closed(1.0).anchors.len() == 3 && bow.closed(0.1).anchors.len() == 4 && bow.closed(0.1).is_closed
+}
+
+test "averaging and tidying" {
+    let p = box(0.0, 0.0, 10.0, 20.0)
+    p.average([(0, 0), (0, 1)], .X)
+    assert p.contours[0].anchors[0].point == at(5.0, 0.0) && p.contours[0].anchors[1].point == at(5.0, 0.0) && p.contours[0].anchors[2].point == at(10.0, 20.0)
+    let messy = box(0.0, 0.0, 10.0, 10.0)
+    messy.contours[0].anchors.push(Anchor.corner(at(0.0, 10.0)))
+    messy.move_to(at(50.0, 50.0))
+    let clean = messy.tidied(0.0001)
+    assert clean.contours.len() == 1 && clean.anchor_count() == 4 && is_near(clean.area(), 100.0)
+}

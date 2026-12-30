@@ -1,0 +1,285 @@
+/// What the pen, scissors, knife and eraser do to paths.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HandleLink {
+    /// The other handle stays.
+    Free
+    /// The other handle turns too, but keeps its length.
+    Smooth
+    /// The other handle mirrors this one.
+    Mirrored
+}
+
+/// Moves the handle after the anchor, or the one before it.
+pub fn Anchor.move_handle(mut a: Anchor, is_after: bool, to: Point, link: HandleLink) {
+    let other = if is_after { a.before } else { a.after }
+    let away = a.point.minus(to)
+    let opposite = match link {
+        .Free => other
+        .Smooth => if away.length() > 0.0 { a.point.plus(away.unit().times(other.distance(a.point))) } else { other }
+        .Mirrored => a.point.plus(away)
+    }
+    if is_after { a.after = to; a.before = opposite } else { a.before = to; a.after = opposite }
+    a.is_smooth = link != .Free
+}
+
+/// Takes the handles of an anchor away.
+pub fn Contour.make_corner(mut c: Contour, index: u64) { c.anchors[index] = Anchor.corner(c.anchors[index].point) }
+
+/// Gives an anchor handles that follow the direction between its neighbors.
+pub fn Contour.make_smooth(mut c: Contour, index: u64) {
+    let count = c.anchors.len()
+    if count < 2 { return }
+    let anchor = c.anchors[index]
+    let has_before = c.is_closed || index > 0
+    let has_after = c.is_closed || index + 1 < count
+    let before = if has_before { c.anchors[(index + count - 1) % count].point } else { anchor.point }
+    let after = if has_after { c.anchors[(index + 1) % count].point } else { anchor.point }
+    let along = after.minus(before).unit()
+    c.anchors[index] = Anchor {
+        point: anchor.point
+        before: anchor.point.minus(along.times(anchor.point.distance(before) / 3.0))
+        after: anchor.point.plus(along.times(anchor.point.distance(after) / 3.0))
+        is_smooth: has_before && has_after
+    }
+}
+
+/// Takes an anchor out. The curve that is left follows the two it replaces as well as one can.
+pub fn Contour.remove_anchor(mut c: Contour, index: u64) {
+    let count = c.anchors.len()
+    if index >= count { return }
+    let is_end = !c.is_closed && (index == 0 || index + 1 == count)
+    if !is_end && count > 2 {
+        let (from, to) = ((index + count - 1) % count, (index + 1) % count)
+        let (first, second) = (c.curve(from), c.curve(index))
+        if first.is_straight() && second.is_straight() {
+            c.anchors[from].after = c.anchors[from].point
+            c.anchors[to].before = c.anchors[to].point
+        } else {
+            let points: Vec<Point> = [first.at(i.to_f64() / 16.0) for i in 0..=16]
+            for i in 1..=16 { points.push(second.at(i.to_f64() / 16.0)) }
+            let fit = fit_curve(points, first.slope(0.0).unit(), second.slope(1.0).unit().times(-1.0), 0.001, std.f64.INFINITY)
+            c.anchors[from].after = fit.curve.b
+            c.anchors[to].before = fit.curve.c
+        }
+    }
+    let _ = c.anchors.try_remove(index)
+    if c.is_closed || c.anchors.is_empty() { return }
+    // The handles of a removed end have nothing to bend.
+    let last = c.anchors.len() - 1
+    c.anchors[0].before = c.anchors[0].point
+    c.anchors[last].after = c.anchors[last].point
+}
+
+/// Drags the place at `t` of a curve to `to`. The anchors stay, and both handles move as little
+/// as they can. Smooth anchors stay smooth.
+pub fn Contour.bend(mut c: Contour, index: u64, t: f64, to: Point) {
+    let next = (index + 1) % c.anchors.len()
+    let q = c.curve(index)
+    if q.is_straight() { q = Cubic { b: q.a.mix(q.d, 1.0 / 3.0), c: q.a.mix(q.d, 2.0 / 3.0), ..q } }
+    let u = 1.0 - t
+    let (first, second) = (3.0 * u * u * t, 3.0 * u * t * t)
+    let whole = first * first + second * second
+    if whole < 0.000001 { return }
+    let off = to.minus(q.at(t))
+    let (b, d) = (q.b.plus(off.times(first / whole)), q.c.plus(off.times(second / whole)))
+    c.anchors[index].move_handle(true, b, if c.anchors[index].is_smooth && c.anchors[index].has_before() { .Smooth } else { .Free })
+    c.anchors[next].move_handle(false, d, if c.anchors[next].is_smooth && c.anchors[next].has_after() { .Smooth } else { .Free })
+}
+
+/// The parts between places on a contour, each given by its curve and `t`. A closed one that is cut
+/// once becomes one open part.
+pub fn Contour.cut(c: Contour, places: [(u64, f64)]) -> Vec<Contour> {
+    let count = c.len()
+    if places.is_empty() || count == 0 { return [c.clone()] }
+    let sorted: Vec<(u64, f64)> = places.to_vec()
+    sorted.sort_by { (a: (u64, f64), b: (u64, f64)) -> std.Ordering => order(a.0.to_f64() + a.1, b.0.to_f64() + b.1) }
+    let out: Vec<Contour> = []
+    let run: Vec<Cubic> = []
+    // On a closed contour, what is before the first cut belongs to the last part.
+    let head: Vec<Cubic> = []
+    let is_first = true
+    let next: u64 = 0
+    for i in 0..count {
+        let curve = c.curve(i)
+        let from: f64 = 0.0
+        while next < sorted.len() && sorted[next].0 == i {
+            let t = std.num.clamp(sorted[next].1, 0.0, 1.0)
+            next += 1
+            if t > from { run.push(curve.between(from, t)) }
+            from = t
+            if c.is_closed && is_first { head = std.mem.take(mut run) } else if !run.is_empty() { out.push(Contour.from_curves(run, false)); run.clear() }
+            is_first = false
+        }
+        if from < 1.0 { run.push(curve.between(from, 1.0)) }
+    }
+    for curve in head { run.push(curve) }
+    if !run.is_empty() { out.push(Contour.from_curves(run, false)) }
+    out
+}
+
+/// Cuts one contour of a path at a place, as scissors do.
+pub fn Path.cut(mut p: Path, contour: u64, curve: u64, t: f64) {
+    let parts = p.contours[contour].cut([(curve, t)])
+    let out: Vec<Contour> = []
+    for i in 0..p.contours.len() { if i != contour { out.push(p.contours[i].clone()) } else { for part in parts { out.push(part.clone()) } } }
+    p.contours = move out
+}
+
+/// A place where two paths meet, seen from the first one.
+@derive(Copy, Show)
+pub struct Meeting { pub contour: u64, pub curve: u64, pub t: f64, pub point: Point }
+
+/// Where another path crosses or touches this one, in order along each contour.
+pub fn Path.crossings(p: Path, other: Path) -> Vec<Meeting> {
+    let near = nearness(p.bounds().with(other.bounds()))
+    let strands: Vec<Strand> = []
+    let sources: Vec<Cubic> = []
+    // The contour and curve of each strand.
+    let owners: Vec<(u64, u64)> = []
+    for i in 0..p.contours.len() {
+        for k in 0..p.contours[i].len() {
+            add_strands(p.contours[i].curve(k), 0, 1, mut strands, mut sources)
+            while owners.len() < strands.len() { owners.push((i, k)) }
+        }
+    }
+    for contour in other.contours { for i in 0..contour.len() { add_strands(contour.curve(i), 1, 1, mut strands, mut sources) } }
+    let out: Vec<Meeting> = []
+    for cut in find_cuts_between(strands, near) {
+        let (contour, curve) = owners[cut.strand]
+        let (strand, q) = (strands[cut.strand], p.contours[contour].curve(curve))
+        // Straight curves are cut evenly, but start and end slowly.
+        let t = if !strand.is_line { strand.from + (strand.to - strand.from) * cut.t } else if q.is_straight() { solve(0.0, 0.0, 1.0, 1.0, cut.t, 0.0, 1.0) } else { q.nearest(cut.point).0 }
+        out.push(Meeting { contour, curve, t, point: cut.point })
+    }
+    out.sort_by { (a: Meeting, b: Meeting) -> std.Ordering =>
+        if a.contour != b.contour { return a.contour.cmp(b.contour) }
+        order(a.curve.to_f64() + a.t, b.curve.to_f64() + b.t)
+    }
+    // A crossing at an anchor is found on both of its curves.
+    let kept: Vec<Meeting> = []
+    for meeting in out {
+        let last = kept.len()
+        if last > 0 && kept[last - 1].contour == meeting.contour && kept[last - 1].point.distance(meeting.point) <= near { continue }
+        kept.push(meeting)
+    }
+    kept
+}
+
+/// Cuts shapes along a line, as a knife does. Closed contours together make areas that `rule`
+/// fills, and each area becomes a path. Open contours are cut into parts.
+pub fn Path.sliced(p: Path, rule: FillRule, blade: Contour) -> Vec<Path> {
+    let line = Path.of(Contour { anchors: blade.anchors.clone(), is_closed: false })
+    let (closed, open) = p.split_by_closed()
+    let out: Vec<Path> = []
+    if !closed.is_empty() {
+        for part in move regions([closed.cleaned(rule), line.clone()], []) { if part.sources[0] { out.push(part.path.clone()) } }
+    }
+    for contour in open.contours {
+        let places = [(meeting.curve, meeting.t) for meeting in Path.of(contour.clone()).crossings(line)]
+        for part in move contour.cut(places) { out.push(Path.of(move part)) }
+    }
+    out
+}
+
+/// The closed contours, and the open ones.
+fn Path.split_by_closed(p: Path) -> (Path, Path) {
+    (Path { contours: [contour.clone() for contour in p.contours if contour.is_closed] }, Path { contours: [contour.clone() for contour in p.contours if !contour.is_closed] })
+}
+
+/// Takes away what a round brush of this width passes over. Open contours stay lines and get gaps.
+pub fn Path.erased(p: Path, rule: FillRule, brushed: Contour, width: f64) -> Path {
+    let line = Path.of(Contour { anchors: brushed.anchors.clone(), is_closed: false })
+    let band = Stroke { width, cap: .Round, join: .Round }.expand(line)
+    let (closed, open) = p.split_by_closed()
+    let out = if closed.is_empty() { Path {} } else { combine([move closed, band.clone()], [rule, .NonZero], .MinusFront) }
+    let edges = band.flatten(Matrix {}, 0.01)
+    for contour in open.contours {
+        let places = [(meeting.curve, meeting.t) for meeting in Path.of(contour.clone()).crossings(band)]
+        for part in move contour.cut(places) {
+            let .Some(middle) = part.place_at(part.length() * 0.5) else { continue }
+            if winding_at(edges, middle.point) == 0 { out.contours.push(move part) }
+        }
+    }
+    out
+}
+
+/// Joins two open contours at their closest ends. Ends within `reach` become one anchor, and a
+/// straight line connects those further apart.
+pub fn Contour.joined(c: Contour, other: Contour, reach: f64) -> Contour {
+    if c.anchors.is_empty() { return other.clone() }
+    if other.anchors.is_empty() { return c.clone() }
+    let (a0, a1) = (c.anchors[0].point, c.anchors[c.anchors.len() - 1].point)
+    let (b0, b1) = (other.anchors[0].point, other.anchors[other.anchors.len() - 1].point)
+    let ways = [a1.distance(b0), a1.distance(b1), a0.distance(b0), a0.distance(b1)]
+    let best: u64 = 0
+    for i in 1..4 { if ways[i] < ways[best] { best = i } }
+    let first = if best >= 2 { c.reversed() } else { c.clone() }
+    let second = if best % 2 == 1 { other.reversed() } else { other.clone() }
+    first.is_closed = false
+    if ways[best] > reach { for anchor in second.anchors { first.anchors.push(anchor) }; return first }
+    let end = first.anchors.len() - 1
+    first.anchors[end] = merged_anchor(first.anchors[end], second.anchors[0])
+    for i in 1..second.anchors.len() { first.anchors.push(second.anchors[i]) }
+    first
+}
+
+/// The anchor in the middle of two, with the handle before the first and the one after the second.
+priv fn merged_anchor(a: Anchor, b: Anchor) -> Anchor {
+    let point = a.point.mix(b.point, 0.5)
+    let (before, after) = (a.before.plus(point.minus(a.point)), b.after.plus(point.minus(b.point)))
+    Anchor { point, before, after, is_smooth: is_smooth_join(before, point, after) }
+}
+
+/// Closes a contour. Ends within `reach` become one anchor, and a straight line connects others.
+pub fn Contour.closed(c: Contour, reach: f64) -> Contour {
+    let out = c.clone()
+    let count = out.anchors.len()
+    if out.is_closed || count < 2 { return out }
+    out.is_closed = true
+    if count < 3 || out.anchors[0].point.distance(out.anchors[count - 1].point) > reach { return out }
+    out.anchors[0] = merged_anchor(out.anchors[count - 1], out.anchors[0])
+    out.anchors.truncate(count - 1)
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Axis { Both, X, Y }
+
+/// Moves anchors, given by contour and index, to their average place. With one axis, they only
+/// line up.
+pub fn Path.average(mut p: Path, chosen: [(u64, u64)], axis: Axis) {
+    if chosen.is_empty() { return }
+    let sum = Point {}
+    for (contour, index) in chosen { sum = sum.plus(p.contours[contour].anchors[index].point) }
+    let middle = sum.times(1.0 / chosen.len().to_f64())
+    for (contour, index) in chosen {
+        let anchor = p.contours[contour].anchors[index]
+        let by = middle.minus(anchor.point)
+        p.contours[contour].anchors[index] = anchor.moved(at(if axis == .Y { 0.0 } else { by.x }, if axis == .X { 0.0 } else { by.y }))
+    }
+}
+
+/// Without single points, and without anchors on top of the one before.
+pub fn Path.tidied(p: Path, reach: f64) -> Path {
+    let out = Path {}
+    for contour in p.contours {
+        let anchors: Vec<Anchor> = []
+        for anchor in contour.anchors {
+            let last = anchors.len()
+            if last == 0 { anchors.push(anchor); continue }
+            let before = anchors[last - 1]
+            let is_loop = before.after.distance(before.point) > reach || anchor.before.distance(anchor.point) > reach
+            if before.point.distance(anchor.point) > reach || is_loop { anchors.push(anchor) } else { anchors[last - 1] = Anchor { after: anchor.after.plus(before.point.minus(anchor.point)), is_smooth: false, ..before } }
+        }
+        let count = anchors.len()
+        if contour.is_closed && count > 2 && anchors[0].point.distance(anchors[count - 1].point) <= reach && !anchors[count - 1].has_after() && !anchors[0].has_before() {
+            anchors[0].before = anchors[count - 1].before
+            anchors.truncate(count - 1)
+        }
+        for i in 0..anchors.len() { anchors[i].is_smooth = is_smooth_join(anchors[i].before, anchors[i].point, anchors[i].after) }
+        if anchors.len() > 1 { out.contours.push(Contour { anchors: move anchors, is_closed: contour.is_closed }) }
+    }
+    out
+}

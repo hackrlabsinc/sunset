@@ -148,7 +148,13 @@ fn Strand.find(s: Strand, p: Point, near: f64) -> Option<f64> {
 }
 
 /// The strands of a list that cross, touch or cover each other, as places to cut them.
-fn find_cuts(strands: [Strand], near: f64) -> Vec<Cut> {
+fn find_cuts(strands: [Strand], near: f64) -> Vec<Cut> { sweep(strands, near, false) }
+
+/// Where strands of path 0 meet those of other paths.
+fn find_cuts_between(strands: [Strand], near: f64) -> Vec<Cut> { sweep(strands, near, true) }
+
+/// Compares strands that are next to each other, from left to right.
+priv fn sweep(strands: [Strand], near: f64, is_between: bool) -> Vec<Cut> {
     let cuts: Vec<Cut> = []
     let order_of: Vec<u64> = [i for i in 0..strands.len()]
     order_of.sort_by { (a: u64, b: u64) -> std.Ordering => order(strands[a].bounds.left, strands[b].bounds.left) }
@@ -160,11 +166,12 @@ fn find_cuts(strands: [Strand], near: f64) -> Vec<Cut> {
         open.retain { j => strands[j].bounds.right >= bounds.left - near }
         for j in open {
             if strands[j].bounds.top > bounds.bottom + near || strands[j].bounds.bottom < bounds.top - near { continue }
+            if is_between && (strands[i].path == 0) == (strands[j].path == 0) { continue }
             contacts.clear()
             find_contacts(strands[i], strands[j], near, mut contacts, mut leaves)
             for contact in contacts {
-                cuts.push(Cut { strand: i, t: contact.s, point: contact.point })
-                cuts.push(Cut { strand: j, t: contact.t, point: contact.point })
+                if !is_between || strands[i].path == 0 { cuts.push(Cut { strand: i, t: contact.s, point: contact.point }) }
+                if !is_between || strands[j].path == 0 { cuts.push(Cut { strand: j, t: contact.t, point: contact.point }) }
             }
         }
         open.push(i)

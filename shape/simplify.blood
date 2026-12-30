@@ -1,0 +1,114 @@
+/// The same lines with fewer anchors, or with fewer bumps.
+namespace shape
+
+/// How sharply one curve goes on into the next, in radians.
+fn turn_between(before: Cubic, after: Cubic) -> f64 {
+    let (a, b) = (before.slope(1.0), after.slope(0.0))
+    std.f64.abs(std.f64.atan2(a.cross(b), a.dot(b)))
+}
+
+/// Curves without those that have no length.
+fn Contour.solid_curves(c: Contour) -> Vec<Cubic> {
+    [curve for curve in c.curves() if !(curve.a == curve.d && curve.b == curve.a && curve.c == curve.a)]
+}
+
+/// As few anchors as it takes to stay within `tolerance` of the line. Corners and long straight
+/// lines stay.
+pub fn Contour.simplified(c: Contour, tolerance: f64) -> Contour {
+    let curves = c.solid_curves()
+    let count = curves.len()
+    if count < 2 { return c.clone() }
+    // Whether the joint before each curve stays an anchor.
+    let is_kept: Vec<bool> = [i == 0 && !c.is_closed || turn_between(curves[(i + count - 1) % count], curves[i]) > CORNER for i in 0..count]
+    for i in 0..count {
+        if !curves[i].is_straight() || curves[i].length() < tolerance * 10.0 { continue }
+        let (before, after) = ((i + count - 1) % count, (i + 1) % count)
+        let is_own_start = is_kept[i] || (!curves[before].is_straight() && turn_between(curves[before], curves[i]) < 0.01)
+        let is_own_end = is_kept[after] || (!c.is_closed && after == 0) || (!curves[after].is_straight() && turn_between(curves[i], curves[after]) < 0.01)
+        if is_own_start && is_own_end { is_kept[i] = true; is_kept[after] = true }
+    }
+    let start: u64 = 0
+    for i in 0..count { if is_kept[i] { start = i; break } }
+    // One curve can't go all the way around.
+    if !is_kept[start] { is_kept[start] = true; is_kept[(start + count / 2) % count] = true }
+    let out: Vec<Cubic> = []
+    let run: Vec<Cubic> = []
+    for k in 0..count {
+        let i = (start + k) % count
+        if k > 0 && is_kept[i] { simplify_run(run, tolerance, mut out); run.clear() }
+        run.push(curves[i])
+    }
+    simplify_run(run, tolerance, mut out)
+    Contour.from_curves(out, c.is_closed)
+}
+
+pub fn Path.simplified(p: Path, tolerance: f64) -> Path { Path { contours: [contour.simplified(tolerance) for contour in p.contours] } }
+
+/// Replaces connected curves if fewer do as well.
+priv fn simplify_run(run: [Cubic], tolerance: f64, mut out: Vec<Cubic>) {
+    let found: Vec<Cubic> = []
+    if run.len() > 1 {
+        let points = points_along(run, tolerance)
+        let (first, last) = (run[0], run[run.len() - 1])
+        // The first of many short lines says little about where they go.
+        let ahead = if first.is_straight() { direction_at(points, 0, tolerance * 4.0, false) } else { first.slope(0.0).unit() }
+        let back = if last.is_straight() { direction_at(points, points.len() - 1, tolerance * 4.0, false) } else { last.slope(1.0).unit() }
+        fit_run(points, ahead, back.times(-1.0), tolerance, mut found)
+    }
+    if found.is_empty() || found.len() >= run.len() { for curve in run { out.push(curve) } } else { for curve in found { out.push(curve) } }
+}
+
+priv fn points_along(run: [Cubic], tolerance: f64) -> Vec<Point> {
+    let out: Vec<Point> = [run[0].a]
+    for curve in run {
+        let steps = std.num.clamp(std.f64.ceil(curve.length() / (tolerance * 2.0)), 4.0, 48.0).to_u64()
+        for i in 1..steps { out.push(curve.at(i.to_f64() / steps.to_f64())) }
+        out.push(curve.d)
+    }
+    out
+}
+
+/// Takes bumps out of the part between two distances from the start, as when rubbing over it. A
+/// `strength` of 1 leaves little of them. The ends of the part stay in place.
+pub fn Contour.smoothed(c: Contour, from: f64, to: f64, strength: f64, tolerance: f64) -> Contour {
+    let ruler = Ruler.of(c)
+    let is_whole = c.is_closed && to - from >= ruler.length
+    let (start, end) = if c.is_closed { (from, std.num.min(to, from + ruler.length)) } else { (std.num.max(from, 0.0), std.num.min(to, ruler.length)) }
+    if end - start <= tolerance || strength <= 0.0 { return c.clone() }
+    let count = std.num.clamp(std.f64.ceil((end - start) / std.num.max(tolerance, 0.01)), 16.0, 400.0).to_u64()
+    let points: Vec<Point> = []
+    for i in 0..if is_whole { count } else { count + 1 } {
+        if ruler.place_at(start + (end - start) * i.to_f64() / count.to_f64()) is .Some(place) { points.push(place.point) }
+    }
+    let reach = std.num.clamp(strength, 0.0, 1.0) * count.to_f64() * 0.08
+    let calm = blurred_points(points, reach, is_whole)
+    if is_whole { return fit_points(calm, tolerance, true) }
+    let middle: Vec<Cubic> = []
+    let (inner, before) = (ruler.between(start, end), if c.is_closed { [] } else { ruler.between(0.0, start) })
+    let after = if c.is_closed { ruler.between(end, start + ruler.length) } else { ruler.between(end, ruler.length) }
+    let ahead = if before.is_empty() && !c.is_closed { direction_at(calm, 0, tolerance * 4.0, false) } else { inner[0].slope(0.0).unit() }
+    let back = if after.is_empty() && !c.is_closed { direction_at(calm, calm.len() - 1, tolerance * 4.0, false) } else { inner[inner.len() - 1].slope(1.0).unit() }
+    fit_run(calm, ahead, back.times(-1.0), tolerance, mut middle)
+    let out = before
+    for curve in middle { out.push(curve) }
+    for curve in after { out.push(curve) }
+    Contour.from_curves(out, c.is_closed)
+}
+
+/// Averages each point with those around it. Without `is_closed`, the ends stay where they are.
+priv fn blurred_points(points: [Point], reach: f64, is_closed: bool) -> Vec<Point> {
+    let count = points.len()
+    let out: Vec<Point> = []
+    for i in 0..count {
+        let most = std.f64.ceil(reach * 3.0).to_u64()
+        let span = if is_closed { std.num.min(most, count / 2) } else { std.num.min(most, std.num.min(i, count - 1 - i)) }
+        let (sum, weights) = (points[i], 1.0f64)
+        for k in 1..=span {
+            let weight = std.f64.exp(-0.5 * (k * k).to_f64() / (reach * reach))
+            sum = sum.plus(points[(i + k) % count].plus(points[(i + count - k) % count]).times(weight))
+            weights += 2.0 * weight
+        }
+        out.push(sum.times(1.0 / weights))
+    }
+    out
+}
