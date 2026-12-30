@@ -1,0 +1,213 @@
+/// Selects pixels by their color.
+namespace paint
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Wand {
+    /// How different a color can be, from 0 to 1.
+    pub tolerance: f32 = 0.125
+    /// Whether the pixels must hang together.
+    pub is_contiguous: bool = true
+    /// Selects a part of pixels that are a mix of two colors.
+    pub is_smooth: bool = true
+    /// How far around the place colors are averaged, in pixels.
+    pub sample: u64 = 0
+}
+
+/// Selects what looks like the pixel at `(x, y)`.
+pub fn Wand.select(w: Wand, p: Picture, x: i64, y: i64) -> Mask {
+    if !p.area.contains(x, y) { return Mask.filled(p.area, 0.0) }
+    let wanted = p.mean_color(Area { x, y, width: 1, height: 1 }.grown(w.sample).common(p.area))
+    let marks = if w.is_contiguous { flood(p, wanted, w.tolerance, x, y) } else {
+        [if color_gap(p.pixels, i, wanted) <= w.tolerance { INSIDE } else { UNSEEN } for i in 0..p.area.pixels()]
+    }
+    marked_mask(p, marks, wanted, w.is_smooth)
+}
+
+priv const UNSEEN: u8 = 0
+priv const INSIDE: u8 = 1
+
+/// The mean of a part, not multiplied by its alpha.
+fn Picture.mean_color(p: Picture, area: Area) -> [f32; 4] {
+    let sum: [f32; 4] = [0.0; 4]
+    for y in area.y..area.bottom() { for x in area.x..area.right() { let c = p.at(x, y); for k in 0..4u64 { sum[k] += c[k] } } }
+    let count = std.num.max(area.pixels(), 1).to_f32()
+    if sum[3] <= 0.0 { return [0.0; 4] }
+    [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], sum[3] / count]
+}
+
+/// The largest difference of a channel between a pixel and a color, which isn't multiplied.
+@inline(always)
+priv fn color_gap(pixels: [f32], i: u64, wanted: [f32; 4]) -> f32 {
+    let a = pixels[i * 4 + 3]
+    let gap = std.f32.abs(a - wanted[3])
+    // The color of what is transparent doesn't show.
+    if a <= 0.0 || wanted[3] <= 0.0 { return gap }
+    let by = 1.0 / a
+    for k in 0..3u64 { gap = std.num.max(gap, std.f32.abs(pixels[i * 4 + k] * by - wanted[k])) }
+    gap
+}
+
+/// Marks pixels that hang together, a row at a time.
+priv fn flood(p: Picture, wanted: [f32; 4], tolerance: f32, x: i64, y: i64) -> Vec<u8> {
+    let (width, height) = (p.area.width, p.area.height)
+    let marks: Vec<u8> = Vec.filled(width * height, UNSEEN)
+    let pixels = p.pixels.view_of()
+    let open: Vec<u64> = [p.area.index(x, y)]
+    while open.try_pop() is .Some(start) {
+        if marks[start] == INSIDE || color_gap(pixels, start, wanted) > tolerance { continue }
+        let first = start / width * width
+        let (left, right) = (start, start + 1)
+        while left > first && marks[left - 1] == UNSEEN && color_gap(pixels, left - 1, wanted) <= tolerance { left -= 1 }
+        while right < first + width && marks[right] == UNSEEN && color_gap(pixels, right, wanted) <= tolerance { right += 1 }
+        for i in left..right { marks[i] = INSIDE }
+        for (exists, row) in [(first > 0, first.wrapping_sub(width)), (first + width < width * height, first + width)] {
+            if !exists { continue }
+            // One start for each run of pixels that match.
+            let is_run = false
+            for i in left - first..right - first {
+                let matches = marks[row + i] == UNSEEN && color_gap(pixels, row + i, wanted) <= tolerance
+                if matches && !is_run { open.push(row + i) }
+                is_run = matches
+            }
+        }
+    }
+    marks
+}
+
+/// Selects what is marked. A pixel next to it that is between its color and the one behind gets
+/// its share.
+priv fn marked_mask(p: Picture, marks: [u8], wanted: [f32; 4], is_smooth: bool) -> Mask {
+    let out = Mask { area: p.area, values: [mark.to_f32() for mark in marks] }
+    if !is_smooth { return out }
+    let width = p.area.width
+    for i in 0..marks.len() {
+        if marks[i] == INSIDE { continue }
+        let around = [(i % width > 0, i.wrapping_sub(1)), (i % width + 1 < width, i + 1), (i >= width, i.wrapping_sub(width)), (i + width < marks.len(), i + width)]
+        let touches = false
+        for (exists, other) in around { if exists && marks[other] == INSIDE { touches = true } }
+        if !touches { continue }
+        let gap = color_gap(p.pixels, i, wanted)
+        let furthest = gap
+        for (exists, other) in around { if exists && marks[other] != INSIDE { furthest = std.num.max(furthest, color_gap(p.pixels, other, wanted)) } }
+        if furthest > 0.0 { out.values[i] = 1.0 - gap / furthest }
+    }
+    out
+}
+
+/// Which colors a selection has, in a cube with this many steps on each side.
+priv const CUBE: u64 = 32
+
+/// Adds everything that looks like what is selected. With `is_contiguous`, only what hangs
+/// together with it.
+pub fn Mask.grow_similar(mut m: Mask, p: Picture, tolerance: f32, is_contiguous: bool) {
+    let has: Vec<bool> = Vec.filled(CUBE * CUBE * CUBE, false)
+    for i in 0..m.values.len() { if m.values[i] >= 0.5 && cube_place(p.pixels, i) is .Some(place) { has[place] = true } }
+    let reach = std.f32.round(std.num.clamp(tolerance, 0.0, 1.0) * (CUBE - 1).to_f32()).to_u64()
+    // Spreads along one axis after another.
+    for step in [1u64, CUBE, CUBE * CUBE] {
+        let old = has.clone()
+        for i in 0..old.len() {
+            if !old[i] { continue }
+            let at = i / step % CUBE
+            for next in at.saturating_sub(reach)..std.num.min(at + reach + 1, CUBE) { has[i - at * step + next * step] = true }
+        }
+    }
+    let width = m.area.width
+    if !is_contiguous {
+        for i in 0..m.values.len() { if m.values[i] < 1.0 && cube_place(p.pixels, i) is .Some(place) && has[place] { m.values[i] = 1.0 } }
+        return
+    }
+    let open = [i for i in 0..m.values.len() if m.values[i] >= 0.5]
+    while open.try_pop() is .Some(i) {
+        for (exists, other) in [(i % width > 0, i.wrapping_sub(1)), (i % width + 1 < width, i + 1), (i >= width, i.wrapping_sub(width)), (i + width < m.values.len(), i + width)] {
+            if !exists || m.values[other] >= 0.5 { continue }
+            if cube_place(p.pixels, other) is .Some(place) && has[place] { m.values[other] = 1.0; open.push(other) }
+        }
+    }
+}
+
+priv fn cube_place(pixels: [f32], i: u64) -> Option<u64> {
+    let a = pixels[i * 4 + 3]
+    if a <= 0.0 { return .None }
+    let place: u64 = 0
+    for k in 0..3u64 { place = place * CUBE + (std.num.clamp(pixels[i * 4 + k] / a, 0.0, 1.0) * (CUBE - 1).to_f32() + 0.5).to_u64() }
+    .Some(place)
+}
+
+/// Which colors to select in all of a picture.
+@derive(Eq, Show, std.Json)
+pub enum ColorRange {
+    /// Colors that were picked, without some others. `fuzziness` goes from 0 to 1.
+    Picked { colors: Vec<Color>, without: Vec<Color>, fuzziness: f32 }
+    Shadows, Midtones, Highlights
+    Reds, Yellows, Greens, Cyans, Blues, Magentas
+    Skin
+}
+
+pub fn ColorRange.title(r: ColorRange) -> str {
+    match r {
+        .Picked { .. } => "Picked colors", .Shadows => "Shadows", .Midtones => "Midtones", .Highlights => "Highlights", .Reds => "Reds", .Yellows => "Yellows"
+        .Greens => "Greens", .Cyans => "Cyans", .Blues => "Blues", .Magentas => "Magentas", .Skin => "Skin tones"
+    }
+}
+
+/// Selects pixels wherever they are, by how well their color fits.
+pub fn ColorRange.select(r: ColorRange, p: Picture) -> Mask {
+    let out = Mask.filled(p.area, 0.0)
+    for i in 0..p.area.pixels() {
+        let a = p.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        let c = Color { r: p.pixels[i * 4] / a, g: p.pixels[i * 4 + 1] / a, b: p.pixels[i * 4 + 2] / a }
+        let share = match r {
+            .Picked { colors, without, fuzziness } => std.num.min(closest_fit(colors, c, fuzziness), 1.0 - closest_fit(without, c, fuzziness))
+            .Shadows => 1.0 - std.f32.smoothstep(0.2, 0.4, c.luminance())
+            .Midtones => std.f32.smoothstep(0.2, 0.4, c.luminance()) * (1.0 - std.f32.smoothstep(0.6, 0.8, c.luminance()))
+            .Highlights => std.f32.smoothstep(0.6, 0.8, c.luminance())
+            .Reds => hue_fit(c, 0.0), .Yellows => hue_fit(c, 1.0), .Greens => hue_fit(c, 2.0), .Cyans => hue_fit(c, 3.0), .Blues => hue_fit(c, 4.0), .Magentas => hue_fit(c, 5.0)
+            .Skin => skin_fit(c)
+        }
+        out.values[i] = share * a
+    }
+    out
+}
+
+priv fn closest_fit(colors: [Color], c: Color, fuzziness: f32) -> f32 {
+    let best: f32 = 0.0
+    let limit = std.num.max(fuzziness, 0.004)
+    for one in colors {
+        let gap = std.num.max(std.f32.abs(c.r - one.r), std.num.max(std.f32.abs(c.g - one.g), std.f32.abs(c.b - one.b)))
+        best = std.num.max(best, std.num.clamp(1.0 - gap / limit, 0.0, 1.0))
+    }
+    best
+}
+
+/// How close a hue is to a sixth of the color wheel, for colors that aren't gray.
+priv fn hue_fit(c: Color, sixth: f32) -> f32 {
+    let h = HueColor.of(c)
+    let away = std.f32.abs(std.f32.rem_euclid(h.hue * 6.0 - sixth + 3.0, 6.0) - 3.0)
+    (1.0 - std.f32.smoothstep(0.35, 0.75, away)) * std.f32.smoothstep(0.08, 0.25, h.saturation * h.value)
+}
+
+/// Skin of all people has nearly the same tint, from very light to very dark.
+priv fn skin_fit(c: Color) -> f32 {
+    let blue = -0.1687 * c.r - 0.3313 * c.g + 0.5 * c.b
+    let red = 0.5 * c.r - 0.4187 * c.g - 0.0813 * c.b
+    // The distance from the middle of that tint, along and across its long side.
+    let (x, y) = (blue + 0.12, red - 0.115)
+    let (along, across) = ((x * -0.88 + y * 0.48) / 0.11, (x * 0.48 + y * 0.88) / 0.05)
+    (1.0 - std.f32.smoothstep(0.7, 1.3, std.f32.sqrt(along * along + across * across))) * std.f32.smoothstep(0.08, 0.2, c.luminance())
+}
+
+/// The part that a picture is sharp in. `spread` is how far around details count, in pixels.
+pub fn select_sharp(p: Picture, spread: f32) -> Mask {
+    let light = Mask { area: p.area, values: [luminance([p.pixels[i * 4], p.pixels[i * 4 + 1], p.pixels[i * 4 + 2]]) for i in 0..p.area.pixels()] }
+    let soft = light.values.clone()
+    soften(mut soft, p.area.width, 1, 1.0)
+    for i in 0..soft.len() { light.values[i] = std.num.min(std.f32.abs(light.values[i] - soft[i]), 0.1) }
+    soften(mut light.values, p.area.width, 1, spread)
+    let highest: f32 = 0.0
+    for value in light.values { highest = std.num.max(highest, value) }
+    if highest <= 0.0001 { return Mask.filled(p.area, 0.0) }
+    for value in mut light.values { value = std.f32.smoothstep(0.2, 0.4, value / highest) }
+    light
+}

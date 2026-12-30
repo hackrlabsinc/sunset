@@ -1,0 +1,121 @@
+namespace paint
+
+fn mask_sum(m: Mask) -> f32 {
+    let sum: f64 = 0.0
+    for value in m.values { sum += value.to_f64() }
+    sum.to_f32()
+}
+
+test "a path selects its area, soft or hard" {
+    let path = shape.ellipse(shape.Bounds.of(10.0, 10.0, 60.0, 60.0))
+    let area = Area { width: 80, height: 80 }
+    let sharp = mask_of_path(path, area, 0.0, true)
+    let soft = mask_of_path(path, area, 3.0, true)
+    let hard = mask_of_path(path, area, 0.0, false)
+    let whole = std.f32.PI * 900.0
+    assert is_near(mask_sum(sharp), whole, 2.0)
+    assert is_near(mask_sum(soft), whole, 15.0)
+    assert is_near(mask_sum(hard), whole, 20.0)
+    assert sharp.at(40, 5) == 0.0 && is_near(soft.at(40, 10), 0.5, 0.08) && soft.at(40, 7) > 0.05
+    for value in hard.values { assert value == 0.0 || value == 1.0 }
+}
+
+test "a soft edge goes on past the side of the canvas" {
+    let m = mask_of_path(shape.rectangle(shape.Bounds.of(0.0, 0.0, 40.0, 40.0)), Area { width: 40, height: 40 }, 4.0, true)
+    assert is_near(m.at(0, 20), 0.5, 0.08) && m.at(20, 20) > 0.99
+}
+
+test "selections add, subtract and intersect" {
+    let old = Tiles.of_mask(Mask.filled(Area { width: 20, height: 10 }, 1.0))
+    let new = Mask.filled(Area { x: 10, width: 20, height: 10 }, 1.0)
+    let counts: [(Combine, f32); 4] = [(.Replace, 200.0), (.Add, 300.0), (.Subtract, 100.0), (.Intersect, 100.0)]
+    for (how, count) in counts { assert mask_sum(combined_selection(.Some(old), new, how).read_mask(Area { x: -10, y: -10, width: 60, height: 40 })) == count }
+    assert combined_selection(.Some(old), new, .Subtract).value_at(5, 5) == 1.0 && combined_selection(.Some(old), new, .Intersect).value_at(5, 5) == 0.0
+}
+
+test "a border has its width on both sides of the edge" {
+    let m = mask_of_path(shape.rectangle(shape.Bounds.of(20.0, 20.0, 40.0, 40.0)), Area { width: 80, height: 80 }, 0.0, true)
+    m.border(4.0)
+    assert m.at(18, 40) > 0.9 && m.at(21, 40) > 0.9 && m.at(16, 40) < 0.1 && m.at(24, 40) < 0.1 && m.at(40, 40) == 0.0
+}
+
+test "expanding and contracting move the edge" {
+    let square = mask_of_path(shape.rectangle(shape.Bounds.of(20.0, 20.0, 40.0, 40.0)), Area { width: 80, height: 80 }, 0.0, true)
+    let large = square.part(square.area)
+    large.expand(5.0)
+    assert large.at(15, 40) > 0.99 && large.at(14, 40) < 0.01
+    square.contract(5.0, false)
+    assert square.at(25, 40) > 0.99 && square.at(24, 40) < 0.01
+    let all = Mask.filled(Area { width: 40, height: 40 }, 1.0)
+    all.contract(5.0, false)
+    assert mask_sum(all) == 1600.0
+    all.contract(5.0, true)
+    assert is_near(mask_sum(all), 900.0, 2.0)
+}
+
+test "smoothing takes out dots and gaps" {
+    let m = Mask.filled(Area { width: 60, height: 60 }, 0.0)
+    for y in 20..50i64 { for x in 20..50i64 { m.values[m.area.index(x, y)] = 1.0 } }
+    m.values[m.area.index(5, 5)] = 1.0
+    m.values[m.area.index(35, 35)] = 0.0
+    m.smooth(3.0)
+    assert m.at(5, 5) == 0.0 && m.at(35, 35) == 1.0 && m.at(20, 20) < 0.3 && is_near(m.at(20, 35) + m.at(19, 35), 1.0, 0.05)
+    assert m.used_area().x >= 19
+}
+
+/// Two red squares on white, one of them with a soft side.
+fn squares() -> Picture {
+    let p = Picture.filled(Area { width: 100, height: 50 }, WHITE)
+    for left in [10i64, 60] { for y in 10..30i64 { for x in left..left + 20 { let i = p.area.index(x, y) * 4; p.pixels[i + 1] = 0.0; p.pixels[i + 2] = 0.0 } } }
+    for y in 10..30i64 { let i = p.area.index(30, y) * 4; p.pixels[i + 1] = 0.7; p.pixels[i + 2] = 0.7 }
+    p
+}
+
+test "the wand selects one region or all of them" {
+    let p = squares()
+    let one = Wand { is_smooth: false }.select(p, 15, 15)
+    assert mask_sum(one) == 400.0 && one.at(70, 20) == 0.0
+    assert mask_sum(Wand { is_smooth: false, is_contiguous: false }.select(p, 15, 15)) == 800.0
+    assert mask_sum(Wand { is_smooth: false }.select(p, 0, 0)) == 5000.0 - 820.0
+    assert mask_sum(Wand { is_smooth: false, tolerance: 1.0 }.select(p, 0, 0)) == 5000.0
+    assert mask_sum(Wand {}.select(p, 200, 0)) == 0.0
+}
+
+test "a smooth wand takes its share of mixed pixels only" {
+    let m = Wand {}.select(squares(), 15, 15)
+    assert is_near(m.at(30, 20), 0.3, 0.001) && m.at(9, 20) == 0.0 && m.at(29, 20) == 1.0
+}
+
+test "the wand follows a winding region" {
+    let p = Picture.filled(Area { width: 41, height: 41 }, BLACK)
+    // Walls with a gap at one end each, on alternating sides.
+    for y in 0..41i64 { for x in 0..41i64 { if y % 4 == 2 && (if y % 8 == 2 { x > 0 } else { x < 40 }) { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = 1.0 } } } }
+    assert mask_sum(Wand { is_smooth: false }.select(p, 20, 0)) == 1681.0 - 400.0
+}
+
+test "growing takes what is next to it, and similar takes everything" {
+    let p = squares()
+    let m = Mask.filled(p.area, 0.0)
+    for x in 12..16i64 { m.values[p.area.index(x, 15)] = 1.0 }
+    let all = m.part(m.area)
+    m.grow_similar(p, 0.1, true)
+    all.grow_similar(p, 0.1, false)
+    assert mask_sum(m) == 400.0 && mask_sum(all) == 800.0
+}
+
+test "ranges of colors and tones" {
+    let p = squares()
+    let picked = ColorRange.Picked { colors: [Color { r: 1.0 }], without: [], fuzziness: 0.5 }.select(p)
+    assert picked.at(15, 15) == 1.0 && picked.at(70, 15) == 1.0 && picked.at(0, 0) == 0.0
+    assert ColorRange.Reds.select(p).at(15, 15) == 1.0 && ColorRange.Blues.select(p).at(15, 15) == 0.0 && ColorRange.Reds.select(p).at(0, 0) == 0.0
+    assert ColorRange.Highlights.select(p).at(0, 0) == 1.0 && ColorRange.Shadows.select(p).at(0, 0) == 0.0
+    for c in [Color.from_rgb(0xF1C8AE), Color.from_rgb(0xC68642), Color.from_rgb(0x8D5524), Color.from_rgb(0xE0AC69)] { assert skin_fit(c) > 0.5 }
+    for c in [Color.from_rgb(0x3366FF), Color.from_rgb(0x22AA44), WHITE, Color.from_rgb(0x808080), Color.from_rgb(0xFF0000)] { assert skin_fit(c) < 0.2 }
+}
+
+test "the sharp part of a picture" {
+    let p = Picture.filled(Area { width: 120, height: 60 }, Color { r: 0.5, g: 0.5, b: 0.5 })
+    for y in 0..60i64 { for x in 60..120i64 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = chance(x, y) } } }
+    let m = select_sharp(p, 4.0)
+    assert m.at(95, 30) > 0.95 && m.at(20, 30) == 0.0
+}
