@@ -66,16 +66,96 @@ priv fn add_row(mut sums: [f32], row: [f32], by: f32) { for i in 0..sums.len() {
 priv fn mean_rows(from: [f32], mut to: [f32], width: u64, channels: u64, reach: u64) {
     let stride = width * channels
     for row in 0..from.len() / stride {
-        let line = from[row * stride..(row + 1) * stride]
-        for c in 0..channels {
-            let sum: f32 = 0.0
-            for x in 0..std.num.min(reach, width) { sum += line[x * channels + c] }
-            for x in 0..width {
-                if x + reach < width { sum += line[(x + reach) * channels + c] }
-                if x > reach { sum -= line[(x - reach - 1) * channels + c] }
-                to[row * stride + x * channels + c] = sum / (std.num.min(x + reach + 1, width) - x.saturating_sub(reach)).to_f32()
-            }
-        }
+        let (first, end) = (row * stride, (row + 1) * stride)
+        mean_row(from[first..end], mut to[first..end], channels, 0, reach)
+    }
+}
+
+/// The means along a row for as many pixels as `to` has, from `first` on, which is `reach` at most.
+/// Eight channels go at once, then four, and the rest one by one.
+priv fn mean_row(line: [f32], mut to: [f32], channels: u64, first: u64, reach: u64) {
+    let c: u64 = 0
+    while c + 8 <= channels { mean_eight(line, mut to, channels, c, first, reach); c += 8 }
+    while c + 4 <= channels { mean_four(line, mut to, channels, c, first, reach); c += 4 }
+    while c < channels { mean_one(line, mut to, channels, c, first, reach); c += 1 }
+}
+
+/// Means of the pixels in `inner` for an area whose rows come one after another. It only keeps the rows
+/// that it still needs, since memory for all of them would take longer than the sums.
+struct RollingMean {
+    wide: Area
+    inner: Area
+    channels: u64
+    reach: u64
+    /// The means along the last rows.
+    rows: Vec<f32>
+    sums: Vec<f32>
+    line: Vec<f32>
+    /// The next row to read.
+    next: i64
+}
+
+/// `wide` has all that exists up to `reach` around `inner`, and no more to the left and top.
+fn RollingMean.new(wide: Area, inner: Area, channels: u64, reach: u64) -> RollingMean {
+    let stride = inner.width * channels
+    RollingMean { wide, inner, channels, reach, rows: Vec.filled((reach * 2 + 2) * stride, 0.0), sums: Vec.filled(stride, 0.0), line: Vec.filled(wide.width * channels, 0.0), next: wide.y }
+}
+
+/// Writes the means of row `y` to `out`. Rows have to be asked for from the top to the bottom. `fill`
+/// gives the numbers of a row.
+@inline(always)
+fn RollingMean.read(mut r: RollingMean, y: i64, mut out: Vec<f32>, fill: (i64, mut Vec<f32>) -> ()) {
+    let (stride, reach, slots) = (r.inner.width * r.channels, r.reach.to_i64(), r.reach * 2 + 2)
+    while r.next <= y + reach && r.next < r.wide.bottom() {
+        fill(r.next, mut r.line)
+        let slot = (r.next - r.wide.y).to_u64() % slots * stride
+        mean_row(r.line, mut r.rows.slice_mut(slot, slot + stride), r.channels, (r.inner.x - r.wide.x).to_u64(), r.reach)
+        add_row(mut r.sums.view_of_mut(), r.rows.view_of()[slot..slot + stride], 1.0)
+        r.next += 1
+    }
+    let gone = y - reach - 1 - r.wide.y
+    if gone >= 0 {
+        let slot = gone.to_u64() % slots * stride
+        add_row(mut r.sums.view_of_mut(), r.rows.view_of()[slot..slot + stride], -1.0)
+    }
+    let share = 1.0 / count_around((y - r.wide.y).to_u64(), r.wide.height, r.reach)
+    for i in 0..stride { out[i] = r.sums[i] * share }
+}
+
+/// How many pixels around `x` exist.
+@inline(always)
+priv fn count_around(x: u64, width: u64, reach: u64) -> f32 { (std.num.min(x + reach + 1, width) - x.saturating_sub(reach)).to_f32() }
+
+priv fn mean_eight(line: [f32], mut to: [f32], channels: u64, c: u64, first: u64, reach: u64) {
+    let width = line.len() / channels
+    let sum = std.simd.f32x8.splat(0.0)
+    for x in 0..std.num.min(first + reach, width) { sum = sum + std.simd.f32x8.load_slice(line, x * channels + c) }
+    for x in first..first + to.len() / channels {
+        if x + reach < width { sum = sum + std.simd.f32x8.load_slice(line, (x + reach) * channels + c) }
+        if x > reach { sum = sum - std.simd.f32x8.load_slice(line, (x - reach - 1) * channels + c) }
+        std.simd.f32x8.store_slice(sum / std.simd.f32x8.splat(count_around(x, width, reach)), mut to, (x - first) * channels + c)
+    }
+}
+
+priv fn mean_four(line: [f32], mut to: [f32], channels: u64, c: u64, first: u64, reach: u64) {
+    let width = line.len() / channels
+    let sum = std.simd.f32x4.splat(0.0)
+    for x in 0..std.num.min(first + reach, width) { sum = sum + std.simd.f32x4.load_slice(line, x * channels + c) }
+    for x in first..first + to.len() / channels {
+        if x + reach < width { sum = sum + std.simd.f32x4.load_slice(line, (x + reach) * channels + c) }
+        if x > reach { sum = sum - std.simd.f32x4.load_slice(line, (x - reach - 1) * channels + c) }
+        std.simd.f32x4.store_slice(sum / std.simd.f32x4.splat(count_around(x, width, reach)), mut to, (x - first) * channels + c)
+    }
+}
+
+priv fn mean_one(line: [f32], mut to: [f32], channels: u64, c: u64, first: u64, reach: u64) {
+    let width = line.len() / channels
+    let sum: f32 = 0.0
+    for x in 0..std.num.min(first + reach, width) { sum += line[x * channels + c] }
+    for x in first..first + to.len() / channels {
+        if x + reach < width { sum += line[(x + reach) * channels + c] }
+        if x > reach { sum -= line[(x - reach - 1) * channels + c] }
+        to[(x - first) * channels + c] = sum / count_around(x, width, reach)
     }
 }
 
