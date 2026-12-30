@@ -25,6 +25,8 @@ pub struct ViewTiles {
 priv struct Paper {
     /// Where the document ends, in pixels of the screen.
     canvas: paint.Area
+    right: f64
+    bottom: f64
     /// Without artboards, nothing shows outside of the canvas.
     has_boards: bool
 }
@@ -51,7 +53,7 @@ pub fn Tab.prepare_tiles(mut tab: Tab, mut window: ui.Window) -> bool needs { ui
     tab.tiles.drop_far(wanted, mut window)
     let missing: Vec<paint.TileKey> = []
     for key in wanted { if !(tab.tiles.shown.get_view(key) is .Some(tile) && !tile.is_stale) { missing.push(key) } }
-    let paper = Paper { canvas: scaled_area(tab.document.area(), ratio), has_boards: shows_outside(tab.document) }
+    let paper = Paper { canvas: scaled_area(tab.document.area(), ratio), right: tab.document.width.to_f64() * ratio, bottom: tab.document.height.to_f64() * ratio, has_boards: shows_outside(tab.document) }
     let started = std.perf.now_ns()
     let at: u64 = 0
     while at < missing.len() && std.perf.now_ns() - started < BUDGET {
@@ -162,11 +164,13 @@ priv fn draw_tile(cache: document.Cache, d: document.Document, key: paint.TileKe
         let to = area.index(shown.x, y) * 4
         for i in 0..shown.width {
             let alpha = picture.pixels[from + i * 4 + 3]
+            // How much of the pixel is in the canvas, whose last ones can be cut.
+            let share = if paper.has_boards { alpha } else { (std.num.clamp(paper.right - (shown.x + i.to_i64()).to_f64(), 0.0, 1.0) * std.num.clamp(paper.bottom - y.to_f64(), 0.0, 1.0)).to_f32() }
+            if share <= 0.0 { continue }
             // A checkerboard shows through what is transparent.
-            let back: f32 = if paper.has_boards || alpha >= 1.0 { 0.0 } else if ((shown.x + i.to_i64()) / CHECK + y / CHECK) % 2 == 0 { 1.0 } else { 0.87 }
-            for k in 0..3u64 { out[to + i * 4 + k] = byte(picture.pixels[from + i * 4 + k] + back * (1.0 - alpha)) }
-            out[to + i * 4 + 3] = if paper.has_boards { byte(alpha) } else { 255 }
-            if paper.has_boards && alpha > 0.0 && alpha < 1.0 { for k in 0..3u64 { out[to + i * 4 + k] = byte(picture.pixels[from + i * 4 + k] / alpha) } }
+            let back = std.num.max(share - alpha, 0.0) * (if ((shown.x + i.to_i64()) / CHECK + y / CHECK) % 2 == 0 { 1.0 } else { 0.87 })
+            for k in 0..3u64 { out[to + i * 4 + k] = byte((picture.pixels[from + i * 4 + k] + back) / share) }
+            out[to + i * 4 + 3] = byte(share)
         }
     }
     if d.selection is .Some(selection) { outline_selection(selection, area, shown, ratio, mut out) }

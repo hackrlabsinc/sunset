@@ -15,6 +15,8 @@ pub enum Field {
     /// A shape that is still made of its numbers.
     Live(u64)
     Gradient { slot: InkSlot, control: u64 }
+    /// The size and angle of a pattern.
+    Pattern { slot: InkSlot, control: u64 }
     Brush(u64)
     /// The settings of the current tool.
     Tool(u64)
@@ -38,7 +40,7 @@ pub enum ColorSlot { Front, Back, Ink(InkSlot), Stop { slot: InkSlot, index: u64
 
 /// A menu that opens from a panel.
 @derive(Copy, Eq, Show)
-pub enum Popup { None, Blend, Choice(Field), Layer, Family, Effect, Brushes }
+pub enum Popup { None, Blend, Choice(Field), Layer, Family, Effect, Brushes, Pattern(InkSlot) }
 
 pub enum PanelMsg {
     Slide { field: Field, event: bloodyui.SliderRowEvent }
@@ -49,7 +51,7 @@ pub enum PanelMsg {
     OpenMenu { popup: Popup, anchor: ui.Rect }
     Menu(bloodyui.MenuEvent)
     Blend(paint.Blend)
-    /// Makes something empty, a color or a gradient, in this order.
+    /// Makes something empty, a color, a gradient or a pattern, in this order.
     InkKind { slot: InkSlot, kind: u64 }
     Gradient { slot: InkSlot, event: bloodyui.GradientEvent }
     Curve(bloodyui.CurveEvent)
@@ -57,6 +59,9 @@ pub enum PanelMsg {
     Channel(u64)
     Family(str)
     PickBrush(u64)
+    PickPattern { slot: InkSlot, id: u64 }
+    /// Paints and fills with a color that was kept.
+    Swatch(u64)
     AddEffect(document.EffectKind)
     ShowEffect { place: document.EffectPlace, is_on: bool }
     RemoveEffect(document.EffectPlace)
@@ -68,6 +73,8 @@ pub enum PanelMsg {
     ShowFilter { filter: u64, is_on: bool }
     RemoveFilter(u64)
     ToggleSection(str)
+    /// The histogram only shows something.
+    Ignore
     AddLayer, AddMask, RemoveMask, ToggleClip, ToggleLock
 }
 
@@ -89,9 +96,12 @@ pub struct PanelState {
     pub shows_history: bool = false
     /// The installed font families.
     pub families: Vec<str> = []
+    /// How the tones of the picture are spread, and which state of it that was.
+    pub tones: bloodyui.HistogramBins = bloodyui.HistogramBins {}
+    pub tones_of: Option<(u64, u64)> = .None
 }
 
-priv fn closed_at_first() -> Vec<str> { ["Brush details", "Stroke details"] }
+priv fn closed_at_first() -> Vec<str> { ["Brush details", "Stroke details", "Histogram"] }
 
 fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
     match move msg {
@@ -116,6 +126,12 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
             let next: document.Ink = match kind {
                 0 => .None
                 1 => if old is .Solid(_) { old.clone() } else { .Solid(if old is .Gradient(_) { old.color() } else { app.colors.front }) }
+                3 => {
+                    if old is .Pattern { .. } { return }
+                    let patterns = if app.has_tab() { app.tabs[app.current].document.patterns.len() } else { 0 }
+                    if patterns == 0 { return app.tell(.Neutral, "Make a pattern from layers first, in the Object menu", mut cmds) }
+                    .Pattern { id: app.tabs[app.current].document.patterns[patterns - 1].id, scale: 1.0, angle: 0.0 }
+                }
                 _ => if old is .Gradient(_) { old.clone() } else { .Gradient(paint.Gradient.between(if old is .Solid(color) { color } else { app.colors.front }, app.colors.back)) }
             }
             app.set_ink(slot, next, true)
@@ -128,6 +144,12 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
             let presets = paint.brush_presets()
             if index < presets.len() { app.tools.brush = presets[index].brush.clone() }
         }
+        .PickPattern { slot, id } => if app.ink_in(slot) is .Some(.Pattern { scale, angle, .. }) { app.set_ink(slot, .Pattern { id, scale, angle }, true) }
+        .Swatch(index) => if app.has_tab() && index < app.tabs[app.current].document.setup.swatches.len() {
+            let color = app.tabs[app.current].document.setup.swatches[index]
+            app.colors.front = color
+            if app.ink_in(.Fill) is .Some(_) { app.set_ink(.Fill, .Solid(color), true) }
+        }
         .AddEffect(kind) => app.change_props(kind.title()) { mut props => props.effects.add(kind) }
         .ShowEffect { place, is_on } => app.change_props(if is_on { "Show effect" } else { "Hide effect" }) { mut props => props.effects = props.effects.with_control(place, 0, if is_on { 1.0 } else { 0.0 }) }
         .RemoveEffect(place) => app.change_props("Remove effect") { mut props => props.effects.remove(place) }
@@ -137,6 +159,7 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
         .ShowFilter { filter, is_on } => app.change_props(if is_on { "Show filter" } else { "Hide filter" }, { mut props => if filter < props.filters.len() { props.filters[filter].is_on = is_on } })
         .RemoveFilter(filter) => app.change_props("Remove filter", { mut props => props.filters = [props.filters[i].clone() for i in 0..props.filters.len() if i != filter] })
         .ToggleSection(title) => if has(app.panels.closed, title) { app.panels.closed = [other.clone() for other in app.panels.closed if other != title] } else { app.panels.closed.push(title.clone()) }
+        .Ignore => ()
         .AddLayer => app.add_layer()
         .AddMask => app.add_mask()
         .RemoveMask => if app.has_tab() { let i = app.current; let id = app.tabs[i].active(); app.tabs[i].document.make("Remove mask", [.Mask { id, mask: .None }]); app.tabs[i].tidy() }
@@ -181,7 +204,7 @@ fn App.field_value(app: App, field: Field) -> Option<f64> {
 fn Field.index(field: Field) -> u64 {
     match field {
         .Adjustment(index) | .Stroke(index) | .Text(index) | .Live(index) | .Brush(index) | .Tool(index) | .Operation(index) => index
-        .Filter { control, .. } | .Effect { control, .. } | .Gradient { control, .. } => control
+        .Filter { control, .. } | .Effect { control, .. } | .Gradient { control, .. } | .Pattern { control, .. } => control
         _ => 0
     }
 }
@@ -198,6 +221,7 @@ fn App.controls_of(app: App, field: Field) -> Vec<paint.Control> {
         .Tool(_) => return app.tools.options.controls(app.tools.tool)
         .Operation(_) => return if app.operation is .Some(op) { op.controls.clone() } else { [] }
         .Gradient { slot, .. } => return if app.ink_in(slot) is .Some(.Gradient(gradient)) { gradient_controls(gradient) } else { [] }
+        .Pattern { slot, .. } => return if app.ink_in(slot) is .Some(.Pattern { scale, angle, .. }) { [paint.percent("Size", scale.to_f32() * 100.0, 1.0, 1000.0), paint.degrees("Angle", angle.to_f32(), -180.0, 180.0)] } else { [] }
         _ => ()
     }
     let .Some(node) = app.active_node() else { return [] }
@@ -232,6 +256,10 @@ fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs {
         .Operation(index) => return app.set_operation(index, small, is_final)
         .Gradient { slot, control } => {
             if app.ink_in(slot) is .Some(.Gradient(gradient)) { let next = with_gradient_control(gradient, control, small); app.set_ink(slot, .Gradient(move next), is_final) }
+            return
+        }
+        .Pattern { slot, control } => {
+            if app.ink_in(slot) is .Some(.Pattern { id, scale, angle }) { app.set_ink(slot, if control == 0 { .Pattern { id, scale: std.num.max(value, 1.0) / 100.0, angle } } else { .Pattern { id, scale, angle: value } }, is_final) }
             return
         }
         _ => ()
@@ -446,6 +474,10 @@ fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
                 items.push(bloodyui.MenuItem { label: presets[k].name.clone(), msg: .Some(.Panel(.PickBrush(k))) })
             }
         }
+        .Pattern(slot) => if app.has_tab() {
+            let now: u64 = if app.ink_in(slot) is .Some(.Pattern { id, .. }) { id } else { 0 }
+            for pattern in app.tabs[app.current].document.patterns { items.push(bloodyui.MenuItem { label: pattern.name.clone(), msg: .Some(.Panel(.PickPattern { slot, id: pattern.id })), is_checked: pattern.id == now }) }
+        }
         .Layer => {
             let has_mask = if app.active_node() is .Some(node) { node.mask is .Some(_) } else { false }
             for name in ["Duplicate", "Delete", "Group", "Ungroup", "Merge layers", "Convert to smart object"] {
@@ -469,4 +501,23 @@ fn App.family_now(app: App) -> str {
         return text.runs[text.run_at(start)].style.font.face.family.clone()
     }
     app.tools.options.text.font.face.family.clone()
+}
+
+/// Counts the tones of the picture again after it changed. A small version of it is enough.
+pub fn App.update_tones(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+    if !app.has_tab() { return }
+    let is_shown = !has(app.panels.closed, "Histogram") || (app.active_node() is .Some(node) && node.content is .Adjustment(.Levels { .. } | .Curves { .. }))
+    let now: Option<(u64, u64)> = .Some((app.tabs[app.current].key, app.tabs[app.current].document.history.position))
+    if !is_shown || app.panels.tones_of == now { return }
+    let h = tones_in(app.tabs[app.current].document)
+    app.panels.tones = bloodyui.HistogramBins.of(small(h.red), small(h.green), small(h.blue), small(h.luminance))
+    app.panels.tones_of = now
+}
+
+priv fn small(counts: [u64]) -> Vec<u32> { [count.to_u32() for count in counts] }
+
+priv fn tones_in(d: document.Document) -> paint.Histogram needs { lettering.Native, std.tasks.Tasks } {
+    let scale = std.num.min(300.0 / std.num.max(d.width, d.height).to_f64(), 1.0)
+    let area = paint.Area { width: std.num.max((d.width.to_f64() * scale).to_u64(), 1), height: std.num.max((d.height.to_f64() * scale).to_u64(), 1) }
+    paint.Histogram.of(document.render_part(d, area, scale))
 }

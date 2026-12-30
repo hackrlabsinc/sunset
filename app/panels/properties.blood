@@ -14,8 +14,26 @@ fn draw_properties(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         draw_tool_section(app, mut v, t)
         if app.active_node() is .Some(node) { draw_node_sections(app, node, mut v, t) }
         else if app.has_tab() { bloodyui.text(mut v, t, "hint", "Nothing selected", HINT) }
+        if app.has_tab() {
+            if !app.tabs[app.current].document.setup.swatches.is_empty() { section(app, mut v, t, "Swatches") { mut v => draw_swatches(app.tabs[app.current].document.setup.swatches, mut v, t) } }
+            section(app, mut v, t, "Histogram") { mut v => draw_tones(app, mut v, t) }
+        }
     }
 }
+
+priv const SWATCHES_IN_ROW: u64 = 9
+
+priv fn draw_swatches(colors: [paint.Color], mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    for row in 0..(colors.len() + SWATCHES_IN_ROW - 1) / SWATCHES_IN_ROW {
+        v.row("$row", ui.Box { gap: 4.0 }) { mut v =>
+            for k in row * SWATCHES_IN_ROW..std.num.min((row + 1) * SWATCHES_IN_ROW, colors.len()) {
+                bloodyui.color_swatch(mut v, t, "$k", "Swatch ${k + 1}", colors[k].rgb(), bloodyui.ColorSwatchOptions { size: 22.0 }) { _ => .Panel(.Swatch(k)) }
+            }
+        }
+    }
+}
+
+priv fn draw_tones(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) { bloodyui.histogram(mut v, t, "tones", app.panels.tones, bloodyui.HistogramOptions { height: 80.0 }, bloodyui.HistogramState {}) { _ => .Panel(.Ignore) } }
 
 priv fn section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, body: (mut ui.View<Msg>) -> ()) {
     bloodyui.panel_section(mut v, t, title, title, !has(app.panels.closed, title), .Panel(.ToggleSection(title.clone())), { mut _v => () }, { mut v => body(mut v) })
@@ -47,13 +65,18 @@ priv fn color_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: ColorS
 priv fn ink_rows(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slot: InkSlot, label: str) {
     let ink = app.ink_in(slot) ?? document.Ink.None
     let row = PAIR.frame(mut v, t)
-    let kind: u64 = match ink { .None => 0, .Solid(_) => 1, _ => 2 }
+    let kind: u64 = match ink { .None => 0, .Solid(_) => 1, .Gradient(_) => 2, .Pattern { .. } => 3 }
     v.row("$slot", row) { mut v =>
-        bloodyui.text(mut v, t, "label", label, LABEL)
-        bloodyui.segmented(mut v, t, "kind", label, [bloodyui.Segment { label: "None" }, bloodyui.Segment { label: "Color" }, bloodyui.Segment { label: "Gradient" }], kind, bloodyui.SegmentedOptions {}) { kind => .Panel(.InkKind { slot, kind }) }
+        bloodyui.text(mut v, t, "label", label, bloodyui.css("w-full text-xs text-foreground/90"))
+        bloodyui.segmented(mut v, t, "kind", label, [bloodyui.Segment { icon: .Some(.Ban), label: "None", is_icon_only: true }, bloodyui.Segment { icon: .Some(.Square), label: "Color", is_icon_only: true }, bloodyui.Segment { icon: .Some(.Blend), label: "Gradient", is_icon_only: true }, bloodyui.Segment { icon: .Some(.Grid2x2), label: "Pattern", is_icon_only: true }], kind, bloodyui.SegmentedOptions {}) { kind => .Panel(.InkKind { slot, kind }) }
         if kind == 1 { bloodyui.color_swatch(mut v, t, "swatch", label, ink.color().rgb(), bloodyui.ColorSwatchOptions { size: 22.0 }) { anchor => .Panel(.OpenColor { slot: .Ink(slot), anchor }) } }
     }
     if ink is .Gradient(gradient) { gradient_rows(app, mut v, t, slot, gradient, 0) }
+    if ink is .Pattern { id, .. } {
+        let name = for pattern in app.tabs[app.current].document.patterns { if pattern.id == id { break pattern.name.clone() } } else { "" }
+        choice(mut v, t, "pattern $slot", "Pattern", name, .Pattern(slot))
+        draw_controls(app, mut v, t, app.controls_of(.Pattern { slot, control: 0 }), 0, 2, { control => Field.Pattern { slot, control } })
+    }
 }
 
 /// The stops of a gradient, the color of the one that is chosen, and its settings from the first on.
@@ -117,6 +140,7 @@ priv fn draw_node_sections(app: App, node: document.Node, mut v: ui.View<Msg>, t
     match node.content {
         .Adjustment(adjustment) => section(app, mut v, t, adjustment.title()) { mut v =>
             let controls = adjustment.controls()
+            if adjustment is .Curves { .. } | .Levels { .. } { draw_tones(app, mut v, t) }
             if adjustment is .Curves { .. } { draw_curves(app, mut v, t) }
             else if controls.is_empty() { bloodyui.text(mut v, t, "none", "No settings", LABEL) }
             if adjustment is .GradientMap { gradient } { gradient_rows(app, mut v, t, .Map, gradient, 5) }

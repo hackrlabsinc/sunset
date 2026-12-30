@@ -53,6 +53,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.Wind
     while app.closing.try_pop() is .Some(tab) { tab.tiles.release(mut window) }
     for i in 0..app.tabs.len() { if i != app.current { app.tabs[i].tiles.release(mut window) } }
     if !app.has_tab() { return false }
+    app.update_tones()
     let i = app.current
     let has_more = app.tabs[i].prepare_tiles(mut window)
     let marks = typed_marks(app)
