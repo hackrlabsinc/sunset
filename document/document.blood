@@ -294,8 +294,16 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             let _ = d.apply(.Insert { parent, index, node: move node })
             .Some(.Move { id, parent: old_parent, index: old_index })
         }
-        .Selection(selection) => .Some(.Selection(std.mem.replace(mut d.selection, move selection)))
-        .Setup(setup) => .Some(.Setup(std.mem.replace(mut d.setup, move setup)))
+        .Selection(selection) => {
+            // Its outline is part of the view.
+            if d.selection is .Some(tiles) { d.damage.area = d.damage.area.with(tiles.used_area()) }
+            if selection is .Some(tiles) { d.damage.area = d.damage.area.with(tiles.used_area()) }
+            .Some(.Selection(std.mem.replace(mut d.selection, move selection)))
+        }
+        .Setup(setup) => {
+            if d.setup.artboards != setup.artboards { d.damage.is_all = true }
+            .Some(.Setup(std.mem.replace(mut d.setup, move setup)))
+        }
         .Size { width, height } => {
             let old = Change.Size { width: d.width, height: d.height }
             d.width = width
@@ -412,12 +420,18 @@ priv fn History.note(mut h: History, move back: Change) {
     h.open = .Some(move step)
 }
 
+/// How many changes the open command made.
+pub fn Document.open_changes(d: Document) -> u64 { if d.history.open is .Some(step) { step.changes.len() } else { 0 } }
+
 /// Takes back what the open command did so far, and leaves it open.
-pub fn Document.rewind(mut d: Document) {
+pub fn Document.rewind(mut d: Document) { d.rewind_to(0) }
+
+/// Takes back all but the first `kept` changes of the open command.
+pub fn Document.rewind_to(mut d: Document, kept: u64) {
     let .Some(step) = std.mem.take(mut d.history.open) else { return }
     let Step { name, changes, tag } = move step
-    while changes.try_pop() is .Some(change) { let _ = d.apply(move change) }
-    d.history.open = .Some(Step { name, changes: [], tag })
+    while changes.len() > kept && changes.try_pop() is .Some(change) { let _ = d.apply(move change) }
+    d.history.open = .Some(Step { name, changes: move changes, tag })
 }
 
 /// Ends the open command, which becomes one step to undo.
@@ -495,6 +509,13 @@ pub fn History.steps(h: History) -> (Vec<str>, u64) {
     let names: Vec<str> = [step.name.clone() for step in h.done]
     for i in 0..h.undone.len() { names.push(h.undone[h.undone.len() - 1 - i].name.clone()) }
     (move names, h.done.len())
+}
+
+priv fn last_name(steps: [Step]) -> Option<str> { if steps.len() == 0 { .None } else { .Some(steps[steps.len() - 1].name.clone()) } }
+
+/// The names of the steps that undo and redo are for.
+pub fn History.names(h: History) -> (Option<str>, Option<str>) {
+    (last_name(h.done), last_name(h.undone))
 }
 
 /// Goes back or forward until this many steps are done.
