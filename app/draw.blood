@@ -16,7 +16,8 @@ pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
-        if !app.command.is_open && app.dialogs.kind == .None {
+        // A probe only looks for what takes the pointer or a key, and shortcuts are not part of that.
+        if !v.is_probe && !app.command.is_open && app.dialogs.kind == .None {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
         }
@@ -37,10 +38,10 @@ pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
             }
         }
         draw_dialog(app, app.dialogs, mut v, t)
-        bloodyui.tool_flyout(mut v, t, "more-tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
+        if app.strip.is_open() { bloodyui.tool_flyout(mut v, t, "more-tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) } }
         if app.panels.menu.is_open() { bloodyui.menu(mut v, t, "popup", app.popup_items(), app.panels.menu) { event => .Panel(.Menu(event)) } }
         bloodyui.color_picker(mut v, t, "picker", app.panels.picker) { move event => .Panel(.Color(move event)) }
-        bloodyui.menu_bar_menu(mut v, t, "open-menu", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) }
+        if app.menu_bar.is_open() { bloodyui.menu_bar_menu(mut v, t, "open-menu", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) } }
         if app.command.is_open { bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) }) }
         bloodyui.toasts(mut v, t, "toasts", app.toasts, { move event => .Toasts(move event) })
     }
@@ -51,7 +52,7 @@ priv fn vertical_line(mut v: ui.View<Msg>, t: bloodyui.Theme) -> ui.Box { ui.Box
 priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.window_drag_area(mut v, t, "header", HEADER) { mut v =>
         bloodyui.text(mut v, t, "name", "Sunset", NAME)
-        bloodyui.menu_bar(mut v, t, "menus", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) }
+        bloodyui.menu_bar(mut v, t, "menus", bar_titles(), app.menu_bar) { event => .MenuBar(event) }
     }
 }
 

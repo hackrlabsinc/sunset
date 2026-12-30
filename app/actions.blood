@@ -58,19 +58,24 @@ fn operation(kind: OperationKind, is_on: bool) -> Action { Action { label: "${ki
 
 fn grouped(move action: Action) -> Action { Action { starts_group: true, ..action } }
 
+priv const MENU_TITLES: [str; 9] = ["File", "Edit", "Image", "Object", "Path", "Select", "Adjust", "Filter", "View"]
+
+/// The menu bar without what is in its menus, which only the open one needs.
+pub fn bar_titles() -> Vec<bloodyui.Menu<Msg>> { [bloodyui.Menu { title: title.clone(), items: [] } for title in MENU_TITLES] }
+
 pub fn App.menus(app: App) -> Vec<ActionMenu> {
     let has = app.has_tab()
     let has_nodes = has && !app.tabs[app.current].picked.is_empty()
     [
-        ActionMenu { title: "File", actions: file_actions(app, has) }
-        ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
-        ActionMenu { title: "Image", actions: image_actions(has) }
-        ActionMenu { title: "Object", actions: object_actions(app, has, has_nodes) }
-        ActionMenu { title: "Path", actions: path_actions(has_nodes) }
-        ActionMenu { title: "Select", actions: select_actions(app, has, has_nodes) }
-        ActionMenu { title: "Adjust", actions: [Action { label: a.title(), msg: .Some(.AddAdjustment(a.clone())), is_disabled: !has } for a in paint.adjustments()] }
-        ActionMenu { title: "Filter", actions: filter_actions(has_nodes) }
-        ActionMenu { title: "View", actions: view_actions(app, has) }
+        ActionMenu { title: MENU_TITLES[0].clone(), actions: file_actions(app, has) }
+        ActionMenu { title: MENU_TITLES[1].clone(), actions: edit_actions(app, has, has_nodes) }
+        ActionMenu { title: MENU_TITLES[2].clone(), actions: image_actions(has) }
+        ActionMenu { title: MENU_TITLES[3].clone(), actions: object_actions(app, has, has_nodes) }
+        ActionMenu { title: MENU_TITLES[4].clone(), actions: path_actions(has_nodes) }
+        ActionMenu { title: MENU_TITLES[5].clone(), actions: select_actions(app, has, has_nodes) }
+        ActionMenu { title: MENU_TITLES[6].clone(), actions: [Action { label: a.title(), msg: .Some(.AddAdjustment(a.clone())), is_disabled: !has } for a in paint.adjustments()] }
+        ActionMenu { title: MENU_TITLES[7].clone(), actions: filter_actions(has_nodes) }
+        ActionMenu { title: MENU_TITLES[8].clone(), actions: view_actions(app, has) }
     ]
 }
 
@@ -263,7 +268,7 @@ pub fn menu_items(actions: [Action]) -> Vec<bloodyui.MenuItem<Msg>> {
 /// Binds the shortcuts of all enabled commands. Call it in the root of the window.
 pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
     // The first binding of a key wins.
-    for action in app.enabled_actions() { if action.keys is .Some(keys) && action.msg is .Some(msg) { v.key(keys.key, keys.mods, msg.clone()) } }
+    for menu in app.menus() { bind_actions(menu.actions, mut v) }
     v.key(.Backspace, PLAIN, .Do(.Delete))
     for tool in TOOLS { if tool.shortcut() is .Some(ch) { v.key(.Char { ch }, PLAIN, .Tool(app.next_tool(tool, ch))) } }
     v.key(.Char { ch: ']' }, PLAIN, .Do(.BrushLarger))
@@ -273,6 +278,14 @@ pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
     for (key, x, y) in [(ui.KeyIn.Left, -1.0f64, 0.0f64), (ui.KeyIn.Right, 1.0, 0.0), (ui.KeyIn.Up, 0.0, -1.0), (ui.KeyIn.Down, 0.0, 1.0)] {
         v.key(key, PLAIN, .Do(.Nudge { x, y }))
         v.key(key, SHIFT, .Do(.Nudge { x: x * 10.0, y: y * 10.0 }))
+    }
+}
+
+priv fn bind_actions(actions: [Action], mut v: ui.View<Msg>) {
+    for action in actions {
+        if action.is_disabled { continue }
+        bind_actions(action.actions, mut v)
+        if action.keys is .Some(keys) && action.msg is .Some(msg) { v.key(keys.key, keys.mods, msg.clone()) }
     }
 }
 
