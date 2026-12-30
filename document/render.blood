@@ -160,19 +160,45 @@ pub fn render_all(d: Document) -> paint.Picture needs { lettering.Native, std.ta
 pub fn render_part(d: Document, area: paint.Area, scale: f64) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
     let cache = Cache {}
     cache.prepare_nodes(d.nodes, scale)
-    let strips: Vec<paint.Area> = []
+    joined(std.tasks.par_map(strips(area)) { strip => cache.render(d, strip, scale) }, area)
+}
+
+/// Rows of an area that threads can draw at the same time.
+priv fn strips(area: paint.Area) -> Vec<paint.Area> {
+    let out: Vec<paint.Area> = []
     let y = area.y
     while y < area.bottom() {
-        strips.push(paint.Area { x: area.x, y, width: area.width, height: std.num.min(STRIP, (area.bottom() - y).to_u64()) })
+        out.push(paint.Area { x: area.x, y, width: area.width, height: std.num.min(STRIP, (area.bottom() - y).to_u64()) })
         y += STRIP.to_i64()
     }
-    let parts = std.tasks.par_map(strips) { strip => cache.render(d, strip, scale) }
+    out
+}
+
+priv fn joined(parts: [paint.Picture], area: paint.Area) -> paint.Picture {
     let out = paint.Picture { area }
     for part in parts { out.pixels.append_copy(part.pixels) }
     out
 }
 
 priv const STRIP: u64 = 128
+
+/// Draws some nodes on nothing, with their opacity, masks and effects.
+pub fn render_nodes(d: Document, ids: [u64], area: paint.Area) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
+    let cache = Cache {}
+    for id in ids { if d.find(id) is .Some(node) { cache.prepare_node(node, 1.0) } }
+    let parts = std.tasks.par_map(strips(area)) { strip =>
+        let out = paint.Picture.clear(strip)
+        let scene = Scene { cache, patterns: d.patterns, scale: 1.0 }
+        for i in 0..ids.len() {
+            let .Some(node) = d.find(ids[i]) else { continue }
+            if !node.props.is_visible { continue }
+            // Without its base, a clipped node would show nothing.
+            if node.props.is_clipped && i > 0 { scene.draw_clipped(node, mut out) } else { scene.draw(node, [], mut out) }
+        }
+        out
+    }
+    joined(parts, area)
+}
 
 /// Draws one node by itself at the document's size, with its masks and effects.
 pub fn render_node(d: Document, id: u64, area: paint.Area) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {

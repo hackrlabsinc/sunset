@@ -1,0 +1,72 @@
+namespace document
+
+test "a finished transform looks like the drag before it" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = sample()
+        let m = shape.Matrix.turning(0.5).around(shape.at(20.0, 20.0))
+        d.begin("Transform")
+        d.transform([2], m, true, false)
+        let dragged = render_all(d)
+        d.rewind()
+        d.transform([2], m, true, true)
+        d.commit()
+        let done = render_all(d)
+        for y in 0..64i64 { for x in 0..64i64 { for k in 0..4 { assert std.f32.abs(dragged.at(x, y)[k] - done.at(x, y)[k]) < 0.03 } } }
+        assert d.undo()
+        assert is_near(render_all(d).at(11, 11), [1.0, 0.0, 0.0, 1.0])
+    }
+}
+
+test "moving by whole pixels keeps them, and undoes" {
+    let d = sample()
+    d.begin("Move")
+    d.transform([2], shape.Matrix.moving(shape.at(5.0, -3.0)), true, false)
+    d.commit()
+    assert d.bounds_of([2]) == shape.Bounds.of(15.0, 7.0, 20.0, 20.0)
+    assert d.undo() && d.bounds_of([2]) == shape.Bounds.of(10.0, 10.0, 20.0, 20.0)
+}
+
+test "groups open again in the same order" {
+    let d = sample()
+    let _ = d.apply(.Insert { parent: 0, index: 2, node: block(3, 0, 0, 4, BLUE) })
+    d.reserve_ids()
+    let .Some(group) = d.group([3, 2], "Group 1") else { assert false; return }
+    assert d.nodes.len() == 2 && d.place_of(2) == .Some((group, 0)) && d.place_of(3) == .Some((group, 1))
+    let out = d.ungroup([group])
+    assert out == [2, 3] && d.nodes.len() == 3 && d.nodes[1].id == 2 && d.nodes[2].id == 3
+}
+
+test "a merged layer and a smart object look like the nodes they replace" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        for is_smart in [false, true] {
+            let d = sample()
+            let node = square(3, shape.Bounds.of(25.0, 25.0, 20.0, 20.0), [Mark.fill(BLUE)])
+            node.props.effects.drop_shadows = [Shadow { size: 4.0, distance: 4.0, blend: .Normal }]
+            node.props.opacity = 0.7
+            let _ = d.apply(.Insert { parent: 0, index: 2, node: move node })
+            d.reserve_ids()
+            let before = render_all(d)
+            if is_smart { assert d.make_smart([2, 3]) is .Some(_) } else { assert d.merge([2, 3], "Merge layers") is .Some(_) }
+            assert d.nodes.len() == 2
+            let after = render_all(d)
+            for y in 0..64i64 { for x in 0..64i64 { assert is_near(before.at(x, y), after.at(x, y)) } }
+        }
+    }
+}
+
+test "aligning and distributing" {
+    let d = Document.new(100, 100)
+    for i in 0..3u64 { let _ = d.apply(.Insert { parent: 0, index: i, node: square(i + 1, shape.Bounds.of([0.0f64, 15.0, 80.0][i], i.to_f64() * 7.0, 10.0, 10.0), [Mark.fill(RED)]) }) }
+    d.distribute([1, 2, 3], true)
+    assert d.bounds_of([2]).left == 40.0
+    d.align([1, 2, 3], .Bottom, d.bounds())
+    for i in 1..4u64 { assert d.bounds_of([i]).bottom == 100.0 }
+}
+
+test "turning the canvas turns the content and its size" {
+    let d = Document.new(40, 20)
+    let _ = d.apply(.Insert { parent: 0, index: 0, node: block(1, 0, 0, 10, RED) })
+    d.turn_canvas("Rotate", shape.Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0 })
+    assert d.width == 20 && d.height == 40 && d.bounds_of([1]) == shape.Bounds.of(10.0, 0.0, 10.0, 10.0)
+    assert d.undo() && d.width == 40 && d.bounds_of([1]) == shape.Bounds.of(0.0, 0.0, 10.0, 10.0)
+}

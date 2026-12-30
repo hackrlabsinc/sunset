@@ -197,6 +197,63 @@ fn Ink.transformed(ink: Ink, before: shape.Bounds, m: shape.Matrix) -> Ink {
 
 pub fn Node.is_group(n: Node) -> bool { n.content is .Group }
 
+/// Where a part of the tiles is in the document.
+fn Pixels.shown(p: Pixels, area: paint.Area) -> shape.Bounds {
+    if area.is_empty() { return shape.Bounds.nothing() }
+    let bounds = area.moved(p.x, p.y).bounds()
+    if p.lift is .Some(lift) { lift.apply_bounds(bounds) } else { bounds }
+}
+
+fn Node.shift(mut n: Node, x: i64, y: i64) {
+    match move std.mem.replace(mut n.content, .Group) {
+        .Pixels(pixels) => {
+            pixels.x += x
+            pixels.y += y
+            n.content = .Pixels(move pixels)
+        }
+        other => n.content = move other
+    }
+    let .Some(mask) = std.mem.take(mut n.mask) else { return }
+    if mask.is_linked { mask.x += x; mask.y += y }
+    n.mask = .Some(move mask)
+}
+
+/// Returns the lift that it had.
+fn Node.set_lift(mut n: Node, lift: Option<shape.Matrix>) -> Option<shape.Matrix> {
+    let old: Option<shape.Matrix> = .None
+    match move std.mem.replace(mut n.content, .Group) {
+        .Pixels(pixels) => {
+            old = pixels.lift
+            pixels.lift = lift
+            n.content = .Pixels(move pixels)
+        }
+        other => n.content = move other
+    }
+    let .Some(mask) = std.mem.take(mut n.mask) else { return old }
+    if mask.lift is .Some(_) { old = mask.lift }
+    if mask.is_linked { mask.lift = lift }
+    n.mask = .Some(move mask)
+    old
+}
+
+fn Node.set_matrix(mut n: Node, matrix: shape.Matrix) -> Option<shape.Matrix> {
+    let old: Option<shape.Matrix> = .None
+    match move std.mem.replace(mut n.content, .Group) {
+        .Text(text) => {
+            old = .Some(text.matrix)
+            text.matrix = matrix
+            n.content = .Text(move text)
+        }
+        .Placed(placed) => {
+            old = .Some(placed.matrix)
+            placed.matrix = matrix
+            n.content = .Placed(move placed)
+        }
+        other => n.content = move other
+    }
+    old
+}
+
 /// What the node covers in the document, or nothing if it has no edges, such as a fill.
 pub fn Node.bounds(n: Node) -> Option<shape.Bounds> {
     match n.content {
@@ -205,7 +262,7 @@ pub fn Node.bounds(n: Node) -> Option<shape.Bounds> {
             for child in n.children { out = out.with(child.bounds()?) }
             .Some(out)
         }
-        .Pixels(pixels) => .Some(pixels.tiles.used_area().moved(pixels.x, pixels.y).bounds())
+        .Pixels(pixels) => .Some(pixels.shown(pixels.tiles.used_area()))
         .Shape(drawing) => .Some(drawing.path.bounds())
         .Text(text) => .Some(text.matrix.apply_bounds(text.extent))
         .Fill(_) | .Adjustment(_) => .None
@@ -222,7 +279,7 @@ pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
             for child in n.children { out = out.with(child.reach()?) }
             out
         }
-        .Pixels(pixels) => pixels.tiles.area().moved(pixels.x, pixels.y).bounds()
+        .Pixels(pixels) => pixels.shown(pixels.tiles.area())
         .Shape(drawing) => drawing.bounds()
         .Text(text) => text.matrix.apply_bounds(text.extent).grown(text.size_of_largest())
         _ => n.bounds()?

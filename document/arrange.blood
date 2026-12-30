@@ -1,0 +1,354 @@
+/// Commands that move, group, merge and copy nodes.
+namespace document
+
+/// Transforms nodes and everything in them. While a drag goes on, `is_final` is false and pixels
+/// only look transformed. Call it in an open step, and `rewind` before the next one.
+pub fn Document.transform(mut d: Document, ids: [u64], m: shape.Matrix, scales_strokes: bool, is_final: bool) {
+    let moves_whole = m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == std.f64.round(m.e) && m.f == std.f64.round(m.f)
+    for id in d.with_children(ids) {
+        let changes: Vec<Change> = []
+        let .Some(node) = d.find(id) else { continue }
+        if node.props.locks_position || node.props.is_locked { continue }
+        let has_pixels = node.content is .Pixels(_) || node.mask is .Some(_)
+        if has_pixels {
+            if moves_whole { changes.push(.Shift { id, x: m.e.to_i64(), y: m.f.to_i64() }) }
+            else if !is_final { changes.push(.Lift { id, lift: .Some(m) }) }
+            else {
+                if node.content is .Pixels(pixels) { changes.push(.Content { id, content: .Pixels(pixels.transformed(m)) }) }
+                if node.mask is .Some(mask) && mask.is_linked { changes.push(.Mask { id, mask: .Some(mask.transformed(m)) }) }
+            }
+        }
+        match node.content {
+            .Shape(drawing) => changes.push(.Content { id, content: .Shape(drawing.transformed(m, scales_strokes)) })
+            .Text(text) => {
+                changes.push(.Matrix { id, matrix: text.matrix.then(m) })
+            }
+            .Placed(placed) => changes.push(.Matrix { id, matrix: placed.matrix.then(m) })
+            _ => ()
+        }
+        if node.props.vector_mask is .Some(mask) {
+            changes.push(.Props { id, props: Props { vector_mask: .Some(VectorMask { path: mask.path.transformed(m), ..mask.clone() }), ..node.props.clone() } })
+        }
+        for change in move changes { d.change(move change) }
+    }
+}
+
+/// The ids with those of everything in them, each once.
+pub fn Document.with_children(d: Document, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids { if d.find(id) is .Some(node) { add_ids(node, mut out) } }
+    out
+}
+
+priv fn add_ids(node: Node, mut out: Vec<u64>) {
+    if out.contains(node.id) { return }
+    out.push(node.id)
+    for child in node.children { add_ids(child, mut out) }
+}
+
+/// The pixels after a transform in the document.
+fn Pixels.transformed(p: Pixels, m: shape.Matrix) -> Pixels {
+    let used = p.tiles.used_area()
+    let whole = shape.Matrix.moving(shape.at(p.x.to_f64(), p.y.to_f64())).then(m)
+    let area = used.transformed(whole)
+    if area.is_empty() || whole.inverse() is .None { return Pixels { tiles: paint.Tiles.colors() } }
+    let out = Pixels { tiles: paint.Tiles.colors() }
+    let journal: Vec<paint.TileChange> = []
+    // A tile at a time, so that large layers don't need twice their memory.
+    for key in paint.keys_in(area) { out.tiles.write(p.tiles.draw_transformed(key.area().common(area), whole, .Bicubic), mut journal); journal.clear() }
+    out.tiles.drop_empty(mut journal)
+    out
+}
+
+fn LayerMask.transformed(mask: LayerMask, m: shape.Matrix) -> LayerMask {
+    let whole = shape.Matrix.moving(shape.at(mask.x.to_f64(), mask.y.to_f64())).then(m)
+    let area = mask.tiles.area().transformed(whole).grown(1)
+    let out = LayerMask { tiles: paint.Tiles { channels: 1, empty: mask.tiles.empty }, x: 0, y: 0, is_on: mask.is_on, is_linked: mask.is_linked, density: mask.density, feather: mask.feather }
+    let journal: Vec<paint.TileChange> = []
+    for key in paint.keys_in(area) { out.tiles.write_mask(mask.tiles.draw_mask_transformed(key.area(), whole), mut journal); journal.clear() }
+    out
+}
+
+/// What several nodes cover together. Nodes without edges, such as fills, don't count.
+pub fn Document.bounds_of(d: Document, ids: [u64]) -> shape.Bounds {
+    let out = shape.Bounds.nothing()
+    for id in ids { if d.find(id) is .Some(node) && node.bounds() is .Some(b) && !b.is_nothing() { out = out.with(b) } }
+    out
+}
+
+/// The nodes without those that are in another one of them, from the bottom to the top.
+pub fn Document.outermost(d: Document, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let flat = d.flat()
+    for i in 0..flat.len() {
+        let id = flat[flat.len() - 1 - i].0
+        if !has(ids, id) { continue }
+        let is_inner = for other in ids { if other != id && d.is_inside(id, other) { break true } } else { false }
+        if !is_inner { out.push(id) }
+    }
+    out
+}
+
+fn has(ids: [u64], id: u64) -> bool { std.slice.any(ids) { one => one == id } }
+
+/// Where a new node goes: above the active one, or on top.
+pub fn Document.place_above(d: Document, id: Option<u64>) -> (u64, u64) {
+    if id is .Some(active) && d.place_of(active) is .Some((parent, index)) { return (parent, index + 1) }
+    (0, d.nodes.len())
+}
+
+/// Adds a node above another one, and returns its id.
+pub fn Document.add(mut d: Document, name: str, move node: Node, above: Option<u64>) -> u64 {
+    let id = node.id
+    let (parent, index) = d.place_above(above)
+    d.make(name, [.Insert { parent, index, node: move node }])
+    id
+}
+
+/// Puts nodes in a new group where the top one is. Returns the id of the group.
+pub fn Document.group(mut d: Document, ids: [u64], title: str) -> Option<u64> {
+    let list = d.outermost(ids)
+    if list.is_empty() { return .None }
+    let id = d.take_id()
+    let (parent, index) = d.place_above(.Some(list[list.len() - 1]))
+    d.begin("Group")
+    d.change(.Insert { parent, index, node: Node { id, props: Props { name: title.clone(), blend: .PassThrough }, content: .Group } })
+    for i in 0..list.len() { d.change(.Move { id: list[i], parent: id, index: i }) }
+    d.commit()
+    .Some(id)
+}
+
+/// Takes the children out of groups, and returns them.
+pub fn Document.ungroup(mut d: Document, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    d.begin("Ungroup")
+    for id in ids {
+        let .Some(node) = d.find(id) else { continue }
+        if !node.is_group() { continue }
+        let children = [child.id for child in node.children]
+        let .Some((parent, index)) = d.place_of(id) else { continue }
+        for i in 0..children.len() { d.change(.Move { id: children[i], parent, index: index + 1 + i }); out.push(children[i]) }
+        d.change(.Remove { id })
+    }
+    d.commit()
+    out
+}
+
+/// Gives a copied node and everything in it new ids.
+pub fn Document.renew(mut d: Document, mut node: Node) {
+    node.id = d.take_id()
+    for i in 0..node.children.len() { d.renew(mut node.children[i]) }
+}
+
+/// Copies nodes above themselves, in the open step. Returns the ids of the copies.
+pub fn Document.copy_in_place(mut d: Document, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in d.outermost(ids) {
+        let .Some(node) = d.find(id) else { continue }
+        let copy = node.to_owned()
+        d.renew(mut copy)
+        let (parent, index) = d.place_above(.Some(id))
+        out.push(copy.id)
+        d.change(.Insert { parent, index, node: move copy })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Order { ToFront, Forward, Backward, ToBack }
+
+/// Moves nodes up or down among those they are next to.
+pub fn Document.reorder(mut d: Document, ids: [u64], order: Order) {
+    let list = d.outermost(ids)
+    let goes_up = order == .ToFront || order == .Forward
+    d.begin(match order { .ToFront => "Bring to front", .Forward => "Bring forward", .Backward => "Send backward", .ToBack => "Send to back" })
+    for i in 0..list.len() {
+        let id = list[if order == .Forward || order == .ToBack { list.len() - 1 - i } else { i }]
+        let .Some((parent, index)) = d.place_of(id) else { continue }
+        let count = if parent == 0 { d.nodes.len() } else if d.find(parent) is .Some(group) { group.children.len() } else { 1 }
+        let to = match order {
+            .ToFront => count - 1
+            .Forward => std.num.min(index + 1, count - 1)
+            .Backward => if index > 0 { index - 1 } else { 0 }
+            .ToBack => 0
+        }
+        // Several nodes that already are at the end keep their order.
+        if to == index || (goes_up && list.len() > 1 && index == count - 1) { continue }
+        d.change(.Move { id, parent, index: to })
+    }
+    d.commit()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Left, Center, Right, Top, Middle, Bottom }
+
+/// Lines nodes up with the edges of `frame`.
+pub fn Document.align(mut d: Document, ids: [u64], edge: Edge, frame: shape.Bounds) {
+    d.begin("Align")
+    for id in d.outermost(ids) {
+        let .Some(node) = d.find(id) else { continue }
+        let .Some(b) = node.bounds() else { continue }
+        if b.is_nothing() { continue }
+        let by = match edge {
+            .Left => shape.at(frame.left - b.left, 0.0)
+            .Center => shape.at(frame.center().x - b.center().x, 0.0)
+            .Right => shape.at(frame.right - b.right, 0.0)
+            .Top => shape.at(0.0, frame.top - b.top)
+            .Middle => shape.at(0.0, frame.center().y - b.center().y)
+            .Bottom => shape.at(0.0, frame.bottom - b.bottom)
+        }
+        d.transform([id], shape.Matrix.moving(d.whole_if_pixels(id, by)), true, true)
+    }
+    d.commit()
+}
+
+/// Pixels move by whole pixels, so that they stay sharp.
+pub fn Document.whole_if_pixels(d: Document, id: u64, by: shape.Point) -> shape.Point {
+    for inner in d.with_children([id]) {
+        if d.find(inner) is .Some(node) && (node.content is .Pixels(_) || node.mask is .Some(_)) { return shape.at(std.f64.round(by.x), std.f64.round(by.y)) }
+    }
+    by
+}
+
+/// Moves the nodes between the outer two so that the gaps are the same.
+pub fn Document.distribute(mut d: Document, ids: [u64], is_across: bool) {
+    let boxes: Vec<(u64, shape.Bounds)> = []
+    for id in d.outermost(ids) { if d.find(id) is .Some(node) && node.bounds() is .Some(b) && !b.is_nothing() { boxes.push((id, b)) } }
+    if boxes.len() < 3 { return }
+    boxes.sort_by { (a: (u64, shape.Bounds), b: (u64, shape.Bounds)) -> std.Ordering => if start_of(a.1, is_across) < start_of(b.1, is_across) { .Less } else if start_of(a.1, is_across) > start_of(b.1, is_across) { .Greater } else { .Equal } }
+    let (sum, first, last) = (0.0f64, boxes[0].1, boxes[boxes.len() - 1].1)
+    for (_, b) in boxes { sum += if is_across { b.width() } else { b.height() } }
+    let whole = if is_across { last.right - first.left } else { last.bottom - first.top }
+    let gap = (whole - sum) / (boxes.len() - 1).to_f64()
+    let at = start_of(first, is_across)
+    d.begin("Distribute")
+    for (id, b) in boxes {
+        let by = if is_across { shape.at(at - b.left, 0.0) } else { shape.at(0.0, at - b.top) }
+        d.transform([id], shape.Matrix.moving(d.whole_if_pixels(id, by)), true, true)
+        at += gap + if is_across { b.width() } else { b.height() }
+    }
+    d.commit()
+}
+
+fn start_of(b: shape.Bounds, is_across: bool) -> f64 { if is_across { b.left } else { b.top } }
+
+/// Turns nodes into one pixel layer that looks the same, in the place of the top one. Returns its id.
+pub fn Document.merge(mut d: Document, ids: [u64], name: str) -> Option<u64> needs { lettering.Native, std.tasks.Tasks } {
+    let list = d.outermost(ids)
+    if list.is_empty() { return .None }
+    let title = if d.find(list[if list.len() > 1 { 0 } else { list.len() - 1 }]) is .Some(node) { node.props.name.clone() } else { "Layer" }
+    let area = paint.Area {}
+    for id in list { area = area.with(d.reach_area(id)) }
+    let picture = render_nodes(d, list, area)
+    let id = d.take_id()
+    let (parent, index) = d.place_above(.Some(list[list.len() - 1]))
+    d.begin(name)
+    d.change(.Insert { parent, index, node: Node { id, props: Props { name: title }, content: .Pixels(Pixels.of(picture)) } })
+    for old in list { d.change(.Remove { id: old }) }
+    d.commit()
+    .Some(id)
+}
+
+/// The pixels that a node can draw on. Nodes without edges cover the document.
+pub fn Document.reach_area(d: Document, id: u64) -> paint.Area {
+    if d.find(id) is .Some(node) && node.reach() is .Some(b) { if b.is_nothing() { paint.Area {} } else { paint.Area.of_bounds(b) } } else { d.area() }
+}
+
+/// A layer with the pixels of a picture where they are.
+pub fn Pixels.of(p: paint.Picture) -> Pixels {
+    let tiles = paint.Tiles.of(p)
+    let journal: Vec<paint.TileChange> = []
+    tiles.drop_empty(mut journal)
+    Pixels { tiles: move tiles }
+}
+
+/// Everything that shows as one layer on white paper, without what is outside of the document.
+pub fn Document.flatten(mut d: Document) -> u64 needs { lettering.Native, std.tasks.Tasks } {
+    let paper = paint.Picture.filled(d.area(), paint.WHITE)
+    paper.blend(render_all(d), .Normal, 1.0, false)
+    let id = d.take_id()
+    d.begin("Flatten image")
+    for node in [node.id for node in d.nodes] { d.change(.Remove { id: node }) }
+    d.change(.Insert { parent: 0, index: 0, node: Node { id, props: Props { name: "Background" }, content: .Pixels(Pixels.of(paper)) } })
+    d.commit()
+    id
+}
+
+/// Puts nodes into a document of their own, which one smart object shows in their place.
+pub fn Document.make_smart(mut d: Document, ids: [u64]) -> Option<u64> {
+    let list = d.outermost(ids)
+    if list.is_empty() { return .None }
+    let area = paint.Area {}
+    for id in list { area = area.with(d.reach_area(id)) }
+    if area.is_empty() { return .None }
+    let source = Document { name: d.find(list[list.len() - 1])?.props.name.clone(), width: area.width, height: area.height, resolution: d.resolution }
+    for id in list { let _ = source.apply(.Insert { parent: 0, index: source.nodes.len(), node: d.find(id)?.to_owned() }) }
+    source.begin("Move")
+    source.transform([node.id for node in source.nodes], shape.Matrix.moving(shape.at(-area.x.to_f64(), -area.y.to_f64())), true, true)
+    source.cancel_history()
+    source.reserve_ids()
+    let (id, version) = (d.take_id(), d.take_id())
+    let name = source.name.clone()
+    let (parent, index) = d.place_above(.Some(list[list.len() - 1]))
+    d.begin("Convert to smart object")
+    let placed = Placed { source: Box.new(move source), version, matrix: shape.Matrix.moving(shape.at(area.x.to_f64(), area.y.to_f64())) }
+    d.change(.Insert { parent, index, node: Node { id, props: Props { name }, content: .Placed(move placed) } })
+    for old in list { d.change(.Remove { id: old }) }
+    d.commit()
+    .Some(id)
+}
+
+/// Forgets all steps, such as for a document that was just made.
+pub fn Document.cancel_history(mut d: Document) { d.history = History {} }
+
+/// Turns the document's content by quarters or mirrors it, with its size.
+pub fn Document.turn_canvas(mut d: Document, name: str, m: shape.Matrix) {
+    let after = m.apply_bounds(d.bounds())
+    let whole = m.then(shape.Matrix.moving(shape.at(-after.left, -after.top)))
+    d.begin(name)
+    d.transform([node.id for node in d.nodes], whole, true, true)
+    d.change(.Size { width: std.f64.round(after.width()).to_u64(), height: std.f64.round(after.height()).to_u64() })
+    d.turn_setup(whole)
+    d.commit()
+}
+
+/// Moves guides, artboards and the selection along with the content.
+priv fn Document.turn_setup(mut d: Document, m: shape.Matrix) {
+    let setup = d.setup.clone()
+    for board in mut setup.artboards { board.bounds = m.apply_bounds(board.bounds) }
+    let swaps = m.a == 0.0 && m.d == 0.0
+    for guide in mut setup.guides {
+        let p = m.apply(if guide.is_vertical { shape.at(guide.at, 0.0) } else { shape.at(0.0, guide.at) })
+        let is_vertical = guide.is_vertical != swaps
+        guide = Guide { is_vertical, at: if is_vertical { p.x } else { p.y } }
+    }
+    d.change(.Setup(move setup))
+    let turned = if d.selection is .Some(tiles) { LayerMask { tiles: tiles.clone() }.transformed(m) } else { return }
+    let LayerMask { tiles, .. } = move turned
+    d.change(.Selection(.Some(move tiles)))
+}
+
+/// Makes everything larger or smaller.
+pub fn Document.resize(mut d: Document, width: u64, height: u64, resolution: f64) {
+    let m = shape.Matrix.scaling(width.to_f64() / d.width.to_f64(), height.to_f64() / d.height.to_f64())
+    d.begin("Image size")
+    if width != d.width || height != d.height {
+        d.transform([node.id for node in d.nodes], m, true, true)
+        d.turn_setup(m)
+        d.change(.Size { width, height })
+    }
+    d.resolution = resolution
+    d.commit()
+}
+
+/// Changes what the canvas shows without touching the content. `area` is the new canvas in pixels of
+/// the old one, and `m` turns it upright first.
+pub fn Document.crop(mut d: Document, area: paint.Area, m: shape.Matrix, name: str) {
+    let whole = m.then(shape.Matrix.moving(shape.at(-area.x.to_f64(), -area.y.to_f64())))
+    d.begin(name)
+    d.transform([node.id for node in d.nodes], whole, true, true)
+    d.change(.Selection(.None))
+    d.turn_setup(whole)
+    d.change(.Size { width: area.width, height: area.height })
+    d.commit()
+}

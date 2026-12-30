@@ -59,6 +59,12 @@ pub enum Change {
     Content { id: u64, content: Content }
     Mask { id: u64, mask: Option<LayerMask> }
     Tiles { id: u64, layer: Layer, tiles: Vec<paint.TileChange> }
+    /// Moves pixels and a linked mask.
+    Shift { id: u64, x: i64, y: i64 }
+    /// Shows pixels and a linked mask transformed, until they are drawn again for good.
+    Lift { id: u64, lift: Option<shape.Matrix> }
+    /// Puts text or a smart object somewhere else.
+    Matrix { id: u64, matrix: shape.Matrix }
     /// Puts a node in a group, or at the top level for a `parent` of 0.
     Insert { parent: u64, index: u64, node: Node }
     Remove { id: u64 }
@@ -241,6 +247,26 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             .Some(.Mask { id, mask: move old })
         }
         .Tiles { id, layer, tiles } => d.swap_tiles(id, layer, move tiles)
+        .Shift { id, x, y } => {
+            d.damage.add(d.reach(id))
+            let is_found = change_node(mut d.nodes, id) { mut node => node.shift(x, y); node.revision = turn }
+            d.damage.add(d.reach(id))
+            if is_found { .Some(.Shift { id, x: -x, y: -y }) } else { .None }
+        }
+        .Lift { id, lift } => {
+            d.damage.add(d.reach(id))
+            let old: Option<shape.Matrix> = .None
+            let is_found = change_node(mut d.nodes, id) { mut node => old = node.set_lift(lift); node.revision = turn }
+            d.damage.add(d.reach(id))
+            if is_found { .Some(.Lift { id, lift: old }) } else { .None }
+        }
+        .Matrix { id, matrix } => {
+            d.damage.add(d.reach(id))
+            let old: Option<shape.Matrix> = .None
+            let _ = change_node(mut d.nodes, id) { mut node => old = node.set_matrix(matrix); node.revision = turn }
+            d.damage.add(d.reach(id))
+            .Some(.Matrix { id, matrix: old? })
+        }
         .Insert { parent, index, node } => {
             let id = node.id
             node.revision = turn
