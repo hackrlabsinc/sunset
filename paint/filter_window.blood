@@ -404,7 +404,7 @@ fn Picture.flatten(mut p: Picture, inner: Area, half: u64) {
     }
     average_squares(mut squares, width, 1, half)
     p.repaint(inner) { i, _, _ =>
-        let sum: [f32; 4] = [0.0; 4]
+        let total = std.simd.f32x4.splat(0.0)
         for at in [i - half * width - half, i - half * width + half, i + half * width - half, i + half * width + half] {
             let a = means[at * 4 + 3]
             if a <= 0.001 { continue }
@@ -412,8 +412,9 @@ fn Picture.flatten(mut p: Picture, inner: Area, half: u64) {
             let spread = std.num.max(squares[at] / a - light * light, 0.0) + 0.0001
             let calm = 0.0001 / spread
             let weight = calm * calm / a
-            for k in 0..4u64 { sum[k] += means[at * 4 + k] * weight }
+            total = total + std.simd.f32x4.load_slice(means, at * 4) * std.simd.f32x4.splat(weight)
         }
+        let sum = std.simd.f32x4.to_array(total)
         [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]]
     }
 }

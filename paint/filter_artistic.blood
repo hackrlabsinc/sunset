@@ -24,7 +24,8 @@ priv fn paper_at(x: i64, y: i64) -> f32 {
 priv fn Picture.dabs(p: Picture, half: u64) -> Picture {
     let out = p.clone()
     out.flatten(p.area.within(half * 2), half)
-    out.divided()
+    out.divide()
+    out
 }
 
 /// Flat areas of thin paint, with darker edges where it dried. `shadows` and `texture` are in percent.
@@ -47,12 +48,9 @@ fn Picture.watercolor(mut p: Picture, inner: Area, size: f32, shadows: f32, text
 /// Pieces of colored paper. `simplicity` is the size of the details that go away.
 fn Picture.cutout(mut p: Picture, inner: Area, levels: f32, simplicity: f32) {
     let half = whole(simplicity)
-    let flat = p.clone()
-    flat.flatten(p.area.within(half * 2), half)
-    let flatter = flat.clone()
-    flatter.flatten(p.area.within(half * 4), half)
-    let from = flatter.divided()
-    p.repaint(inner) { i, _, _ => in_steps(rgb_at(from.pixels, i), levels) }
+    p.flatten(p.area.within(half * 2), half)
+    p.flatten(p.area.within(half * 4), half)
+    p.recolor_places(inner) { _, _, _, c => in_steps(c, levels) }
 }
 
 /// Few tones with dark outlines.
@@ -70,10 +68,9 @@ fn Picture.poster_edges(p: Picture, area: Area, thickness: f32, intensity: f32, 
 /// Short dabs of a brush with little paint.
 fn Picture.dry_brush(mut p: Picture, inner: Area, size: f32, detail: f32, texture: f32) {
     let dabs = p.dabs(whole(size))
-    let from = p.divided()
     let rough = share_of(texture)
-    p.repaint(inner) { i, x, y =>
-        let c = mix_rgb(rgb_at(dabs.pixels, i), rgb_at(from.pixels, i), share_of(detail) * 0.5)
+    p.recolor_places(inner) { i, x, y, own =>
+        let c = mix_rgb(rgb_at(dabs.pixels, i), own, share_of(detail) * 0.5)
         // Hairs of the brush leave thin lines.
         let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
         let hair = noise_at((px + py) / 9.0, (px - py) / 1.8, 211) * rough * 0.14
