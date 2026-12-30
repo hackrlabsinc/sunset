@@ -54,13 +54,15 @@ test "expanding and contracting move the edge" {
 }
 
 test "smoothing takes out dots and gaps" {
-    let m = Mask.filled(Area { width: 60, height: 60 }, 0.0)
-    for y in 20..50i64 { for x in 20..50i64 { m.values[m.area.index(x, y)] = 1.0 } }
-    m.values[m.area.index(5, 5)] = 1.0
-    m.values[m.area.index(35, 35)] = 0.0
-    m.smooth(3.0)
-    assert m.at(5, 5) == 0.0 && m.at(35, 35) == 1.0 && m.at(20, 20) < 0.3 && is_almost(m.at(20, 35) + m.at(19, 35), 1.0, 0.05)
-    assert m.used_area().x >= 19
+    provide { std.tasks.PoolTasks } {
+        let m = Mask.filled(Area { width: 60, height: 60 }, 0.0)
+        for y in 20..50i64 { for x in 20..50i64 { m.values[m.area.index(x, y)] = 1.0 } }
+        m.values[m.area.index(5, 5)] = 1.0
+        m.values[m.area.index(35, 35)] = 0.0
+        m.smooth(3.0)
+        assert m.at(5, 5) == 0.0 && m.at(35, 35) == 1.0 && m.at(20, 20) < 0.3 && is_almost(m.at(20, 35) + m.at(19, 35), 1.0, 0.05)
+        assert m.used_area().x >= 19
+    }
 }
 
 /// Two red squares on white, one of them with a soft side.
@@ -104,18 +106,22 @@ test "growing takes what is next to it, and similar takes everything" {
 }
 
 test "ranges of colors and tones" {
-    let p = squares()
-    let picked = ColorRange.Picked { colors: [Color { r: 1.0 }], without: [], fuzziness: 0.5 }.select(p)
-    assert picked.at(15, 15) == 1.0 && picked.at(70, 15) == 1.0 && picked.at(0, 0) == 0.0
-    assert ColorRange.Reds.select(p).at(15, 15) == 1.0 && ColorRange.Blues.select(p).at(15, 15) == 0.0 && ColorRange.Reds.select(p).at(0, 0) == 0.0
-    assert ColorRange.Highlights.select(p).at(0, 0) == 1.0 && ColorRange.Shadows.select(p).at(0, 0) == 0.0
-    for c in [Color.from_rgb(0xF1C8AE), Color.from_rgb(0xC68642), Color.from_rgb(0x8D5524), Color.from_rgb(0xE0AC69)] { assert skin_fit(c) > 0.5 }
-    for c in [Color.from_rgb(0x3366FF), Color.from_rgb(0x22AA44), WHITE, Color.from_rgb(0x808080), Color.from_rgb(0xFF0000)] { assert skin_fit(c) < 0.2 }
+    provide { std.tasks.PoolTasks } {
+        let p = squares()
+        let picked = ColorRange.Picked { colors: [Color { r: 1.0 }], without: [], fuzziness: 0.5 }.select(p)
+        assert picked.at(15, 15) == 1.0 && picked.at(70, 15) == 1.0 && picked.at(0, 0) == 0.0
+        assert ColorRange.Reds.select(p).at(15, 15) == 1.0 && ColorRange.Blues.select(p).at(15, 15) == 0.0 && ColorRange.Reds.select(p).at(0, 0) == 0.0
+        assert ColorRange.Highlights.select(p).at(0, 0) == 1.0 && ColorRange.Shadows.select(p).at(0, 0) == 0.0
+        for c in [Color.from_rgb(0xF1C8AE), Color.from_rgb(0xC68642), Color.from_rgb(0x8D5524), Color.from_rgb(0xE0AC69)] { assert skin_fit(c) > 0.5 }
+        for c in [Color.from_rgb(0x3366FF), Color.from_rgb(0x22AA44), WHITE, Color.from_rgb(0x808080), Color.from_rgb(0xFF0000)] { assert skin_fit(c) < 0.2 }
+    }
 }
 
 test "the sharp part of a picture" {
-    let p = Picture.filled(Area { width: 120, height: 60 }, Color { r: 0.5, g: 0.5, b: 0.5 })
-    for y in 0..60i64 { for x in 60..120i64 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = chance(x, y) } } }
-    let m = select_sharp(p, 4.0)
-    assert m.at(95, 30) > 0.95 && m.at(20, 30) == 0.0
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 120, height: 60 }, Color { r: 0.5, g: 0.5, b: 0.5 })
+        for y in 0..60i64 { for x in 60..120i64 { for k in 0..3u64 { p.pixels[p.area.index(x, y) * 4 + k] = chance(x, y) } } }
+        let m = select_sharp(p, 4.0)
+        assert m.at(95, 30) > 0.95 && m.at(20, 30) == 0.0
+    }
 }

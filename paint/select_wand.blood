@@ -152,12 +152,23 @@ pub fn ColorRange.title(r: ColorRange) -> str {
 }
 
 /// Selects pixels wherever they are, by how well their color fits.
-pub fn ColorRange.select(r: ColorRange, p: Picture) -> Mask {
+pub fn ColorRange.select(r: ColorRange, p: Picture) -> Mask needs { std.tasks.Tasks } {
     let out = Mask.filled(p.area, 0.0)
-    for i in 0..p.area.pixels() {
-        let a = p.pixels[i * 4 + 3]
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), SELECT_PART) { k, mut part =>
+        let first = k * SELECT_PART
+        r.select_part(p.pixels.view_of()[first * 4..(first + part.len()) * 4], mut part)
+    }
+    out
+}
+
+/// How many pixels a thread looks at at once.
+priv const SELECT_PART: u64 = 65536
+
+priv fn ColorRange.select_part(r: ColorRange, pixels: [f32], mut out: [f32]) {
+    for i in 0..out.len() {
+        let a = pixels[i * 4 + 3]
         if a <= 0.0 { continue }
-        let c = Color { r: p.pixels[i * 4] / a, g: p.pixels[i * 4 + 1] / a, b: p.pixels[i * 4 + 2] / a }
+        let c = Color { r: pixels[i * 4] / a, g: pixels[i * 4 + 1] / a, b: pixels[i * 4 + 2] / a }
         let share = match r {
             .Picked { colors, without, fuzziness } => std.num.min(closest_fit(colors, c, fuzziness), 1.0 - closest_fit(without, c, fuzziness))
             .Shadows => 1.0 - std.f32.smoothstep(0.2, 0.4, c.luminance())
@@ -166,9 +177,8 @@ pub fn ColorRange.select(r: ColorRange, p: Picture) -> Mask {
             .Reds => hue_fit(c, 0.0), .Yellows => hue_fit(c, 1.0), .Greens => hue_fit(c, 2.0), .Cyans => hue_fit(c, 3.0), .Blues => hue_fit(c, 4.0), .Magentas => hue_fit(c, 5.0)
             .Skin => skin_fit(c)
         }
-        out.values[i] = share * a
+        out[i] = share * a
     }
-    out
 }
 
 priv fn closest_fit(colors: [Color], c: Color, fuzziness: f32) -> f32 {
@@ -199,12 +209,12 @@ priv fn skin_fit(c: Color) -> f32 {
 }
 
 /// The part that a picture is sharp in. `spread` is how far around details count, in pixels.
-pub fn select_sharp(p: Picture, spread: f32) -> Mask {
+pub fn select_sharp(p: Picture, spread: f32) -> Mask needs { std.tasks.Tasks } {
     let light = Mask { area: p.area, values: [luminance([p.pixels[i * 4], p.pixels[i * 4 + 1], p.pixels[i * 4 + 2]]) for i in 0..p.area.pixels()] }
     let soft = light.values.clone()
-    soften(mut soft, p.area.width, 1, 1.0)
+    soften_all(mut soft, p.area.width, 1, 1.0)
     for i in 0..soft.len() { light.values[i] = std.num.min(std.f32.abs(light.values[i] - soft[i]), 0.1) }
-    soften(mut light.values, p.area.width, 1, spread)
+    soften_all(mut light.values, p.area.width, 1, spread)
     let highest: f32 = 0.0
     for value in light.values { highest = std.num.max(highest, value) }
     if highest <= 0.0001 { return Mask.filled(p.area, 0.0) }

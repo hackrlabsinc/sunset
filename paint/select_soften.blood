@@ -6,18 +6,57 @@ namespace paint
 fn mean_around(mut values: Vec<f32>, width: u64, channels: u64, reach: u64) {
     if width == 0 || values.is_empty() || reach == 0 { return }
     let stride = width * channels
-    let height = values.len() / stride
     let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
     mean_rows(values, mut spare.view_of_mut(), width, channels, reach)
-    // Goes down a whole row at a time, so that memory is read in order.
-    let sums: Vec<f32> = Vec.filled(stride, 0.0)
-    for y in 0..std.num.min(reach, height) { add_row(mut sums, spare.view_of()[y * stride..(y + 1) * stride], 1.0) }
+    mean_columns(spare, mut values.view_of_mut(), stride, 0, reach)
+}
+
+/// How many rows, or numbers in a row, a thread works on at once.
+priv const MEAN_PART: u64 = 128
+
+/// `mean_around` with many threads. The result is the same.
+fn mean_everywhere(mut values: Vec<f32>, width: u64, channels: u64, reach: u64) needs { std.tasks.Tasks } {
+    if width == 0 || values.is_empty() || reach == 0 { return }
+    let stride = width * channels
+    let height = values.len() / stride
+    let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut spare.view_of_mut(), stride * MEAN_PART) { k, mut part =>
+        let first = k * stride * MEAN_PART
+        mean_rows(values.view_of()[first..first + part.len()], mut part, width, channels, reach)
+    }
+    // Sums go from the top to the bottom, so each thread takes some columns.
+    let starts = [k * MEAN_PART for k in 0..(stride + MEAN_PART - 1) / MEAN_PART]
+    let bands = std.tasks.par_map_dynamic(starts, 1) { start =>
+        let across = std.num.min(MEAN_PART, stride - start)
+        let band: Vec<f32> = Vec.filled(across * height, 0.0)
+        mean_columns(spare, mut band.view_of_mut(), stride, start, reach)
+        band
+    }
+    std.tasks.par_for_chunks_mut<f32>(mut values.view_of_mut(), stride * MEAN_PART) { k, mut part =>
+        for row in 0..part.len() / stride {
+            let y = k * MEAN_PART + row
+            for i in 0..bands.len() {
+                let across = bands[i].len() / height
+                let to = row * stride + starts[i]
+                let line = bands[i].view_of()[y * across..(y + 1) * across]
+                for x in 0..across { part[to + x] = line[x] }
+            }
+        }
+    }
+}
+
+/// The means of a band of columns that starts at `first`. `to` has only this band. It goes down a
+/// whole row at a time, so that memory is read in order.
+priv fn mean_columns(from: [f32], mut to: [f32], stride: u64, first: u64, reach: u64) {
+    let height = from.len() / stride
+    let across = to.len() / height
+    let sums: Vec<f32> = Vec.filled(across, 0.0)
+    for y in 0..std.num.min(reach, height) { add_row(mut sums, from[y * stride + first..y * stride + first + across], 1.0) }
     for y in 0..height {
-        if y + reach < height { add_row(mut sums, spare.view_of()[(y + reach) * stride..(y + reach + 1) * stride], 1.0) }
-        if y > reach { add_row(mut sums, spare.view_of()[(y - reach - 1) * stride..(y - reach) * stride], -1.0) }
+        if y + reach < height { add_row(mut sums, from[(y + reach) * stride + first..(y + reach) * stride + first + across], 1.0) }
+        if y > reach { add_row(mut sums, from[(y - reach - 1) * stride + first..(y - reach - 1) * stride + first + across], -1.0) }
         let share = 1.0 / (std.num.min(y + reach + 1, height) - y.saturating_sub(reach)).to_f32()
-        let line = values.slice_mut(y * stride, (y + 1) * stride)
-        for i in 0..stride { line[i] = sums[i] * share }
+        for i in 0..across { to[y * across + i] = sums[i] * share }
     }
 }
 
@@ -44,4 +83,10 @@ priv fn mean_rows(from: [f32], mut to: [f32], width: u64, channels: u64, reach: 
 fn soften(mut values: Vec<f32>, width: u64, channels: u64, radius: f32) {
     if radius <= 0.05 { return }
     for size in box_sizes(radius) { mean_around(mut values, width, channels, size / 2) }
+}
+
+/// `soften` with many threads, for whole pictures.
+fn soften_all(mut values: Vec<f32>, width: u64, channels: u64, radius: f32) needs { std.tasks.Tasks } {
+    if radius <= 0.05 { return }
+    for size in box_sizes(radius) { mean_everywhere(mut values, width, channels, size / 2) }
 }

@@ -24,7 +24,7 @@ pub fn refine_edge(m: Mask, p: Picture, settings: EdgeSettings) -> Mask needs { 
         let found = follow_edges(follow_edges(m, p, reach, 0.00001), p, std.num.max(reach / 2, 1), 0.00001)
         // What is far from the edge stays as it is.
         let near = m.values.clone()
-        mean_around(mut near, m.area.width, 1, reach)
+        mean_everywhere(mut near, m.area.width, 1, reach)
         for i in 0..near.len() { if near[i] > 0.001 && near[i] < 0.999 { out.values[i] = std.num.clamp((found.values[i] - 0.1) / 0.8, 0.0, 1.0) } }
     }
     out.smooth(settings.smooth)

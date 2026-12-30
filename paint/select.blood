@@ -21,7 +21,7 @@ pub fn mask_of_path(path: shape.Path, area: Area, feather: f32, is_smooth: bool)
     shape.Edges.of(path.flatten(shape.Matrix {}, 0.01)).cover(.NonZero, wide.x, wide.y, wide.width, mut out.values.view_of_mut())
     if !is_smooth { out.harden() }
     if feather <= 0.05 { return out }
-    out.feather(feather)
+    soften(mut out.values, wide.width, 1, feather)
     out.part(area)
 }
 
@@ -68,12 +68,12 @@ pub fn Mask.invert(mut m: Mask) { for value in mut m.values { value = 1.0 - valu
 /// Selects pixels in full or not at all.
 pub fn Mask.harden(mut m: Mask) { for value in mut m.values { value = if value >= 0.5 { 1.0 } else { 0.0 } } }
 
-pub fn Mask.feather(mut m: Mask, radius: f32) { soften(mut m.values, m.area.width, 1, radius) }
+pub fn Mask.feather(mut m: Mask, radius: f32) needs { std.tasks.Tasks } { soften_all(mut m.values, m.area.width, 1, radius) }
 
 /// Rounds corners, and takes out dots and gaps that are smaller than `radius`.
-pub fn Mask.smooth(mut m: Mask, radius: f32) {
+pub fn Mask.smooth(mut m: Mask, radius: f32) needs { std.tasks.Tasks } {
     if radius <= 0.0 { return }
-    soften(mut m.values, m.area.width, 1, radius)
+    soften_all(mut m.values, m.area.width, 1, radius)
     // Makes the edge about one pixel wide again.
     let steep = std.num.max(radius * 2.5, 1.0)
     for value in mut m.values { value = std.num.clamp((value - 0.5) * steep + 0.5, 0.0, 1.0) }
