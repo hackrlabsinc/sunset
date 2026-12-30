@@ -85,9 +85,12 @@ priv fn draw_anchor(s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 priv fn draw_export(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let segments: Vec<bloodyui.Segment> = [bloodyui.Segment { label: format.title() } for format in files.FORMATS]
-    segments.push(bloodyui.Segment { label: "SVG" })
+    for (title, _) in DRAWINGS { segments.push(bloodyui.Segment { label: title.clone() }) }
     bloodyui.segmented(mut v, t, "format", "Format", segments, s.export_kind, bloodyui.SegmentedOptions {}) { kind => .Dialog(.ExportKind(kind)) }
-    if s.export_kind >= files.FORMATS.len() { return }
+    if s.export_kind >= files.FORMATS.len() {
+        if s.export_ending() is "psd" | "psb" { bloodyui.switch(mut v, t, "deep", "16 bits per color", s.export.bits == 16, .Dialog(.ExportOption(.Deep))) }
+        return
+    }
     let parts: [ExportPart; 4] = [.Document, .Artboards, .Layers, .Animation]
     let titles = [bloodyui.Segment { label: "Document" }, bloodyui.Segment { label: "Each artboard" }, bloodyui.Segment { label: "Each selected layer" }, bloodyui.Segment { label: "Animation of layers" }]
     let now = paint.place_in(parts, s.export_part).to_u64()

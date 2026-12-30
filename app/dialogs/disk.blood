@@ -108,9 +108,14 @@ pub fn App.open_paths(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs 
         let there: Option<u64> = for i in 0..app.tabs.len() { if app.tabs[i].path == path { break .Some(i) } } else { .None }
         if there is .Some(i) { app.finish_typing(); app.cancel_drag(); app.current = i; continue }
         let .Some(bytes) = app.read_file(path, mut cmds) else { continue }
-        let opened = try files.open(file_name(path), bytes)
+        let opened = try files.open_with_notes(file_name(path), bytes)
         match move opened {
-            .Ok(d) => { app.finish_typing(); app.open_document(move d, path) }
+            .Ok(found) => {
+                let files.Opened { document: d, notes } = move found
+                app.finish_typing()
+                app.open_document(move d, path)
+                if !notes.is_empty() { app.tell_more(.Warning, "${file_name(path)} looks different", std.text.join(notes, " "), mut cmds) }
+            }
             .Err(e) => app.tell_more(.Destructive, "Can't open ${file_name(path)}", e.message(), mut cmds)
         }
     }
@@ -167,8 +172,8 @@ fn App.export_to(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) needs { letter
             .Ok(some) => move some
             .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
         }
-    } else if !is_picture { files.export_svg(app.tabs[i].document, files.SvgOptions {}) } else {
-        let made = try files.export(app.tabs[i].document, app.dialogs.export)
+    } else {
+        let made = try app.export_whole(i)
         match move made {
             .Ok(some) => move some
             .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
@@ -177,6 +182,17 @@ fn App.export_to(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) needs { letter
     let wrote = try write_whole(path, move bytes)
     if wrote is .Err(e) { app.tell_more(.Destructive, "Can't export ${file_name(path)}", io_message(e), mut cmds) }
     else { app.tell(.Success, "Exported ${file_name(path)}", mut cmds) }
+}
+
+priv fn App.export_whole(app: App, tab: u64) -> Vec<u8> needs { lettering.Native, files.Native, std.tasks.Tasks } fails { files.Error } {
+    let export = app.dialogs.export
+    if app.dialogs.export_kind < files.FORMATS.len() { return files.export(app.tabs[tab].document, export)? }
+    let ending = app.dialogs.export_ending()
+    match ending {
+        "svg" => files.export_svg(app.tabs[tab].document, files.SvgOptions {})
+        "pdf" => files.export_pdf(app.tabs[tab].document, files.PdfOptions {})?
+        _ => files.export_psd(app.tabs[tab].document, files.PsdOptions { bits: export.bits, is_large: ending == "psb" })?
+    }
 }
 
 /// Writes a file for each artboard or selected node next to `path`, whose name they start with.

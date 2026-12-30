@@ -24,6 +24,9 @@ pub enum ExportPart {
     Animation
 }
 
+/// The names and endings of formats that keep more than pixels.
+const DRAWINGS: [(str, str); 4] = [("SVG", "svg"), ("PDF", "pdf"), ("PSD", "psd"), ("PSB", "psb")]
+
 /// Something about an export that is on or off.
 @derive(Copy, Eq, Show)
 pub enum ExportOption { Deep, Lossless, Progressive, FullColor }
@@ -43,7 +46,7 @@ pub struct DialogState {
     pub places: Vec<bloodyui.FilePlace> = []
     /// The folder that file dialogs show first.
     pub folder: str = "/"
-    /// A place in `files.FORMATS`, or after them for SVG.
+    /// A place in `files.FORMATS`, or after them in `DRAWINGS`.
     pub export_kind: u64 = 0
     pub export: files.Export = files.Export {}
     pub export_part: ExportPart = .Document
@@ -92,7 +95,7 @@ pub fn DialogState.browser_options(s: DialogState) -> bloodyui.FileBrowserOption
     }
 }
 
-fn DialogState.export_ending(s: DialogState) -> str { if s.export_kind < files.FORMATS.len() { files.FORMATS[s.export_kind].ending() } else { "svg" } }
+fn DialogState.export_ending(s: DialogState) -> str { if s.export_kind < files.FORMATS.len() { files.FORMATS[s.export_kind].ending() } else { DRAWINGS[s.export_kind - files.FORMATS.len()].1.clone() } }
 
 fn DialogState.value(s: DialogState, field: DialogField) -> f64 {
     match field { .Width => s.width, .Height => s.height, .Resolution => s.resolution, .Scale => s.export.scale * 100.0, .Quality => s.export.quality.to_f64(), .Colors => s.export.colors.to_f64(), .FrameTime => s.animation.milliseconds.to_f64() }
