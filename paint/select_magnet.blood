@@ -1,0 +1,119 @@
+/// A line that clings to edges, for a lasso that only needs a few clicks.
+namespace paint
+
+/// How strong the edges of a picture are at each corner between pixels.
+pub struct EdgeMap {
+    area: Area
+    /// What a step to each corner costs. Strong edges are cheap.
+    costs: Vec<u16>
+}
+
+priv const DEAREST: f32 = 250.0
+
+/// `contrast` is how strong an edge must be to attract the line, from 0 to 1.
+pub fn EdgeMap.of(p: Picture, contrast: f32) -> EdgeMap {
+    let (width, height) = (p.area.width, p.area.height)
+    let wide = Area { width: width + 2, height: height + 2, x: p.area.x - 1, y: p.area.y - 1 }
+    // The sides go on with the last pixel, so that they are no edges.
+    let colors = p.part(wide)
+    for y in 0..wide.height {
+        for x in 0..wide.width {
+            if x > 0 && x <= width && y > 0 && y <= height { continue }
+            if p.area.is_empty() { continue }
+            let (to, from) = (y * wide.width + x, std.num.clamp(y, 1, height) * wide.width + std.num.clamp(x, 1, width))
+            for k in 0..4u64 { colors.pixels[to * 4 + k] = colors.pixels[from * 4 + k] }
+        }
+    }
+    // Twice, so that the middle of an edge is its strongest place.
+    for _ in 0..2 { mean_around(mut colors.pixels, wide.width, 4, 1) }
+    let half = std.num.max(contrast, 0.005) * 0.5
+    let costs: Vec<u16> = Vec.with_capacity((width + 1) * (height + 1))
+    for y in 0..height + 1 {
+        for x in 0..width + 1 {
+            let i = (y * wide.width + x) * 4
+            let below = i + wide.width * 4
+            let most: f32 = 0.0
+            for k in 0..4u64 {
+                let (a, b) = (colors.pixels[i + k] - colors.pixels[below + 4 + k], colors.pixels[i + 4 + k] - colors.pixels[below + k])
+                most = std.num.max(most, a * a + b * b)
+            }
+            let strength = std.f32.sqrt(most)
+            costs.push((4.0 + DEAREST * half / (half + strength)).to_u16())
+        }
+    }
+    EdgeMap { area: Area { x: p.area.x, y: p.area.y, width: width + 1, height: height + 1 }, costs: move costs }
+}
+
+priv fn EdgeMap.corner(m: EdgeMap, p: shape.Point) -> (i64, i64) {
+    (std.num.clamp(std.f64.round(p.x).to_i64(), m.area.x, m.area.right() - 1), std.num.clamp(std.f64.round(p.y).to_i64(), m.area.y, m.area.bottom() - 1))
+}
+
+/// The strongest edge near a place, for the points that get clicked.
+pub fn EdgeMap.snap(m: EdgeMap, p: shape.Point, reach: f64) -> shape.Point {
+    let (x, y) = m.corner(p)
+    let span = std.f64.ceil(reach).to_i64()
+    let (best, lowest): (shape.Point, f64) = (shape.at(x.to_f64(), y.to_f64()), 1.0e9)
+    for row in y - span..y + span + 1 {
+        for column in x - span..x + span + 1 {
+            let place = shape.at(column.to_f64(), row.to_f64())
+            if !m.area.contains(column, row) || place.distance(p) > reach { continue }
+            // Closer edges win over equal ones.
+            let cost = m.costs[m.area.index(column, row)].to_f64() + place.distance(p) / std.num.max(reach, 1.0) * 30.0
+            if cost < lowest { lowest = cost; best = place }
+        }
+    }
+    best
+}
+
+priv const AROUND: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+priv const BUCKETS: u64 = 512
+priv const UNREACHED: u32 = 0xffffffff
+
+/// The line between two places that follows edges the most, with both ends. It stays near them, so
+/// it is fast enough to follow the pointer.
+pub fn EdgeMap.line(m: EdgeMap, from: shape.Point, to: shape.Point) -> Vec<shape.Point> {
+    let ((start_x, start_y), (end_x, end_y)) = (m.corner(from), m.corner(to))
+    let near = Area.between(std.num.min(start_x, end_x), std.num.min(start_y, end_y), std.num.max(start_x, end_x) + 1, std.num.max(start_y, end_y) + 1)
+    let area = near.grown(std.num.max(std.num.max(near.width, near.height) / 3, 24)).common(m.area)
+    let (start, end) = (area.index(start_x, start_y), area.index(end_x, end_y))
+    let costs: Vec<u32> = Vec.filled(area.pixels(), UNREACHED)
+    let came_from: Vec<u8> = Vec.filled(area.pixels(), 0)
+    // Costs are small whole numbers, so places wait in a ring of lists, one for each cost.
+    let ring: Vec<Vec<u32>> = [[] for _ in 0..BUCKETS]
+    costs[start] = 0
+    ring[0].push(start.to_u32())
+    let (now, waiting): (u64, u64) = (0, 1)
+    while waiting > 0 {
+        while ring[now % BUCKETS].try_pop() is .Some(place) {
+            waiting -= 1
+            let i = place.to_u64()
+            if costs[i].to_u64() != now { continue }
+            if i == end { waiting = 0; break }
+            let (x, y) = (area.x + (i % area.width).to_i64(), area.y + (i / area.width).to_i64())
+            for d in 0..8u64 {
+                let (dx, dy) = AROUND[d]
+                if !area.contains(x + dx, y + dy) { continue }
+                let step = m.costs[m.area.index(x + dx, y + dy)].to_u32()
+                let cost = now.to_u32() + if d < 4 { step } else { step * 7 / 5 }
+                let next = area.index(x + dx, y + dy)
+                if cost >= costs[next] { continue }
+                costs[next] = cost
+                came_from[next] = d.to_u8()
+                ring[cost.to_u64() % BUCKETS].push(next.to_u32())
+                waiting += 1
+            }
+        }
+        now += 1
+    }
+    let out: Vec<shape.Point> = []
+    let (x, y) = (end_x, end_y)
+    loop {
+        out.push(shape.at(x.to_f64(), y.to_f64()))
+        if x == start_x && y == start_y { break }
+        let (dx, dy) = AROUND[came_from[area.index(x, y)].to_u64()]
+        x -= dx
+        y -= dy
+    }
+    out.reverse()
+    out
+}
