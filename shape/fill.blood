@@ -74,8 +74,9 @@ pub fn Edges.is_empty(e: Edges) -> bool { e.edges.is_empty() }
 /// Rows of samples in each row of pixels.
 priv const SAMPLES: u64 = 8
 
+/// An edge that crosses the current row of pixels, and where it crosses the current samples.
 @derive(Copy)
-priv struct Crossing { x: f64, winding: i32 }
+priv struct Crossing { edge: u64, x: f64 }
 
 /// Writes how much of each pixel is inside, from 0 to 1. The first pixel of `out` is at `(x, y)`,
 /// and each row has `width` of them.
@@ -84,29 +85,28 @@ pub fn Edges.cover(e: Edges, rule: FillRule, x: i64, y: i64, width: u64, mut out
     let height = out.len() / width
     let (left, right) = (x.to_f64(), x.to_f64() + width.to_f64())
     let changes: Vec<f32> = Vec.filled(width + 2, 0.0)
-    let crossings: Vec<Crossing> = []
-    let active: Vec<u64> = []
+    // From left to right. Edges mostly keep their order from one row of samples to the next.
+    let active: Vec<Crossing> = []
     let next: u64 = 0
     for row in 0..height {
         let top = (y + row.to_i64()).to_f64()
         for i in 0..width { out[row * width + i] = 0.0 }
+        active.retain { c => e.edges[c.edge].bottom > top }
+        let kept = active.len()
         while next < e.edges.len() && e.edges[next].top < top + 1.0 {
-            if e.edges[next].bottom > top { active.push(next) }
+            let edge = e.edges[next]
+            if edge.bottom > top && !edge.is_right_of(right) { active.push(Crossing { edge: next, x: edge.at(top, left) }) }
             next += 1
         }
-        active.retain { i => e.edges[i].bottom > top }
         if active.is_empty() { continue }
+        if active.len() > kept + FEW { active.sort_by { (a: Crossing, b: Crossing) -> std.Ordering => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } } }
         for change in mut changes { change = 0.0 }
         let has_any = false
         for sample in 0..SAMPLES {
             let at = top + (sample.to_f64() + 0.5) / SAMPLES.to_f64()
-            crossings.clear()
-            for i in active {
-                let edge = e.edges[i]
-                if edge.top <= at && edge.bottom > at { crossings.push(Crossing { x: edge.x + (at - edge.top) * edge.slope, winding: edge.winding }) }
-            }
-            sort_crossings(mut crossings)
-            if add_spans(crossings, rule, left, right, mut changes) { has_any = true }
+            for c in mut active { c.x = e.edges[c.edge].at(at, left) }
+            sort_crossings(mut active)
+            if e.add_spans(active, at, rule, left, right, mut changes) { has_any = true }
         }
         if !has_any { continue }
         let sum: f32 = 0.0
@@ -117,7 +117,17 @@ pub fn Edges.cover(e: Edges, rule: FillRule, x: i64, y: i64, width: u64, mut out
     }
 }
 
-/// There are few of them, and they are nearly in order.
+/// So many new edges find their place one by one.
+priv const FEW: u64 = 16
+
+/// Where the edge crosses a row of samples, or its closest end if it doesn't. What is left of the
+/// first pixel stays there, as only its winding counts.
+@inline(always)
+priv fn Edge.at(e: Edge, y: f64, left: f64) -> f64 { std.num.max(e.x + (std.num.min(std.num.max(y, e.top), e.bottom) - e.top) * e.slope, left - 1.0) }
+
+priv fn Edge.is_right_of(e: Edge, right: f64) -> bool { std.num.min(e.x, e.x + (e.bottom - e.top) * e.slope) > right + 1.0 }
+
+/// They are nearly in order.
 priv fn sort_crossings(mut list: Vec<Crossing>) {
     for i in 1..list.len() {
         let held = list[i]
@@ -131,22 +141,30 @@ priv fn sort_crossings(mut list: Vec<Crossing>) {
 }
 
 /// Adds the parts of one row of samples that are inside.
-priv fn add_spans(crossings: [Crossing], rule: FillRule, left: f64, right: f64, mut changes: [f32]) -> bool {
+priv fn Edges.add_spans(e: Edges, crossings: [Crossing], y: f64, rule: FillRule, left: f64, right: f64, mut changes: [f32]) -> bool {
     let winding: i32 = 0
     let start: f64 = 0.0
     let has_any = false
     for crossing in crossings {
+        let edge = e.edges[crossing.edge]
+        if edge.top > y || edge.bottom <= y { continue }
         let was_inside = is_inside(winding, rule)
-        winding += crossing.winding
+        winding += edge.winding
         let is_in = is_inside(winding, rule)
         if !was_inside && is_in { start = crossing.x }
-        if was_inside && !is_in && crossing.x > left && start < right {
-            add_step(std.num.max(start, left) - left, 1.0, mut changes)
-            add_step(std.num.min(crossing.x, right) - left, -1.0, mut changes)
-            has_any = true
-        }
+        if was_inside && !is_in && add_span(start, crossing.x, left, right, mut changes) { has_any = true }
     }
+    // What closes it is further to the right, where edges were left out.
+    if is_inside(winding, rule) && add_span(start, right, left, right, mut changes) { has_any = true }
     has_any
+}
+
+@inline(always)
+priv fn add_span(start: f64, end: f64, left: f64, right: f64, mut changes: [f32]) -> bool {
+    if end <= left || start >= right { return false }
+    add_step(std.num.max(start, left) - left, 1.0, mut changes)
+    add_step(std.num.min(end, right) - left, -1.0, mut changes)
+    true
 }
 
 fn is_inside(winding: i32, rule: FillRule) -> bool { if rule == .NonZero { winding != 0 } else { winding % 2 != 0 } }
