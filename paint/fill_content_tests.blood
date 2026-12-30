@@ -1,0 +1,91 @@
+namespace paint
+
+/// The largest and the mean difference between two pictures where a mask covers.
+fn gaps(a: Picture, b: Picture, where_in: Mask) -> (f32, f32) {
+    let (largest, sum, count): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..where_in.values.len() {
+        if where_in.values[i] <= 0.0 { continue }
+        for k in 0..4u64 {
+            let gap = std.f32.abs(a.pixels[i * 4 + k] - b.pixels[i * 4 + k])
+            largest = std.num.max(largest, gap)
+            sum += gap
+            count += 1.0
+        }
+    }
+    (largest, sum / std.num.max(count, 1.0))
+}
+
+fn block(area: Area, inside: Area) -> Mask {
+    let out = Mask.filled(area, 0.0)
+    for y in inside.y..inside.bottom() { for x in inside.x..inside.right() { out.values[area.index(x, y)] = 1.0 } }
+    out
+}
+
+/// Paints over the hole, so that a fill can't cheat.
+fn spoiled(p: Picture, hole: Mask) -> Picture {
+    let out = p.part(p.area)
+    out.mix(Picture.filled(p.area, Color { r: 1.0, b: 1.0 }), 1.0, .Some(hole))
+    out
+}
+
+test "a filled hole continues stripes" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 140, height: 120 }, WHITE)
+        for i in 0..140 * 120u64 { if i % 140 % 12 < 6 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.1 } } }
+        let hole = block(p.area, Area { x: 50, y: 40, width: 40, height: 36 })
+        let filled = fill_content(spoiled(p, hole), hole, .None, 1)
+        let (_, mean) = gaps(filled, p, hole)
+        assert mean < 0.02
+    }
+}
+
+test "a line goes on through a hole, and its surroundings stay" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 160, height: 120 }, Color { r: 0.7, g: 0.8, b: 0.9 })
+        for i in 0..160 * 120u64 { if i / 160 >= 58 && i / 160 < 64 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.2 } } }
+        let hole = block(p.area, Area { x: 62, y: 44, width: 34, height: 34 })
+        let filled = fill_content(spoiled(p, hole), hole, .None, 3)
+        let (_, mean) = gaps(filled, p, hole)
+        assert mean < 0.03 && filled.at(80, 60)[0] < 0.35 && filled.at(80, 50)[0] > 0.6
+        assert filled.at(40, 50) == p.at(40, 50)
+    }
+}
+
+test "a fill doesn't copy from what isn't usable" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 160, height: 80 }, Color { r: 1.0 })
+        for i in 0..160 * 80u64 { if i % 160 >= 80 { p.pixels[i * 4] = 0.0; p.pixels[i * 4 + 1] = 1.0 } }
+        let hole = block(p.area, Area { x: 66, y: 26, width: 28, height: 28 })
+        let filled = fill_content(p, hole, .Some(block(p.area, Area { width: 66, height: 80 })), 1)
+        for y in 28..52i64 { for x in 68..92i64 { assert filled.at(x, y)[0] > 0.95 && filled.at(x, y)[1] < 0.05 } }
+    }
+}
+
+test "a hole with nothing around it is filled smoothly" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 12, height: 12 }, Color { r: 0.4, g: 0.4, b: 0.4 })
+        let hole = block(p.area, Area { x: 3, y: 3, width: 6, height: 6 })
+        assert is_near(fill_content(spoiled(p, hole), hole, .None, 1).at(6, 6)[0], 0.4, 0.001)
+    }
+}
+
+/// How much the values of a part differ from their mean.
+fn roughness(p: Picture, area: Area) -> f32 {
+    let (sum, squares): (f32, f32) = (0.0, 0.0)
+    for y in area.y..area.bottom() { for x in area.x..area.right() { sum += p.at(x, y)[0]; squares += p.at(x, y)[0] * p.at(x, y)[0] } }
+    let count = area.pixels().to_f32()
+    std.f32.sqrt(std.num.max(squares / count - sum / count * (sum / count), 0.0))
+}
+
+test "a large hole gets the same texture as what is around it" {
+    provide { std.tasks.PoolTasks } {
+        let inside = Area { x: 300, y: 300, width: 200, height: 200 }
+        let area = content_area(inside)
+        let p = Picture.filled(area, WHITE)
+        for i in 0..area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = grain_noise((i % area.width).to_f32() / 1250.0, (i / area.width).to_f32() / 1250.0, 160, 1) } }
+        let hole = block(area, inside)
+        let filled = fill_content(spoiled(p, hole), hole, .None, 1)
+        let (new, old) = (roughness(filled, inside), roughness(p, inside))
+        assert new > old * 0.75 && new < old * 1.25
+    }
+}
