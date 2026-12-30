@@ -125,7 +125,7 @@ priv fn OperationKind.controls(kind: OperationKind, b: shape.Bounds) -> Vec<pain
         .SelectSharp => [pixels("Range", 10.0, 1.0, 100.0), paint.toggle("Invert", false)]
         .RefineEdge => [
             pixels("Radius", 3.0, 0.0, 250.0), pixels("Smooth", 0.0, 0.0, 100.0), pixels("Feather", 0.0, 0.0, 250.0), paint.percent("Contrast", 0.0, 0.0, 100.0), paint.percent("Shift edge", 0.0, -100.0, 100.0)
-            paint.toggle("Make a mask", false)
+            paint.toggle("Make a mask", false), paint.toggle("Clean edge colors", false)
         ]
     }
 }
@@ -245,7 +245,7 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
         .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist => {
             for (id, drawing) in tab.picked_shapes() {
                 let next = document.Drawing { live: .None, ..drawing.clone() }
-                next.path = op.changed_path(drawing, id)
+                next.path = if op.kind == .Corners { tab.with_corners(id, drawing.path, op.value(0), paint.pick([shape.CornerStyle.Round, shape.CornerStyle.InvertedRound, shape.CornerStyle.Chamfer], op.controls[1].value)) } else { op.changed_path(drawing, id) }
                 if op.kind == .Offset { next.rule = .NonZero }
                 tab.document.change(.Content { id, content: .Shape(move next) })
             }
@@ -334,6 +334,10 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             let v = [control.value for control in op.controls]
             let refined = paint.refine_edge(mask, picture, paint.EdgeSettings { radius: v[0], smooth: v[1], feather: v[2], contrast: v[3] / 100.0, shift: v[4] / 100.0 })
             if op.is_on(5) && tab.active() != 0 { tab.document.change(.Mask { id: tab.active(), mask: .Some(document.LayerMask { tiles: paint.Tiles.of_mask(refined) }) }) }
+            if op.is_on(6) && tab.document.pixels_of(tab.active()) is .Some(layer) {
+                let part = refined.part(layer.area)
+                tab.document.change(.Content { id: tab.active(), content: .Pixels(document.Pixels.of(paint.decontaminate(layer, part, 1.0))) })
+            }
             op.select(mut tab, refined, false)
         }
     }
@@ -346,12 +350,20 @@ priv fn Operation.select(op: Operation, mut tab: Tab, move mask: paint.Mask, is_
     tab.document.change(.Selection(.Some(paint.Tiles.of_mask(mask))))
 }
 
+/// Changes the selected corners of a path, or all of them if none is selected.
+priv fn Tab.with_corners(tab: Tab, id: u64, path: shape.Path, radius: f64, style: shape.CornerStyle) -> shape.Path {
+    let selected = [point for point in tab.points if point.node == id]
+    if selected.is_empty() { return path.rounded(radius, style) }
+    let radii: Vec<f64> = []
+    for c in 0..path.contours.len() { for a in 0..path.contours[c].anchors.len() { radii.push(if has(selected, PointRef { node: id, contour: c, anchor: a }) { radius } else { 0.0 }) } }
+    shape.round_corners(path, radii, style)
+}
+
 priv fn Operation.changed_path(op: Operation, drawing: document.Drawing, seed: u64) -> shape.Path {
     let path = drawing.path
     match op.kind {
         .Offset => path.offset(op.value(0), paint.pick([shape.Join.Miter, shape.Join.Round, shape.Join.Bevel], op.controls[1].value), 4.0, drawing.rule)
         .Simplify => path.simplified(op.value(0))
-        .Corners => path.rounded(op.value(0), paint.pick([shape.CornerStyle.Round, shape.CornerStyle.InvertedRound, shape.CornerStyle.Chamfer], op.controls[1].value))
         .Zigzag => path.zigzag(op.value(0), op.value(1).to_u64(), op.is_on(2))
         .Roughen => path.roughened(op.value(0), op.value(1), op.is_on(2), seed * 1000 + op.value(3).to_u64())
         .Bloat => path.bloated(op.value(0) / 100.0)
