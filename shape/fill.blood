@@ -70,6 +70,8 @@ priv fn sorted_by_top(move edges: Vec<Edge>) -> Vec<Edge> {
     let (first, last): (f64, f64) = (1.0e300, -1.0e300)
     let is_sorted = true
     for i in 0..count {
+        // Not a number, which a broken file can lead to.
+        if edges[i].top != edges[i].top { return by_top(move edges) }
         if i > 0 && edges[i].top < edges[i - 1].top { is_sorted = false }
         first = std.num.min(first, edges[i].top)
         last = std.num.max(last, edges[i].top)

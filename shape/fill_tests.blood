@@ -100,3 +100,8 @@ test "edges are sorted by their tops, and those with the same top keep their ord
         assert sum == count * (count - 1.0) * 0.5
     }
 }
+
+test "edges from broken points are still drawn somehow" {
+    let edges = edges_at(200) { n => if n % 50 == 0 { std.f64.NAN } else { (n % 1000).to_f64() } }
+    assert sorted_by_top(edges.clone()).len() == edges.len()
+}
