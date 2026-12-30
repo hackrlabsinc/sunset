@@ -10,7 +10,7 @@ You need Linux and [Nix](https://nixos.org/download/) with [flakes](https://wiki
 nix run
 ```
 
-Sunset is new, so keep backups of your work.
+Sunset is new, so keep backups of your work. The [feature list](docs/features.md) tells what works and what is missing.
 
 ## Contribute
 
