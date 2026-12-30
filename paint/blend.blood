@@ -40,7 +40,9 @@ pub fn luminance(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
 fn saturation_of(c: [f32; 3]) -> f32 { std.num.max(c[0], std.num.max(c[1], c[2])) - std.num.min(c[0], std.num.min(c[1], c[2])) }
 
 /// Moves a color to another luminance, and back into range towards gray.
-fn with_luminance(c: [f32; 3], to: f32) -> [f32; 3] {
+fn with_luminance(c: [f32; 3], light: f32) -> [f32; 3] {
+    // Out of range there would be no way back towards gray.
+    let to = unit(light)
     let change = to - luminance(c)
     let out = [c[0] + change, c[1] + change, c[2] + change]
     let low = std.num.min(out[0], std.num.min(out[1], out[2]))

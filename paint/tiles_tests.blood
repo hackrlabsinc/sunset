@@ -72,3 +72,17 @@ test "the used area is right after every kind of change" {
     m.write_mask(Mask.filled(Area { x: 100, y: 100, width: 1, height: 300 }, 0.0), mut third)
     assert(m.used_area() == (Area { x: 100, y: 100, width: 1, height: 300 }))
 }
+
+test "modes that keep the luminance work with colors just out of range" {
+    // Rounding and blurs leave colors a little above their alpha.
+    for mode in [Blend.Hue, .Saturation, .Color, .Luminosity] {
+        for value in [1.001f32, -0.001] {
+            for under in [0.0f32, 0.5, 1.0] {
+                let below = Picture.filled(Area { width: 1, height: 1 }, Color { r: under, g: under, b: under })
+                let above = Picture.filled(Area { width: 1, height: 1 }, Color { r: value, g: value, b: value })
+                below.blend(above, mode, 1.0, false)
+                for k in 0..4u64 { assert(below.pixels[k] >= -0.01 && below.pixels[k] <= 1.01) }
+            }
+        }
+    }
+}
