@@ -48,6 +48,7 @@ fn App.redo_operation(mut app: App, kind: OperationKind, values: [f32], points: 
     if op.points.len() == points.len() { op.points = [shape.at(b.left + p.x * b.width(), b.top + p.y * b.height()) for p in points] }
     app.operation = .Some(move op)
     for k in 0..values.len() { app.set_operation(k, values[k], k + 1 == values.len()) }
+    app.catch_up()
     app.close_operation(true)
 }
 

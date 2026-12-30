@@ -50,6 +50,8 @@ pub struct Operation {
     /// The point of `colored` whose color the panel shows.
     pub shade: u64 = 0
     pub puppet: Option<paint.Puppet> = .None
+    /// Whether the net has another size by now. A new one takes long, so it waits for the preview.
+    has_old_net: bool = false
     liquify: Option<paint.Liquify> = .None
     /// The pixels at first, for what changes pixels.
     source: Option<paint.Picture> = .None
@@ -209,6 +211,7 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
 /// Shows the operation again after something about it changed.
 fn App.preview_operation(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
     let .Some(op) = std.mem.take(mut app.operation) else { return }
+    if std.mem.take(mut op.has_old_net) { op.start_puppet() }
     if app.has_tab() {
         let i = app.current
         app.tabs[i].document.rewind_to(op.kept)
@@ -223,11 +226,11 @@ fn App.set_operation(mut app: App, index: u64, value: f32, is_final: bool) needs
     for k in 0..v.len() { op.controls[k].value = v[k] }
     if op.kind == .Mesh { op.divide_mesh() }
     if op.kind == .ColorMesh { op.change_colors(index) }
-    if op.kind == .Puppet && index == 0 { op.start_puppet() }
+    if op.kind == .Puppet && index == 0 { op.has_old_net = true }
     // The settings of a brush don't change what it did already.
     let has_preview = op.kind != .Liquify && (is_final || !op.kind.is_slow())
     app.operation = .Some(move op)
-    if has_preview { app.preview_operation() }
+    if has_preview { app.tools.has_old_preview = true }
 }
 
 /// Ends the operation, and keeps what it did if `applies`.
