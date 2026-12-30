@@ -234,3 +234,18 @@ test "restoring brings back other pixels under the brush" {
     stroke.draw(mut t, .None, .Some(before), mut journal)
     assert t.color_at(50, 50).r == 1.0 && t.color_at(80, 50).r == 0.0
 }
+
+test "every preset paints, stays within its opacity, and can be saved" {
+    let presets = brush_presets()
+    assert presets.len() >= 15
+    let names: Set<str> = Set.new()
+    for preset in presets {
+        assert names.insert(preset.name.clone())
+        let t = Tiles.colors()
+        let _ = stroked(mut t, preset.brush, Ink.color(Color { r: 0.8, g: 0.2, b: 0.1 }), [shape.at(100.0, 100.0), shape.at(300.0, 140.0), shape.at(150.0, 180.0)], .None)
+        let (covered, highest): (u64, f32) = (0, 0.0)
+        for value in t.read(t.used_area()).alpha().values { if value > 0.02 { covered += 1 }; highest = std.num.max(highest, value) }
+        assert covered > 100 && highest > 0.15 && highest <= preset.brush.opacity + 0.001
+        assert std.json.decode<Brush>(std.json.encode(preset.brush))? == preset.brush
+    }
+}

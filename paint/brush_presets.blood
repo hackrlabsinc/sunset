@@ -1,0 +1,119 @@
+/// Brushes to start with.
+namespace paint
+
+@derive(Eq, Show, std.Json)
+pub struct BrushPreset { pub name: str, pub group: str, pub brush: Brush }
+
+priv const TIP_SIDE: u64 = 96
+
+pub fn brush_presets() -> Vec<BrushPreset> {
+    let pressed = Variation { control: .Pressure }
+    let pressed_size = Variation { control: .Pressure, least: 0.15 }
+    let any_angle = Variation { jitter: 1.0 }
+    [
+        preset("Soft round", "General", Brush { size: 60.0, hardness: 0.0 })
+        preset("Hard round", "General", Brush { size: 30.0, hardness: 0.95, spacing: 0.08 })
+        preset("Soft round, pressure opacity", "General", Brush { size: 60.0, hardness: 0.0, opacity_variation: pressed })
+        preset("Hard round, pressure size", "General", Brush { size: 20.0, hardness: 0.95, spacing: 0.06, size_variation: pressed })
+        preset("Pixel pencil", "General", Brush { size: 1.0, is_pencil: true })
+        preset("Airbrush", "General", Brush { size: 120.0, hardness: 0.0, flow: 0.06, spacing: 0.08, is_airbrush: true, flow_variation: pressed })
+        preset("Pencil", "Dry media", Brush {
+            size: 6.0, hardness: 0.6, spacing: 0.12, flow: 0.7, size_variation: Variation { control: .Tilt, least: 0.6 }, opacity_variation: pressed
+            texture: .Some(Texture { grain: .Paper, scale: 0.5, depth: 0.75, mode: .Subtract })
+        })
+        preset("Chalk", "Dry media", Brush {
+            tip: .Picture(rough_tip(11, 0.42, 14)), size: 44.0, spacing: 0.08, flow: 0.7, angle_variation: any_angle, opacity_variation: Variation { control: .Pressure, least: 0.3 }
+            texture: .Some(Texture { grain: .Paper, scale: 1.0, depth: 0.8, mode: .Subtract })
+        })
+        preset("Charcoal", "Dry media", Brush {
+            tip: .Picture(rough_tip(23, 0.5, 26)), size: 36.0, spacing: 0.06, roundness: 0.45, flow: 0.35, angle_variation: Variation { jitter: 0.08, control: .Lean }
+            size_variation: Variation { control: .Tilt, least: 0.5 }, flow_variation: pressed, texture: .Some(Texture { grain: .Paper, scale: 0.75, depth: 0.65 })
+        })
+        preset("Ink pen", "Ink", Brush { size: 12.0, hardness: 0.95, spacing: 0.04, size_variation: pressed_size, smoothing: .Average { amount: 0.5 } })
+        preset("Calligraphy", "Ink", Brush { size: 28.0, hardness: 0.95, spacing: 0.03, roundness: 0.18, angle: -0.7854, smoothing: .Average { amount: 0.4 } })
+        preset("Dry ink", "Ink", Brush {
+            tip: .Picture(bristle_tip(5, 26)), size: 34.0, spacing: 0.03, angle_variation: Variation { control: .Direction }, size_variation: pressed_size
+            texture: .Some(Texture { grain: .Paper, scale: 0.8, depth: 0.45, mode: .Subtract })
+        })
+        preset("Dry brush", "Paint", Brush {
+            tip: .Picture(bristle_tip(17, 40)), size: 70.0, spacing: 0.03, flow: 0.55, angle_variation: Variation { control: .Direction }, opacity_variation: Variation { control: .Pressure, least: 0.4 }
+        })
+        preset("Flat bristles", "Paint", Brush {
+            tip: .Picture(bristle_tip(31, 70)), size: 60.0, spacing: 0.02, flow: 0.8, angle_variation: Variation { control: .Direction }
+            color: ColorVariation { brightness: 0.05, is_per_dab: false }
+        })
+        preset("Watercolor", "Paint", Brush {
+            size: 80.0, hardness: 0.5, spacing: 0.05, opacity: 0.6, flow: 0.3, size_variation: Variation { jitter: 0.12, control: .Pressure, least: 0.4 }, has_wet_edges: true
+            texture: .Some(Texture { grain: .Paper, scale: 2.0, depth: 0.25 })
+        })
+        preset("Marker", "Paint", Brush { size: 36.0, hardness: 0.85, spacing: 0.04, roundness: 0.35, angle: 0.7854, opacity: 0.6 })
+        preset("Spatter", "Effects", Brush {
+            size: 14.0, hardness: 0.85, spacing: 1.2, size_variation: Variation { jitter: 0.9 }, scatter: Scatter { distance: 4.0, is_everywhere: true, count: 5, count_jitter: 0.6 }
+        })
+        preset("Speckles", "Effects", Brush {
+            tip: .Picture(speckle_tip(41, 60)), size: 90.0, spacing: 0.35, angle_variation: any_angle, scatter: Scatter { distance: 0.4, is_everywhere: true }
+        })
+        preset("Confetti", "Effects", Brush {
+            size: 12.0, roundness: 0.5, spacing: 1.5, angle_variation: any_angle, scatter: Scatter { distance: 5.0, is_everywhere: true, count: 2 }
+            color: ColorVariation { hue: 1.0, saturation: 0.2 }
+        })
+        preset("Sponge", "Effects", Brush {
+            size: 80.0, hardness: 0.6, spacing: 0.3, angle_variation: any_angle, flow: 0.8
+            dual: .Some(DualTip { tip: .Picture(speckle_tip(7, 90)), size: 0.8, spacing: 0.4, scatter: Scatter { distance: 0.6, is_everywhere: true } })
+        })
+    ]
+}
+
+priv fn preset(name: str, group: str, move brush: Brush) -> BrushPreset { BrushPreset { name: name.clone(), group: group.clone(), brush: move brush } }
+
+priv fn tip_byte(value: f32) -> u8 { (std.num.clamp(value, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// A crumbly disc. `gap` is how much of it is missing, and `cells` how fine it is.
+priv fn rough_tip(seed: i64, gap: f32, cells: i64) -> TipPicture {
+    let values: Vec<u8> = Vec.with_capacity(TIP_SIDE * TIP_SIDE)
+    for y in 0..TIP_SIDE {
+        for x in 0..TIP_SIDE {
+            let (u, v) = ((x.to_f32() + 0.5) / TIP_SIDE.to_f32(), (y.to_f32() + 0.5) / TIP_SIDE.to_f32())
+            let away = std.f32.hypot(u - 0.5, v - 0.5) * 2.0
+            let noise = grain_noise(u, v, cells, seed) * 0.6 + grain_noise(u, v, cells * 2, seed + 1) * 0.4
+            let edge = 1.0 - std.f32.smoothstep(0.65, 1.0, away + (grain_noise(u, v, 7, seed + 2) - 0.5) * 0.35)
+            values.push(tip_byte(std.f32.smoothstep(gap - 0.12, gap + 0.12, noise) * edge))
+        }
+    }
+    TipPicture { width: TIP_SIDE, height: TIP_SIDE, values: move values }
+}
+
+/// A row of hairs, across the way that the stroke goes.
+priv fn bristle_tip(seed: u64, hairs: u64) -> TipPicture {
+    let out = Mask.filled(Area { width: TIP_SIDE, height: TIP_SIDE }, 0.0)
+    let dice = Dice.new(seed)
+    for _ in 0..hairs {
+        let (x, y) = (TIP_SIDE.to_f32() * (0.5 + dice.swing() * 0.08), TIP_SIDE.to_f32() * (0.03 + dice.roll() * 0.94))
+        add_dot(mut out, x, y, 0.7 + dice.roll() * 1.3, 0.35 + dice.roll() * 0.65)
+    }
+    TipPicture.of(out)
+}
+
+/// Dots of many sizes in a circle.
+priv fn speckle_tip(seed: u64, dots: u64) -> TipPicture {
+    let out = Mask.filled(Area { width: TIP_SIDE, height: TIP_SIDE }, 0.0)
+    let dice = Dice.new(seed)
+    for _ in 0..dots {
+        let (turn, away) = (dice.roll() * std.f32.TAU, std.f32.sqrt(dice.roll()) * 0.44)
+        let small = dice.roll()
+        add_dot(mut out, TIP_SIDE.to_f32() * (0.5 + std.f32.cos(turn) * away), TIP_SIDE.to_f32() * (0.5 + std.f32.sin(turn) * away), 0.6 + small * small * small * 5.0, 1.0)
+    }
+    TipPicture.of(out)
+}
+
+priv fn add_dot(mut m: Mask, x: f32, y: f32, radius: f32, value: f32) {
+    let reach = (radius + 1.0).to_f64()
+    let near = Area.around(x.to_f64() - reach, y.to_f64() - reach, x.to_f64() + reach, y.to_f64() + reach).common(m.area)
+    for row in near.y..near.bottom() {
+        for column in near.x..near.right() {
+            let away = std.f32.hypot(column.to_f32() + 0.5 - x, row.to_f32() + 0.5 - y)
+            let i = m.area.index(column, row)
+            m.values[i] = std.num.max(m.values[i], std.num.clamp(radius + 0.5 - away, 0.0, 1.0) * value)
+        }
+    }
+}
