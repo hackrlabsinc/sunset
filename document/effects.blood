@@ -2,7 +2,7 @@
 namespace document
 
 /// A shadow. `angle` is where the light comes from, in degrees counterclockwise from the right.
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Shadow {
     pub is_on: bool = true
     pub color: paint.Color = paint.Color {}
@@ -48,7 +48,7 @@ pub struct Bevel {
     pub shade_opacity: f32 = 0.5
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Satin {
     pub is_on: bool = true
     pub color: paint.Color = paint.Color {}
@@ -109,6 +109,7 @@ pub fn Effects.reach(e: Effects) -> f64 {
 }
 
 /// What effects need to draw a gradient or pattern: the content's bounds, in pixels of the screen.
+@derive(Copy)
 struct Canvas { scale: f32, bounds: shape.Bounds, patterns: view Vec<Pattern> }
 
 /// How far a light at `angle` moves a shadow.
@@ -139,7 +140,7 @@ priv fn lay(mut on: paint.Picture, ink: Ink, share: paint.Mask, blend: paint.Ble
 fn Effects.draw_behind(e: Effects, mut below: paint.Picture, alpha: paint.Mask, canvas: Canvas, opacity: f32) {
     let s = canvas.scale
     for i in 0..e.drop_shadows.len() {
-        let shadow = e.drop_shadows[e.drop_shadows.len() - 1 - i].clone()
+        let shadow = e.drop_shadows[e.drop_shadows.len() - 1 - i]
         if !shadow.is_on { continue }
         let m = moved_mask(alpha, shadow_offset(shadow.angle, shadow.distance * s), 0.0)
         soften(mut m, shadow.size * s, shadow.spread)
@@ -192,7 +193,7 @@ fn Effects.draw_inside(e: Effects, mut content: paint.Picture, alpha: paint.Mask
         lay_glow(mut content, glow, m, 1.0, false, canvas)
     }
     for i in 0..e.inner_shadows.len() {
-        let shadow = e.inner_shadows[e.inner_shadows.len() - 1 - i].clone()
+        let shadow = e.inner_shadows[e.inner_shadows.len() - 1 - i]
         if !shadow.is_on { continue }
         let m = moved_mask(inverted(alpha), shadow_offset(shadow.angle, shadow.distance * s), 1.0)
         soften(mut m, shadow.size * s, shadow.spread)

@@ -30,8 +30,8 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ZoomBy(factor) => if app.has_tab() { let options = app.viewer_options(); app.tabs[app.current].viewer.zoom_by(factor, options) }
         .ShowTab(index) => if index < app.tabs.len() { app.finish_typing(); app.cancel_drag(); app.current = index }
         .CloseTab(index) => app.close_tab(index)
-        .Shell(msg) => app.shell.update(msg)
-        .Type(msg) => app.update_typing(move msg)
+        .Shell(change) => app.shell.update(change)
+        .Type(change) => app.update_typing(move change)
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
         .MenuBar(event) => { let menus = app.bar_menus(); app.menu_bar.update(event, move menus, mut cmds) }
         .Command(event) => {
@@ -39,7 +39,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let picked = app.command.update(move event, commands, ui.key("root").child("command"), mut cmds)
             if picked is .Some(index) {
                 let actions = app.enabled_actions()
-                if index < actions.len() && actions[index].msg is .Some(msg) { cmds.send(msg.clone()) }
+                if index < actions.len() && actions[index].msg is .Some(does) { cmds.send(does.clone()) }
             }
         }
         .Quit => cmds.quit()

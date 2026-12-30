@@ -142,7 +142,7 @@ pub struct ToolOptions {
 const GRAB: f64 = 7.0
 
 /// Uses the tool. `ratio` is how many points one pixel of the document takes.
-pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
     if !app.has_tab() { return }
     let i = app.current
     let scale = app.tabs[i].viewer.ratio() / app.scale
@@ -182,7 +182,7 @@ pub fn App.cancel_drag(mut app: App) {
     app.tools.snaps.clear()
 }
 
-priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native, std.tasks.Tasks } {
+priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native } {
     let i = app.current
     let tool = app.tools.tool
     if tool != .Text { app.finish_typing() }
@@ -203,7 +203,7 @@ priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
     }
 }
 
-priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
+priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native } {
     let i = app.current
     // Taken out, because most drags change the rest of the state.
     let drag = std.mem.replace(mut app.tools.drag, .None)
@@ -229,7 +229,7 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.ta
     }
 }
 
-priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+priv fn App.release(mut app: App, move drag: Drag, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
     let i = app.current
     let has_moved = app.tools.has_moved
     match move drag {

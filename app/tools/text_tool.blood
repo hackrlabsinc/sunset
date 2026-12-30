@@ -59,7 +59,7 @@ fn App.release_text(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { 
     let style = document.TextStyle { color: app.colors.front, ..app.tools.options.text.clone() }
     let box = shape.Bounds.between(touch.from, touch.at)
     let is_box = app.tools.has_moved && box.width() > 4.0
-    let ascent = lettering.measure("", style.font.clone()).ascent
+    let ascent = lettering.measure("", style.font).ascent
     let origin = if is_box { shape.at(box.left, box.top + ascent) } else { touch.from }
     let text = document.Text { runs: [document.TextRun { length: 0, style: move style }], width: if is_box { .Some(box.width()) } else { .None }, matrix: shape.Matrix.moving(origin) }
     let id = app.tabs[i].document.take_id()

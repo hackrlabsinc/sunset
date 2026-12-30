@@ -1,10 +1,12 @@
 /// The panels around the document.
 namespace sunset
 
+@derive(Copy)
 pub struct ShellState {
     pub right: bloodyui.PaneState = bloodyui.PaneState { size: 288.0, min_size: 240.0, max_size: 480.0, snap_size: 288.0 }
 }
 
+@derive(Copy)
 pub enum ShellMsg {
     Right(bloodyui.PaneEvent)
     TogglePanels

@@ -143,6 +143,7 @@ priv fn add_marks(lines: [shape.Polyline], rule: shape.FillRule, bounds: shape.B
 }
 
 /// What the parts of one drawing share.
+@derive(Copy)
 struct Scene { cache: view Cache, patterns: view Vec<Pattern>, scale: f64, page: shape.Bounds }
 
 /// Draws a part of a prepared document. `area` is in pixels of the screen, where the document has

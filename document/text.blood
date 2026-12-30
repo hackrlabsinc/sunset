@@ -53,6 +53,7 @@ pub struct LaidGlyph {
     pub baseline: f64
 }
 
+@derive(Copy)
 pub struct LaidLine {
     /// The bytes of the text, without the line break.
     pub start: u64
@@ -137,6 +138,7 @@ priv fn Text.tidy(mut t: Text) {
 }
 
 /// Words and spaces of one style, which stay on one line.
+@derive(Copy)
 priv struct Piece { start: u64, end: u64, run: u64, width: f64, is_space: bool }
 
 /// Places every letter.
@@ -193,7 +195,7 @@ priv fn Text.pieces(t: Text, from: u64, to: u64) -> Vec<Piece> needs { lettering
             let is_space = t.text.byte(at) == ' '
             let next = at + 1
             while next < end && (t.text.byte(next) == ' ') == is_space { next += 1 }
-            let width = lettering.measure(t.text[at..next].clone(), t.runs[run].style.font.clone()).width
+            let width = lettering.measure(t.text[at..next].clone(), t.runs[run].style.font).width
             out.push(Piece { start: at, end: next, run, width, is_space })
             at = next
         }
@@ -244,7 +246,7 @@ priv fn Text.place_line(
     for i in 0..count {
         let piece = pieces[i]
         let style = t.runs[piece.run].style.clone()
-        for glyph in move lettering.outline(t.text[piece.start..piece.end].clone(), style.font.clone()) {
+        for glyph in move lettering.outline(t.text[piece.start..piece.end].clone(), style.font) {
             let path = glyph.path.transformed(shape.Matrix.moving(shape.at(x, baseline - style.shift)))
             out.glyphs.push(LaidGlyph { path: move path, run: piece.run, start: piece.start + glyph.start, x: x + glyph.x, advance: glyph.advance, baseline })
         }

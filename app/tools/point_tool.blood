@@ -13,6 +13,7 @@ pub fn Tab.set_path(mut tab: Tab, id: u64, move path: shape.Path) {
 }
 
 /// What of a path is at a place.
+@derive(Copy)
 priv enum PathPart { Anchor(PointRef), Handle { point: PointRef, is_after: bool }, Curve { contour: u64, curve: u64, t: f64 } }
 
 priv fn Tab.part_at(tab: Tab, id: u64, p: shape.Point, reach: f64) -> Option<PathPart> {
@@ -113,7 +114,7 @@ fn drag_handle(mut tab: Tab, point: PointRef, is_after: bool, touch: Touch) {
 }
 
 /// Moves one handle. The other one of a smooth point turns with it, unless `breaks` is on.
-fn with_handle(a: shape.Anchor, is_after: bool, to: shape.Point, breaks: bool) -> shape.Anchor {
+priv fn with_handle(a: shape.Anchor, is_after: bool, to: shape.Point, breaks: bool) -> shape.Anchor {
     let stays_smooth = a.is_smooth && !breaks
     if is_after { shape.Anchor { after: to, before: if stays_smooth { opposite(a.point, to, a.before) } else { a.before }, is_smooth: stays_smooth, ..a } }
     else { shape.Anchor { before: to, after: if stays_smooth { opposite(a.point, to, a.after) } else { a.after }, is_smooth: stays_smooth, ..a } }
