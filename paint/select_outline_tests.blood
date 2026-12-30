@@ -1,0 +1,75 @@
+namespace paint
+
+/// The area inside of closed lines, where holes count below 0.
+fn enclosed(lines: [shape.Polyline]) -> f64 {
+    let sum: f64 = 0.0
+    for line in lines { for i in 0..line.points.len() { sum += line.points[i].cross(line.points[(i + 1) % line.points.len()]) * 0.5 } }
+    sum
+}
+
+fn disc(side: u64, radius: f64) -> Mask {
+    let middle = side.to_f64() * 0.5
+    mask_of_path(shape.ellipse(shape.Bounds.of(middle - radius, middle - radius, radius * 2.0, radius * 2.0)), Area { width: side, height: side }, 0.0, true)
+}
+
+test "the outline of a rectangle has four corners" {
+    let lines = outline(block(Area { x: -5, y: 3, width: 30, height: 30 }, Area { x: 2, y: 8, width: 10, height: 6 }))
+    assert lines.len() == 1 && lines[0].points.len() == 4 && lines[0].is_closed && enclosed(lines) == 60.0
+    assert lines[0].points.contains(shape.at(2.0, 8.0)) && lines[0].points.contains(shape.at(12.0, 14.0))
+}
+
+test "holes have their own line, the other way around" {
+    let m = block(Area { width: 20, height: 20 }, Area { width: 20, height: 20 })
+    for y in 5..10i64 { for x in 5..10i64 { m.values[m.area.index(x, y)] = 0.0 } }
+    let lines = outline(m)
+    assert lines.len() == 2 && enclosed(lines) == 375.0 && enclosed([shape.Polyline { points: lines[1].points.clone() }]) == -25.0
+}
+
+test "outlines enclose exactly the selected pixels, however they touch" {
+    let m = Mask.filled(Area { width: 60, height: 50 }, 0.0)
+    let count: f64 = 0.0
+    for i in 0..m.values.len() { if chance(i.to_i64() % 60, i.to_i64() / 60) < 0.55 { m.values[i] = 1.0; count += 1.0 } }
+    assert enclosed(outline(m)) == count
+    for line in contours(m) { assert line.points.len() >= 4 }
+}
+
+test "contours find the edge between pixels" {
+    let lines = contours(disc(100, 30.0))
+    assert lines.len() == 1 && std.f64.abs(enclosed(lines) - std.f64.PI * 900.0) < 12.0
+    for point in lines[0].points { assert std.f64.abs(point.distance(shape.at(50.0, 50.0)) - 30.0) < 0.15 }
+}
+
+test "a traced circle is round and has few anchors" {
+    let path = trace(disc(200, 80.0), 0.5)
+    assert path.contours.len() == 1 && path.contours[0].is_closed && path.anchor_count() <= 10
+    for curve in path.contours[0].curves() { for i in 0..10u64 { assert std.f64.abs(curve.at(i.to_f64() / 10.0).distance(shape.at(100.0, 100.0)) - 80.0) < 1.0 } }
+}
+
+test "a traced rectangle keeps its corners and straight sides" {
+    let path = trace(block(Area { width: 100, height: 80 }, Area { x: 20, y: 10, width: 50, height: 40 }), 0.5)
+    assert path.anchor_count() == 4
+    for corner in [shape.at(20.0, 10.0), shape.at(70.0, 10.0), shape.at(70.0, 50.0), shape.at(20.0, 50.0)] {
+        assert (for anchor in path.contours[0].anchors { if anchor.point.distance(corner) < 0.8 { break true } } else { false })
+    }
+    let b = path.bounds()
+    assert std.f64.abs(b.width() - 50.0) < 1.0 && std.f64.abs(b.height() - 40.0) < 1.0
+}
+
+test "a fitted curve stays close to its points" {
+    let wave = [shape.at(i.to_f64(), 20.0 * std.f64.sin(i.to_f64() * 0.05)) for i in 0..300u64]
+    let curves = fit_curve(wave, 0.3)
+    assert curves.len() <= 12 && curves[0].a == wave[0] && curves[curves.len() - 1].d == wave[299]
+    let path = shape.Path.of(shape.Contour.from_curves(curves, false))
+    for point in wave {
+        let .Some(near) = path.nearest(point) else { assert false; return }
+        assert near.distance <= 0.31
+    }
+}
+
+test "tracing gives back about what was selected" {
+    let m = mask_of_path(shape.star(shape.at(100.0, 100.0), 80.0, 0.45, 5, 0.2), Area { width: 200, height: 200 }, 0.0, true)
+    let back = mask_of_path(trace(m, 0.5), m.area, 0.0, true)
+    let gap: f32 = 0.0
+    for i in 0..m.values.len() { gap += std.f32.abs(m.values[i] - back.values[i]) }
+    assert gap < mask_sum(m) * 0.03
+}

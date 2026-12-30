@@ -1,0 +1,201 @@
+/// Lines around selections: for the screen along the sides of pixels, and as smooth paths.
+namespace paint
+
+/// The four ways along the sides of pixels, each a quarter turn to the right of the one before.
+priv const WAY_X: [i64; 4] = [1, 0, -1, 0]
+priv const WAY_Y: [i64; 4] = [0, 1, 0, -1]
+
+/// The lines along the sides of all pixels that are at least half selected. Each has the selection
+/// on its right side, and only the points where it turns.
+pub fn outline(m: Mask) -> Vec<shape.Polyline> {
+    let out: Vec<shape.Polyline> = []
+    let (width, height) = (m.area.width.to_i64(), m.area.height.to_i64())
+    if width == 0 || height == 0 { return out }
+    let inside = [value >= 0.5 for value in m.values]
+    // Which pixels have a top side that is already part of a line.
+    let is_done: Vec<bool> = Vec.filled(inside.len(), false)
+    for start in 0..inside.len() {
+        if !inside[start] || is_done[start] || (start >= m.area.width && inside[start - m.area.width]) { continue }
+        let (first_x, first_y) = (start.to_i64() % width, start.to_i64() / width)
+        let (x, y): (i64, i64) = (first_x, first_y)
+        let way: u64 = 0
+        let points: Vec<shape.Point> = []
+        loop {
+            if way == 0 { is_done[(y * width + x).to_u64()] = true }
+            x += WAY_X[way]
+            y += WAY_Y[way]
+            // The two pixels ahead decide where the line goes on. Pixels that only touch at a
+            // corner stay apart.
+            let next = if !is_inside_at(inside, width, height, x, y, way, false) { (way + 1) % 4 } else if is_inside_at(inside, width, height, x, y, way, true) { (way + 3) % 4 } else { way }
+            if next != way { points.push(shape.at((m.area.x + x).to_f64(), (m.area.y + y).to_f64())) }
+            way = next
+            if x == first_x && y == first_y && way == 0 { break }
+        }
+        out.push(shape.Polyline { points: move points, is_closed: true })
+    }
+    out
+}
+
+/// Whether the pixel ahead of the corner `(x, y)` is inside, on the left or the right of the line.
+@inline(always)
+priv fn is_inside_at(inside: [bool], width: i64, height: i64, x: i64, y: i64, way: u64, is_left: bool) -> bool {
+    let (column, row) = match way {
+        0 => (x, if is_left { y - 1 } else { y })
+        1 => (if is_left { x } else { x - 1 }, y)
+        2 => (x - 1, if is_left { y } else { y - 1 })
+        _ => (if is_left { x - 1 } else { x }, y - 1)
+    }
+    column >= 0 && row >= 0 && column < width && row < height && inside[(row * width + column).to_u64()]
+}
+
+/// The lines where a mask is one half, between the middles of pixels. Each has the selection on
+/// its right side.
+pub fn contours(m: Mask) -> Vec<shape.Polyline> {
+    let out: Vec<shape.Polyline> = []
+    let (width, height) = (m.area.width.to_i64(), m.area.height.to_i64())
+    if width == 0 || height == 0 { return out }
+    // Places between a pixel and the one to its right, where a line goes through.
+    let is_done: Vec<bool> = Vec.filled(((width + 1) * height).to_u64(), false)
+    for row in 0..height {
+        for column in -1..width {
+            let place = (row * (width + 1) + column + 1).to_u64()
+            if is_done[place] || contour_value(m, column, row) >= 0.5 || contour_value(m, column + 1, row) < 0.5 { continue }
+            out.push(shape.Polyline { points: follow_contour(m, column, row, mut is_done), is_closed: true })
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn contour_value(m: Mask, x: i64, y: i64) -> f32 {
+    if x < 0 || y < 0 || x >= m.area.width.to_i64() || y >= m.area.height.to_i64() { return 0.0 }
+    m.values[y.to_u64() * m.area.width + x.to_u64()]
+}
+
+/// Goes from square to square, where the corners of a square are the middles of four pixels. The
+/// first way is up, between a pixel outside on the left and one inside on the right.
+priv fn follow_contour(m: Mask, first_x: i64, first_y: i64, mut is_done: Vec<bool>) -> Vec<shape.Point> {
+    let points: Vec<shape.Point> = []
+    let row_width = m.area.width.to_i64() + 1
+    // The pixels on both sides of the line. The next square is ahead of them.
+    let (left_x, left_y, right_x, right_y): (i64, i64, i64, i64) = (first_x, first_y, first_x + 1, first_y)
+    loop {
+        let (low, high) = (contour_value(m, left_x, left_y), contour_value(m, right_x, right_y))
+        let t = ((0.5 - low) / (high - low)).to_f64()
+        points.push(shape.at(
+            m.area.x.to_f64() + left_x.to_f64() + 0.5 + t * (right_x - left_x).to_f64()
+            m.area.y.to_f64() + left_y.to_f64() + 0.5 + t * (right_y - left_y).to_f64()
+        ))
+        if left_y == right_y { is_done[(left_y * row_width + std.num.min(left_x, right_x) + 1).to_u64()] = true }
+        // The way ahead is a quarter turn to the left of the one from the left to the right pixel.
+        let (ahead_x, ahead_y) = (right_y - left_y, left_x - right_x)
+        let (far_left, far_right) = (contour_value(m, left_x + ahead_x, left_y + ahead_y), contour_value(m, right_x + ahead_x, right_y + ahead_y))
+        let turns_left = far_left >= 0.5
+        // With two opposite corners inside, the middle decides whether they are joined.
+        if turns_left && far_right < 0.5 { turns_left = low + high + far_left + far_right >= 2.0 }
+        if turns_left {
+            right_x = left_x + ahead_x
+            right_y = left_y + ahead_y
+        } else if far_right < 0.5 {
+            left_x = right_x + ahead_x
+            left_y = right_y + ahead_y
+        } else {
+            left_x += ahead_x
+            left_y += ahead_y
+            right_x += ahead_x
+            right_y += ahead_y
+        }
+        if left_x == first_x && left_y == first_y && right_x == first_x + 1 && right_y == first_y { break }
+    }
+    points
+}
+
+/// A smooth path around a selection, no further than about `tolerance` pixels from its edge.
+pub fn trace(m: Mask, tolerance: f64) -> shape.Path {
+    let out = shape.Path {}
+    for line in contours(m) {
+        if line.points.len() < 3 { continue }
+        out.contours.push(fit_contour(line, tolerance))
+    }
+    out
+}
+
+/// Fits curves to a line, with corners where it turns sharply.
+pub fn fit_contour(line: shape.Polyline, tolerance: f64) -> shape.Contour {
+    let count = line.points.len()
+    if count < 2 { return shape.Contour { anchors: [shape.Anchor.corner(point) for point in line.points] } }
+    let corners = find_corners(line, std.num.max(tolerance * 2.0, 2.5))
+    let curves: Vec<shape.Cubic> = []
+    if !line.is_closed {
+        let start: u64 = 0
+        for corner in corners {
+            curves.append_move(fit_curve(line.points.view_of()[start..corner + 1], tolerance))
+            start = corner
+        }
+        curves.append_move(fit_curve(line.points.view_of()[start..count], tolerance))
+        return shape.Contour.from_curves(curves, false)
+    }
+    // A line without corners starts anywhere, and has the same direction at its start and end.
+    if corners.is_empty() {
+        let loop_points: Vec<shape.Point> = line.points.clone()
+        loop_points.push(line.points[0])
+        let reach = std.num.min(count / 4, 3)
+        let way = line.points[reach].minus(line.points[count - reach]).unit()
+        fit_part(loop_points, way, way.times(-1.0), tolerance, 0, mut curves)
+        return shape.Contour.from_curves(curves, true)
+    }
+    for i in 0..corners.len() {
+        let (from, to) = (corners[i], if i + 1 < corners.len() { corners[i + 1] } else { corners[0] + count })
+        let part = [line.points[j % count] for j in from..to + 1]
+        curves.append_move(fit_curve(part, tolerance))
+    }
+    shape.Contour.from_curves(curves, true)
+}
+
+/// Where a line turns by more than about 50 degrees within a few pixels.
+priv fn find_corners(line: shape.Polyline, reach: f64) -> Vec<u64> {
+    let count = line.points.len()
+    let turns: Vec<f64> = Vec.filled(count, 0.0)
+    for i in 0..count {
+        if !line.is_closed && (i == 0 || i + 1 == count) { continue }
+        let (before, after) = (point_away(line, i, reach, false), point_away(line, i, reach, true))
+        let (a, b) = (line.points[i].minus(before).unit(), after.minus(line.points[i]).unit())
+        turns[i] = 1.0 - a.dot(b)
+    }
+    let out: Vec<u64> = []
+    for i in 0..count {
+        if turns[i] < 0.36 { continue }
+        // Only the sharpest place of each corner counts.
+        let is_highest = true
+        for way in [true, false] {
+            let gone: f64 = 0.0
+            let at = i
+            for step in 0..count {
+                let next = if way { (at + 1) % count } else { (at + count - 1) % count }
+                if !line.is_closed && (if way { at + 1 == count } else { at == 0 }) { break }
+                gone += line.points[at].distance(line.points[next])
+                at = next
+                if gone > reach || at == i { let _ = step; break }
+                if turns[at] > turns[i] || (turns[at] == turns[i] && at < i) { is_highest = false }
+            }
+        }
+        if is_highest { out.push(i) }
+    }
+    out
+}
+
+/// The place this far along a line before or after one of its points.
+priv fn point_away(line: shape.Polyline, from: u64, distance: f64, is_after: bool) -> shape.Point {
+    let count = line.points.len()
+    let at = from
+    let left = distance
+    for _ in 0..count {
+        if !line.is_closed && (if is_after { at + 1 == count } else { at == 0 }) { break }
+        let next = if is_after { (at + 1) % count } else { (at + count - 1) % count }
+        let length = line.points[at].distance(line.points[next])
+        if length >= left && length > 0.0 { return line.points[at].mix(line.points[next], left / length) }
+        left -= length
+        at = next
+    }
+    line.points[at]
+}
