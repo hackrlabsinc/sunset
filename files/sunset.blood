@@ -18,6 +18,7 @@ priv struct SavedDocument {
     setup: document.Setup = document.Setup {}
     patterns: Vec<SavedPattern> = []
     selection: Option<SavedTiles> = .None
+    kept: Vec<SavedSelection> = []
     /// What is in smart objects, once for each version.
     sources: Vec<SavedSource> = []
     next_id: u64 = 1
@@ -64,6 +65,9 @@ priv enum SavedContent {
 
 @derive(std.Json)
 priv struct SavedPattern { id: u64, name: str, width: u64, height: u64, tiles: SavedTiles }
+
+@derive(std.Json)
+priv struct SavedSelection { id: u64, name: str, tiles: SavedTiles }
 
 /// Where the pixels are: `sheet` counts all layers and masks in the file, and `keys` has the column
 /// and row of each tile in turn.
@@ -113,6 +117,8 @@ priv fn save_document(d: document.Document, mut sheets: u64) -> SavedDocument {
     for p in d.patterns { patterns.push(SavedPattern { id: p.id, name: p.name.clone(), width: p.width, height: p.height, tiles: save_tiles(p.tiles, mut sheets) }) }
     let selection: Option<SavedTiles> = .None
     if d.selection is .Some(tiles) { selection = .Some(save_tiles(tiles, mut sheets)) }
+    let kept: Vec<SavedSelection> = []
+    for one in d.kept { kept.push(SavedSelection { id: one.id, name: one.name.clone(), tiles: save_tiles(one.tiles, mut sheets) }) }
     let sources: Vec<SavedSource> = []
     let versions: Vec<u64> = []
     list_versions(d.nodes, mut versions)
@@ -121,7 +127,7 @@ priv fn save_document(d: document.Document, mut sheets: u64) -> SavedDocument {
     }
     SavedDocument {
         name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: move nodes, setup: d.setup.clone(), patterns: move patterns
-        selection: move selection, sources: move sources, next_id: d.next_id
+        selection: move selection, kept: move kept, sources: move sources, next_id: d.next_id
     }
 }
 
@@ -158,6 +164,8 @@ priv fn nth_tiles(d: document.Document, mut left: u64) -> Option<view paint.Tile
     if left < d.patterns.len() { return .Some(d.patterns[left].tiles) }
     left -= d.patterns.len()
     if d.selection is .Some(tiles) { if left == 0 { return .Some(tiles) }; left -= 1 }
+    if left < d.kept.len() { return .Some(d.kept[left].tiles) }
+    left -= d.kept.len()
     let versions: Vec<u64> = []
     list_versions(d.nodes, mut versions)
     for version in versions {
@@ -317,6 +325,7 @@ priv fn list_saved(d: SavedDocument, mut out: Vec<SavedTiles>) {
     list_saved_nodes(d.nodes, mut out)
     for pattern in d.patterns { out.push(pattern.tiles.clone()) }
     if d.selection is .Some(tiles) { out.push(tiles.clone()) }
+    for one in d.kept { out.push(one.tiles.clone()) }
     for source in d.sources { list_saved(source.document, mut out) }
 }
 
@@ -378,7 +387,7 @@ priv fn load_node(move saved: SavedNode, sources: Map<u64, document.Document>, m
 }
 
 priv fn load_document(move saved: SavedDocument, mut sheets: Map<u64, paint.Tiles>) -> document.Document fails { Error } {
-    let SavedDocument { name, width, height, resolution, nodes, setup, patterns, selection, sources, next_id } = move saved
+    let SavedDocument { name, width, height, resolution, nodes, setup, patterns, selection, kept, sources, next_id } = move saved
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { fail damaged("the document has no size") }
     let inner: Map<u64, document.Document> = Map.new()
     for source in move sources { inner.insert(source.version, load_document(move source.document, mut sheets)?) }
@@ -386,6 +395,7 @@ priv fn load_document(move saved: SavedDocument, mut sheets: Map<u64, paint.Tile
     for node in move nodes { out.nodes.push(load_node(move node, inner, mut sheets)?) }
     for p in move patterns { out.patterns.push(document.Pattern { id: p.id, name: p.name.clone(), width: p.width, height: p.height, tiles: take_tiles(p.tiles, mut sheets)? }) }
     if move selection is .Some(tiles) { out.selection = .Some(take_tiles(tiles, mut sheets)?) }
+    for one in move kept { out.kept.push(document.KeptSelection { id: one.id, name: one.name.clone(), tiles: take_tiles(one.tiles, mut sheets)? }) }
     out.reserve_ids()
     out
 }

@@ -11,6 +11,8 @@ pub enum Msg {
     Ruler { is_vertical: bool, event: bloodyui.RulerEvent }
     /// Starts a change that is set up in the document.
     Operate(OperationKind)
+    /// Does it again from a recording, with its numbers, and its points as shares of the bounds.
+    Redo(OperationKind, Vec<f32>, Vec<shape.Point>)
     /// Ends it, and keeps the change or not.
     EndOperation { applies: bool }
     Tools(bloodyui.ToolStripEvent)
@@ -70,6 +72,7 @@ pub struct App {
     pub operation: Option<Operation> = .None
     pub dialogs: DialogState = DialogState {}
     pub presets: Presets = Presets {}
+    pub recording: Recording = Recording {}
     /// What was copied, from the back to the front.
     pub clipboard: Vec<document.Node> = []
     pub panels: PanelState = PanelState {}

@@ -13,6 +13,8 @@ pub struct Document {
     pub patterns: Vec<Pattern> = []
     /// How much of each pixel is selected. Without one, everything is.
     pub selection: Option<paint.Tiles> = .None
+    /// Selections for later.
+    pub kept: Vec<KeptSelection> = []
     pub history: History = History {}
     pub damage: Damage = Damage {}
     /// Tiles that changed since the last `Cache.prepare`.
@@ -39,6 +41,8 @@ pub struct Setup {
     /// Lines to draw along in perspective.
     pub perspective: Option<shape.PerspectiveGrid> = .None
 }
+
+pub struct KeptSelection { pub id: u64, pub name: str, pub tiles: paint.Tiles }
 
 /// A picture that repeats.
 pub struct Pattern { pub id: u64, pub name: str, pub width: u64, pub height: u64, pub tiles: paint.Tiles }
@@ -74,6 +78,8 @@ pub enum Change {
     Remove { id: u64 }
     Move { id: u64, parent: u64, index: u64 }
     Selection(Option<paint.Tiles>)
+    /// Adds, changes or removes a selection for later.
+    Keep { id: u64, selection: Option<KeptSelection> }
     Setup(Setup)
     Size { width: u64, height: u64 }
 }
@@ -107,6 +113,7 @@ pub fn Document.take_id(mut d: Document) -> u64 {
 pub fn Document.reserve_ids(mut d: Document) {
     d.next_id = std.num.max(d.next_id, highest_id(d.nodes) + 1)
     for pattern in d.patterns { d.next_id = std.num.max(d.next_id, pattern.id + 1) }
+    for one in d.kept { d.next_id = std.num.max(d.next_id, one.id + 1) }
 }
 
 priv fn highest_id(nodes: [Node]) -> u64 {
@@ -310,6 +317,14 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             let node = d.take(id)?
             let _ = d.apply(.Insert { parent, index, node: move node })
             .Some(.Move { id, parent: old_parent, index: old_index })
+        }
+        .Keep { id, selection } => {
+            let old: Option<KeptSelection> = .None
+            let others: Vec<KeptSelection> = []
+            for one in move std.mem.take(mut d.kept) { if one.id == id { old = .Some(move one) } else { others.push(move one) } }
+            if move selection is .Some(added) { others.push(move added) }
+            d.kept = move others
+            .Some(.Keep { id, selection: move old })
         }
         .Selection(selection) => {
             // Its outline is part of the view.

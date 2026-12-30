@@ -56,6 +56,8 @@ fn is_same_document(a: document.Document, b: document.Document) -> bool {
         let q = b.patterns[i]
         if p.id != q.id || p.name != q.name || p.width != q.width || p.height != q.height || !is_same_tiles(p.tiles, q.tiles) { return false }
     }
+    if a.kept.len() != b.kept.len() { return false }
+    for i in 0..a.kept.len() { if a.kept[i].id != b.kept[i].id || a.kept[i].name != b.kept[i].name || !is_same_tiles(a.kept[i].tiles, b.kept[i].tiles) { return false } }
     match (a.selection, b.selection) { (.Some(p), .Some(q)) => is_same_tiles(p, q), (.None, .None) => true, _ => false }
 }
 
@@ -98,6 +100,7 @@ fn full_document() -> document.Document needs { lettering.Native } {
     for id in 8..10u64 { add(mut d, document.Node { id, content: .Placed(document.Placed { source: Box.new(inner.clone()), version: 50, matrix: turn }) }) }
     d.patterns.push(document.Pattern { id: 77, name: "Dots", width: 8, height: 8, tiles: noisy_tiles(paint.Area { width: 8, height: 8 }, 9) })
     d.selection = .Some(paint.Tiles.mask(1.0))
+    d.kept.push(document.KeptSelection { id: 30, name: "Sky", tiles: paint.Tiles.of_mask(paint.Mask.filled(paint.Area { x: 7, y: 9, width: 270, height: 40 }, 0.6)) })
     d.setup = document.Setup {
         artboards: [document.Artboard { name: "Home", bounds: square }], guides: [document.Guide { is_vertical: true, at: 12.5 }], swatches: [paint.WHITE, paint.Color { r: 0.123, a: 0.5 }], grid: 10.0
     }

@@ -9,6 +9,8 @@ pub enum DialogKind {
     /// For files with brushes, gradients, patterns, palettes and color tables.
     AddPresets
     ExportSwatches
+    /// Asks for pictures to play the recorded steps on.
+    PlayOn
     /// Asks what to do with the changes of a document before it closes.
     Unsaved { tab: u64 }
 }
@@ -95,6 +97,7 @@ pub fn DialogState.browser_options(s: DialogState) -> bloodyui.FileBrowserOption
         .ExportTo => bloodyui.FileBrowserOptions { mode: .Save, extensions: [s.export_ending()], confirm: "Export", ..base }
         .AddPresets => bloodyui.FileBrowserOptions { is_multiple: true, extensions: PRESET_ENDINGS.to_vec(), confirm: "Add", ..base }
         .ExportSwatches => bloodyui.FileBrowserOptions { mode: .Save, extensions: ["ase", "aco", "gpl"], confirm: "Export", ..base }
+        .PlayOn => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), confirm: "Play", ..base }
         .Place => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), confirm: "Place", ..base }
         _ => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), ..base }
     }
@@ -130,7 +133,7 @@ fn App.open_dialog(mut app: App, kind: DialogKind, mut cmds: ui.Cmds<Msg>) needs
         app.dialogs.resolution = resolution
         app.dialogs.shape = width / height
     }
-    if kind is .Open | .Place | .SaveAs | .ExportTo | .AddPresets | .ExportSwatches {
+    if kind is .Open | .Place | .SaveAs | .ExportTo | .AddPresets | .ExportSwatches | .PlayOn {
         app.show_folder(app.dialogs.folder.clone())
         if kind == .ExportSwatches && app.has_tab() { app.dialogs.browser.set_name("${bare_name(app.tabs[app.current].title())}.ase") }
         if kind is .SaveAs | .ExportTo && app.has_tab() {
@@ -211,6 +214,7 @@ priv fn App.pick_files(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs
     if paths.is_empty() { return }
     match kind {
         .Open => app.open_paths(paths, mut cmds)
+        .PlayOn => app.play_on(paths, mut cmds)
         .AddPresets => for path in paths { app.import_presets(path, mut cmds) }
         .ExportSwatches => if app.has_tab() { app.export_swatches(if has_ending(paths[0], "gpl") || has_ending(paths[0], "aco") { paths[0].clone() } else { with_ending(paths[0], "ase") }, mut cmds) }
         .Place => if app.has_tab() { app.place_paths(paths, mut cmds) }

@@ -258,6 +258,7 @@ priv fn App.text_span(app: App) -> (u64, u64) { if app.tools.typing is .Some(typ
 /// Changes what a field stands for. The steps of a drag join into one.
 fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs { lettering.Native, std.tasks.Tasks } {
     let small = value.to_f32()
+    app.record_field(field, small)
     match field {
         .Brush(index) => { app.tools.brush = app.tools.brush.with_control(index, small); return }
         .Tool(index) => { app.tools.options.set(app.tools.tool, index, small); return }

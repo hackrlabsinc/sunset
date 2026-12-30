@@ -308,7 +308,10 @@ fn App.release_object(mut app: App, touch: Touch, how: SelectHow) needs { letter
 
 /// What the Select menu does.
 @derive(Copy, Eq, Show)
-pub enum SelectCommand { All, Nothing, Inverse, Subject, Pixels, Grow, Similar, Expand(f32), Contract(f32), Feather(f32), Smooth(f32), Border(f32) }
+pub enum SelectCommand { All, Nothing, Inverse, Subject, Pixels, Channel(u64), Grow, Similar, Expand(f32), Contract(f32), Feather(f32), Smooth(f32), Border(f32) }
+
+/// What `SelectCommand.Channel` can select by.
+const CHANNELS: [str; 4] = ["Brightness", "Red", "Green", "Blue"]
 
 /// How much colors can differ to count as similar, from 0 to 1.
 priv const ALIKE: f32 = 0.125
@@ -325,6 +328,15 @@ fn App.run_select(mut app: App, command: SelectCommand) needs { lettering.Native
         .Pixels => {
             let picture = document.render_node(app.tabs[i].document, app.tabs[i].active(), all)
             app.tabs[i].select_mask("Select layer", paint.Mask { area: all, values: [picture.pixels[k * 4 + 3] for k in 0..all.pixels()] }, .New)
+        }
+        .Channel(k) => {
+            let picture = document.render_all(app.tabs[i].document)
+            let values: Vec<f32> = Vec.filled(all.pixels(), 0.0)
+            for at in 0..values.len() {
+                let (r, g, b) = (picture.pixels[at * 4], picture.pixels[at * 4 + 1], picture.pixels[at * 4 + 2])
+                values[at] = match k { 0 => r * 0.299 + g * 0.587 + b * 0.114, 1 => r, 2 => g, _ => b }
+            }
+            app.tabs[i].select_mask("Select by ${std.text.lower(CHANNELS[k])}", paint.Mask { area: all, values: move values }, .New)
         }
         .Grow | .Similar => {
             let picture = document.render_all(app.tabs[i].document)

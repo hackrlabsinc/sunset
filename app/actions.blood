@@ -124,6 +124,11 @@ priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         grouped(command("Swap colors", .SwapColors, letter('x', PLAIN), true))
         command("Reset colors", .ResetColors, letter('d', PLAIN), true)
         convert_action(.AddSwatch, has)
+        grouped(Action { label: "Recorded steps", actions: [
+            command(if app.recording.is_on { "Stop recording" } else { "Record steps" }, .Record, .None, true)
+            command("Play recorded steps", .Play, .None, has && !app.recording.steps.is_empty())
+            dialog("Play on files…", .PlayOn, .None, !app.recording.steps.is_empty())
+        ] })
         grouped(command("Select all layers", .PickAll, letter('a', CTRL_ALT), has))
     ]
 }
@@ -185,6 +190,7 @@ priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         command("Layer pixels", .Select(.Pixels), .None, has_nodes)
         convert_action(.SelectionFromPath, has_nodes)
         operation(.SelectColor, has)
+        Action { label: "By color channel", actions: [command(CHANNELS[k], .Select(.Channel(k)), .None, has) for k in 0..CHANNELS.len()] }
         operation(.SelectSharp, has)
         grouped(operation(.RefineEdge, has_selection))
         grouped(command("Grow", .Select(.Grow), .None, has_selection))
@@ -196,7 +202,15 @@ priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         by_amount("Border", { by => .Border(by) }, has_selection)
         grouped(convert_action(.PathFromSelection, has_selection))
         convert_action(.MaskFromSelection, has_selection && has_nodes)
+        grouped(command("Keep selection", .KeepSelection, .None, has_selection))
+        Action { label: "Load selection", actions: kept_actions(app, has, { id => .LoadSelection(id) }), is_disabled: !has }
+        Action { label: "Forget selection", actions: kept_actions(app, has, { id => .ForgetSelection(id) }), is_disabled: !has }
     ]
+}
+
+priv fn kept_actions(app: App, has: bool, does: fn(u64) -> Command) -> Vec<Action> {
+    if !has || app.tabs[app.current].document.kept.is_empty() { return [command("None kept yet", .Finish, .None, false)] }
+    [command(one.name, does(one.id), .None, true) for one in app.tabs[app.current].document.kept]
 }
 
 /// A menu with some widths to choose from.

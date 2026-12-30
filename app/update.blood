@@ -18,6 +18,9 @@ pub enum Command {
     Nudge { x: f64, y: f64 }
     Escape, Finish
     Select(SelectCommand)
+    KeepSelection, LoadSelection(u64), ForgetSelection(u64)
+    /// Remembers the commands that follow, until it is stopped.
+    Record, Play
     Path(PathCommand)
     Convert(ConvertCommand)
     ClearGuides, RemovePerspective, ToggleRulers, ToggleGrid
@@ -68,6 +71,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         app.close_operation(!ends_it)
         if ends_it || msg is .Do(.Finish) { return move cmds }
     }
+    app.record(msg)
     match move msg {
         .Viewer(event) => if app.has_tab() {
             let options = app.viewer_options()
@@ -105,6 +109,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .KeepBrush => app.keep_brush(mut cmds)
         .KeepGradient(slot) => app.keep_gradient(slot, mut cmds)
         .Operate(kind) => app.start_operation(kind, mut cmds)
+        .Redo(kind, values, points) => app.redo_operation(kind, values, points, mut cmds)
         .EndOperation { applies } => app.close_operation(applies)
         .Dialog(change) => app.update_dialog(move change, mut cmds)
         .Quit => app.quit(mut cmds)
@@ -152,6 +157,8 @@ fn App.close_now(mut app: App, index: u64) {
 fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     match command {
         .New => { app.dialogs.kind = .New; return }
+        .Record => return app.toggle_recording(mut cmds)
+        .Play => return app.play(mut cmds)
         .ToggleTheme => { app.is_dark = !app.is_dark; return }
         .ToggleRulers => { app.shell.has_rulers = !app.shell.has_rulers; return }
         .ToggleGrid => { app.shell.has_grid = !app.shell.has_grid; return }
@@ -210,6 +217,16 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .Path(what) => app.run_path(what, mut cmds)
         .Convert(what) => app.run_convert(what, mut cmds)
         .RemovePerspective => { let setup = app.tabs[i].document.setup.clone(); setup.perspective = .None; app.tabs[i].document.make("Remove perspective grid", [.Setup(move setup)]) }
+        .KeepSelection => if app.tabs[i].document.selection is .Some(tiles) {
+            let kept = document.KeptSelection { id: 0, name: "Selection ${app.tabs[i].document.kept.len() + 1}", tiles: tiles.clone() }
+            kept.id = app.tabs[i].document.take_id()
+            app.tabs[i].document.make("Keep selection", [.Keep { id: kept.id, selection: .Some(move kept) }])
+        }
+        .LoadSelection(id) => {
+            let tiles: Option<paint.Tiles> = for one in app.tabs[i].document.kept { if one.id == id { break .Some(one.tiles.clone()) } } else { .None }
+            if tiles is .Some(_) { app.tabs[i].document.make("Load selection", [.Selection(move tiles)]) }
+        }
+        .ForgetSelection(id) => app.tabs[i].document.make("Forget selection", [.Keep { id, selection: .None }])
         .ClearGuides => { let setup = app.tabs[i].document.setup.clone(); setup.guides.clear(); app.tabs[i].document.make("Clear guides", [.Setup(move setup)]) }
         .Align(edge) => {
             // One thing lines up with the canvas, and several with each other.
@@ -223,7 +240,7 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
             app.tabs[i].fill_mask("Fill", mask, if command == .FillFront { app.colors.front } else { app.colors.back })
         }
         .FillAround => app.fill_from_around(mut cmds)
-        .New | .Close | .Escape | .Finish | .ToggleTheme | .SwapColors | .ResetColors | .BrushLarger | .BrushSmaller | .ToggleRulers | .ToggleGrid => ()
+        .New | .Close | .Escape | .Finish | .ToggleTheme | .SwapColors | .ResetColors | .BrushLarger | .BrushSmaller | .ToggleRulers | .ToggleGrid | .Record | .Play => ()
     }
     app.tabs[i].tidy()
 }

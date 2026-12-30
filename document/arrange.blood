@@ -324,6 +324,11 @@ priv fn Document.turn_setup(mut d: Document, m: shape.Matrix) {
         guide = Guide { is_vertical, at: if is_vertical { p.x } else { p.y } }
     }
     d.change(.Setup(move setup))
+    let kept = [one.clone() for one in d.kept]
+    for one in kept {
+        let LayerMask { tiles, .. } = move LayerMask { tiles: one.tiles.clone() }.transformed(m)
+        d.change(.Keep { id: one.id, selection: .Some(KeptSelection { id: one.id, name: one.name.clone(), tiles: move tiles }) })
+    }
     let turned = if d.selection is .Some(tiles) { LayerMask { tiles: tiles.clone() }.transformed(m) } else { return }
     let LayerMask { tiles, .. } = move turned
     d.change(.Selection(.Some(move tiles)))
@@ -356,7 +361,7 @@ pub fn Document.crop(mut d: Document, area: paint.Area, m: shape.Matrix, name: s
 
 /// The same document without its history.
 pub fn Document.copied(d: Document) -> Document {
-    let out = Document { name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: [node.clone() for node in d.nodes], setup: d.setup.clone(), patterns: [pattern.clone() for pattern in d.patterns] }
+    let out = Document { name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: [node.clone() for node in d.nodes], setup: d.setup.clone(), patterns: [pattern.clone() for pattern in d.patterns], kept: [one.clone() for one in d.kept] }
     out.reserve_ids()
     out
 }

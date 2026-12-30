@@ -1,0 +1,76 @@
+/// Tests of steps that are recorded and played.
+namespace sunset
+
+/// Opens a document with one square in it, and picks the square.
+priv fn App.open_square(mut app: App, left: f64) {
+    app.open_document(document.Document.new(64, 64), "")
+    let i = app.current
+    let id = app.tabs[i].document.take_id()
+    let _ = app.tabs[i].document.add("Shape", document.Node { id, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(left, 10.0, 20.0, 20.0)), marks: [document.Mark { ink: .Solid(paint.BLACK) }] }) }, .None)
+    app.tabs[i].pick([id])
+}
+
+/// Whether two paths are the same but for where they are.
+priv fn is_moved(a: shape.Path, b: shape.Path, by: shape.Point) -> bool {
+    if a.contours.len() != b.contours.len() { return false }
+    for c in 0..a.contours.len() {
+        let (one, other) = (a.contours[c].anchors.clone(), b.contours[c].anchors.clone())
+        if one.len() != other.len() { return false }
+        for k in 0..one.len() { if shape.at(one[k].point.x + by.x, one[k].point.y + by.y).distance(other[k].point) > 0.000001 { return false } }
+    }
+    true
+}
+
+test "recorded steps do the same in another document" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_square(4.0)
+        cmds = on(mut app, .Do(.Record), move cmds)
+        cmds = on(mut app, .Operate(.Corners), move cmds)
+        cmds = on(mut app, .Panel(.Set { field: .Operation(0), value: 5.0 }), move cmds)
+        cmds = on(mut app, .EndOperation { applies: true }, move cmds)
+        cmds = on(mut app, .Operate(.Twist), move cmds)
+        cmds = on(mut app, .EndOperation { applies: false }, move cmds)
+        cmds = on(mut app, .Panel(.Set { field: .Opacity, value: 90.0 }), move cmds)
+        cmds = on(mut app, .Panel(.Set { field: .Opacity, value: 40.0 }), move cmds)
+        cmds = on(mut app, .AddFilter(.GaussianBlur { radius: 2.0 }), move cmds)
+        cmds = on(mut app, .Do(.Record), move cmds)
+        // The corners, the last opacity and the blur. What was canceled isn't there.
+        assert(app.recording.steps.len() == 3)
+
+        app.open_square(30.0)
+        cmds = on(mut app, .Do(.Play), move cmds)
+        let (first, second) = (app.tabs[0].document.find(app.tabs[0].active()), app.tabs[1].document.find(app.tabs[1].active()))
+        assert(first is .Some(_) && second is .Some(_))
+        if first is .Some(a) && second is .Some(b) {
+            assert(a.props.opacity == b.props.opacity && b.props.filters.len() == 1)
+            assert(a.content is .Shape(_) && b.content is .Shape(_))
+            if a.content is .Shape(one) && b.content is .Shape(other) { assert(one.path.contours[0].anchors.len() == 8 && is_moved(one.path, other.path, shape.at(26.0, 0.0))) }
+        }
+        assert(app.recording.steps.len() == 3)
+    }
+}
+
+test "recorded steps play on files without touching them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let folder = "/tmp/sunset-recording-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.make_dir_all(folder)?
+        let cmds = ui.Cmds.new<Msg>()
+        let app = App {}
+        app.open_square(4.0)
+        app.export_to("$folder/one.png", mut cmds)
+        let before = std.sys.Fs.read("$folder/one.png")?
+        cmds = on(mut app, .Do(.Record), move cmds)
+        cmds = on(mut app, .Panel(.Set { field: .Opacity, value: 50.0 }), move cmds)
+        cmds = on(mut app, .Do(.Record), move cmds)
+        app.play_on(["$folder/one.png"], mut cmds)
+        app.play_on(["$folder/one.png"], mut cmds)
+        assert(app.tabs.len() == 1 && std.sys.Fs.read("$folder/one.png")? == before)
+        assert(std.sys.Fs.exists("$folder/one edited 2.png")?)
+        let made = files.open("one edited.png", std.sys.Fs.read("$folder/one edited.png")?)?
+        let alpha = document.render_all(made).pixels[(20 * 64 + 10) * 4 + 3]
+        assert(std.f32.abs(alpha - 0.5) < 0.01)
+    }
+}

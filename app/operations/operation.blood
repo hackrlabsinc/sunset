@@ -42,7 +42,7 @@ pub struct Operation {
     ids: Vec<u64>
     made: Vec<u64> = []
     /// What is around the nodes at first.
-    bounds: shape.Bounds
+    pub bounds: shape.Bounds
     /// Places that can be dragged, such as corners.
     pub points: Vec<shape.Point> = []
     pub mesh: Option<paint.WarpMesh> = .None
@@ -239,6 +239,7 @@ pub fn App.close_operation(mut app: App, applies: bool) needs { lettering.Native
     if !applies { return app.tabs[i].document.cancel() }
     if op.kind is .PerspectiveCrop | .Transform { app.tabs[i].document.rewind_to(op.kept); op.apply(mut app.tabs[i], true) }
     app.tabs[i].document.commit()
+    app.record_operation(op)
     if !op.made.is_empty() {
         let ids = op.ids.clone()
         for id in op.made { ids.push(id) }

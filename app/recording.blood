@@ -1,0 +1,95 @@
+/// Steps that are recorded once and played on other layers, documents and files.
+namespace sunset
+
+pub struct Recording {
+    pub is_on: bool = false
+    pub steps: Vec<Msg> = []
+    is_playing: bool = false
+    /// How many operations were left out, since they were drawn by hand.
+    left_out: u64 = 0
+}
+
+/// Whether a message changes the document in a way that makes sense in another one. Changes in the
+/// panel are recorded with their number, by `App.record_field`.
+priv fn Msg.is_step(msg: Msg) -> bool {
+    match msg {
+        .AddFilter(_) | .AddAdjustment(_) | .AddFill { .. } => true
+        .Do(does) => !(does is .New | .Close | .Save | .SaveAs | .Undo | .Redo | .Escape | .Finish | .Record | .Play | .ToggleTheme | .ToggleRulers | .ToggleGrid | .LoadSelection(_) | .ForgetSelection(_) | .EditInside | .BrushLarger | .BrushSmaller)
+        .Panel(change) => change is .Blend(_) | .InkKind { .. } | .AddEffect(_) | .ShowEffect { .. } | .RemoveEffect(_) | .AddLayer | .AddMask | .RemoveMask | .ToggleClip | .ToggleLock
+        _ => false
+    }
+}
+
+fn App.record(mut app: App, msg: Msg) { if app.recording.is_on && !app.recording.is_playing && msg.is_step() { app.recording.steps.push(msg.clone()) } }
+
+/// Records the last number of a control, and forgets those before.
+fn App.record_field(mut app: App, field: Field, value: f32) {
+    // The numbers of an operation come when it ends, and tools aren't part of the steps.
+    if !app.recording.is_on || app.recording.is_playing || field is .Operation(_) | .Brush(_) | .Tool(_) | .Dialog(_) { return }
+    let is_same = if app.recording.steps.is_empty() { false } else { app.recording.steps[app.recording.steps.len() - 1] is .Panel(.Set { field: other, .. }) && other == field }
+    if is_same { let _ = app.recording.steps.try_pop() }
+    app.recording.steps.push(.Panel(.Set { field, value }))
+}
+
+/// Records an operation that was applied.
+fn App.record_operation(mut app: App, op: Operation) {
+    if !app.recording.is_on || app.recording.is_playing { return }
+    if op.kind is .Mesh | .ColorMesh | .Puppet | .Liquify | .SelectColor { app.recording.left_out += 1; return }
+    let b = op.bounds
+    let (w, h) = (std.num.max(b.width(), 1.0), std.num.max(b.height(), 1.0))
+    app.recording.steps.push(.Redo(op.kind, [control.value for control in op.controls], [shape.at((p.x - b.left) / w, (p.y - b.top) / h) for p in op.points]))
+}
+
+/// Applies an operation with the numbers that it had.
+fn App.redo_operation(mut app: App, kind: OperationKind, values: [f32], points: [shape.Point], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+    app.start_operation(kind, mut cmds)
+    let .Some(op) = std.mem.take(mut app.operation) else { return }
+    let b = op.bounds
+    if op.points.len() == points.len() { op.points = [shape.at(b.left + p.x * b.width(), b.top + p.y * b.height()) for p in points] }
+    app.operation = .Some(move op)
+    for k in 0..values.len() { app.set_operation(k, values[k], k + 1 == values.len()) }
+    app.close_operation(true)
+}
+
+fn App.toggle_recording(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.recording.is_on {
+        app.recording.is_on = false
+        let count = app.recording.steps.len()
+        let title = if count == 1 { "Recorded 1 step" } else { "Recorded ${count} steps" }
+        if app.recording.left_out > 0 { return app.tell_more(.Warning, title, "What was drawn by hand, such as a mesh or liquify, can't be played.", mut cmds) }
+        return app.tell(.Success, title, mut cmds)
+    }
+    app.recording = Recording { is_on: true }
+    app.tell(.Info, "Recording. Stop it in the Edit menu.", mut cmds)
+}
+
+/// Does the recorded steps again in the open document.
+fn App.play(mut app: App, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    if !app.has_tab() { return }
+    app.recording.is_on = false
+    app.recording.is_playing = true
+    let steps = [step.clone() for step in app.recording.steps]
+    for step in move steps { cmds = on(mut app, move step, move cmds) }
+    app.recording.is_playing = false
+}
+
+/// Opens each file, plays the steps, and writes the result next to it with the export settings.
+fn App.play_on(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let before = app.current
+    app.dialogs.export_part = .Document
+    for path in paths {
+        let count = app.tabs.len()
+        app.open_paths([path.clone()], mut cmds)
+        // One that was open already stays as it is.
+        if app.tabs.len() == count { continue }
+        app.play(mut cmds)
+        let dot = path.rfind(".") ?? path.len()
+        let (start, ending) = ("${path[0..dot]} edited", app.dialogs.export_ending())
+        let to = "${start}.${ending}"
+        let number: u64 = 2
+        while std.sys.Fs.exists(to) ?? false { to = "${start} ${number}.${ending}"; number += 1 }
+        app.export_to(to, mut cmds)
+        app.close_now(app.current)
+    }
+    app.current = std.num.min(before, if app.tabs.is_empty() { 0 } else { app.tabs.len() - 1 })
+}
