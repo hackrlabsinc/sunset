@@ -21,6 +21,9 @@ pub struct Document {
     touched: Vec<Touch> = []
     next_id: u64 = 1
     turn: u64 = 0
+    /// Which node at the top level the last change was in. Changes of many nodes mostly go through
+    /// them in order, so a search starts there.
+    last: u64 = 0
 }
 
 /// A page of a document. Each can be exported by itself.
@@ -135,7 +138,24 @@ priv fn highest_id(nodes: [Node]) -> u64 {
 }
 
 /// The node with an id, wherever it is.
-pub fn Document.find(d: Document, id: u64) -> Option<view Node> { find_in(d.nodes, id) }
+pub fn Document.find(d: Document, id: u64) -> Option<view Node> {
+    let top = d.top_of(id)?
+    if d.nodes[top].id == id { .Some(d.nodes[top]) } else { find_in(d.nodes[top].children, id) }
+}
+
+priv fn Node.has(n: Node, id: u64) -> bool { n.id == id || find_in(n.children, id) is .Some(_) }
+
+/// Which node at the top level is this one, or has it somewhere in it. Looks around `last` first.
+priv fn Document.top_of(d: Document, id: u64) -> Option<u64> {
+    let count = d.nodes.len()
+    if count == 0 { return .None }
+    let start = std.num.min(d.last, count - 1)
+    for away in 0..count {
+        if start + away < count && d.nodes[start + away].has(id) { return .Some(start + away) }
+        if away <= start && d.nodes[start - away].has(id) { return .Some(start - away) }
+    }
+    .None
+}
 
 fn find_in(nodes: [Node], id: u64) -> Option<view Node> {
     for i in 0..nodes.len() {
@@ -146,7 +166,10 @@ fn find_in(nodes: [Node], id: u64) -> Option<view Node> {
 }
 
 /// Where a node is: the group that it is in, or 0, and its place there.
-pub fn Document.place_of(d: Document, id: u64) -> Option<(u64, u64)> { place_in(d.nodes, 0, id) }
+pub fn Document.place_of(d: Document, id: u64) -> Option<(u64, u64)> {
+    let top = d.top_of(id)?
+    if d.nodes[top].id == id { .Some((0, top)) } else { place_in(d.nodes[top].children, d.nodes[top].id, id) }
+}
 
 priv fn place_in(nodes: [Node], parent: u64, id: u64) -> Option<(u64, u64)> {
     for i in 0..nodes.len() {
@@ -167,6 +190,12 @@ pub fn Document.is_inside(d: Document, id: u64, outer: u64) -> bool {
 }
 
 /// Calls `change` with a node, if there is one with that id.
+priv fn Document.change_node(mut d: Document, id: u64, change: (mut Node) -> ()) -> bool {
+    let .Some(top) = d.top_of(id) else { return false }
+    d.last = top
+    if d.nodes[top].id == id { change(mut d.nodes[top]); true } else { change_node(mut d.nodes[top].children, id, change) }
+}
+
 priv fn change_node(mut nodes: Vec<Node>, id: u64, change: (mut Node) -> ()) -> bool {
     for i in 0..nodes.len() {
         if nodes[i].id == id { change(mut nodes[i]); return true }
@@ -196,7 +225,7 @@ priv fn Node.with_tiles(mut node: Node, layer: Layer, edit: (mut paint.Tiles, i6
 priv fn change_children(mut d: Document, parent: u64, change: (mut Vec<Node>) -> ()) -> bool {
     if parent == 0 { change(mut d.nodes); return true }
     let is_group = false
-    let _ = change_node(mut d.nodes, parent) { mut node =>
+    let _ = d.change_node(parent) { mut node =>
         if node.is_group() { change(mut node.children); is_group = true }
     }
     is_group
@@ -260,7 +289,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
         .Props { id, props } => {
             d.damage.add(d.reach(id))
             let old: Option<Props> = .None
-            let _ = change_node(mut d.nodes, id) { mut node =>
+            let _ = d.change_node(id) { mut node =>
                 old = .Some(std.mem.replace(mut node.props, props.clone()))
                 node.revision = turn
             }
@@ -272,7 +301,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             d.damage.add(d.reach(id))
             let next: Option<Content> = .Some(move content)
             let old: Option<Content> = .None
-            let _ = change_node(mut d.nodes, id) { mut node =>
+            let _ = d.change_node(id) { mut node =>
                 if std.mem.take(mut next) is .Some(fresh) { old = .Some(std.mem.replace(mut node.content, move fresh)) }
                 node.revision = turn
             }
@@ -283,7 +312,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             d.touched.push(Touch { id, layer: .Mask, key: .None })
             let next: Option<LayerMask> = move mask
             let old: Option<LayerMask> = .None
-            let is_found = change_node(mut d.nodes, id) { mut node =>
+            let is_found = d.change_node(id) { mut node =>
                 old = std.mem.replace(mut node.mask, std.mem.take(mut next))
                 node.revision = turn
             }
@@ -295,7 +324,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             d.touched.push(Touch { id, layer: .Mask, key: .None })
             let next: Option<LayerMask> = move mask
             let old: Option<LayerMask> = .None
-            let is_found = change_node(mut d.nodes, id) { mut node =>
+            let is_found = d.change_node(id) { mut node =>
                 let kept: Vec<FilterMask> = []
                 for part in move std.mem.take(mut node.filter_masks) { if part.id == mask_id { let FilterMask { mask: before, .. } = move part; old = .Some(move before) } else { kept.push(move part) } }
                 if std.mem.take(mut next) is .Some(added) { kept.push(FilterMask { id: mask_id, mask: move added }) }
@@ -309,21 +338,21 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
         .Tiles { id, layer, tiles } => d.swap_tiles(id, layer, move tiles)
         .Shift { id, x, y } => {
             d.damage.add(d.reach(id))
-            let is_found = change_node(mut d.nodes, id) { mut node => node.shift(x, y); node.revision = turn }
+            let is_found = d.change_node(id) { mut node => node.shift(x, y); node.revision = turn }
             d.damage.add(d.reach(id))
             if is_found { .Some(.Shift { id, x: -x, y: -y }) } else { .None }
         }
         .Lift { id, lift } => {
             d.damage.add(d.reach(id))
             let old: Option<shape.Matrix> = .None
-            let is_found = change_node(mut d.nodes, id) { mut node => old = node.set_lift(lift); node.revision = turn }
+            let is_found = d.change_node(id) { mut node => old = node.set_lift(lift); node.revision = turn }
             d.damage.add(d.reach(id))
             if is_found { .Some(.Lift { id, lift: old }) } else { .None }
         }
         .Matrix { id, matrix } => {
             d.damage.add(d.reach(id))
             let old: Option<shape.Matrix> = .None
-            let _ = change_node(mut d.nodes, id) { mut node => old = node.set_matrix(matrix); node.revision = turn }
+            let _ = d.change_node(id) { mut node => old = node.set_matrix(matrix); node.revision = turn }
             d.damage.add(d.reach(id))
             .Some(.Matrix { id, matrix: old? })
         }
@@ -402,7 +431,7 @@ priv fn Document.swap_tiles(mut d: Document, id: u64, layer: Layer, move tiles: 
     let area = paint.Area {}
     let (frames, reach) = (d.frames(id), d.reach(id))
     for change in next { d.touched.push(Touch { id, layer, key: .Some(change.key) }) }
-    let is_found = change_node(mut d.nodes, id) { mut node =>
+    let is_found = d.change_node(id) { mut node =>
         node.revision = turn
         node.with_tiles(layer) { mut tiles, x, y =>
             for change in move std.mem.take(mut next) {
@@ -447,7 +476,7 @@ pub fn Document.edit_tiles(mut d: Document, id: u64, layer: Layer, area: paint.A
     let journal = d.history.take_tiles(id, layer)
     let (frames, reach) = (d.frames(id), d.reach(id))
     let keys: Vec<paint.TileKey> = []
-    let _ = change_node(mut d.nodes, id) { mut node =>
+    let _ = d.change_node(id) { mut node =>
         node.revision = turn
         node.with_tiles(layer) { mut tiles, x, y =>
             edit(mut tiles, x, y, mut journal)

@@ -1,0 +1,47 @@
+namespace document
+
+/// Every third node is a group with two in it.
+priv fn some_groups(count: u64) -> Document {
+    let d = Document.new(1000, 1000)
+    for k in 0..count {
+        let id = d.take_id()
+        let children: Vec<Node> = []
+        if k % 3 == 0 { for _ in 0..2u64 { let child = d.take_id(); children.push(Node { id: child, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(k.to_f64(), 0.0, 5.0, 5.0)) }) }) } }
+        d.nodes.push(Node { id, content: if k % 3 == 0 { .Group } else { .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(k.to_f64(), 0.0, 5.0, 5.0)) }) }, children: move children })
+    }
+    d
+}
+
+test "nodes are found wherever the last change was" {
+    let d = some_groups(20)
+    let ids = [id for (id, _) in d.flat()]
+    for start in 0..30u64 {
+        d.last = start
+        for id in ids {
+            assert d.find(id) is .Some(node) && node.id == id
+            assert d.place_of(id) == place_in(d.nodes, 0, id)
+        }
+        assert d.find(9999) is .None && d.place_of(9999) is .None
+    }
+}
+
+test "nodes with their children, and without those in others, keep their order" {
+    let d = some_groups(7)
+    let ids = [node.id for node in d.nodes]
+    let child = d.nodes[3].children[1].id
+    let inner = d.nodes[3].children[0].id
+    assert d.with_children([child, ids[3], ids[1], ids[1], 9999]) == [child, ids[3], inner, ids[1]]
+    assert d.outermost([ids[5], child, ids[3], ids[1], 9999]) == [ids[1], ids[3], ids[5]]
+    assert d.outermost([child, inner]) == [inner, child]
+}
+
+test "many nodes move and come back" {
+    let d = some_groups(20)
+    let before = [node.bounds() ?? shape.Bounds.nothing() for node in d.nodes]
+    let ids = [node.id for node in d.nodes]
+    d.begin("Move")
+    d.transform(ids, shape.Matrix.moving(shape.at(3.0, 4.0)), true, false)
+    for i in 0..ids.len() { assert d.nodes[i].bounds() == .Some(before[i].moved(shape.at(3.0, 4.0))) }
+    d.rewind()
+    for i in 0..ids.len() { assert d.nodes[i].bounds() == .Some(before[i]) }
+}

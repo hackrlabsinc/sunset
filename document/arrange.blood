@@ -37,14 +37,37 @@ pub fn Document.transform(mut d: Document, ids: [u64], m: shape.Matrix, scales_s
 /// The ids with those of everything in them, each once.
 pub fn Document.with_children(d: Document, ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
-    for id in ids { if d.find(id) is .Some(node) { add_ids(node, mut out) } }
+    let known: Set<u64> = Set.new()
+    let inside: Map<u64, Vec<u64>> = Map.new()
+    note_inside(d.nodes, set_of(ids), mut inside)
+    for id in ids {
+        for one in inside.get_cloned(id) ?? [] { if known.insert(one) { out.push(one) } }
+    }
     out
 }
 
+/// Lists each of the `wanted` nodes with all in it. A search for each one would go through the whole
+/// document every time.
+priv fn note_inside(nodes: [Node], wanted: Set<u64>, mut out: Map<u64, Vec<u64>>) {
+    for node in nodes {
+        if wanted.contains(node.id) {
+            let list: Vec<u64> = []
+            add_ids(node, mut list)
+            out.insert(node.id, move list)
+        }
+        note_inside(node.children, wanted, mut out)
+    }
+}
+
 priv fn add_ids(node: Node, mut out: Vec<u64>) {
-    if out.contains(node.id) { return }
     out.push(node.id)
     for child in node.children { add_ids(child, mut out) }
+}
+
+priv fn set_of(ids: [u64]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for id in ids { let _ = out.insert(id) }
+    out
 }
 
 /// The pixels after a transform in the document.
@@ -80,17 +103,13 @@ pub fn Document.bounds_of(d: Document, ids: [u64]) -> shape.Bounds {
 /// The nodes without those that are in another one of them, from the bottom to the top.
 pub fn Document.outermost(d: Document, ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
-    let flat = d.flat()
-    for i in 0..flat.len() {
-        let id = flat[flat.len() - 1 - i].0
-        if !has(ids, id) { continue }
-        let is_inner = for other in ids { if other != id && d.is_inside(id, other) { break true } } else { false }
-        if !is_inner { out.push(id) }
-    }
+    note_outermost(d.nodes, set_of(ids), mut out)
     out
 }
 
-fn has(ids: [u64], id: u64) -> bool { std.slice.any(ids) { one => one == id } }
+priv fn note_outermost(nodes: [Node], wanted: Set<u64>, mut out: Vec<u64>) {
+    for node in nodes { if wanted.contains(node.id) { out.push(node.id) } else { note_outermost(node.children, wanted, mut out) } }
+}
 
 /// Where a new node goes: above the active one, or on top.
 pub fn Document.place_above(d: Document, id: Option<u64>) -> (u64, u64) {
