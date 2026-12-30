@@ -1,0 +1,42 @@
+/// Tests of layers that become others.
+namespace document
+
+/// A layer that gets lighter to the right and down.
+priv fn ramp(d: Document) -> Node {
+    let p = paint.Picture.filled(paint.Area { width: 603, height: 401 }, paint.BLACK)
+    for i in 0..p.area.pixels() { p.pixels[i * 4] = (i % 603).to_f32() / 602.0; p.pixels[i * 4 + 1] = (i / 603).to_f32() / 400.0 }
+    let pixels = Pixels.of(p)
+    pixels.x = 37
+    pixels.y = 21
+    Node { id: 1, content: .Pixels(move pixels) }
+}
+
+test "a draft of a bent layer looks like the whole, where it shows" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let turn = shape.Matrix.turning(0.2).around(shape.at(300.0, 200.0))
+        for is_puppet in [false, true] {
+            let d = Document.new(700, 500)
+            let _ = d.add("Ramp", ramp(d), .None)
+            let source = BendSource {}
+            source.read(d, 1, 1)
+            let net = paint.Puppet.of(paint.Mask.filled(paint.Area { width: 1, height: 1 }, 0.0), 20.0)
+            if source.get(1) is .Some(picture) { net = paint.Puppet.of(picture.alpha(), 20.0) }
+            for (from, to) in [(shape.at(100.0, 100.0), shape.at(110.0, 90.0)), (shape.at(500.0, 300.0), shape.at(520.0, 340.0))] { if net.add_pin(from) is .Some(k) { net.pins[k].to = to } }
+            net.solve(8)
+            let parts: Vec<paint.Picture> = []
+            // A part of the document at a third of its size.
+            let shown = paint.Area { x: 40, y: 30, width: 120, height: 90 }
+            d.begin("Bend")
+            for draft in [Option<Draft>.None, .Some(Draft { step: 3, area: paint.Area { x: 120, y: 90, width: 360, height: 270 } }), .None] {
+                d.rewind()
+                if is_puppet { d.bend_puppet(1, mut source, draft, net) } else { d.bend([1], mut source, draft) { p => turn.apply(p) } }
+                assert(d.find(1) is .Some(node) && node.content is .Pixels(pixels) && (pixels.lift is .Some(_)) == (draft is .Some(_)))
+                parts.push(render_part(d, shown, 1.0 / 3.0))
+            }
+            assert(parts[0].pixels == parts[2].pixels)
+            for i in 0..parts[0].pixels.len() { assert(std.f32.abs(parts[0].pixels[i] - parts[1].pixels[i]) < 0.02) }
+            d.commit()
+            assert(d.undo() && d.pixels_of(1) is .Some(back) && source.get(1) is .Some(first) && back.pixels == first.pixels)
+        }
+    }
+}

@@ -25,7 +25,10 @@ test "a bent puppet keeps its pins and nearly its area" {
         p.pins[2].to = shape.at(180.0, 110.0)
         p.solve(12)
         for pin in p.pins { assert p.moved(pin.from).distance(pin.to) < 0.3 }
-        let out = bar().warped(p.place_map(p.area()))
+        let mask = bar()
+        let picture = Picture.clear(mask.area)
+        for i in 0..mask.values.len() { picture.pixels[i * 4 + 3] = mask.values[i] }
+        let out = p.tiles(picture, p.area()).read(p.area()).alpha()
         assert is_almost(mask_sum(out), 8000.0, 500.0) && out.at(180, 110) > 0.99 && out.at(210, 30) == 0.0
     }
 }

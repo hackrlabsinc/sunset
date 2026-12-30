@@ -123,8 +123,9 @@ test "a warped layer has the same pixels as a warped picture" {
         let turn = shape.Matrix.turning(0.3).around(shape.at(10.0, 270.0))
         let g = BentGrid.of(p.area.bounds(), 20, 20) { u, v => turn.apply(shape.at(p.area.x.to_f64() + u * 200.0, p.area.y.to_f64() + v * 200.0)) }
         // Much larger than the picture, so that some tiles are empty.
-        let map = g.place_map(g.area().grown(300))
-        let (whole, tiles) = (Tiles.of(p.warped(map, .Bicubic)), p.warped_tiles(map, .Bicubic))
+        let map = PlaceMap.nowhere(g.area().grown(300))
+        g.add_places(Area { width: map.area.width + 1, height: map.area.height + 1, ..map.area }, mut map.places.view_of_mut())
+        let (whole, tiles) = (Tiles.of(p.warped(map, .Bicubic)), g.tiles(p, map.area))
         assert tiles.used_area() == whole.used_area() && tiles.keys().len() < whole.keys().len()
         for key in whole.keys() {
             if tiles.get(key) is .Some(tile) { assert whole.get(key) is .Some(same) && tile.view_of() == same.view_of() } else { assert whole.read(key.area()).alpha().used_area().is_empty() }

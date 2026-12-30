@@ -130,7 +130,7 @@ priv fn Operation.drag(mut op: Operation, held: Held, last: shape.Point, at: sha
         }
         .Puppet => {
             let .Some(net) = std.mem.take(mut op.puppet) else { return }
-            if held is .Point(k) && k < net.pins.len() { net.pins[k].to = net.pins[k].to.plus(by); net.solve(8) }
+            if held is .Point(k) && k < net.pins.len() { net.pins[k].to = net.pins[k].to.plus(by); op.has_old_form = true }
             op.puppet = .Some(move net)
         }
         .Liquify => { if op.way.is_empty() { op.way.push(last) }; op.way.push(at) }

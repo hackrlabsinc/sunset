@@ -14,7 +14,7 @@ priv fn striped() -> document.Document {
     d
 }
 
-priv fn layer_of(app: App) -> paint.Picture {
+priv fn layer_of(app: App) -> paint.Picture needs { std.tasks.Tasks } {
     let id = app.tabs[0].document.nodes[0].id
     app.tabs[0].document.pixels_of(id) ?? paint.Picture.clear(paint.Area {})
 }
@@ -47,7 +47,7 @@ test "liquify draws the same as all at once, and undo and cancel bring everythin
         push(mut app, [shape.at(600.0, 60.0), shape.at(640.0, 30.0), shape.at(690.0, 10.0), shape.at(690.0, 10.0)], true)
         let pushed = layer_of(app)
         assert(pushed.pixels != first.pixels)
-        let whole = if app.operation is .Some(op) && op.liquify is .Some(field) && op.source is .Some(picture) { picture.warped_tiles(field.place_map(field.area), .Bicubic) } else { paint.Tiles.colors() }
+        let whole = if app.operation is .Some(op) && op.liquify is .Some(field) && op.source is .Some(picture) { field.tiles(picture) } else { paint.Tiles.colors() }
         let wanted = whole.read(pushed.area)
         assert(whole.used_area() == pushed.area)
         for i in 0..wanted.pixels.len() { assert(std.f32.abs(wanted.pixels[i] - pushed.pixels[i]) < 0.0001) }

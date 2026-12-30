@@ -268,18 +268,29 @@ pub fn Puppet.area(p: Puppet) -> Area {
     Area.of_bounds(b)
 }
 
-pub fn Puppet.place_map(p: Puppet, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
-    let out = PlaceMap.unfilled(area)
-    std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places =>
-        let corners = corners_in(area, k, places.len())
+/// Draws an area of a picture that was bent like the net.
+pub fn Puppet.tiles(p: Puppet, picture: Picture, area: Area) -> Tiles needs { std.tasks.Tasks } { picture.bent_tiles(p.area().common(area), p) }
+
+/// The net for a picture that is smaller by `size` and starts at 0, 0 instead of `corner`. It is only
+/// good for drawing.
+pub fn Puppet.reduced(p: Puppet, corner: shape.Point, size: f64) -> Puppet {
+    Puppet {
+        spacing: p.spacing / size, left: 0.0, top: 0.0, columns: 0, nodes: [], around: [], piece: [], squares: p.squares.clone()
+        rest: [place.minus(corner).times(1.0 / size) for place in p.rest], points: [place.times(1.0 / size) for place in p.points]
+    }
+}
+
+impl Bend for Puppet {
+    fn add_places(p: Puppet, corners: Area, mut places: [[f32; 2]]) {
         for place in mut places { place = NOWHERE }
+        let whole = corners.bounds()
         for square in p.squares {
             let (a, b, c, d) = (square[0].to_u64(), square[1].to_u64(), square[2].to_u64(), square[3].to_u64())
+            if !shape.Bounds.between(p.points[a], p.points[b]).with_point(p.points[c]).with_point(p.points[d]).grown(1.0).overlaps(whole) { continue }
             add_triangle(mut places, corners, [p.points[a], p.points[b], p.points[c]], [p.rest[a], p.rest[b], p.rest[c]])
             add_triangle(mut places, corners, [p.points[a], p.points[c], p.points[d]], [p.rest[a], p.rest[c], p.rest[d]])
         }
     }
-    out
 }
 
 /// The lines of the net, to show it over the picture.

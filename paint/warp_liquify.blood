@@ -223,11 +223,11 @@ pub fn Liquify.changed_tiles(l: Liquify, p: Picture, area: Area, layer: Tiles, x
             let shown = band.common(shown)
             if shown.is_empty() { return }
             let map = PlaceMap.unfilled(shown)
-            l.fill_places(Area { width: shown.width + 1, height: shown.height + 1, ..shown }, mut map.places.view_of_mut())
+            l.add_places(Area { width: shown.width + 1, height: shown.height + 1, ..shown }, mut map.places.view_of_mut())
             let line: Vec<f32> = Vec.filled(shown.width * 4, 0.0)
             for row in 0..shown.height {
                 for value in mut line { value = 0.0 }
-                warp_row(p, map, row, 0, .Bicubic, mut line)
+                warp_row(p, map, row, .Bicubic, mut line)
                 write_straight(line, mut words, band.index(shown.x, shown.y + row.to_i64()) * 4)
             }
         }
@@ -236,31 +236,34 @@ pub fn Liquify.changed_tiles(l: Liquify, p: Picture, area: Area, layer: Tiles, x
     }
 }
 
+/// Draws the whole result.
+pub fn Liquify.tiles(l: Liquify, p: Picture) -> Tiles needs { std.tasks.Tasks } { p.bent_tiles(l.area, l) }
+
 /// The map to draw a part of the result. The sides of the area stay full: they show the pixels next
 /// to them instead of nothing.
 pub fn Liquify.place_map(l: Liquify, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
     let out = PlaceMap.unfilled(area)
     std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places =>
-        l.fill_places(corners_in(area, k, places.len()), mut places)
+        l.add_places(corners_in(area, k, places.len()), mut places)
     }
     out
 }
 
-/// Finds where the pixels come from that show at corners, which are given as an area with one pixel
-/// for each of them.
-priv fn Liquify.fill_places(l: Liquify, corners: Area, mut places: [[f32; 2]]) {
-    let size = l.step.to_f32()
-    let (left, top, right, bottom) = (l.area.x.to_f32(), l.area.y.to_f32(), l.area.right().to_f32(), l.area.bottom().to_f32())
-    for i in 0..places.len() / corners.width {
-        let line = i * corners.width
-        let y = (corners.y + i.to_i64()).to_f32()
-        let v = (y - top) / size
-        let is_row_inside = y >= top && y <= bottom
-        for k in 0..corners.width {
-            let x = (corners.x + k.to_i64()).to_f32()
-            if !is_row_inside || x < left || x > right { places[line + k] = [x, y]; continue }
-            let shift = read_shift(l.shifts, l.columns, l.rows, (x - left) / size, v)
-            places[line + k] = [std.f32.min(std.f32.max(x + shift[0], left), right), std.f32.min(std.f32.max(y + shift[1], top), bottom)]
+impl Bend for Liquify {
+    fn add_places(l: Liquify, corners: Area, mut places: [[f32; 2]]) {
+        let size = l.step.to_f32()
+        let (left, top, right, bottom) = (l.area.x.to_f32(), l.area.y.to_f32(), l.area.right().to_f32(), l.area.bottom().to_f32())
+        for i in 0..places.len() / corners.width {
+            let line = i * corners.width
+            let y = (corners.y + i.to_i64()).to_f32()
+            let v = (y - top) / size
+            let is_row_inside = y >= top && y <= bottom
+            for k in 0..corners.width {
+                let x = (corners.x + k.to_i64()).to_f32()
+                if !is_row_inside || x < left || x > right { places[line + k] = [x, y]; continue }
+                let shift = read_shift(l.shifts, l.columns, l.rows, (x - left) / size, v)
+                places[line + k] = [std.f32.min(std.f32.max(x + shift[0], left), right), std.f32.min(std.f32.max(y + shift[1], top), bottom)]
+            }
         }
     }
 }

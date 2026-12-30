@@ -36,7 +36,7 @@ pub fn PlaceMap.source_area(m: PlaceMap) -> Area {
 pub fn Picture.warped(p: Picture, m: PlaceMap, how: Sampling) -> Picture needs { std.tasks.Tasks } {
     let out = Picture.clear(m.area)
     if m.area.is_empty() || p.area.is_empty() { return out }
-    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), m.area.width * 4) { row, mut line => warp_row(p, m, row, 0, how, mut line) }
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), m.area.width * 4) { row, mut line => warp_row(p, m, row, how, mut line) }
     out
 }
 
@@ -48,12 +48,12 @@ pub fn Mask.warped(m: Mask, map: PlaceMap) -> Mask needs { std.tasks.Tasks } {
 
 priv const MOST_SAMPLES: f32 = 12.0
 
-/// Draws the pixels of a row of the map from `first` on, over an empty line.
-priv fn warp_row(p: Picture, m: PlaceMap, row: u64, first: u64, how: Sampling, mut line: [f32]) {
+/// Draws the pixels of a row of the map, over an empty line.
+priv fn warp_row(p: Picture, m: PlaceMap, row: u64, how: Sampling, mut line: [f32]) {
     let stride = m.area.width + 1
     let (left, top, right, bottom) = (p.area.x.to_f32() - 2.0, p.area.y.to_f32() - 2.0, p.area.right().to_f32() + 2.0, p.area.bottom().to_f32() + 2.0)
     for x in 0..line.len() / 4 {
-        let i = row * stride + first + x
+        let i = row * stride + x
         let (a, b, c, d) = (m.places[i], m.places[i + 1], m.places[i + stride], m.places[i + stride + 1])
         // Most pixels cover about one of the source, and are far enough inside of it.
         if how == .Bicubic && is_short(a, b) && is_short(c, d) && is_short(a, c) && is_short(b, d) {
@@ -152,19 +152,26 @@ priv fn bicubic_shares(t: f32) -> [f32; 4] {
     [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3]
 }
 
-/// The drawn map as a layer, without tiles that are empty.
-pub fn Picture.warped_tiles(p: Picture, m: PlaceMap, how: Sampling) -> Tiles needs { std.tasks.Tasks } {
+/// Finds the places of corners between pixels, which are given as an area with one pixel for each of
+/// them.
+trait Bend { fn add_places(bend: Self, corners: Area, mut places: [[f32; 2]]) -> (); }
+
+/// Draws an area of a bent picture as a layer, without tiles that are empty.
+fn Picture.bent_tiles<B: Bend + std.Shareable>(p: Picture, area: Area, bend: B) -> Tiles needs { std.tasks.Tasks } {
     let out = Tiles.colors()
     if p.area.is_empty() { return out }
-    let parts = std.tasks.par_map_dynamic(keys_in(m.area), 1) { key =>
-        let shown = key.area().common(m.area)
+    let parts = std.tasks.par_map_dynamic(keys_in(area), 1) { key =>
+        let shown = key.area().common(area)
+        // A map of each tile takes much less memory than one of everything.
+        let map = PlaceMap.unfilled(shown)
+        bend.add_places(Area { width: shown.width + 1, height: shown.height + 1, ..shown }, mut map.places.view_of_mut())
         let words: Vec<u16> = Vec.filled(SIDE * SIDE * 4, 0)
         let line: Vec<f32> = Vec.filled(shown.width * 4, 0.0)
         let has_any = false
-        for y in shown.y..shown.bottom() {
+        for row in 0..shown.height {
             for value in mut line { value = 0.0 }
-            warp_row(p, m, (y - m.area.y).to_u64(), (shown.x - m.area.x).to_u64(), how, mut line)
-            let to = key.area().index(shown.x, y) * 4
+            warp_row(p, map, row, .Bicubic, mut line)
+            let to = key.area().index(shown.x, shown.y + row.to_i64()) * 4
             write_straight(line, mut words.view_of_mut(), to)
             for i in 0..shown.width { if words[to + i * 4 + 3] > 0 { has_any = true; break } }
         }
@@ -211,6 +218,8 @@ pub struct BentGrid {
     pub rows: u64
     /// Rows of `columns + 3` points, with one more around the rectangle on each side.
     points: Vec<shape.Point>
+    /// The top and bottom of the squares in each row.
+    spans: Vec<(f64, f64)>
 }
 
 /// Bends a rectangle by a function that takes places in it from 0 to 1.
@@ -228,7 +237,13 @@ pub fn BentGrid.of(source: shape.Bounds, columns: u64, rows: u64, place: (f64, f
         let last = (rows + 2) * stride + x
         points[last] = points[last - stride].mix(points[last - 2 * stride], -1.0)
     }
-    BentGrid { source, columns, rows, points: move points }
+    let spans: Vec<(f64, f64)> = []
+    for y in 0..rows + 2 {
+        let (top, bottom): (f64, f64) = (1.0e300, -1.0e300)
+        for p in points.view_of()[y * stride..(y + 2) * stride] { top = std.num.min(top, p.y); bottom = std.num.max(bottom, p.y) }
+        spans.push((top, bottom))
+    }
+    BentGrid { source, columns, rows, points: move points, spans: move spans }
 }
 
 /// A good number of columns or rows for a size in pixels.
@@ -241,30 +256,28 @@ pub fn BentGrid.area(g: BentGrid) -> Area {
     Area.of_bounds(b).grown(1)
 }
 
-pub fn BentGrid.place_map(g: BentGrid, area: Area) -> PlaceMap needs { std.tasks.Tasks } {
-    let out = PlaceMap.unfilled(area)
-    std.tasks.par_for_chunks_mut<[f32; 2]>(mut out.places.view_of_mut(), map_part(area)) { k, mut places => g.add_places(corners_in(area, k, places.len()), mut places) }
-    out
-}
+/// Draws an area of a picture that was bent like the grid.
+pub fn BentGrid.tiles(g: BentGrid, p: Picture, area: Area) -> Tiles needs { std.tasks.Tasks } { p.bent_tiles(area, g) }
 
-priv fn BentGrid.add_places(g: BentGrid, corners: Area, mut places: [[f32; 2]]) {
-    for place in mut places { place = NOWHERE }
-    let stride = g.columns + 3
-    let (wide, high) = (g.source.width() / g.columns.to_f64(), g.source.height() / g.rows.to_f64())
-    let whole = corners.bounds()
-    for y in 0..g.rows + 2 {
-        // Most rows of the grid are somewhere else.
-        let (top, bottom): (f64, f64) = (1.0e300, -1.0e300)
-        for p in g.points.view_of()[y * stride..(y + 2) * stride] { top = std.num.min(top, p.y); bottom = std.num.max(bottom, p.y) }
-        if bottom + 1.0 < whole.top || top - 1.0 > whole.bottom { continue }
-        for x in 0..g.columns + 2 {
-            let i = y * stride + x
-            let (a, b, c, d) = (g.points[i], g.points[i + 1], g.points[i + stride + 1], g.points[i + stride])
-            if !shape.Bounds.between(a, b).with_point(c).with_point(d).grown(1.0).overlaps(whole) { continue }
-            let s = shape.at(g.source.left + (x.to_f64() - 1.0) * wide, g.source.top + (y.to_f64() - 1.0) * high)
-            let (t, u, v) = (s.plus(shape.at(wide, 0.0)), s.plus(shape.at(wide, high)), s.plus(shape.at(0.0, high)))
-            add_triangle(mut places, corners, [a, b, c], [s, t, u])
-            add_triangle(mut places, corners, [a, c, d], [s, u, v])
+impl Bend for BentGrid {
+    fn add_places(g: BentGrid, corners: Area, mut places: [[f32; 2]]) {
+        for place in mut places { place = NOWHERE }
+        let stride = g.columns + 3
+        let (wide, high) = (g.source.width() / g.columns.to_f64(), g.source.height() / g.rows.to_f64())
+        let whole = corners.bounds()
+        for y in 0..g.rows + 2 {
+            // Most rows of the grid are somewhere else.
+            let (top, bottom) = g.spans[y]
+            if bottom + 1.0 < whole.top || top - 1.0 > whole.bottom { continue }
+            for x in 0..g.columns + 2 {
+                let i = y * stride + x
+                let (a, b, c, d) = (g.points[i], g.points[i + 1], g.points[i + stride + 1], g.points[i + stride])
+                if !shape.Bounds.between(a, b).with_point(c).with_point(d).grown(1.0).overlaps(whole) { continue }
+                let s = shape.at(g.source.left + (x.to_f64() - 1.0) * wide, g.source.top + (y.to_f64() - 1.0) * high)
+                let (t, u, v) = (s.plus(shape.at(wide, 0.0)), s.plus(shape.at(wide, high)), s.plus(shape.at(0.0, high)))
+                add_triangle(mut places, corners, [a, b, c], [s, t, u])
+                add_triangle(mut places, corners, [a, c, d], [s, u, v])
+            }
         }
     }
 }

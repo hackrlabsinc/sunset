@@ -176,6 +176,26 @@ pub fn Tiles.read(t: Tiles, area: Area) -> Picture {
     out
 }
 
+/// `Tiles.read` with all threads, for large areas.
+pub fn Tiles.read_wide(t: Tiles, area: Area) -> Picture needs { std.tasks.Tasks } {
+    let out = Picture.clear(area)
+    if area.is_empty() { return out }
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), area.width * 4 * READ_ROWS) { i, mut made =>
+        let band = Area { y: area.y + (i * READ_ROWS).to_i64(), height: made.len() / (area.width * 4), ..area }
+        for key in keys_in(band) {
+            let .Some(tile) = t.by_key.get_view(key) else { continue }
+            let shared = key.area().common(band)
+            for y in shared.y..shared.bottom() {
+                let (from, to) = (key.area().index(shared.x, y) * 4, band.index(shared.x, y) * 4)
+                multiply_words(tile.view_of()[from..from + shared.width * 4], mut made[to..to + shared.width * 4])
+            }
+        }
+    }
+    out
+}
+
+priv const READ_ROWS: u64 = 64
+
 /// Pixels of a tile as those of a picture, whose colors are multiplied by their alpha.
 priv fn multiply_words(words: [u16], mut to: [f32]) {
     for i in 0..words.len() / 4 {

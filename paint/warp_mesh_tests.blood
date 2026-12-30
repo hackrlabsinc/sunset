@@ -30,7 +30,7 @@ test "a mesh draws the picture where its points are" {
         let m = WarpMesh.of(p.area.bounds(), 2, 2)
         m.move_point(m.index(3, 3), shape.at(15.0, -12.0))
         let grid = m.grid()
-        let out = p.warped(grid.place_map(grid.area()), .Bicubic)
+        let out = grid.tiles(p, grid.area()).read(grid.area())
         for (u, v) in [(0.5f64, 0.5f64), (0.3, 0.6), (0.8, 0.2)] {
             let (to, from) = (m.at(u, v), shape.at(u * 150.0, v * 120.0))
             let (found, wanted) = (out.sample(to.x, to.y, .Bilinear), p.sample(from.x, from.y, .Bilinear))

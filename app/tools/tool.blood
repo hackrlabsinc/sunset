@@ -242,6 +242,7 @@ pub fn App.catch_up(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
     let touch = std.mem.take(mut app.tools.waiting)
     let has_old_preview = std.mem.take(mut app.tools.has_old_preview)
     if touch is .Some(last) { app.drag_to(last) }
+    if !has_old_preview { has_old_preview = app.has_old_draft() }
     if has_old_preview { app.preview_operation() }
     if touch is .Some(_) || has_old_preview { app.tools.has_caught_up = true }
 }

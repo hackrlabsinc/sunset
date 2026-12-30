@@ -84,14 +84,14 @@ test "drawing only what the brush touched is the same as drawing everything" {
         let brush = LiquifyBrush { size: 120.0, pressure: 1.0 }
         let at = shape.at(-20.0, 60.0)
         let _ = l.stroke(brush, at, at.plus(shape.at(-30.0, 0.0)))
-        let tiles = p.warped_tiles(l.place_map(l.area), .Bicubic)
+        let tiles = l.tiles(p)
         // Over the corner of the layer, along tiles, and out on the other side.
         for next in [shape.at(-60.0, 20.0), shape.at(256.0, 256.0), shape.at(300.0, 500.0), shape.at(700.0, 640.0)] {
             let area = l.stroke(LiquifyBrush { tool: if next.x < 280.0 { .Push } else { .Bloat }, ..brush }, at, next)
             for change in move l.changed_tiles(p, area, tiles, 0, 0) { let _ = tiles.swap(move change) }
             at = next
         }
-        let whole = p.warped_tiles(l.place_map(l.area), .Bicubic)
+        let whole = l.tiles(p)
         assert tiles.keys().len() == whole.keys().len()
         for key in whole.keys() { assert tiles.get(key) is .Some(tile) && whole.get(key) is .Some(same) && tile.view_of() == same.view_of() }
     }

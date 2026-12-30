@@ -52,11 +52,19 @@ pub struct Operation {
     pub puppet: Option<paint.Puppet> = .None
     /// Whether the net has another size by now. A new one takes long, so it waits for the preview.
     has_old_net: bool = false
+    /// Whether a pin moved since the net was solved, which takes long enough to do it once per frame.
+    has_old_form: bool = false
     liquify: Option<paint.Liquify> = .None
     /// Where the liquify brush went since the last frame.
     way: Vec<shape.Point> = []
     /// The pixels at first, for what changes pixels.
     source: Option<paint.Picture> = .None
+    /// The pixels at first of each layer that it bends.
+    bent: document.BendSource = document.BendSource {}
+    /// What the last preview was good for, if it was only a draft.
+    draft: Option<document.Draft> = .None
+    /// Whether a slider still moves.
+    is_sliding: bool = false
     /// The selection at first.
     mask: Option<paint.Mask> = .None
     /// Colors to select, and those to leave out.
@@ -70,6 +78,9 @@ pub struct Operation {
 priv fn OperationKind.is_slow(kind: OperationKind) -> bool { kind is .CarveResize | .RefineEdge | .SelectColor | .SelectSharp }
 
 fn OperationKind.is_for_path(kind: OperationKind) -> bool { kind is .Offset | .Simplify | .Corners | .Zigzag | .Roughen | .Bloat | .Twist | .Blend | .ColorMesh | .Calligraphy | .ScatterAlong | .StretchAlong | .RepeatAlong }
+
+/// Whether its previews only have to be as fine as the screen shows them.
+priv fn OperationKind.has_drafts(kind: OperationKind) -> bool { kind is .Bend | .Distort | .Mesh | .Puppet | .OnPlane }
 
 /// How many shapes it needs.
 priv fn OperationKind.least_shapes(kind: OperationKind) -> u64 { if kind is .Blend | .ScatterAlong | .StretchAlong | .RepeatAlong { 2 } else { 1 } }
@@ -173,7 +184,7 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
         return app.tell(.Neutral, "There is nothing to change here", mut cmds)
     }
     let op = Operation { kind, controls: kind.controls(bounds), ids: move ids, bounds, kept, colors: [app.colors.front] }
-    if kind.is_for_pixels() { op.source = app.tabs[i].document.pixels_of(op.ids[0]) }
+    if kind == .Puppet { op.bent.read(app.tabs[i].document, op.ids[0], 1) } else if kind.is_for_pixels() { op.source = app.tabs[i].document.pixels_of(op.ids[0]) }
     if kind is .SelectColor | .SelectSharp | .RefineEdge { op.source = .Some(document.render_all(app.tabs[i].document)) }
     if app.tabs[i].document.selection is .Some(tiles) { op.mask = .Some(tiles.read_mask(app.tabs[i].document.area())) }
     match kind {
@@ -214,14 +225,29 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
 fn App.preview_operation(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
     let .Some(op) = std.mem.take(mut app.operation) else { return }
     if std.mem.take(mut op.has_old_net) { op.start_puppet() }
+    if std.mem.take(mut op.has_old_form) && std.mem.take(mut op.puppet) is .Some(net) { net.solve(8); op.puppet = .Some(move net) }
     if app.has_tab() && op.kind == .Liquify { op.show_liquid(mut app.tabs[app.current].document) }
     else if app.has_tab() {
         let i = app.current
         app.tabs[i].document.rewind_to(op.kept)
+        op.draft = if op.kind.has_drafts() && (op.is_sliding || app.tools.drag is .Operate { .. }) { .Some(app.tabs[i].draft()) } else { .None }
         op.apply(mut app.tabs[i], false)
     }
     app.operation = .Some(move op)
 }
+
+/// What a preview has to show in the window as it is now.
+priv fn Tab.draft(tab: Tab) -> document.Draft {
+    let part = tab.viewer.visible_part()
+    let ratio = tab.viewer.ratio()
+    let area = paint.Area.around(part.x.to_f64(), part.y.to_f64(), (part.x + part.w).to_f64(), (part.y + part.h).to_f64())
+    // Nothing shows before the first frame.
+    if area.is_empty() || ratio <= 0.0 { return document.Draft { step: 1, area: tab.document.area() } }
+    document.Draft { step: std.num.clamp(std.f32.floor(1.0 / ratio + 0.01), 1.0, 64.0).to_u64(), area }
+}
+
+/// Whether the preview is a draft that isn't good enough any more, for example after a zoom.
+fn App.has_old_draft(app: App) -> bool { app.operation is .Some(op) && op.draft is .Some(draft) && app.has_tab() && (draft != app.tabs[app.current].draft() || !(op.is_sliding || app.tools.drag is .Operate { .. })) }
 
 fn App.set_operation(mut app: App, index: u64, value: f32, is_final: bool) needs { lettering.Native, std.tasks.Tasks } {
     let .Some(op) = std.mem.take(mut app.operation) else { return }
@@ -231,6 +257,7 @@ fn App.set_operation(mut app: App, index: u64, value: f32, is_final: bool) needs
     if op.kind == .ColorMesh { op.change_colors(index) }
     if op.kind == .Puppet && index == 0 { op.has_old_net = true }
     // The settings of a brush don't change what it did already.
+    op.is_sliding = !is_final
     let has_preview = op.kind != .Liquify && (is_final || !op.kind.is_slow())
     app.operation = .Some(move op)
     if has_preview { app.tools.has_old_preview = true }
@@ -243,7 +270,8 @@ pub fn App.close_operation(mut app: App, applies: bool) needs { lettering.Native
     let i = app.current
     app.tools.drag = .None
     if !applies { return app.tabs[i].document.cancel() }
-    if op.kind is .PerspectiveCrop | .Transform { app.tabs[i].document.rewind_to(op.kept); op.apply(mut app.tabs[i], true) }
+    op.is_sliding = false
+    if op.kind is .PerspectiveCrop | .Transform || std.mem.take(mut op.draft) is .Some(_) { app.tabs[i].document.rewind_to(op.kept); op.apply(mut app.tabs[i], true) }
     app.tabs[i].document.commit()
     app.record_operation(op)
     if !op.made.is_empty() {
@@ -310,8 +338,7 @@ priv fn Operation.change_colors(mut op: Operation, index: u64) {
 /// Makes the net again, with the same pins.
 priv fn Operation.start_puppet(mut op: Operation) {
     let pins: Vec<paint.Pin> = if op.puppet is .Some(old) { old.pins.clone() } else { [] }
-    let .Some(picture) = op.source else { return }
-    let net = paint.Puppet.of(picture.alpha(), op.value(0))
+    let net = if op.bent.get(op.ids[0]) is .Some(picture) { paint.Puppet.of(picture.alpha(), op.value(0)) } else { return }
     for pin in pins { if net.add_pin(pin.from) is .Some(k) { net.pins[k].to = pin.to } }
     if !net.pins.is_empty() { net.solve(8) }
     op.puppet = .Some(move net)
@@ -370,14 +397,14 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
         .Bend => {
             let warp = paint.Warp { style: paint.pick(paint.WARP_STYLES, op.controls[0].value), bend: op.value(1) / 100.0, horizontal: op.value(2) / 100.0, vertical: op.value(3) / 100.0, is_vertical: op.is_on(4) }
             let bounds = op.bounds
-            tab.document.bend(op.ids) { p => warp.apply(bounds, p) }
+            tab.document.bend(op.ids, mut op.bent, op.draft) { p => warp.apply(bounds, p) }
         }
         .Distort => {
             let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]
             let b = op.bounds
             if corners == b.corners() { return }
-            if op.is_on(0) && shape.Homography.to_corners(b, corners) is .Some(h) { tab.document.bend(op.ids) { p => h.apply(p) } } else {
-                tab.document.bend(op.ids) { p =>
+            if op.is_on(0) && shape.Homography.to_corners(b, corners) is .Some(h) { tab.document.bend(op.ids, mut op.bent, op.draft) { p => h.apply(p) } } else {
+                tab.document.bend(op.ids, mut op.bent, op.draft) { p =>
                     let (x, y) = ((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001))
                     corners[0].mix(corners[1], x).mix(corners[3].mix(corners[2], x), y)
                 }
@@ -386,12 +413,9 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
         .Mesh => if op.mesh is .Some(mesh) {
             let b = op.bounds
             if mesh == paint.WarpMesh.of(b, mesh.columns, mesh.rows) { return }
-            tab.document.bend(op.ids) { p => mesh.at((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001)) }
+            tab.document.bend(op.ids, mut op.bent, op.draft) { p => mesh.at((p.x - b.left) / std.num.max(b.width(), 0.001), (p.y - b.top) / std.num.max(b.height(), 0.001)) }
         }
-        .Puppet => if op.puppet is .Some(net) && op.source is .Some(picture) && !net.pins.is_empty() {
-            let moved = picture.warped_tiles(net.place_map(net.area()), .Bicubic)
-            tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels { tiles: move moved }) })
-        }
+        .Puppet => if op.puppet is .Some(net) && !net.pins.is_empty() { tab.document.bend_puppet(op.ids[0], mut op.bent, op.draft, net) }
         .CarveResize => if op.source is .Some(picture) {
             let (width, height) = (op.value(0).to_u64(), op.value(1).to_u64())
             if width == picture.area.width && height == picture.area.height { return }
@@ -409,7 +433,7 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             let b = op.bounds
             let (share, away, up) = (op.value(1) / 100.0 / grid.cell, op.value(2), op.value(3))
             // Nothing can go behind the eye, where places turn around.
-            tab.document.bend(op.ids) { p =>
+            tab.document.bend(op.ids, mut op.bent, op.draft) { p =>
                 let q = shape.at((p.x - b.left) * share + away, (b.bottom - p.y) * share + up)
                 if m.depth(q) > 0.01 { m.apply(q) } else { p }
             }
@@ -418,7 +442,7 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]
             let (width, height) = paint.cropped_size(corners)
             let .Some(h) = paint.Homography.between(corners, (paint.Area { width, height }).bounds().corners()) else { return }
-            tab.document.bend([node.id for node in tab.document.nodes]) { p => h.apply(p) ?? p }
+            tab.document.bend([node.id for node in tab.document.nodes], mut op.bent, op.draft) { p => h.apply(p) ?? p }
             tab.document.change(.Selection(.None))
             tab.document.change(.Size { width, height })
         }

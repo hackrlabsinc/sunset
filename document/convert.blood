@@ -50,36 +50,101 @@ pub fn Document.rasterize(mut d: Document, id: u64) needs { lettering.Native, st
 }
 
 /// The pixels of a layer where they are in the document. None for other nodes.
-pub fn Document.pixels_of(d: Document, id: u64) -> Option<paint.Picture> {
+pub fn Document.pixels_of(d: Document, id: u64) -> Option<paint.Picture> needs { std.tasks.Tasks } {
     let node = d.find(id)?
     let .Pixels(pixels) = node.content else { return .None }
-    let out = pixels.tiles.read(pixels.tiles.used_area())
+    let out = pixels.tiles.read_wide(pixels.tiles.used_area())
     out.area = out.area.moved(pixels.x, pixels.y)
     .Some(move out)
 }
 
-/// Moves every place of some nodes by a smooth function, in the open step.
-pub fn Document.bend(mut d: Document, ids: [u64], place: (shape.Point) -> shape.Point) needs { lettering.Native, std.tasks.Tasks } {
+/// What a preview has to show. Pixels that no one can see would only make it slow.
+@derive(Copy, Eq)
+pub struct Draft {
+    /// How many pixels of the document fit on each side of one in the preview.
+    pub step: u64
+    /// The part of the document that shows.
+    pub area: paint.Area
+}
+
+/// The pixels of layers before something bends them, kept while it goes on.
+pub struct BendSource {
+    whole: Map<u64, paint.Picture> = Map.new()
+    /// Smaller ones for drafts, which start at 0, 0.
+    small: Map<u64, paint.Picture> = Map.new()
+    step: u64 = 1
+}
+
+pub fn BendSource.get(s: BendSource, id: u64) -> Option<view paint.Picture> { s.whole.get_view(id) }
+
+/// Reads a layer, unless it is there already.
+pub fn BendSource.read(mut s: BendSource, d: Document, id: u64, step: u64) needs { std.tasks.Tasks } {
+    if !s.whole.contains(id) && d.pixels_of(id) is .Some(picture) { s.whole.insert(id, move picture) }
+    if step != s.step { s.small.clear(); s.step = step }
+    if step > 1 && !s.small.contains(id) && s.whole.get_view(id) is .Some(picture) { s.small.insert(id, picture.reduced(step)) }
+}
+
+/// Moves every place of some nodes by a smooth function, in the open step. A draft is only good to
+/// look at. The nodes have to be the same each time that `source` is used.
+pub fn Document.bend(mut d: Document, ids: [u64], mut source: BendSource, draft: Option<Draft>, place: (shape.Point) -> shape.Point) needs { lettering.Native, std.tasks.Tasks } {
     d.outline_text(ids)
     for id in d.with_children(ids) {
         if d.find(id) is .Some(node) && node.content is .Placed(_) { d.rasterize(id) }
         let next: Option<Drawing> = if d.find(id) is .Some(node) && node.content is .Shape(old) { .Some(old.bent(place)) } else { .None }
         let .Some(drawing) = move next else {
-            d.bend_pixels(id, place)
+            d.bend_pixels(id, mut source, draft, place)
             continue
         }
         d.change(.Content { id, content: .Shape(move drawing) })
     }
 }
 
+priv fn Document.bend_pixels(mut d: Document, id: u64, mut source: BendSource, draft: Option<Draft>, place: (shape.Point) -> shape.Point) needs { std.tasks.Tasks } {
+    let .Some(plan) = d.plan_bend(id, mut source, draft) else { return }
+    let .Some(picture) = source.of_size(id, plan.size) else { return }
+    let (box, size) = (plan.box, plan.size)
+    let inner = if size == 1.0 { box } else { shape.Bounds.of(0.0, 0.0, box.width() / size, box.height() / size) }
+    let grid = paint.BentGrid.of(inner, paint.grid_steps(inner.width()), paint.grid_steps(inner.height())) { u, v => place(shape.at(box.left + u * box.width(), box.top + v * box.height())).times(1.0 / size) }
+    d.put_bent(id, grid.tiles(picture, grid.area().common(plan.limit)), size)
+}
+
+/// Bends a layer like the net of a puppet.
+pub fn Document.bend_puppet(mut d: Document, id: u64, mut source: BendSource, draft: Option<Draft>, net: paint.Puppet) needs { std.tasks.Tasks } {
+    let .Some(plan) = d.plan_bend(id, mut source, draft) else { return }
+    let .Some(picture) = source.of_size(id, plan.size) else { return }
+    d.put_bent(id, if plan.size == 1.0 { net.tiles(picture, plan.limit) } else { net.reduced(shape.at(plan.box.left, plan.box.top), plan.size).tiles(picture, plan.limit) }, plan.size)
+}
+
 priv fn Drawing.bent(drawing: Drawing, place: (shape.Point) -> shape.Point) -> Drawing { Drawing { path: paint.bend_path(drawing.path, place), live: .None, rule: drawing.rule, marks: drawing.marks.clone() } }
 
-priv fn Document.bend_pixels(mut d: Document, id: u64, place: (shape.Point) -> shape.Point) needs { std.tasks.Tasks } {
-    let .Some(picture) = d.pixels_of(id) else { return }
-    if picture.area.is_empty() { return }
-    let box = picture.area.bounds()
-    let grid = paint.BentGrid.of(box, paint.grid_steps(box.width()), paint.grid_steps(box.height())) { u, v => place(shape.at(box.left + u * box.width(), box.top + v * box.height())) }
+/// How to draw a layer that bends.
+priv struct BendPlan {
+    /// Where the layer was.
+    box: shape.Bounds
+    /// How many pixels of the document fit on each side of one of the result.
+    size: f64
+    /// The part of the result to draw.
+    limit: paint.Area
+}
+
+priv fn BendSource.of_size(s: BendSource, id: u64, size: f64) -> Option<view paint.Picture> { if size > 1.0 { s.small.get_view(id) } else { s.whole.get_view(id) } }
+
+priv fn Document.plan_bend(d: Document, id: u64, mut source: BendSource, draft: Option<Draft>) -> Option<BendPlan> needs { std.tasks.Tasks } {
+    let step = if draft is .Some(one) { one.step } else { 1 }
+    source.read(d, id, step)
+    let area = if source.get(id) is .Some(picture) { picture.area } else { return .None }
+    if area.is_empty() { return .None }
     // What bends far out of the picture would only cost memory.
-    let area = grid.area().common(d.area().with(picture.area).grown(std.num.max(d.width, d.height)))
-    d.change(.Content { id, content: .Pixels(Pixels { tiles: picture.warped_tiles(grid.place_map(area), .Bicubic) }) })
+    let limit = d.area().with(area).grown(std.num.max(d.width, d.height))
+    if draft is .Some(one) && d.find(id) is .Some(node) {
+        // Effects and filters also show what is a little outside.
+        limit = limit.common(one.area.grown((node.props.effects.reach() + node.filter_reach()).to_u64() + 16))
+    }
+    let size = step.to_f64()
+    if step > 1 { limit = paint.Area.around(limit.x.to_f64() / size, limit.y.to_f64() / size, limit.right().to_f64() / size, limit.bottom().to_f64() / size) }
+    .Some(BendPlan { box: area.bounds(), size, limit })
+}
+
+priv fn Document.put_bent(mut d: Document, id: u64, move tiles: paint.Tiles, size: f64) {
+    d.change(.Content { id, content: .Pixels(Pixels { tiles: move tiles, lift: if size > 1.0 { .Some(shape.Matrix.scaling(size, size)) } else { .None } }) })
 }

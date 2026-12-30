@@ -338,3 +338,22 @@ pub fn Pyramid.refresh(mut p: Pyramid, t: Tiles, count: u64) needs { std.tasks.T
         }
     }
 }
+
+/// A picture that is smaller by a whole number and starts at 0, 0. Each pixel is the mean of a square.
+pub fn Picture.reduced(p: Picture, step: u64) -> Picture needs { std.tasks.Tasks } {
+    let out = Picture.clear(Area { width: (p.area.width + step - 1) / step, height: (p.area.height + step - 1) / step })
+    if out.area.is_empty() { return out }
+    let share = std.simd.f32x4.splat(1.0 / (step * step).to_f32())
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), out.area.width * 4) { row, mut line =>
+        let bottom = std.num.min((row + 1) * step, p.area.height)
+        for x in 0..line.len() / 4 {
+            let sum = std.simd.f32x4.splat(0.0)
+            for y in row * step..bottom {
+                let from = p.pixels.view_of()[y * p.area.width * 4..(y + 1) * p.area.width * 4]
+                for k in x * step..std.num.min((x + 1) * step, p.area.width) { sum = sum + std.simd.f32x4.load_slice(from, k * 4) }
+            }
+            std.simd.f32x4.store_slice(sum * share, mut line, x * 4)
+        }
+    }
+    out
+}

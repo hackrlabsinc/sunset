@@ -86,3 +86,12 @@ test "modes that keep the luminance work with colors just out of range" {
         }
     }
 }
+
+test "reading with all threads is the same" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { x: -70, y: 40, width: 600, height: 500 }, WHITE)
+        for i in 0..p.pixels.len() { p.pixels[i] = (i % 101).to_f32() / 100.0 * p.pixels[i / 4 * 4 + 3] }
+        let t = Tiles.of(p)
+        for area in [p.area, Area { x: -300, y: -20, width: 333, height: 900 }, Area { x: 3, y: 100, width: 1, height: 1 }, Area {}] { assert t.read_wide(area).pixels == t.read(area).pixels }
+    }
+}
