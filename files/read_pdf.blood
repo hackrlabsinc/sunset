@@ -507,9 +507,9 @@ priv fn PdfOpener.layer(mut o: PdfOpener, d: [u8], value: PdfValue) -> Option<(s
 priv fn PdfOpener.end_layer(mut o: PdfOpener, mut run: PdfRun, from: u64, name: str, is_visible: bool) {
     if from >= run.pieces.len() { return }
     let inside: Vec<PdfPiece> = []
-    let all = std.mem.take(mut run.pieces)
-    let i: u64 = 0
-    for piece in move all { if i < from { run.pieces.push(move piece) } else { inside.push(move piece) }; i += 1 }
+    // A page can have thousands of layers, so the pieces before this one stay where they are.
+    while run.pieces.len() > from && run.pieces.try_pop() is .Some(piece) { inside.push(move piece) }
+    inside.reverse()
     let nodes = o.gather(move inside)
     if nodes.len() == 1 {
         let node = std.mem.replace(mut nodes[0], document.Node { id: 1, content: .Group })
