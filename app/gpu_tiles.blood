@@ -17,8 +17,20 @@ fn open_gpu() -> Vec<document.GpuView> needs { bloodyui.GpuHost, graphics.Native
     out
 }
 
-/// Draws tiles without waiting for them. Returns false if the CPU has to do it.
+/// Draws tiles without waiting for them. Returns those that the CPU has to draw.
 fn ViewTiles.draw_on_gpu(
+    mut t: ViewTiles, mut gpu: document.GpuView, cache: document.Cache, d: document.Document, keys: [paint.TileKey], ratio: f64, paper: document.Paper, mut window: ui.Window,
+) -> Vec<paint.TileKey> needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native, std.tasks.Tasks } {
+    if t.draw_together(mut gpu, cache, d, keys, ratio, paper, mut window) { return [] }
+    if keys.len() < 2 || gpu.is_lost() { return keys.to_vec() }
+    // Fewer of them need fewer pixels of the layers at once.
+    let half = keys.len() / 2
+    let rest = t.draw_on_gpu(mut gpu, cache, d, keys[0..half], ratio, paper, mut window)
+    rest.append_move(move t.draw_on_gpu(mut gpu, cache, d, keys[half..keys.len()], ratio, paper, mut window))
+    rest
+}
+
+priv fn ViewTiles.draw_together(
     mut t: ViewTiles, mut gpu: document.GpuView, cache: document.Cache, d: document.Document, keys: [paint.TileKey], ratio: f64, paper: document.Paper, mut window: ui.Window,
 ) -> bool needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native, std.tasks.Tasks } {
     let targets: Vec<document.GpuTarget> = []

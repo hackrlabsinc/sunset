@@ -122,15 +122,15 @@ priv fn GpuView.forget_pictures(mut g: GpuView, id: u64) {
 pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarget], scale: f64, paper: Paper) -> bool needs { graphics.Native, std.tasks.Tasks } {
     let scene = Scene { cache, patterns: d.patterns, scale, page: d.bounds() }
     g.draw_missing(scene, d, targets)
-    // The shader takes 0 for nothing.
-    g.words.clear()
-    g.words.push(0)
-    g.tables.clear()
-    let jobs: Vec<u32> = []
-    for target in targets {
-        let shown = if paper.has_boards { target.area } else { target.area.common(paper.canvas) }
-        if !g.write_job(scene, d, target.area, shown, paper, mut jobs) { return false }
+    // What was sent for earlier parts can leave, as they are submitted.
+    g.store.frame += 1
+    if g.store.is_full() {
+        // Sending tiles only to find out that others don't fit takes long.
+        g.store.start_count()
+        let is_possible = g.write_jobs(scene, d, targets, paper) is .Some(_)
+        if !g.store.end_count() || !is_possible { return false }
     }
+    let .Some(jobs) = g.write_jobs(scene, d, targets, paper) else { return false }
     if !g.send_words() { return false }
     g.gpu.write_words(g.jobs, 0, jobs)
     for i in 0..targets.len() {
@@ -138,6 +138,20 @@ pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarg
         g.gpu.dispatch(g.pipeline, bindings, (targets[i].area.width + GROUP - 1) / GROUP, (targets[i].area.height + GROUP - 1) / GROUP)
     }
     g.gpu.submit()
+}
+
+/// Writes `words`, and returns the jobs for them. None if the graphics card can't draw it.
+priv fn GpuView.write_jobs(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) -> Option<Vec<u32>> needs { graphics.Native } {
+    // The shader takes 0 for nothing.
+    g.words.clear()
+    g.words.push(0)
+    g.tables.clear()
+    let jobs: Vec<u32> = []
+    for target in targets {
+        let shown = if paper.has_boards { target.area } else { target.area.common(paper.canvas) }
+        if !g.write_job(s, d, target.area, shown, paper, mut jobs) { return .None }
+    }
+    .Some(move jobs)
 }
 
 /// Has the CPU draw what it has to, on all cores.

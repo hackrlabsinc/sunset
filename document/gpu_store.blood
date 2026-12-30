@@ -42,6 +42,11 @@ struct GpuStore {
     /// The rooms for colors that have masks in them, and which of their quarters are free, as bits.
     free_masks: Map<u64, u64> = Map.new()
     frame: u64 = 1
+    /// While this is true, `place` sends nothing and only counts.
+    is_counting: bool = false
+    counted: Set<GpuKey> = Set.new()
+    /// In units.
+    count: u64 = 0
     /// The bytes that went to the graphics card, for measuring.
     sent: u64 = 0
 }
@@ -80,18 +85,37 @@ fn GpuStore.forget_all(mut s: GpuStore, of: GpuKey -> bool) {
 
 /// The unit where a tile is, after sending it if it isn't there yet. None if there is no room.
 fn GpuStore.place(mut s: GpuStore, key: GpuKey, tile: [u16]) -> Option<u64> needs { graphics.Native } {
+    let is_mask = tile.len() == paint.SIDE * paint.SIDE
+    if s.is_counting {
+        if s.counted.insert(key) { s.count += if is_mask { 1 } else { 4 } }
+        return .Some(0)
+    }
     let frame = s.frame
     if s.slots.get_view(key) is .Some(slot) {
         let place = slot.place
         if slot.used != frame { let _ = s.slots.modify(key) { mut slot => slot.used = frame } }
         return .Some(place)
     }
-    let is_mask = tile.len() == paint.SIDE * paint.SIDE
     let place = s.room(is_mask)?
     s.gpu.write_halves(s.memory, place * UNIT, tile)
     s.sent += tile.len() * 2
     s.slots.insert(key, GpuSlot { place, is_mask, used: frame })
     .Some(place)
+}
+
+/// Whether new tiles need others to leave.
+fn GpuStore.is_full(s: GpuStore) -> bool { s.memory.size >= s.budget && (s.end + 4) * UNIT > s.memory.size }
+
+fn GpuStore.start_count(mut s: GpuStore) {
+    s.is_counting = true
+    s.counted.clear()
+    s.count = 0
+}
+
+/// Whether all that `place` was asked for since `start_count` fits at once.
+fn GpuStore.end_count(mut s: GpuStore) -> bool {
+    s.is_counting = false
+    s.count * UNIT <= s.budget
 }
 
 priv fn GpuStore.room(mut s: GpuStore, is_mask: bool) -> Option<u64> needs { graphics.Native } {

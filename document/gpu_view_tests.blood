@@ -273,6 +273,11 @@ priv fn check_room() needs { graphics.Native, lettering.Native, std.tasks.Tasks 
             let cache = Cache {}
             // All three at once are too many.
             assert gpu_difference(mut g, mut d, mut cache, d.area(), 1.0).0 == 998
+            // But one part after the other works.
+            for (x, y) in [(0i64, 0i64), (260, 0), (0, 260), (260, 260)] {
+                let (most, count) = gpu_difference(mut g, mut d, mut cache, paint.Area { x, y, width: 140, height: 100 }, 1.0)
+                assert problem(most <= 1, "part $x $y: $most, $count") == ""
+            }
             for hidden in [1u64, 2, 3, 1] {
                 for id in 1..4u64 { let _ = d.apply(.Props { id, props: Props { is_visible: id != hidden, blend: .Difference } }) }
                 let (most, count) = gpu_difference(mut g, mut d, mut cache, d.area(), 1.0)

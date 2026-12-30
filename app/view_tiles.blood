@@ -66,15 +66,24 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
     }
     let paper = document.Paper { canvas: scaled_area(tab.document.area(), ratio), right: tab.document.width.to_f64() * ratio, bottom: tab.document.height.to_f64() * ratio, has_boards: shows_outside(tab.document) }
     let started = std.perf.now_ns()
-    let at: u64 = 0
-    while at < missing.len() && std.perf.now_ns() - started < BUDGET {
-        if !gpu.is_empty() {
-            let keys = [part.key for part in missing.view_of()[at..std.num.min(at + BATCH, missing.len())]]
-            if tab.tiles.draw_on_gpu(mut gpu[0], tab.cache, tab.document, keys, ratio, paper, mut window) { at += keys.len(); continue }
+    let has_missing = !missing.is_empty()
+    let is_done = true
+    if !gpu.is_empty() {
+        let rest: Vec<paint.TileKey> = []
+        let sent: u64 = 0
+        while sent < missing.len() && std.perf.now_ns() - started < BUDGET {
+            let keys = [part.key for part in missing.view_of()[sent..std.num.min(sent + BATCH, missing.len())]]
+            sent += keys.len()
+            rest.append_move(move tab.tiles.draw_on_gpu(mut gpu[0], tab.cache, tab.document, keys, ratio, paper, mut window))
         }
+        is_done = sent == missing.len()
+        missing = [tab.tiles.for_cpu(part) for part in missing if rest.contains(part.key)]
+    }
+    let at: u64 = 0
+    while at < missing.len() && (at == 0 || std.perf.now_ns() - started < BUDGET) {
         let batch_start = std.perf.now_ns()
         let end = tab.tiles.batch_end(missing, at, BUDGET - std.num.min(batch_start - started, BUDGET))
-        let batch = [tab.tiles.for_cpu(part) for part in missing.view_of()[at..end]]
+        let batch = missing.view_of()[at..end]
         let drawn = draw_parts(tab.cache, tab.document, batch, ratio, paper)
         tab.tiles.put(batch, move drawn, ratio, mut window)
         tab.tiles.note_cost(batch, std.perf.now_ns() - batch_start)
@@ -85,8 +94,8 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
         tab.tiles.mark(document.Damage { is_all: true }, ratio)
         return true
     }
-    if at < missing.len() { return true }
-    let is_new = at > 0 || !tab.tiles.before.is_empty()
+    if !is_done || at < missing.len() { return true }
+    let is_new = has_missing || !tab.tiles.before.is_empty()
     tab.tiles.release_before(mut window)
     is_new
 }
