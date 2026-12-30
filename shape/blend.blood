@@ -1,0 +1,179 @@
+/// The shapes between two others.
+namespace shape
+
+/// Two paths whose contours and anchors belong together one by one.
+pub struct Blend { from: Path, to: Path }
+
+/// Finds which anchors belong together. Paths with the same number of anchors keep them. Others
+/// get more, where the other one has some. Contours that have no partner shrink to a point.
+pub fn Blend.of(a: Path, b: Path) -> Blend {
+    let out = Blend { from: Path {}, to: Path {} }
+    let (first, second) = (solid_contours(a), solid_contours(b))
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i >= first.len() { out.from.contours.push(shrunk(second[i], a, b)); out.to.contours.push(second[i].clone()); continue }
+        if i >= second.len() { out.from.contours.push(first[i].clone()); out.to.contours.push(shrunk(first[i], b, a)); continue }
+        let (x, y) = matched(first[i], second[i])
+        out.from.contours.push(move x)
+        out.to.contours.push(move y)
+    }
+    out
+}
+
+/// Contours that are lines, the largest first, so that outlines meet outlines and holes meet holes.
+priv fn solid_contours(p: Path) -> Vec<Contour> {
+    let list: Vec<(f64, u64)> = [(std.f64.abs(p.contours[i].area()), i) for i in 0..p.contours.len() if p.contours[i].length() > 0.0]
+    list.sort_by { (x: (f64, u64), y: (f64, u64)) -> std.Ordering => if x.0 != y.0 { order(y.0, x.0) } else { x.1.cmp(y.1) } }
+    [p.contours[found.1].clone() for found in list]
+}
+
+/// All anchors of a contour on one point, at the same place in the bounds of the other path.
+priv fn shrunk(c: Contour, other: Path, own: Path) -> Contour {
+    let point = if other.is_empty() { c.bounds().center() } else { Matrix.fitting(own.bounds(), other.bounds()).apply(c.bounds().center()) }
+    Contour { anchors: [Anchor.corner(point) for _ in c.anchors], is_closed: c.is_closed }
+}
+
+/// Both contours with the same number of anchors.
+priv fn matched(a: Contour, b: Contour) -> (Contour, Contour) {
+    // A closed and an open contour can only meet as open ones.
+    let (first, second) = if a.is_closed == b.is_closed { (a.clone(), b.clone()) } else { (opened(a), opened(b)) }
+    if first.is_closed && first.area() * second.area() < 0.0 { second = second.reversed() }
+    if !first.is_closed && is_crossed(first, second) { second = second.reversed() }
+    if first.anchors.len() == second.anchors.len() {
+        if first.is_closed { second = second.started_at(closest_start(first, second)) }
+        return (move first, move second)
+    }
+    // Both start at the same side, seen from their middles.
+    if first.is_closed { second = started_near(second, first) }
+    let (own, others) = (anchor_shares(first), anchor_shares(second))
+    let shares: Vec<f64> = own.clone()
+    for share in others { shares.push(share) }
+    shares.sort_by { (x: f64, y: f64) -> std.Ordering => order(x, y) }
+    let kept: Vec<f64> = []
+    for share in shares { if kept.is_empty() || share - kept[kept.len() - 1] > 0.0001 { kept.push(share) } }
+    if !first.is_closed { kept[kept.len() - 1] = 1.0 }
+    (cut_at_shares(first, kept), cut_at_shares(second, kept))
+}
+
+priv fn opened(c: Contour) -> Contour { if c.is_closed { Contour.from_curves(c.curves(), false) } else { c.clone() } }
+
+/// Whether the lines between the ends of two open contours would cross.
+priv fn is_crossed(a: Contour, b: Contour) -> bool {
+    a.reach().dot(b.reach()) < 0.0
+}
+
+/// From its first anchor to its last one.
+priv fn Contour.reach(c: Contour) -> Point { c.anchors[c.anchors.len() - 1].point.minus(c.anchors[0].point) }
+
+/// The same closed contour with another first anchor.
+fn Contour.started_at(c: Contour, index: u64) -> Contour {
+    let count = c.anchors.len()
+    Contour { anchors: [c.anchors[(i + index) % count] for i in 0..count], is_closed: c.is_closed }
+}
+
+/// The anchor of `b` that belongs to the first one of `a`, when both are moved to the same middle.
+priv fn closest_start(a: Contour, b: Contour) -> u64 {
+    let count = a.anchors.len()
+    let by = a.bounds().center().minus(b.bounds().center())
+    let (best, least): (u64, f64) = (0, std.f64.INFINITY)
+    for start in 0..count {
+        let sum: f64 = 0.0
+        for i in 0..count {
+            let off = b.anchors[(start + i) % count].point.plus(by).minus(a.anchors[i].point)
+            sum += off.dot(off)
+        }
+        // Rounding must not decide between starts that are equally good.
+        if sum < least * 0.999999 - 0.000001 { least = sum; best = start }
+    }
+    best
+}
+
+/// `c` with a new first anchor in the direction where `other` starts.
+priv fn started_near(c: Contour, other: Contour) -> Contour {
+    let ahead = other.anchors[0].point.minus(other.bounds().center())
+    let ruler = Ruler.of(c)
+    let center = c.bounds().center()
+    let (best, least): (f64, f64) = (0.0, std.f64.INFINITY)
+    for i in 0..256u64 {
+        let along = ruler.length * i.to_f64() / 256.0
+        let .Some(place) = ruler.place_at(along) else { continue }
+        let off = place.point.minus(center)
+        let angle = std.f64.abs(std.f64.atan2(ahead.cross(off), ahead.dot(off)))
+        if angle < least { least = angle; best = along }
+    }
+    // An anchor that is almost there is better than a new one next to it.
+    for share in anchor_shares(c) { if std.f64.abs(share * ruler.length - best) < ruler.length / 100.0 { best = share * ruler.length } }
+    Contour.from_curves(ruler.between(best, best + ruler.length), true)
+}
+
+/// How far along each anchor is, as a share of the length.
+priv fn anchor_shares(c: Contour) -> Vec<f64> {
+    let whole = c.length()
+    let out: Vec<f64> = [0.0]
+    let along: f64 = 0.0
+    for i in 0..c.len() {
+        along += c.curve(i).length()
+        if !c.is_closed || i + 1 < c.len() { out.push(along / whole) }
+    }
+    out
+}
+
+/// The same line with anchors at these places.
+priv fn cut_at_shares(c: Contour, shares: [f64]) -> Contour {
+    let ruler = Ruler.of(c)
+    let curves: Vec<Cubic> = []
+    for i in 0..if c.is_closed { shares.len() } else { shares.len() - 1 } {
+        let (from, to) = (shares[i] * ruler.length, if i + 1 < shares.len() { shares[i + 1] * ruler.length } else { ruler.length })
+        // Pieces of several curves only differ by rounding here, so the longest is the one meant.
+        let parts = ruler.between(from, to)
+        if parts.is_empty() { continue }
+        let longest = parts[0]
+        for part in parts { if part.length() > longest.length() { longest = part } }
+        curves.push(longest.with_ends(parts[0].a, parts[parts.len() - 1].d))
+    }
+    Contour.from_curves(curves, c.is_closed)
+}
+
+/// The shape at a share of the way, where 0 is the first one and 1 is the second one.
+pub fn Blend.at(b: Blend, share: f64) -> Path {
+    let out = Path {}
+    for i in 0..b.from.contours.len() {
+        let first = b.from.contours[i]
+        let second = b.to.contours[i]
+        let anchors: Vec<Anchor> = []
+        for k in 0..std.num.min(first.anchors.len(), second.anchors.len()) {
+            let (x, y) = (first.anchors[k], second.anchors[k])
+            anchors.push(Anchor {
+                point: x.point.mix(y.point, share), before: x.before.mix(y.before, share), after: x.after.mix(y.after, share)
+                is_smooth: x.is_smooth && y.is_smooth
+            })
+        }
+        out.contours.push(Contour { anchors: move anchors, is_closed: first.is_closed })
+    }
+    out
+}
+
+/// This many shapes between the two, without them.
+pub fn Blend.steps(b: Blend, count: u64) -> Vec<Path> { [b.at((i + 1).to_f64() / (count + 1).to_f64()) for i in 0..count] }
+
+/// The shapes between the two, with their middles on a line from its start to its end. With
+/// `is_turned`, they turn with the line.
+pub fn Blend.steps_along(b: Blend, count: u64, spine: Contour, is_turned: bool) -> Vec<Path> {
+    let ruler = Ruler.of(spine)
+    let out: Vec<Path> = []
+    for i in 0..count {
+        let share = (i + 1).to_f64() / (count + 1).to_f64()
+        let between = b.at(share)
+        let .Some(place) = ruler.place_at(share * ruler.length) else { out.push(move between); continue }
+        let middle = between.bounds().center()
+        let turn = if is_turned { Matrix.turning(std.f64.atan2(place.ahead.y, place.ahead.x)).around(middle) } else { Matrix {} }
+        out.push(between.transformed(turn.then(Matrix.moving(place.point.minus(middle)))))
+    }
+    out
+}
+
+/// How many steps put shapes at most `distance` apart.
+pub fn steps_for_distance(a: Path, b: Path, distance: f64) -> u64 {
+    let whole = a.bounds().center().distance(b.bounds().center())
+    if distance <= 0.0 { return 0 }
+    std.num.clamp(std.f64.ceil(whole / distance - 0.000001) - 1.0, 0.0, 1000.0).to_u64()
+}

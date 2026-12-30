@@ -1,0 +1,41 @@
+namespace shape
+
+test "halfway between two squares is a square" {
+    let b = Blend.of(box(0.0, 0.0, 10.0, 10.0), box(100.0, 0.0, 30.0, 30.0))
+    let middle = b.at(0.5)
+    assert is_near(middle.area(), 400.0) && middle.bounds() == Bounds.of(50.0, 0.0, 20.0, 20.0)
+    assert b.at(0.0) == box(0.0, 0.0, 10.0, 10.0) && b.steps(3).len() == 3 && is_near(b.steps(3)[0].area(), 225.0)
+}
+
+test "other starts and directions don't twist the shapes between" {
+    let square = box(0.0, 0.0, 10.0, 10.0)
+    let turned = Path.of(square.contours[0].started_at(2)).reversed().transformed(Matrix.moving(at(50.0, 0.0)))
+    assert is_near(std.f64.abs(Blend.of(square, turned).at(0.5).area()), 100.0)
+}
+
+test "shapes with different anchors" {
+    let (square, circle) = (box(0.0, 0.0, 20.0, 20.0), disc(60.0, 10.0, 10.0))
+    let star_shape = star(at(100.0, 10.0), 10.0, 0.5, 5, 0.0)
+    for (a, b) in [(square.clone(), star_shape.clone()), (star_shape.clone(), circle.clone())] {
+        let mixed = Blend.of(a, b)
+        assert is_close(mixed.at(0.0).area(), a.area(), 0.1) && is_close(mixed.at(1.0).area(), b.area(), 0.1)
+        let middle = mixed.at(0.5)
+        // It doesn't cross itself, as its area is all there is.
+        assert is_close(middle.cleaned(.NonZero).area(), middle.area(), 0.01)
+        assert middle.area() > std.f64.min(a.area(), b.area()) * 0.8 && middle.area() < std.f64.max(a.area(), b.area()) * 1.05
+    }
+}
+
+test "a hole without a partner closes" {
+    let ring = combine([disc(50.0, 50.0, 40.0), disc(50.0, 50.0, 20.0)], [], .MinusFront)
+    let b = Blend.of(ring, disc(150.0, 50.0, 40.0))
+    assert b.at(1.0).contours.len() == 2 && is_close(b.at(1.0).area(), disc(0.0, 0.0, 40.0).area(), 0.01)
+}
+
+test "steps follow a spine" {
+    let b = Blend.of(box(0.0, 0.0, 10.0, 10.0), box(100.0, 0.0, 10.0, 10.0))
+    let spine = Contour { anchors: [Anchor.corner(at(0.0, 0.0)), Anchor.corner(at(0.0, 100.0))] }
+    let steps = b.steps_along(3, spine, true)
+    assert steps[1].bounds().center().distance(at(0.0, 50.0)) < 0.0001 && is_near(steps[1].area(), 100.0)
+    assert steps_for_distance(box(0.0, 0.0, 10.0, 10.0), box(100.0, 0.0, 10.0, 10.0), 25.0) == 3
+}
