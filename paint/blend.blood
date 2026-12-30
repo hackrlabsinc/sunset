@@ -143,10 +143,10 @@ priv fn cover_row(mut to: [f32], from: [f32], opacity: f32) {
 priv fn blend_pixel(mut to: [f32], from: [f32], i: u64, mode: Blend, opacity: f32, keeps_alpha: bool) {
     let (raw, under) = (from[i + 3], to[i + 3])
     let over = raw * opacity
-    if over <= 0.0 { return }
+    if raw < LEAST { return }
     let above = [from[i] / raw, from[i + 1] / raw, from[i + 2] / raw]
-    let below: [f32; 3] = if under > 0.0 { [to[i] / under, to[i + 1] / under, to[i + 2] / under] } else { [0.0; 3] }
-    let mixed = if under > 0.0 { blend_colors(mode, below, above) } else { above }
+    let below: [f32; 3] = if under >= LEAST { [to[i] / under, to[i + 1] / under, to[i + 2] / under] } else { [0.0; 3] }
+    let mixed = if under >= LEAST { blend_colors(mode, below, above) } else { above }
     if keeps_alpha {
         for k in 0..3u64 { to[i + k] = under * (below[k] + (mixed[k] - below[k]) * over) }
         return

@@ -295,7 +295,7 @@ pub fn ColorSpread.of(p: Picture) -> ColorSpread {
     let total: f64 = 0.0
     for i in 0..p.area.pixels() {
         let a = p.pixels[i * 4 + 3]
-        if a <= 0.0 { continue }
+        if a < LEAST { continue }
         let c = to_oklab([p.pixels[i * 4] / a, p.pixels[i * 4 + 1] / a, p.pixels[i * 4 + 2] / a])
         total += a.to_f64()
         for k in 0..3u64 {

@@ -27,7 +27,7 @@ fn Picture.recolor(mut p: Picture, f: ([f32; 3]) -> [f32; 3]) {
     for i in 0..values.len() / 4 {
         let at = i * 4
         let a = values[at + 3]
-        if a <= 0.0 { continue }
+        if a < LEAST { continue }
         let c = f([values[at] / a, values[at + 1] / a, values[at + 2] / a])
         for k in 0..3u64 { values[at + k] = unit(c[k]) * a }
     }
@@ -154,7 +154,7 @@ fn Picture.map_to_gradient(mut p: Picture, g: Gradient) {
             let at = i
             i += 4
             let a = p.pixels[at + 3]
-            if a <= 0.0 { continue }
+            if a < LEAST { continue }
             let light = unit(luminance([p.pixels[at], p.pixels[at + 1], p.pixels[at + 2]]) / a)
             let spot = light * STEPS.to_f32()
             let low = std.num.min(spot.to_u64(), STEPS - 1)

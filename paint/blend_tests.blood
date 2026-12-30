@@ -1,0 +1,14 @@
+namespace paint
+
+test "alpha that is almost nothing mixes to numbers" {
+    let area = Area { width: 2, height: 1 }
+    for modes in BLENDS {
+        for mode in modes {
+            // A blur leaves such values.
+            let below = Picture { area, pixels: [0.0000001, -0.0000001, 0.0, 1.0e-30, 0.00000002, 0.0, 0.0, 1.9e-16] }
+            below.blend(Picture { area, pixels: [0.3, 0.2, 0.1, 0.5, 0.0000001, 0.0, 0.0, 1.0e-30] }, mode, 1.0, false)
+            Adjustment.HueSaturation { all: HueChange { hue: 20.0 }, ranges: [], is_colorize: false }.apply(mut below)
+            for value in below.pixels { assert value >= -0.001 && value <= 1.001 }
+        }
+    }
+}
