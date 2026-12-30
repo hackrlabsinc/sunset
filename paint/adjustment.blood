@@ -1,0 +1,29 @@
+/// Changes of colors that look at one pixel at a time.
+namespace paint
+
+@derive(Eq, Show, std.Json)
+pub enum Adjustment {
+    Invert
+    /// Both from -1 to 1.
+    BrightnessContrast { brightness: f32, contrast: f32 }
+}
+
+pub fn Adjustment.title(a: Adjustment) -> str {
+    match a { .Invert => "Invert", .BrightnessContrast { .. } => "Brightness and contrast" }
+}
+
+/// Changes every pixel.
+pub fn Adjustment.apply(a: Adjustment, mut p: Picture) {
+    for i in 0..p.area.pixels() {
+        let alpha = p.pixels[i * 4 + 3]
+        if alpha <= 0.0 { continue }
+        for k in 0..3u64 {
+            let value = p.pixels[i * 4 + k] / alpha
+            let changed = match a {
+                .Invert => 1.0 - value
+                .BrightnessContrast { brightness, contrast } => (value - 0.5) * (1.0 + contrast) + 0.5 + brightness * 0.5
+            }
+            p.pixels[i * 4 + k] = std.num.clamp(changed, 0.0, 1.0) * alpha
+        }
+    }
+}

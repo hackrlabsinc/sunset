@@ -37,6 +37,11 @@ pub struct Stroke {
     pub profile: Vec<WidthPoint> = []
 }
 
+/// The same stroke for a path that is `by` times as large.
+pub fn Stroke.scaled(s: Stroke, by: f64) -> Stroke {
+    Stroke { width: s.width * by, dashes: [dash * by for dash in s.dashes], dash_offset: s.dash_offset * by, ..s.clone() }
+}
+
 /// How far the outline can be from the path.
 pub fn Stroke.reach(s: Stroke) -> f64 {
     let widest: f64 = 1.0
@@ -281,4 +286,19 @@ priv fn Stroke.add_arrow(s: Stroke, arrow: Arrow, end: Point, ahead: Point, tole
 priv fn push_placed(m: Matrix, points: [Point], mut out: Vec<Polyline>) {
     let placed: Vec<Point> = [m.apply(point) for point in points]
     push_wound(placed, mut out)
+}
+
+/// The place after going this far along a line, and the direction there. None past its end.
+pub fn Polyline.place_at(line: Polyline, distance: f64) -> Option<(Point, Point)> {
+    if distance < 0.0 { return .None }
+    let left = distance
+    let count = line.points.len()
+    let parts = if line.is_closed { count } else if count > 0 { count - 1 } else { 0 }
+    for i in 0..parts {
+        let (a, b) = (line.points[i], line.points[(i + 1) % count])
+        let length = a.distance(b)
+        if left <= length && length > 0.0 { return .Some((a.mix(b, left / length), b.minus(a).unit())) }
+        left -= length
+    }
+    .None
 }

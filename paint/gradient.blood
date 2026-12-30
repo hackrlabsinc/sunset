@@ -1,0 +1,91 @@
+/// Colors that change from one place to another.
+namespace paint
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GradientKind { Linear, Radial, Angle, Reflected, Diamond }
+
+pub const GRADIENT_KINDS: [GradientKind; 5] = [.Linear, .Radial, .Angle, .Reflected, .Diamond]
+
+pub fn GradientKind.title(k: GradientKind) -> str {
+    match k { .Linear => "Linear", .Radial => "Radial", .Angle => "Angle", .Reflected => "Reflected", .Diamond => "Diamond" }
+}
+
+/// A color at a place from 0 to 1. `middle` is where the mix with the next color is even, as a
+/// share of the way to it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stop { pub at: f32, pub color: Color, pub middle: f32 = 0.5 }
+
+@derive(Eq, Show, std.Json)
+pub struct Gradient {
+    pub kind: GradientKind = .Linear
+    /// In order.
+    pub stops: Vec<Stop> = black_to_white()
+    /// The start and end as shares of the filled shape's bounds, so that they move with it.
+    pub from: shape.Point = shape.Point { x: 0.0, y: 0.5 }
+    pub to: shape.Point = shape.Point { x: 1.0, y: 0.5 }
+    pub is_reversed: bool = false
+    /// Adds a little noise, so that slow changes have no bands.
+    pub has_dither: bool = true
+}
+
+priv fn black_to_white() -> Vec<Stop> { [Stop { at: 0.0, color: BLACK }, Stop { at: 1.0, color: WHITE }] }
+
+pub fn Gradient.between(from: Color, to: Color) -> Gradient { Gradient { stops: [Stop { at: 0.0, color: from }, Stop { at: 1.0, color: to }] } }
+
+/// The color after a share of the way.
+pub fn Gradient.color_at(g: Gradient, share: f32) -> Color {
+    if g.stops.is_empty() { return Color { a: 0.0 } }
+    let t = if g.is_reversed { 1.0 - share } else { share }
+    if t <= g.stops[0].at { return g.stops[0].color }
+    for i in 1..g.stops.len() {
+        let (a, b) = (g.stops[i - 1], g.stops[i])
+        if t > b.at { continue }
+        let part = if b.at > a.at { (t - a.at) / (b.at - a.at) } else { 1.0 }
+        let middle = std.num.clamp(a.middle, 0.01, 0.99)
+        return a.color.mix(b.color, if part < middle { part / middle * 0.5 } else { 0.5 + (part - middle) / (1.0 - middle) * 0.5 })
+    }
+    g.stops[g.stops.len() - 1].color
+}
+
+/// The steps of a table for `draw_gradient`.
+priv const RAMP: u64 = 1024
+
+/// How far along the gradient a place is. `along` is how far it is from the start in the direction
+/// of the end, and `across` to the side, both as shares of its length.
+@inline(always)
+priv fn GradientKind.share(k: GradientKind, along: f64, across: f64) -> f64 {
+    match k {
+        .Linear => along
+        .Radial => std.f64.sqrt(along * along + across * across)
+        .Angle => {
+            let turn = std.f64.atan2(across, along) / (2.0 * std.f64.PI)
+            if turn < 0.0 { turn + 1.0 } else { turn }
+        }
+        .Reflected => std.f64.abs(along)
+        .Diamond => std.f64.abs(along) + std.f64.abs(across)
+    }
+}
+
+/// Fills `area` with a gradient from one place to another, in pixels.
+pub fn Gradient.draw(g: Gradient, area: Area, from: shape.Point, to: shape.Point) -> Picture {
+    let out = Picture.clear(area)
+    let ramp: Vec<[f32; 4]> = [g.color_at(i.to_f32() / (RAMP - 1).to_f32()).multiplied() for i in 0..RAMP]
+    let way = to.minus(from)
+    let square = std.num.max(way.dot(way), 0.000000001)
+    let i: u64 = 0
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let p = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(from)
+            let share = std.num.clamp(g.kind.share(p.dot(way) / square, way.cross(p) / square), 0.0, 1.0).to_f32()
+            let spot = share * (RAMP - 1).to_f32()
+            let low = spot.to_u64()
+            let (a, b) = (ramp[low], ramp[std.num.min(low + 1, RAMP - 1)])
+            let noise = if g.has_dither { (chance(x, y) - 0.5) / 255.0 } else { 0.0 }
+            for k in 0..4u64 { out.pixels[i + k] = a[k] + (b[k] - a[k]) * (spot - low.to_f32()) }
+            let alpha = out.pixels[i + 3]
+            for k in 0..3u64 { out.pixels[i + k] = std.num.clamp(out.pixels[i + k] + noise * alpha, 0.0, alpha) }
+            i += 4
+        }
+    }
+    out
+}

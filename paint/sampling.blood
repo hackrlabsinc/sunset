@@ -1,0 +1,269 @@
+/// Pixels at other sizes and places.
+namespace paint
+
+/// The tile of a version that is half as large, or nothing if there is nothing in it.
+pub fn Tiles.halved_tile(t: Tiles, key: TileKey) -> Option<Vec<u16>> {
+    let from = Area { x: key.column * SIDE_I * 2, y: key.row * SIDE_I * 2, width: SIDE * 2, height: SIDE * 2 }
+    let has_any = for one in keys_in(from) { if t.by_key.contains(one) { break true } } else { false }
+    if !has_any { return .None }
+    let out: Vec<u16> = Vec.filled(SIDE * SIDE * t.channels, t.empty)
+    if t.channels == 1 {
+        let mask = t.read_mask(from)
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let i = y * 2 * from.width + x * 2
+                out[y * SIDE + x] = to_word((mask.values[i] + mask.values[i + 1] + mask.values[i + from.width] + mask.values[i + from.width + 1]) * 0.25)
+            }
+        }
+        return .Some(move out)
+    }
+    let p = t.read(from)
+    let stride = from.width * 4
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let (i, to) = (y * 2 * stride + x * 8, (y * SIDE + x) * 4)
+            let sum: [f32; 4] = [0.0; 4]
+            for k in 0..4u64 { sum[k] = p.pixels[i + k] + p.pixels[i + 4 + k] + p.pixels[i + stride + k] + p.pixels[i + stride + 4 + k] }
+            if sum[3] <= 0.0 { continue }
+            for k in 0..3u64 { out[to + k] = to_word(sum[k] / sum[3]) }
+            out[to + 3] = to_word(sum[3] * 0.25)
+        }
+    }
+    .Some(move out)
+}
+
+pub fn halved_key(key: TileKey) -> TileKey { TileKey { column: half_down(key.column), row: half_down(key.row) } }
+
+priv fn half_down(x: i64) -> i64 { if x >= 0 { x / 2 } else { -((1 - x) / 2) } }
+
+/// How to find the color between pixels.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Sampling {
+    /// The closest pixel, for sharp squares.
+    Nearest
+    Bilinear
+    /// Sharper than bilinear.
+    Bicubic
+}
+
+/// The weights of the four pixels around a place between the second and third.
+@inline(always)
+priv fn cubic_weights(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t)
+    [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3]
+}
+
+/// Reads the color at a place, where the middle of the first pixel is at 0.5.
+@inline(always)
+pub fn Picture.sample(p: Picture, x: f64, y: f64, how: Sampling) -> [f32; 4] {
+    if how == .Nearest { return p.at(std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64()) }
+    let (left, top) = (std.f64.floor(x - 0.5), std.f64.floor(y - 0.5))
+    let (tx, ty) = ((x - 0.5 - left).to_f32(), (y - 0.5 - top).to_f32())
+    let (column, row) = (left.to_i64(), top.to_i64())
+    let out: [f32; 4] = [0.0; 4]
+    if how == .Bilinear {
+        let weights = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+        for i in 0..4 {
+            let c = p.at(column + (i % 2).to_i64(), row + (i / 2).to_i64())
+            for k in 0..4u64 { out[k] += c[k] * weights[i] }
+        }
+        return out
+    }
+    let (wx, wy) = (cubic_weights(tx), cubic_weights(ty))
+    for j in 0..4 {
+        for i in 0..4 {
+            let c = p.at(column + i.to_i64() - 1, row + j.to_i64() - 1)
+            for k in 0..4u64 { out[k] += c[k] * wx[i] * wy[j] }
+        }
+    }
+    out[3] = std.num.clamp(out[3], 0.0, 1.0)
+    for k in 0..3u64 { out[k] = std.num.clamp(out[k], 0.0, out[3]) }
+    out
+}
+
+/// Draws a transformed picture. `back` gives the place in the source for each place in `area`. When
+/// the result is smaller, each pixel is the average of several samples.
+pub fn Picture.transformed(p: Picture, back: shape.Matrix, area: Area, how: Sampling) -> Picture {
+    let out = Picture.clear(area)
+    // How many pixels of the source one step to the side or down passes.
+    let (across, down) = (shape.at(back.a, back.b).length(), shape.at(back.c, back.d).length())
+    let columns = if how == .Nearest { 1 } else { std.num.clamp(std.f64.ceil(across - 0.01), 1.0, 16.0).to_u64() }
+    let rows = if how == .Nearest { 1 } else { std.num.clamp(std.f64.ceil(down - 0.01), 1.0, 16.0).to_u64() }
+    let share = 1.0 / (columns * rows).to_f32()
+    let i: u64 = 0
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            for sy in 0..rows {
+                for sx in 0..columns {
+                    let to = shape.at(x.to_f64() + (sx.to_f64() + 0.5) / columns.to_f64(), y.to_f64() + (sy.to_f64() + 0.5) / rows.to_f64())
+                    let from = back.apply(to)
+                    let c = p.sample(from.x, from.y, how)
+                    for k in 0..4u64 { out.pixels[i + k] += c[k] * share }
+                }
+            }
+            i += 4
+        }
+    }
+    out
+}
+
+/// The same for a mask, with `outside` around it.
+pub fn Mask.transformed(m: Mask, back: shape.Matrix, area: Area, outside: f32) -> Mask {
+    let out = Mask.filled(area, 0.0)
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let from = back.apply(shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
+            let (left, top) = (std.f64.floor(from.x - 0.5), std.f64.floor(from.y - 0.5))
+            let (tx, ty) = ((from.x - 0.5 - left).to_f32(), (from.y - 0.5 - top).to_f32())
+            let weights = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+            let sum: f32 = 0.0
+            for i in 0..4 {
+                let (column, row) = (left.to_i64() + (i % 2).to_i64(), top.to_i64() + (i / 2).to_i64())
+                sum += weights[i] * if m.area.contains(column, row) { m.values[m.area.index(column, row)] } else { outside }
+            }
+            out.values[area.index(x, y)] = sum
+        }
+    }
+    out
+}
+
+/// The area that a transform moves `area` to.
+pub fn Area.transformed(a: Area, m: shape.Matrix) -> Area {
+    if a.is_empty() { return a }
+    let b = m.apply_bounds(a.bounds())
+    // Rounding must not add a row of nothing.
+    Area.around(b.left + 0.0001, b.top + 0.0001, b.right - 0.0001, b.bottom - 0.0001)
+}
+
+pub fn Area.bounds(a: Area) -> shape.Bounds { shape.Bounds.of(a.x.to_f64(), a.y.to_f64(), a.width.to_f64(), a.height.to_f64()) }
+
+pub fn Area.of_bounds(b: shape.Bounds) -> Area { if b.is_nothing() { Area {} } else { Area.around(b.left, b.top, b.right, b.bottom) } }
+
+/// The source pixels that each pixel of a line covers, and how much of each.
+priv struct Span { first: i64, weights: Vec<f32> }
+
+/// Pixel `i` of the source goes from `offset + i * scale` to one `scale` further.
+priv fn spans(start: i64, count: u64, scale: f64, offset: f64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for i in 0..count {
+        let left = ((start + i.to_i64()).to_f64() - offset) / scale
+        let right = left + 1.0 / scale
+        // Tiny slices come from rounding.
+        let first = std.f64.floor(left + 0.00001)
+        let last = std.f64.ceil(right - 0.00001)
+        let weights: Vec<f32> = []
+        let at = first
+        while at < last {
+            weights.push(((std.num.min(at + 1.0, right) - std.num.max(at, left)) * scale).to_f32())
+            at += 1.0
+        }
+        out.push(Span { first: first.to_i64(), weights: move weights })
+    }
+    out
+}
+
+/// Draws the tiles at `scale`, moved by an offset in pixels of the result. Every pixel gets the
+/// average of what it covers, so large pixels stay sharp and small ones don't flicker.
+pub fn Tiles.draw(t: Tiles, area: Area, scale: f64, x: f64, y: f64) -> Picture {
+    if scale == 1.0 && x == std.f64.floor(x) && y == std.f64.floor(y) {
+        let p = t.read(area.moved(-x.to_i64(), -y.to_i64()))
+        p.area = area
+        return move p
+    }
+    let from = source_area(area, scale, x, y)
+    // Large areas without tiles are common.
+    let has_any = for key in keys_in(from) { if t.by_key.contains(key) { break true } } else { false }
+    if !has_any { return Picture.clear(area) }
+    Picture { area, pixels: scaled_values(t.read(from).pixels, from, 4, area, scale, x, y) }
+}
+
+pub fn Tiles.draw_mask(t: Tiles, area: Area, scale: f64, x: f64, y: f64) -> Mask {
+    if t.is_empty() { return Mask.filled(area, from_word(t.empty)) }
+    let from = source_area(area, scale, x, y)
+    Mask { area, values: scaled_values(t.read_mask(from).values, from, 1, area, scale, x, y) }
+}
+
+priv fn source_area(area: Area, scale: f64, x: f64, y: f64) -> Area {
+    if area.is_empty() { return Area {} }
+    Area.around((area.x.to_f64() - x) / scale, (area.y.to_f64() - y) / scale, (area.right().to_f64() - x) / scale, (area.bottom().to_f64() - y) / scale).grown(1)
+}
+
+priv fn scaled_values(values: [f32], from: Area, channels: u64, to: Area, scale: f64, x: f64, y: f64) -> Vec<f32> {
+    let (columns, rows) = (spans(to.x, to.width, scale, x), spans(to.y, to.height, scale, y))
+    let stride = to.width * channels
+    let wide: Vec<f32> = Vec.filled(from.height * stride, 0.0)
+    for row in 0..from.height {
+        let line = values[row * from.width * channels..(row + 1) * from.width * channels]
+        for i in 0..to.width {
+            let first = (columns[i].first - from.x).to_u64() * channels
+            for w in 0..columns[i].weights.len() {
+                let weight = columns[i].weights[w]
+                for c in 0..channels { wide[row * stride + i * channels + c] += line[first + w * channels + c] * weight }
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.filled(to.height * stride, 0.0)
+    for row in 0..to.height {
+        let first = (rows[row].first - from.y).to_u64()
+        for w in 0..rows[row].weights.len() {
+            let weight = rows[row].weights[w]
+            for i in 0..stride { out[row * stride + i] += wide[(first + w) * stride + i] * weight }
+        }
+    }
+    out
+}
+
+/// Draws the tiles after any transform, which goes from their pixels to those of `area`.
+pub fn Tiles.draw_transformed(t: Tiles, area: Area, m: shape.Matrix, how: Sampling) -> Picture {
+    let .Some(back) = m.inverse() else { return Picture.clear(area) }
+    let from = area.transformed(back).grown(3).common(t.area())
+    if from.is_empty() { return Picture.clear(area) }
+    t.read(from).transformed(back, area, how)
+}
+
+pub fn Tiles.draw_mask_transformed(t: Tiles, area: Area, m: shape.Matrix) -> Mask {
+    let outside = from_word(t.empty)
+    let .Some(back) = m.inverse() else { return Mask.filled(area, outside) }
+    t.read_mask(area.transformed(back).grown(3).common(t.area().grown(1))).transformed(back, area, outside)
+}
+
+/// Halves of halves, for drawing at small sizes.
+pub struct Pyramid { pub levels: Vec<Tiles> = [] }
+
+priv const LEVELS: u64 = 7
+
+/// The level to draw from at a scale. 0 is the full size.
+pub fn level_for(scale: f64) -> u64 {
+    let (level, left): (u64, f64) = (0, scale)
+    while left <= 0.5 && level < LEVELS { left = left * 2.0; level += 1 }
+    level
+}
+
+pub fn Pyramid.of(t: Tiles) -> Pyramid {
+    let out = Pyramid {}
+    for level in 0..LEVELS {
+        let next = Tiles { channels: t.channels, empty: t.empty }
+        let below: view Tiles = if level == 0 { t } else { out.levels[level - 1] }
+        for key in below.keys() {
+            let to = halved_key(key)
+            if next.by_key.contains(to) { continue }
+            if below.halved_tile(to) is .Some(tile) { next.by_key.insert(to, move tile) }
+        }
+        out.levels.push(move next)
+    }
+    out
+}
+
+/// Halves again after some tiles of `t` changed.
+pub fn Pyramid.update(mut p: Pyramid, t: Tiles, move keys: Vec<TileKey>) {
+    let changed = move keys
+    for level in 0..p.levels.len() {
+        let next: Vec<TileKey> = []
+        for key in changed { if !next.contains(halved_key(key)) { next.push(halved_key(key)) } }
+        for key in next {
+            let tile = if level == 0 { t.halved_tile(key) } else { p.levels[level - 1].halved_tile(key) }
+            let _ = p.levels[level].swap(TileChange { key, tile: move tile })
+        }
+        changed = move next
+    }
+}

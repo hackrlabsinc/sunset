@@ -63,6 +63,15 @@ pub fn Picture.fade_by(mut p: Picture, mask: Mask) {
 
 pub fn Picture.fade(mut p: Picture, by: f32) { if by != 1.0 { for value in mut p.pixels { value *= by } } }
 
+/// Makes every pixel opaque, with the color that it had.
+pub fn Picture.make_solid(mut p: Picture) {
+    for i in 0..p.area.pixels() {
+        let a = p.pixels[i * 4 + 3]
+        if a > 0.0 { for k in 0..3u64 { p.pixels[i * 4 + k] /= a } }
+        p.pixels[i * 4 + 3] = 1.0
+    }
+}
+
 pub fn Picture.alpha(p: Picture) -> Mask { Mask { area: p.area, values: [p.pixels[i * 4 + 3] for i in 0..p.area.pixels()] } }
 
 pub fn Picture.is_clear(p: Picture) -> bool {

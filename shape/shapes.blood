@@ -11,7 +11,7 @@ pub fn polygon(points: [Point]) -> Path {
 }
 
 /// A rectangle with round corners, clockwise from the top left. Radii that don't fit get smaller.
-pub fn rounded_rectangle(b: Bounds, radii: [f64; 4]) -> Path {
+pub fn rounded_rectangle(b: Bounds, radii: [f64]) -> Path {
     let fit: f64 = 1.0
     let sides = [(b.width(), radii[0] + radii[1]), (b.height(), radii[1] + radii[2]), (b.width(), radii[2] + radii[3]), (b.height(), radii[3] + radii[0])]
     for (side, both) in sides { if both > side && both > 0.0 { fit = std.num.min(fit, side / both) } }

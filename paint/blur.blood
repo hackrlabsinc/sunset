@@ -1,0 +1,160 @@
+/// Soft edges, and distances to edges.
+namespace paint
+
+/// The boxes whose averages, one after another, come close to a bell curve.
+priv fn box_sizes(radius: f32) -> [u64; 3] {
+    // The width of a box that spreads as much as a third of the curve.
+    let ideal = std.f32.sqrt(4.0 * radius * radius + 1.0)
+    let low = std.f32.floor(ideal).to_u64()
+    if low % 2 == 0 { low -= 1 }
+    let l = low.to_f32()
+    let small = std.f32.round((12.0 * radius * radius - 3.0 * l * l - 12.0 * l - 9.0) / (-4.0 * l - 4.0))
+    let out: [u64; 3] = [low; 3]
+    for i in 0..3 { if i.to_f32() >= small { out[i] = low + 2 } }
+    out
+}
+
+/// How many pixels away a blur with this radius still reaches.
+pub fn blur_reach(radius: f32) -> u64 {
+    if radius <= 0.05 { return 0 }
+    let sum: u64 = 0
+    for size in box_sizes(radius) { sum += size / 2 }
+    sum + 1
+}
+
+/// Averages along rows of `width` pixels. The nearest pixel counts for those outside.
+priv fn box_rows(from: [f32], mut to: [f32], width: u64, channels: u64, size: u64) {
+    let half = size / 2
+    let share = 1.0 / size.to_f32()
+    let stride = width * channels
+    for row in 0..from.len() / stride {
+        let line = from[row * stride..(row + 1) * stride]
+        for c in 0..channels {
+            let (first, last) = (line[c], line[(width - 1) * channels + c])
+            let sum = first * (half + 1).to_f32()
+            for i in 0..half { sum += if i < width { line[i * channels + c] } else { last } }
+            for x in 0..width {
+                sum += if x + half < width { line[(x + half) * channels + c] } else { last }
+                to[row * stride + x * channels + c] = sum * share
+                sum -= if x >= half { line[(x - half) * channels + c] } else { first }
+            }
+        }
+    }
+}
+
+/// Averages along columns, a row at a time so that memory is read in order.
+priv fn box_columns(from: [f32], mut to: [f32], stride: u64, size: u64) {
+    let half = size / 2
+    let share = 1.0 / size.to_f32()
+    let height = from.len() / stride
+    let last = (height - 1) * stride
+    let sums: Vec<f32> = [from[i] * (half + 1).to_f32() for i in 0..stride]
+    for y in 0..half {
+        let at = if y < height { y * stride } else { last }
+        for i in 0..stride { sums[i] += from[at + i] }
+    }
+    for y in 0..height {
+        let added = if y + half < height { (y + half) * stride } else { last }
+        let gone = if y >= half { (y - half) * stride } else { 0 }
+        for i in 0..stride {
+            sums[i] += from[added + i]
+            to[y * stride + i] = sums[i] * share
+            sums[i] -= from[gone + i]
+        }
+    }
+}
+
+/// Blurs rows of pixels, each with `channels` numbers. `radius` is the standard deviation.
+pub fn blur_values(mut values: Vec<f32>, width: u64, channels: u64, radius_x: f32, radius_y: f32) {
+    if width == 0 || values.is_empty() { return }
+    let spare: Vec<f32> = Vec.filled(values.len(), 0.0)
+    if radius_x > 0.05 {
+        for size in box_sizes(radius_x) {
+            if size < 2 { continue }
+            box_rows(values, mut spare.view_of_mut(), width, channels, size)
+            std.mem.swap(mut values, mut spare)
+        }
+    }
+    if radius_y > 0.05 {
+        for size in box_sizes(radius_y) {
+            if size < 2 { continue }
+            box_columns(values, mut spare.view_of_mut(), width * channels, size)
+            std.mem.swap(mut values, mut spare)
+        }
+    }
+}
+
+pub fn Mask.blur(mut m: Mask, radius: f32) { blur_values(mut m.values, m.area.width, 1, radius, radius) }
+
+pub fn Picture.blur(mut p: Picture, radius: f32) { blur_values(mut p.pixels, p.area.width, 4, radius, radius) }
+
+priv const FAR: f32 = 1.0e12
+
+/// The squared distances along one line, from those of its pixels alone.
+priv fn distance_line(f: [f32], mut out: [f32], mut places: [u64], mut borders: [f32]) {
+    let count = f.len()
+    let k: u64 = 0
+    places[0] = 0
+    borders[0] = -FAR
+    borders[1] = FAR
+    for q in 1..count {
+        let s: f32 = 0.0
+        loop {
+            let p = places[k]
+            s = ((f[q] + (q * q).to_f32()) - (f[p] + (p * p).to_f32())) / (2.0 * (q.to_f32() - p.to_f32()))
+            if s > borders[k] || k == 0 { break }
+            k -= 1
+        }
+        if s > borders[k] { k += 1 }
+        places[k] = q
+        borders[k] = if k == 0 { -FAR } else { s }
+        borders[k + 1] = FAR
+    }
+    k = 0
+    for q in 0..count {
+        while borders[k + 1] < q.to_f32() { k += 1 }
+        let away = q.to_f32() - places[k].to_f32()
+        out[q] = away * away + f[places[k]]
+    }
+}
+
+/// How far each pixel is from the nearest one that `m` covers. Pixels that are covered in part
+/// count as edges, so the result is smooth. It is 0 inside.
+pub fn Mask.distance(m: Mask) -> Mask {
+    let (width, height) = (m.area.width, m.area.height)
+    if width == 0 || height == 0 { return Mask { area: m.area } }
+    let squares: Vec<f32> = []
+    for value in m.values {
+        let gap = std.num.clamp(1.0 - value, 0.0, 1.0)
+        squares.push(if value <= 0.0 { FAR } else { gap * gap })
+    }
+    let longest = std.num.max(width, height)
+    let line: Vec<f32> = Vec.filled(longest, 0.0)
+    let done: Vec<f32> = Vec.filled(longest, 0.0)
+    let places: Vec<u64> = Vec.filled(longest, 0)
+    let borders: Vec<f32> = Vec.filled(longest + 1, 0.0)
+    for x in 0..width {
+        for y in 0..height { line[y] = squares[y * width + x] }
+        distance_line(line.view_of()[0..height], mut done.view_of_mut(), mut places.view_of_mut(), mut borders.view_of_mut())
+        for y in 0..height { squares[y * width + x] = done[y] }
+    }
+    for y in 0..height {
+        for x in 0..width { line[x] = squares[y * width + x] }
+        distance_line(line.view_of()[0..width], mut done.view_of_mut(), mut places.view_of_mut(), mut borders.view_of_mut())
+        for x in 0..width { squares[y * width + x] = std.f32.sqrt(done[x]) }
+    }
+    Mask { area: m.area, values: move squares }
+}
+
+/// Makes what is covered larger by this many pixels, or smaller if it is below 0, with round corners.
+pub fn Mask.grow(mut m: Mask, by: f32) {
+    if by == 0.0 { return }
+    if by < 0.0 { for value in mut m.values { value = 1.0 - value } }
+    let reach = std.f32.abs(by)
+    let distances = m.distance()
+    for i in 0..m.values.len() {
+        let covered = std.num.clamp(reach + 1.0 - distances.values[i], 0.0, 1.0)
+        m.values[i] = std.num.max(m.values[i], covered)
+        if by < 0.0 { m.values[i] = 1.0 - m.values[i] }
+    }
+}

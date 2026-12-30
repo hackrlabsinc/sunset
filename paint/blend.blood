@@ -126,6 +126,17 @@ pub fn Picture.blend(mut below: Picture, above: Picture, mode: Blend, opacity: f
     for i in 0..count { blend_pixel(mut to, from, i * 4, mode, opacity, keeps_alpha) }
 }
 
+/// Puts a smaller picture over a part of `below`.
+pub fn Picture.blend_part(mut below: Picture, above: Picture, mode: Blend, opacity: f32) {
+    if below.area == above.area { return below.blend(above, mode, opacity, false) }
+    let part = below.part(above.area)
+    part.blend(above, mode, opacity, false)
+    for y in part.area.y..part.area.bottom() {
+        let (from, to) = (part.area.index(part.area.x, y) * 4, below.area.index(part.area.x, y) * 4)
+        for i in 0..part.area.width * 4 { below.pixels[to + i] = part.pixels[from + i] }
+    }
+}
+
 @inline(always)
 priv fn blend_pixel(mut to: [f32], from: [f32], i: u64, mode: Blend, opacity: f32, keeps_alpha: bool) {
     let (raw, under) = (from[i + 3], to[i + 3])

@@ -1,0 +1,22 @@
+/// Changes of pixels that look at their surroundings.
+namespace paint
+
+@derive(Eq, Show, std.Json)
+pub enum Filter {
+    GaussianBlur { radius: f32 }
+}
+
+pub fn Filter.title(f: Filter) -> str { match f { .GaussianBlur { .. } => "Gaussian blur" } }
+
+/// How many pixels around a pixel can change it.
+pub fn Filter.reach(f: Filter) -> u64 { match f { .GaussianBlur { radius } => blur_reach(radius) } }
+
+/// The same filter for a picture that is `by` times as large.
+pub fn Filter.scaled(f: Filter, by: f32) -> Filter { match f { .GaussianBlur { radius } => .GaussianBlur { radius: radius * by } } }
+
+/// Filters a picture, which has `reach` more pixels on each side than what is needed. `frame` is
+/// where the whole layer is, for filters that have a middle.
+pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
+    let _ = frame
+    match f { .GaussianBlur { radius } => p.blur(radius) }
+}
