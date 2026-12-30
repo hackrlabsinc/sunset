@@ -1,0 +1,15 @@
+/// Opens and saves documents, pictures and drawings.
+Package {
+    name: "files"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "shape" }
+        Dep { name: "paint" }
+        Dep { name: "lettering", allow_ffi: true }
+        Dep { name: "document" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

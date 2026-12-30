@@ -1,0 +1,12 @@
+/// The document: layers and objects in one tree, their history, and how they become pixels.
+Package {
+    name: "document"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "shape" }
+        Dep { name: "paint" }
+        Dep { name: "lettering", allow_ffi: true }
+    ]
+}

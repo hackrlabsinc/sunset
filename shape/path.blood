@@ -1,0 +1,238 @@
+/// Paths of cubic curves, as the pen tool edits them.
+namespace shape
+
+/// A point of a path, with the handles that bend the curves before and after it. A handle at the
+/// anchor itself makes that side straight. All three are places, not offsets.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Anchor {
+    pub point: Point
+    pub before: Point
+    pub after: Point
+    /// Whether moving one handle turns the other one with it.
+    pub is_smooth: bool = false
+}
+
+pub fn Anchor.corner(point: Point) -> Anchor { Anchor { point, before: point, after: point } }
+
+/// An anchor with handles that mirror each other. `after` is the place of the second one.
+pub fn Anchor.smooth(point: Point, after: Point) -> Anchor {
+    Anchor { point, before: point.times(2.0).minus(after), after, is_smooth: true }
+}
+
+pub fn Anchor.has_before(a: Anchor) -> bool { a.before != a.point }
+pub fn Anchor.has_after(a: Anchor) -> bool { a.after != a.point }
+
+pub fn Anchor.moved(a: Anchor, by: Point) -> Anchor {
+    Anchor { point: a.point.plus(by), before: a.before.plus(by), after: a.after.plus(by), is_smooth: a.is_smooth }
+}
+
+pub fn Anchor.transformed(a: Anchor, m: Matrix) -> Anchor {
+    Anchor { point: m.apply(a.point), before: m.apply(a.before), after: m.apply(a.after), is_smooth: a.is_smooth }
+}
+
+pub fn Anchor.reversed(a: Anchor) -> Anchor { Anchor { before: a.after, after: a.before, ..a } }
+
+/// One line without gaps.
+@derive(Eq, Show, std.Json)
+pub struct Contour {
+    pub anchors: Vec<Anchor> = []
+    pub is_closed: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Path { pub contours: Vec<Contour> = [] }
+
+/// Which parts between crossing lines are inside.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FillRule { NonZero, EvenOdd }
+
+/// A cubic curve.
+@derive(Copy, Eq, Show)
+pub struct Cubic { pub a: Point, pub b: Point, pub c: Point, pub d: Point }
+
+pub fn Cubic.line(from: Point, to: Point) -> Cubic { Cubic { a: from, b: from, c: to, d: to } }
+
+pub fn Cubic.is_straight(q: Cubic) -> bool { q.a == q.b && q.c == q.d }
+
+pub fn Cubic.at(q: Cubic, t: f64) -> Point {
+    let u = 1.0 - t
+    let (i, j, k, l) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    Point { x: q.a.x * i + q.b.x * j + q.c.x * k + q.d.x * l, y: q.a.y * i + q.b.y * j + q.c.y * k + q.d.y * l }
+}
+
+/// The direction at `t`, as long as the curve is fast there.
+pub fn Cubic.slope(q: Cubic, t: f64) -> Point {
+    let u = 1.0 - t
+    let raw = q.b.minus(q.a).times(3.0 * u * u).plus(q.c.minus(q.b).times(6.0 * u * t)).plus(q.d.minus(q.c).times(3.0 * t * t))
+    if raw.length() > 0.000000001 { return raw }
+    // At a handle that lies on its anchor, the next handle gives the direction.
+    if t < 0.5 { q.c.minus(q.a) } else { q.d.minus(q.b) }
+}
+
+/// The two halves that meet at `t`.
+pub fn Cubic.split(q: Cubic, t: f64) -> (Cubic, Cubic) {
+    let (ab, bc, cd) = (q.a.mix(q.b, t), q.b.mix(q.c, t), q.c.mix(q.d, t))
+    let (abc, bcd) = (ab.mix(bc, t), bc.mix(cd, t))
+    let middle = abc.mix(bcd, t)
+    (Cubic { a: q.a, b: ab, c: abc, d: middle }, Cubic { a: middle, b: bcd, c: cd, d: q.d })
+}
+
+/// The part from `from` to `to`.
+pub fn Cubic.part(q: Cubic, from: f64, to: f64) -> Cubic {
+    let (_, rest) = q.split(from)
+    if to >= 1.0 { return rest }
+    let (kept, _) = rest.split((to - from) / (1.0 - from))
+    kept
+}
+
+pub fn Cubic.reversed(q: Cubic) -> Cubic { Cubic { a: q.d, b: q.c, c: q.b, d: q.a } }
+
+pub fn Cubic.transformed(q: Cubic, m: Matrix) -> Cubic { Cubic { a: m.apply(q.a), b: m.apply(q.b), c: m.apply(q.c), d: m.apply(q.d) } }
+
+/// The exact bounds, not those of the handles.
+pub fn Cubic.bounds(q: Cubic) -> Bounds {
+    let out = Bounds.between(q.a, q.d)
+    if q.is_straight() { return out }
+    for is_x in [true, false] {
+        let (p0, p1, p2, p3) = if is_x { (q.a.x, q.b.x, q.c.x, q.d.x) } else { (q.a.y, q.b.y, q.c.y, q.d.y) }
+        // Where the derivative is 0.
+        let (i, j, k) = (-p0 + 3.0 * p1 - 3.0 * p2 + p3, 2.0 * (p0 - 2.0 * p1 + p2), p1 - p0)
+        for t in roots(i, j, k) { if t > 0.0 && t < 1.0 { out = out.with_point(q.at(t)) } }
+    }
+    out
+}
+
+/// The solutions of `a * x * x + b * x + c = 0`. A missing one is -1.
+fn roots(a: f64, b: f64, c: f64) -> [f64; 2] {
+    if std.f64.abs(a) < 0.000000000001 {
+        if std.f64.abs(b) < 0.000000000001 { return [-1.0, -1.0] }
+        return [-c / b, -1.0]
+    }
+    let inner = b * b - 4.0 * a * c
+    if inner < 0.0 { return [-1.0, -1.0] }
+    let root = std.f64.sqrt(inner)
+    [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)]
+}
+
+/// How many curves it has.
+pub fn Contour.len(c: Contour) -> u64 {
+    if c.anchors.is_empty() { 0 } else if c.is_closed && c.anchors.len() > 1 { c.anchors.len() } else { c.anchors.len() - 1 }
+}
+
+/// The curve after the anchor at `index`.
+pub fn Contour.curve(c: Contour, index: u64) -> Cubic {
+    let from = c.anchors[index]
+    let to = c.anchors[(index + 1) % c.anchors.len()]
+    Cubic { a: from.point, b: from.after, c: to.before, d: to.point }
+}
+
+pub fn Contour.curves(c: Contour) -> Vec<Cubic> { [c.curve(i) for i in 0..c.len()] }
+
+/// Joins curves that each start where the one before ends.
+pub fn Contour.from_curves(curves: [Cubic], is_closed: bool) -> Contour {
+    let anchors: Vec<Anchor> = []
+    for i in 0..curves.len() {
+        let curve = curves[i]
+        let before = if i > 0 { curves[i - 1].c } else if is_closed { curves[curves.len() - 1].c } else { curve.a }
+        anchors.push(Anchor { point: curve.a, before, after: curve.b, is_smooth: is_smooth_join(before, curve.a, curve.b) })
+    }
+    if !is_closed && !curves.is_empty() {
+        let last = curves[curves.len() - 1]
+        anchors.push(Anchor { point: last.d, before: last.c, after: last.d })
+    }
+    Contour { anchors: move anchors, is_closed }
+}
+
+/// Whether both handles are on one line through the anchor, on different sides.
+fn is_smooth_join(before: Point, point: Point, after: Point) -> bool {
+    let (a, b) = (point.minus(before).unit(), after.minus(point).unit())
+    a != (Point {}) && b != (Point {}) && a.dot(b) > 0.99999
+}
+
+pub fn Contour.reversed(c: Contour) -> Contour {
+    let anchors: Vec<Anchor> = []
+    let count = c.anchors.len()
+    for i in 0..count { anchors.push(c.anchors[count - 1 - i].reversed()) }
+    Contour { anchors: move anchors, is_closed: c.is_closed }
+}
+
+pub fn Contour.transformed(c: Contour, m: Matrix) -> Contour {
+    Contour { anchors: [anchor.transformed(m) for anchor in c.anchors], is_closed: c.is_closed }
+}
+
+pub fn Contour.bounds(c: Contour) -> Bounds {
+    let out = Bounds.nothing()
+    if c.anchors.len() == 1 { return out.with_point(c.anchors[0].point) }
+    for i in 0..c.len() { out = out.with(c.curve(i).bounds()) }
+    out
+}
+
+/// Adds an anchor in the middle of a curve without changing the line.
+pub fn Contour.insert(mut c: Contour, index: u64, t: f64) {
+    let (first, second) = c.curve(index).split(t)
+    let next = (index + 1) % c.anchors.len()
+    let is_straight = c.curve(index).is_straight()
+    c.anchors[index].after = if is_straight { first.a } else { first.b }
+    c.anchors[next].before = if is_straight { second.d } else { second.c }
+    let added = if is_straight { Anchor.corner(first.d) } else { Anchor { point: first.d, before: first.c, after: second.b, is_smooth: true } }
+    try { c.anchors.insert(index + 1, added)? } catch { std.NotFound { .. } => c.anchors.push(added) }
+}
+
+pub fn Path.of(move contour: Contour) -> Path { Path { contours: [move contour] } }
+
+pub fn Path.is_empty(p: Path) -> bool {
+    for contour in p.contours { if !contour.anchors.is_empty() { return false } }
+    true
+}
+
+pub fn Path.bounds(p: Path) -> Bounds {
+    let out = Bounds.nothing()
+    for contour in p.contours { out = out.with(contour.bounds()) }
+    out
+}
+
+pub fn Path.transformed(p: Path, m: Matrix) -> Path { Path { contours: [contour.transformed(m) for contour in p.contours] } }
+
+pub fn Path.reversed(p: Path) -> Path { Path { contours: [contour.reversed() for contour in p.contours] } }
+
+pub fn Path.anchor_count(p: Path) -> u64 {
+    let count: u64 = 0
+    for contour in p.contours { count += contour.anchors.len() }
+    count
+}
+
+/// Starts a new contour at `to`.
+pub fn Path.move_to(mut p: Path, to: Point) { p.contours.push(Contour { anchors: [Anchor.corner(to)] }) }
+
+pub fn Path.line_to(mut p: Path, to: Point) {
+    if p.contours.is_empty() { return p.move_to(to) }
+    let last = p.contours.len() - 1
+    p.contours[last].anchors.push(Anchor.corner(to))
+}
+
+pub fn Path.curve_to(mut p: Path, b: Point, c: Point, to: Point) {
+    if p.contours.is_empty() { p.move_to(b) }
+    let last = p.contours.len() - 1
+    let end = p.contours[last].anchors.len() - 1
+    p.contours[last].anchors[end].after = b
+    let start = p.contours[last].anchors[end]
+    p.contours[last].anchors[end].is_smooth = is_smooth_join(start.before, start.point, start.after)
+    p.contours[last].anchors.push(Anchor { point: to, before: c, after: to })
+}
+
+/// Closes the last contour. An end on top of the start becomes one anchor.
+pub fn Path.close(mut p: Path) {
+    if p.contours.is_empty() { return }
+    let last = p.contours.len() - 1
+    p.contours[last].is_closed = true
+    let count = p.contours[last].anchors.len()
+    if count < 2 { return }
+    let (first, end) = (p.contours[last].anchors[0], p.contours[last].anchors[count - 1])
+    if first.point.distance(end.point) > 0.000001 { return }
+    p.contours[last].anchors.truncate(count - 1)
+    p.contours[last].anchors[0].before = end.before
+    p.contours[last].anchors[0].is_smooth = is_smooth_join(end.before, first.point, first.after)
+}
+
+/// Adds the contours of another path.
+pub fn Path.append(mut p: Path, move other: Path) { for contour in move other.contours { p.contours.push(move contour) } }

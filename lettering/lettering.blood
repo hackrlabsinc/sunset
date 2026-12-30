@@ -1,0 +1,127 @@
+/// Text as outlines, so that it can be drawn at any size and become paths.
+namespace lettering
+
+pub shareable extern service Native {
+    priv fn measure(text: [u8], family: [u8], style: u32, size: f32, tracking: f32, features: [u8], mut ascent: f32, mut descent: f32) -> f32 = "sunset_text_measure"
+    priv fn outline(text: [u8], family: [u8], style: u32, size: f32, tracking: f32, features: [u8], mut numbers: [f32]) -> u64 = "sunset_text_outline"
+    priv fn families(mut out: [u8]) -> u64 = "sunset_text_families"
+    priv fn styles(family: [u8], mut out: [u32]) -> u64 = "sunset_text_styles"
+}
+
+/// A font. `sans-serif`, `serif` and `monospace` are families that every system has.
+@derive(Eq, Show, std.Json)
+pub struct Face {
+    pub family: str = "sans-serif"
+    /// From 100 for thin to 900 for black.
+    pub weight: u32 = 400
+    pub is_italic: bool = false
+}
+
+priv const ITALIC: u32 = 65536
+
+priv fn Face.style(f: Face) -> u32 { std.num.clamp(f.weight, 1, 1000) + if f.is_italic { ITALIC } else { 0 } }
+
+/// Ends with a zero byte, for C.
+priv fn c_text(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    out.push(0)
+    out
+}
+
+priv fn Face.name(f: Face) -> Vec<u8> { c_text(if f.family.is_empty() { "sans-serif" } else { f.family }) }
+
+/// How to set a piece of text with one style. Sizes are in pixels.
+@derive(Eq, Show, std.Json)
+pub struct Type {
+    pub face: Face = Face {}
+    pub size: f64 = 48.0
+    /// Added after each letter, in thousandths of `size`.
+    pub tracking: f64 = 0.0
+    /// OpenType features such as `smcp` or `liga=0`.
+    pub features: Vec<str> = []
+}
+
+priv fn Type.gap(t: Type) -> f32 { (t.tracking * t.size / 1000.0).to_f32() }
+
+@derive(Copy, Eq, Show)
+pub struct Extent { pub width: f64, pub ascent: f64, pub descent: f64 }
+
+/// The size of one line.
+pub fn measure(line: str, t: Type) -> Extent needs { Native } {
+    let (ascent, descent): (f32, f32) = (0.0, 0.0)
+    let width = Native.measure(line, t.face.name(), t.face.style(), t.size.to_f32(), t.gap(), c_text(std.text.join(t.features, ",")), mut ascent, mut descent)
+    Extent { width: width.to_f64(), ascent: ascent.to_f64(), descent: descent.to_f64() }
+}
+
+/// A letter, or several that became one shape.
+pub struct Glyph {
+    /// The byte of the text that it starts at.
+    pub start: u64
+    /// Where it goes on the baseline, and how far the next one is.
+    pub x: f64
+    pub advance: f64
+    pub path: shape.Path = shape.Path {}
+}
+
+/// The outlines of one line, with the baseline at 0.
+pub fn outline(line: str, t: Type) -> Vec<Glyph> needs { Native } {
+    if line.is_empty() { return [] }
+    let numbers: Vec<f32> = Vec.filled(256 + line.len() * 160, 0.0)
+    let count = write_outline(line, t, mut numbers)
+    if count > numbers.len() {
+        numbers = Vec.filled(count, 0.0)
+        count = write_outline(line, t, mut numbers)
+    }
+    read_outline(numbers.view_of()[0..count])
+}
+
+priv fn write_outline(line: str, t: Type, mut numbers: Vec<f32>) -> u64 needs { Native } {
+    Native.outline(line, t.face.name(), t.face.style(), t.size.to_f32(), t.gap(), c_text(std.text.join(t.features, ",")), mut numbers.view_of_mut())
+}
+
+/// The commands of `OutlineCommand` in `native/text.c`.
+priv fn read_outline(n: [f32]) -> Vec<Glyph> {
+    let glyphs: Vec<Glyph> = []
+    let i: u64 = 0
+    while i < n.len() {
+        let command = n[i].to_u32()
+        if command == 0 {
+            glyphs.push(Glyph { start: n[i + 1].to_u64(), x: n[i + 2].to_f64(), advance: n[i + 3].to_f64() })
+            i += 4
+            continue
+        }
+        let last = glyphs.len() - 1
+        if command == 1 {
+            // Fonts leave out the line back to the start.
+            glyphs[last].path.close()
+            glyphs[last].path.move_to(place(n, i + 1))
+            i += 3
+        } else if command == 2 {
+            glyphs[last].path.line_to(place(n, i + 1))
+            i += 3
+        } else {
+            glyphs[last].path.curve_to(place(n, i + 1), place(n, i + 3), place(n, i + 5))
+            i += 7
+        }
+    }
+    for glyph in mut glyphs { glyph.path.close() }
+    glyphs
+}
+
+priv fn place(n: [f32], i: u64) -> shape.Point { shape.at(n[i].to_f64(), n[i + 1].to_f64()) }
+
+priv const FAMILIES_SIZE: u64 = 262_144
+
+/// The names of the installed families, sorted.
+pub fn families() -> Vec<str> needs { Native } {
+    let names: Vec<u8> = Vec.filled(FAMILIES_SIZE, 0)
+    let length = Native.families(mut names.view_of_mut())
+    [name.clone() for name in std.text.from_utf8_lossy(names.view_of()[0..length]).lines() if !name.is_empty()]
+}
+
+/// The weights of a family, upright ones first, each with whether it is italic.
+pub fn styles(family: str) -> Vec<(u32, bool)> needs { Native } {
+    let found: Vec<u32> = Vec.filled(64, 0)
+    let count = Native.styles(c_text(family), mut found.view_of_mut())
+    [(found[i] % ITALIC, found[i] >= ITALIC) for i in 0..count]
+}

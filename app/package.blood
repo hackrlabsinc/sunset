@@ -1,0 +1,16 @@
+/// The Sunset window.
+Package {
+    name: "sunset"
+    version: "0.1.0"
+    entry: "sunset.main"
+    deps: [
+        Dep { name: "shape" }
+        Dep { name: "paint" }
+        Dep { name: "lettering", allow_ffi: true }
+        Dep { name: "document" }
+        Dep { name: "files" }
+        // BloodyUI v1.3.0.
+        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "24b0004329e90ca6ba076f4f5f41f8826bb92579", path: "lib" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

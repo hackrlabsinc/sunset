@@ -1,0 +1,7 @@
+/// Pixels: tiles, blending, brushes, selections, adjustments and filters.
+Package {
+    name: "paint"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+}

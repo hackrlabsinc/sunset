@@ -1,0 +1,28 @@
+namespace lettering
+
+test "text becomes closed outlines above the baseline" {
+    provide { Native } {
+        let glyphs = outline("Hi", Type { size: 100.0 })
+        assert glyphs.len() == 2
+        let bounds = glyphs[0].path.bounds()
+        assert bounds.top < -60.0 && bounds.bottom > -2.0 && bounds.bottom < 2.0
+        assert glyphs[1].x > 50.0
+        for contour in glyphs[1].path.contours { assert contour.is_closed }
+    }
+}
+
+test "a heavier weight is wider" {
+    provide { Native } {
+        let thin = measure("Hamburg", Type { size: 100.0, face: Face { weight: 300 } })
+        let bold = measure("Hamburg", Type { size: 100.0, face: Face { weight: 800 } })
+        assert bold.width > thin.width
+    }
+}
+
+test "tracking adds the same gap after each letter" {
+    provide { Native } {
+        let plain = measure("abc", Type { size: 100.0 })
+        let wide = measure("abc", Type { size: 100.0, tracking: 100.0 })
+        assert std.f64.abs(wide.width - plain.width - 30.0) < 0.1
+    }
+}

@@ -1,0 +1,23 @@
+/// Opens the window.
+namespace sunset
+
+pub enum Msg { Quit }
+
+pub struct App { pub is_dark: bool = true }
+
+fn draw(app: App, mut v: ui.View<Msg>) {
+    let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
+    bloodyui.text(mut v, t, "name", "Sunset", bloodyui.css("text-sm"))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks } {
+        let window = ui.Window.open(1480.0, 940.0, "Sunset", .Dark, ui.SurfaceMode.Standard {})
+        if !window.is_open() { return 2 }
+        defer window.close()
+        let scene = ui.Scene.new<Msg>(1480.0, 940.0)
+        let app = App {}
+        bloodyui.run(mut window, mut scene, mut app, draw, { mut _app, move msg, move cmds => match msg { .Quit => { cmds.quit(); move cmds } } })
+        0
+    }
+}

@@ -1,0 +1,12 @@
+/// Turns text into outlines of glyphs.
+Package {
+    name: "lettering"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "shape" }]
+    ffi: .Some { value: Ffi {
+        symbols: ["sunset_text_*"]
+        common: Link { c_sources: ["native/text.c"], c_flags: ["-std=c23"] }
+        linux: Link { libs: ["optional=freetype", "optional=harfbuzz", "optional=fontconfig"] }
+    } }
+}

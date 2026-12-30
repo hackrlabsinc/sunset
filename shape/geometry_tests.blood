@@ -1,0 +1,43 @@
+namespace shape
+
+fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+test "a matrix and its inverse cancel out" {
+    let m = Matrix.turning(0.7).then(Matrix.scaling(2.0, 0.5)).then(Matrix.moving(at(10.0, -4.0)))
+    let .Some(back) = m.inverse() else { assert false; return }
+    let p = back.apply(m.apply(at(3.0, 8.0)))
+    assert is_near(p.x, 3.0) && is_near(p.y, 8.0)
+}
+
+test "a transform around a point leaves that point alone" {
+    let p = Matrix.turning(1.2).around(at(5.0, 6.0)).apply(at(5.0, 6.0))
+    assert is_near(p.x, 5.0) && is_near(p.y, 6.0)
+}
+
+test "the bounds of a curve are those of the line, not of its handles" {
+    let curve = Cubic { a: at(0.0, 0.0), b: at(0.0, 10.0), c: at(10.0, 10.0), d: at(10.0, 0.0) }
+    let bounds = curve.bounds()
+    assert is_near(bounds.bottom, 7.5) && is_near(bounds.top, 0.0)
+}
+
+test "an inserted anchor keeps the line" {
+    let path = Path {}
+    path.move_to(at(0.0, 0.0))
+    path.curve_to(at(0.0, 10.0), at(10.0, 10.0), at(10.0, 0.0))
+    let before = path.contours[0].curve(0).at(0.25)
+    path.contours[0].insert(0, 0.5)
+    assert path.contours[0].anchors.len() == 3
+    let after = path.contours[0].curve(0).at(0.5)
+    assert is_near(before.x, after.x) && is_near(before.y, after.y)
+}
+
+test "closing a path merges an end on the start" {
+    let path = Path {}
+    path.move_to(at(0.0, 0.0))
+    path.line_to(at(4.0, 0.0))
+    path.line_to(at(4.0, 4.0))
+    path.line_to(at(0.0, 0.0))
+    path.close()
+    assert path.contours[0].anchors.len() == 3
+    assert path.contours[0].len() == 3
+}

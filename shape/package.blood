@@ -1,0 +1,6 @@
+/// Vector geometry: paths, and everything that measures, combines, outlines or fills them.
+Package {
+    name: "shape"
+    version: "0.1.0"
+    caps: []
+}

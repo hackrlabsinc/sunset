@@ -1,0 +1,153 @@
+/// Points, rectangles and transforms. Everything is in pixels of the document, with y going down.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub fn at(x: f64, y: f64) -> Point { Point { x, y } }
+
+pub fn Point.plus(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+pub fn Point.minus(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+pub fn Point.times(a: Point, by: f64) -> Point { Point { x: a.x * by, y: a.y * by } }
+pub fn Point.dot(a: Point, b: Point) -> f64 { a.x * b.x + a.y * b.y }
+pub fn Point.cross(a: Point, b: Point) -> f64 { a.x * b.y - a.y * b.x }
+pub fn Point.length(a: Point) -> f64 { std.f64.sqrt(a.x * a.x + a.y * a.y) }
+pub fn Point.distance(a: Point, b: Point) -> f64 { a.minus(b).length() }
+pub fn Point.mix(a: Point, b: Point, t: f64) -> Point { Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// The same direction with a length of 1, or nothing for a point at the origin.
+pub fn Point.unit(a: Point) -> Point {
+    let length = a.length()
+    if length < 0.000000000001 { Point {} } else { a.times(1.0 / length) }
+}
+
+/// A quarter turn from x towards y.
+pub fn Point.turned(a: Point) -> Point { Point { x: -a.y, y: a.x } }
+
+/// A rectangle by its corners. It is empty unless both sides are longer than 0.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Bounds { pub left: f64 = 0.0, pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0 }
+
+pub fn Bounds.of(x: f64, y: f64, width: f64, height: f64) -> Bounds { Bounds { left: x, top: y, right: x + width, bottom: y + height } }
+
+/// The rectangle with these opposite corners, in any order.
+pub fn Bounds.between(a: Point, b: Point) -> Bounds {
+    Bounds { left: std.num.min(a.x, b.x), top: std.num.min(a.y, b.y), right: std.num.max(a.x, b.x), bottom: std.num.max(a.y, b.y) }
+}
+
+/// Contains nothing, and any `with` makes it the other one.
+pub fn Bounds.nothing() -> Bounds { Bounds { left: 1.0e300, top: 1.0e300, right: -1.0e300, bottom: -1.0e300 } }
+
+pub fn Bounds.is_nothing(b: Bounds) -> bool { b.right < b.left || b.bottom < b.top }
+pub fn Bounds.width(b: Bounds) -> f64 { std.num.max(b.right - b.left, 0.0) }
+pub fn Bounds.height(b: Bounds) -> f64 { std.num.max(b.bottom - b.top, 0.0) }
+pub fn Bounds.center(b: Bounds) -> Point { Point { x: (b.left + b.right) * 0.5, y: (b.top + b.bottom) * 0.5 } }
+
+/// The corners, clockwise from the top left.
+pub fn Bounds.corners(b: Bounds) -> [Point; 4] { [at(b.left, b.top), at(b.right, b.top), at(b.right, b.bottom), at(b.left, b.bottom)] }
+
+pub fn Bounds.contains(b: Bounds, p: Point) -> bool { p.x >= b.left && p.x <= b.right && p.y >= b.top && p.y <= b.bottom }
+
+pub fn Bounds.with(b: Bounds, other: Bounds) -> Bounds {
+    Bounds {
+        left: std.num.min(b.left, other.left), top: std.num.min(b.top, other.top)
+        right: std.num.max(b.right, other.right), bottom: std.num.max(b.bottom, other.bottom)
+    }
+}
+
+pub fn Bounds.with_point(b: Bounds, p: Point) -> Bounds { b.with(Bounds { left: p.x, top: p.y, right: p.x, bottom: p.y }) }
+
+pub fn Bounds.overlaps(b: Bounds, other: Bounds) -> bool {
+    b.left < other.right && other.left < b.right && b.top < other.bottom && other.top < b.bottom
+}
+
+/// The part that both have.
+pub fn Bounds.common(b: Bounds, other: Bounds) -> Bounds {
+    Bounds {
+        left: std.num.max(b.left, other.left), top: std.num.max(b.top, other.top)
+        right: std.num.min(b.right, other.right), bottom: std.num.min(b.bottom, other.bottom)
+    }
+}
+
+pub fn Bounds.grown(b: Bounds, by: f64) -> Bounds {
+    if b.is_nothing() { return b }
+    Bounds { left: b.left - by, top: b.top - by, right: b.right + by, bottom: b.bottom + by }
+}
+
+pub fn Bounds.moved(b: Bounds, by: Point) -> Bounds {
+    Bounds { left: b.left + by.x, top: b.top + by.y, right: b.right + by.x, bottom: b.bottom + by.y }
+}
+
+/// An affine transform: `x` becomes `a * x + c * y + e`, and `y` becomes `b * x + d * y + f`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Matrix {
+    pub a: f64 = 1.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub d: f64 = 1.0
+    pub e: f64 = 0.0
+    pub f: f64 = 0.0
+}
+
+pub fn Matrix.moving(by: Point) -> Matrix { Matrix { e: by.x, f: by.y } }
+
+pub fn Matrix.scaling(x: f64, y: f64) -> Matrix { Matrix { a: x, d: y } }
+
+/// Turns by radians, from x towards y.
+pub fn Matrix.turning(angle: f64) -> Matrix {
+    let (sin, cos) = (std.f64.sin(angle), std.f64.cos(angle))
+    Matrix { a: cos, b: sin, c: -sin, d: cos }
+}
+
+/// Slants by the tangents of two angles.
+pub fn Matrix.skewing(x: f64, y: f64) -> Matrix { Matrix { b: y, c: x } }
+
+/// Does `m`, then `next`.
+pub fn Matrix.then(m: Matrix, next: Matrix) -> Matrix {
+    Matrix {
+        a: next.a * m.a + next.c * m.b, b: next.b * m.a + next.d * m.b
+        c: next.a * m.c + next.c * m.d, d: next.b * m.c + next.d * m.d
+        e: next.a * m.e + next.c * m.f + next.e, f: next.b * m.e + next.d * m.f + next.f
+    }
+}
+
+/// Does `m` as if `center` were the origin.
+pub fn Matrix.around(m: Matrix, center: Point) -> Matrix {
+    Matrix.moving(center.times(-1.0)).then(m).then(Matrix.moving(center))
+}
+
+pub fn Matrix.apply(m: Matrix, p: Point) -> Point { Point { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f } }
+
+/// How it changes a direction, which has no position.
+pub fn Matrix.apply_direction(m: Matrix, p: Point) -> Point { Point { x: m.a * p.x + m.c * p.y, y: m.b * p.x + m.d * p.y } }
+
+pub fn Matrix.determinant(m: Matrix) -> f64 { m.a * m.d - m.b * m.c }
+
+/// How much longer it makes lines on average.
+pub fn Matrix.scale(m: Matrix) -> f64 { std.f64.sqrt(std.f64.abs(m.determinant())) }
+
+/// None if it flattens everything to a line.
+pub fn Matrix.inverse(m: Matrix) -> Option<Matrix> {
+    let determinant = m.determinant()
+    if std.f64.abs(determinant) < 0.000000000001 { return .None }
+    let by = 1.0 / determinant
+    .Some(Matrix {
+        a: m.d * by, b: -m.b * by, c: -m.c * by, d: m.a * by
+        e: (m.c * m.f - m.d * m.e) * by, f: (m.b * m.e - m.a * m.f) * by
+    })
+}
+
+/// The smallest upright rectangle around the transformed corners.
+pub fn Matrix.apply_bounds(m: Matrix, b: Bounds) -> Bounds {
+    if b.is_nothing() { return b }
+    let out = Bounds.nothing()
+    for corner in b.corners() { out = out.with_point(m.apply(corner)) }
+    out
+}
+
+/// The transform that puts `from` where `to` is.
+pub fn Matrix.fitting(from: Bounds, to: Bounds) -> Matrix {
+    let x = if from.width() > 0.0 { (to.right - to.left) / from.width() } else { 1.0 }
+    let y = if from.height() > 0.0 { (to.bottom - to.top) / from.height() } else { 1.0 }
+    Matrix { a: x, d: y, e: to.left - from.left * x, f: to.top - from.top * y }
+}
