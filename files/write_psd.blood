@@ -324,23 +324,30 @@ priv fn PsdWriter.add_mask(w: PsdWriter, mask: Option<document.LayerMask>, path_
     out.channels.push((-2, pack_plane(f, 0, w.bits)))
 }
 
-/// Gives a layer the pixels of a picture. Nothing around them is kept.
-priv fn PsdWriter.set_pixels(w: PsdWriter, p: paint.Picture, mut out: NewLayer) needs { std.tasks.Tasks } {
-    let used = used_part(p)
-    let f = if used == p.area { flatten(p, w.bits == 16, .None) } else { flatten(p.part(used), w.bits == 16, .None) }
-    w.set_flat(move f, used, mut out)
+/// The packed colors and alpha of a layer, and where they are.
+priv struct DrawnLayer { planes: Vec<PackedPlane>, area: paint.Area }
+
+/// Packs the pixels of a picture without the empty ones around them.
+priv fn PsdWriter.pack_picture(w: PsdWriter, p: paint.Picture) -> DrawnLayer needs { std.tasks.Tasks } {
+    let area = used_part(p)
+    w.pack_flat(if area == p.area { flatten(p, w.bits == 16, .None) } else { flatten(p.part(area), w.bits == 16, .None) }, area)
 }
 
-priv fn PsdWriter.set_flat(w: PsdWriter, move f: Flat, area: paint.Area, mut out: NewLayer) needs { std.tasks.Tasks } {
+priv fn PsdWriter.pack_flat(w: PsdWriter, move f: Flat, area: paint.Area) -> DrawnLayer needs { std.tasks.Tasks } {
     // Layers always have an alpha.
     f.is_opaque = false
-    let planes = pack_planes(f, w.bits)
+    DrawnLayer { planes: pack_planes(f, w.bits), area }
+}
+
+/// Gives a layer its pixels.
+priv fn NewLayer.set_pixels(mut layer: NewLayer, move drawn: DrawnLayer) {
+    let DrawnLayer { planes, area } = move drawn
     let channels: Vec<(i64, PackedPlane)> = []
     // The alpha comes first.
     for (id, k) in [(-1i64, 3u64), (0, 0), (1, 1), (2, 2)] { channels.push((id, std.mem.take(mut planes[k]))) }
-    channels.append_move(std.mem.take(mut out.channels))
-    out.channels = move channels
-    out.area = area
+    channels.append_move(std.mem.take(mut layer.channels))
+    layer.channels = move channels
+    layer.area = area
 }
 
 /// The smallest part with all pixels that aren't transparent.
@@ -367,7 +374,25 @@ priv fn content_picture(d: document.Document, node: document.Node, bounds: shape
 }
 
 priv fn PsdWriter.add_nodes(mut w: PsdWriter, d: document.Document, nodes: [document.Node]) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
-    for node in nodes { w.add_node(d, node)? }
+    for first in 0..(nodes.len() + DRAWN_AT_ONCE - 1) / DRAWN_AT_ONCE {
+        let some = nodes[first * DRAWN_AT_ONCE..std.num.min((first + 1) * DRAWN_AT_ONCE, nodes.len())]
+        // Shapes are often small, so threads take whole ones instead of parts of each.
+        let drawn = std.tasks.par_map_dynamic(some, 1) { node => w.draw_ahead(d, node) }
+        let i: u64 = 0
+        for shape in move drawn { w.add_node(d, some[i], move shape)?; i += 1 }
+    }
+}
+
+/// How many shapes are drawn at the same time.
+priv const DRAWN_AT_ONCE: u64 = 64
+priv const DRAWN_PIXELS: f64 = 262_144.0
+
+/// The pixels of a small shape. Larger ones would need too much memory together.
+priv fn PsdWriter.draw_ahead(w: PsdWriter, d: document.Document, node: document.Node) -> Option<DrawnLayer> needs { lettering.Native, std.tasks.Tasks } {
+    let .Shape(drawing) = node.content else { return .None }
+    let bounds = drawing.path.bounds()
+    if bounds.is_nothing() || bounds.width() * bounds.height() > DRAWN_PIXELS { return .None }
+    .Some(w.pack_picture(content_picture(d, node, w.bounds)))
 }
 
 priv fn section_block(kind: u32, blend: str) -> (str, Vec<u8>) {
@@ -379,7 +404,8 @@ priv fn section_block(kind: u32, blend: str) -> (str, Vec<u8>) {
 
 priv fn PsdWriter.start_group(mut w: PsdWriter) { w.layers.push(NewLayer { name: "</Layer group>", blend: "norm", flags: 24, blocks: [section_block(3, "")] }) }
 
-priv fn PsdWriter.add_node(mut w: PsdWriter, d: document.Document, node: document.Node) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+/// `drawn` has the pixels if they are there already.
+priv fn PsdWriter.add_node(mut w: PsdWriter, d: document.Document, node: document.Node, move drawn: Option<DrawnLayer>) needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
     let layer = w.layer_of(node)
     let has_filters = node.props.filters.any { live => live.is_on }
     if node.is_group() && !has_filters {
@@ -420,10 +446,14 @@ priv fn PsdWriter.add_node(mut w: PsdWriter, d: document.Document, node: documen
             _ => {}
         }
     }
-    if node.content is .Pixels(pixels) && pixels.lift is .None && node.props.filters.is_empty() {
-        let area = pixels.tiles.used_area()
-        w.set_flat(flatten_tiles(pixels.tiles, area, w.bits == 16), if area.is_empty() { area } else { area.moved(pixels.x, pixels.y) }, mut layer)
-    } else { w.set_pixels(content_picture(d, node, w.bounds), mut layer) }
+    let pixels = match move drawn {
+        .Some(some) => move some
+        .None => if node.content is .Pixels(pixels) && pixels.lift is .None && node.props.filters.is_empty() {
+            let area = pixels.tiles.used_area()
+            w.pack_flat(flatten_tiles(pixels.tiles, area, w.bits == 16), if area.is_empty() { area } else { area.moved(pixels.x, pixels.y) })
+        } else { w.pack_picture(content_picture(d, node, w.bounds)) }
+    }
+    layer.set_pixels(move pixels)
     w.layers.push(move layer)
 }
 

@@ -251,3 +251,62 @@ test "damaged PSD files fail without a trap" {
         }
     }
 }
+
+test "large layers keep each pixel in its place" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document { name: "Large", width: 500, height: 400 }
+        // Over several tiles and all edges, with clear tiles in the middle and noise with holes.
+        let picture = paint.Picture.clear(paint.Area { x: 3, y: 5, width: 640, height: 500 })
+        for y in 5..505i64 {
+            for x in 3..643i64 {
+                if x > 130 && x < 400 && y > 130 && y < 400 { continue }
+                let i = picture.area.index(x, y) * 4
+                let a = if (x + y) % 7 == 0 { 0.0f32 } else { 1.0 }
+                for k in 0..3u64 { picture.pixels[i + k] = paint.chance(x, y + 1000 * (k.to_i64() + 1)) * a }
+                picture.pixels[i + 3] = a
+            }
+        }
+        d.nodes.push(document.Node { id: 1, content: .Pixels(document.Pixels { tiles: paint.Tiles.of(picture), x: -40, y: -30 }) })
+        d.nodes.push(document.Node { id: 2, content: .Pixels(document.Pixels { tiles: paint.Tiles {} }) })
+        d.reserve_ids()
+        for options in [PsdOptions {}, PsdOptions { bits: 16 }] {
+            let back = open("a.psd", export_psd(d, options)?)?
+            assert back.nodes.len() == 2 && back.nodes[1].bounds() is .Some(empty) && empty.width() <= 0.0
+            let (.Some(a), .Some(b)) = (d.nodes[0].bounds(), back.nodes[0].bounds()) else { assert false; return }
+            assert a == b
+            let (most, _) = differences(document.render_all(d), document.render_all(back))
+            if most > (if options.bits == 16 { 0.01f32 } else { 0.51 }) { std.r#test.fail_msg("off by $most") }
+        }
+    }
+}
+
+test "many shapes stay in order, in groups and between other layers" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(300, 200)
+        let id: u64 = 1
+        for group in 0..3i64 {
+            let children: Vec<document.Node> = []
+            for i in 0..90i64 {
+                let color = paint.Color { r: paint.chance(i, group), g: paint.chance(i, group + 9), b: 0.5 }
+                let path = shape.ellipse(shape.Bounds.of((i * 37 % 280).to_f64(), (i * 53 % 180 + group).to_f64(), 40.0, 25.0))
+                let content: document.Content = if i % 40 == 7 { .Fill(.Solid(paint.Color { r: color.g, a: 1.0 })) } else { .Shape(document.Drawing { path: move path, marks: [document.Mark.fill(color)] }) }
+                children.push(document.Node { id, props: document.Props { name: "Layer $id" }, content: move content })
+                id += 1
+            }
+            d.nodes.push(document.Node { id, props: document.Props { name: "Group $id" }, content: .Group, children: move children })
+            id += 1
+        }
+        d.reserve_ids()
+        let back = open("a.psd", export_psd(d, PsdOptions {})?)?
+        assert back.nodes.len() == 3
+        for g in 0..3u64 {
+            assert back.nodes[g].children.len() == 90
+            for i in 0..90u64 {
+                assert back.nodes[g].children[i].props.name == d.nodes[g].children[i].props.name
+                assert back.nodes[g].children[i].kind_title() == d.nodes[g].children[i].kind_title()
+            }
+        }
+        let (_, away) = differences(document.render_all(d), document.render_all(back))
+        if away > 0.3 { std.r#test.fail_msg("off by $away") }
+    }
+}
