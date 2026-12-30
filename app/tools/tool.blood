@@ -152,6 +152,8 @@ pub struct ToolState {
     pub is_over: bool = false
     /// Lines that something snapped to: whether each is vertical, and where.
     pub snaps: Vec<document.Guide> = []
+    /// What the open drag can snap to, once it was needed.
+    pub snap_lines: Option<SnapLines> = .None
     /// The corners of a polygon lasso so far.
     pub corners: Vec<shape.Point> = []
     /// The contour that the pen continues.
@@ -206,7 +208,7 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
         .Down { .. } => {
             app.tools.from = touch.at
             app.tools.has_moved = false
-            app.tools.snaps.clear()
+            app.tools.forget_snaps()
             app.tools.drag = app.press(Touch { from: touch.at, ..touch }, mut cmds)
         }
         .Move => {
@@ -217,7 +219,7 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
         .Up => {
             let drag = std.mem.replace(mut app.tools.drag, .None)
             app.release(move drag, touch, mut cmds)
-            app.tools.snaps.clear()
+            app.tools.forget_snaps()
         }
         .Cancel => app.cancel_drag()
         _ => ()
@@ -230,7 +232,12 @@ pub fn App.cancel_drag(mut app: App) {
     app.operation = .None
     app.tools.drag = .None
     app.tools.stroke = .None
-    app.tools.snaps.clear()
+    app.tools.forget_snaps()
+}
+
+priv fn ToolState.forget_snaps(mut tools: ToolState) {
+    tools.snaps.clear()
+    tools.snap_lines = .None
 }
 
 priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag needs { lettering.Native, std.tasks.Tasks } {
@@ -280,7 +287,7 @@ priv fn App.drag_to(mut app: App, touch: Touch) needs { lettering.Native, std.ta
     // Taken out, because most drags change the rest of the state.
     let drag = std.mem.replace(mut app.tools.drag, .None)
     match drag {
-        .Move { ids, copies } => { let snaps = drag_move(mut app.tabs[i], ids, copies, touch, app.tools.options.snaps); app.tools.snaps = move snaps }
+        .Move { ids, copies } => { let snaps = drag_move(mut app.tabs[i], mut app.tools.snap_lines, ids, copies, touch, app.tools.options.snaps); app.tools.snaps = move snaps }
         .Transform { handle, ids, frame } => {
             app.tabs[i].document.rewind()
             app.tabs[i].document.transform(ids, transform_of(handle, frame, touch, app.tabs[i].keeps_shape(ids)), app.tools.options.scales_strokes, false)

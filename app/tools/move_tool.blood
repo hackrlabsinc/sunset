@@ -40,10 +40,17 @@ priv fn document.Node.touches(node: document.Node, p: shape.Point, reach: f64) -
 /// The frame around the selected nodes, unless there is nothing to transform.
 pub fn Tab.frame(tab: Tab) -> Option<shape.Bounds> {
     if tab.drawn_frame.get() is .Known(frame) { return frame }
-    let bounds = tab.document.bounds_of(tab.picked)
+    let bounds = tab.bounds_of(tab.picked)
     let frame: Option<shape.Bounds> = if bounds.is_nothing() { .None } else { .Some(bounds) }
     if tab.drawn_frame.get() is .Wanted { tab.drawn_frame.set(.Known(frame)) }
     frame
+}
+
+/// What several nodes cover together, like `Document.bounds_of`.
+priv fn Tab.bounds_of(tab: Tab, ids: [u64]) -> shape.Bounds {
+    let out = shape.Bounds.nothing()
+    tab.visit(ids) { node => if node.bounds() is .Some(b) && !b.is_nothing() { out = out.with(b) } }
+    out
 }
 
 /// The frame around the selected nodes while the window is drawn. Several panels show it, nothing can
@@ -149,13 +156,15 @@ priv fn start_move(mut tab: Tab, touch: Touch) -> Drag {
 
 /// Moves nodes to follow the pointer, and returns the lines they snapped to. `kept` is how many
 /// changes of the open step came before the move.
-fn drag_move(mut tab: Tab, ids: [u64], kept: u64, touch: Touch, snaps: bool) -> Vec<document.Guide> {
+fn drag_move(mut tab: Tab, mut kept_lines: Option<SnapLines>, ids: [u64], kept: u64, touch: Touch, snaps: bool) -> Vec<document.Guide> {
     tab.document.rewind_to(kept)
     let to = if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }
     let by = to.minus(touch.from)
     let lines: Vec<document.Guide> = []
     if snaps && !touch.mods.cmd {
-        let (extra, found) = tab.snap(tab.document.bounds_of(ids).moved(by), ids, 5.0 * touch.reach)
+        let near = std.mem.take(mut kept_lines) ?? tab.snap_lines(ids)
+        let (extra, found) = near.snap(near.moving.moved(by), 5.0 * touch.reach)
+        kept_lines = .Some(move near)
         by = by.plus(extra)
         lines = move found
     }
@@ -164,22 +173,43 @@ fn drag_move(mut tab: Tab, ids: [u64], kept: u64, touch: Touch, snaps: bool) -> 
     lines
 }
 
-/// How far to move so that an edge or the middle of `b` lines up with something close.
-pub fn Tab.snap(tab: Tab, b: shape.Bounds, ids: [u64], reach: f64) -> (shape.Point, Vec<document.Guide>) {
-    if b.is_nothing() { return (shape.Point {}, []) }
-    let (across, down): (Vec<f64>, Vec<f64>) = ([], [])
-    add_lines(tab.document.bounds(), mut across, mut down)
-    for guide in tab.document.setup.guides { if guide.is_vertical { across.push(guide.at) } else { down.push(guide.at) } }
-    for board in tab.document.setup.artboards { add_lines(board.bounds, mut across, mut down) }
+/// The lines that something can snap to while it moves. Nothing else changes during a drag, so they
+/// are only collected once for it.
+pub struct SnapLines {
+    /// What the nodes cover before they move.
+    moving: shape.Bounds
+    across: Vec<f64> = []
+    down: Vec<f64> = []
+}
+
+/// The canvas, the guides, the artboards and everything that shows, but not the nodes that move.
+priv fn Tab.snap_lines(tab: Tab, ids: [u64]) -> SnapLines {
+    let out = SnapLines { moving: tab.bounds_of(ids) }
+    add_lines(tab.document.bounds(), mut out.across, mut out.down)
+    for guide in tab.document.setup.guides { if guide.is_vertical { out.across.push(guide.at) } else { out.down.push(guide.at) } }
+    for board in tab.document.setup.artboards { add_lines(board.bounds, mut out.across, mut out.down) }
+    let moves: Set<u64> = Set.new()
+    for id in ids { moves.insert(id) }
     for node in tab.document.nodes {
-        if !node.props.is_visible { continue }
-        let is_moving = for id in ids { if tab.document.is_inside(id, node.id) { break true } } else { false }
-        if is_moving { continue }
-        if node.bounds() is .Some(other) && !other.is_nothing() { add_lines(other, mut across, mut down) }
+        if !node.props.is_visible || node.has_any(moves) { continue }
+        if node.bounds() is .Some(other) && !other.is_nothing() { add_lines(other, mut out.across, mut out.down) }
     }
+    out
+}
+
+/// Whether the node or something in it is among `ids`.
+priv fn document.Node.has_any(node: document.Node, ids: Set<u64>) -> bool {
+    if ids.contains(node.id) { return true }
+    for child in node.children { if child.has_any(ids) { return true } }
+    false
+}
+
+/// How far to move so that an edge or the middle of `b` lines up with something close.
+priv fn SnapLines.snap(near: SnapLines, b: shape.Bounds, reach: f64) -> (shape.Point, Vec<document.Guide>) {
+    if b.is_nothing() { return (shape.Point {}, []) }
     let c = b.center()
-    let (x, line_x) = nearest_line([b.left, c.x, b.right], across, reach)
-    let (y, line_y) = nearest_line([b.top, c.y, b.bottom], down, reach)
+    let (x, line_x) = nearest_line([b.left, c.x, b.right], near.across, reach)
+    let (y, line_y) = nearest_line([b.top, c.y, b.bottom], near.down, reach)
     let lines: Vec<document.Guide> = []
     if line_x is .Some(at) { lines.push(document.Guide { is_vertical: true, at }) }
     if line_y is .Some(at) { lines.push(document.Guide { is_vertical: false, at }) }
@@ -205,9 +235,11 @@ priv fn nearest_line(edges: [f64], lines: [f64], reach: f64) -> (f64, Option<f64
 fn release_band(mut tab: Tab, tool: Tool, band: shape.Bounds, adds: bool) {
     if tool == .Points { return band_points(mut tab, band, adds) }
     let ids: Vec<u64> = if adds { tab.picked.clone() } else { [] }
+    let known: Set<u64> = Set.new()
+    for id in ids { known.insert(id) }
     for node in tab.document.nodes {
         if !node.props.is_visible || node.props.is_locked { continue }
-        if node.bounds() is .Some(b) && !b.is_nothing() && b.overlaps(band) && !has(ids, node.id) { ids.push(node.id) }
+        if node.bounds() is .Some(b) && !b.is_nothing() && b.overlaps(band) && !known.contains(node.id) { ids.push(node.id) }
     }
     tab.pick(ids)
 }

@@ -54,7 +54,7 @@ test "selected points of a path are deleted and the others stay" {
     band_points(mut tab, shape.Bounds.of(0.0, 0.0, 200.0, 15.0), true)
     assert(tab.points.len() == 2)
     let path = tab.path_of(id) ?? shape.Path {}
-    let picked = tab.picked_points(id, path)
+    let picked = tab.points_by_node().on_path(id, path)
     for a in 0..4 { assert(picked[0][a] == (path.contours[0].anchors[a].point.y == 10.0)) }
     // A point that no longer exists doesn't count.
     tab.points.push(PointRef { node: id, contour: 3, anchor: 9 })
@@ -80,4 +80,70 @@ test "moves of the pointer only reach the app while something follows it" {
     app.tools.corners.clear()
     app.shell.has_rulers = true
     assert(!app.viewer_options().ignores_hover)
+}
+
+/// Squares in a row, each in a group with one that is locked.
+priv fn many_squares(count: u64) -> document.Document {
+    let d = document.Document.new(1000, 100)
+    for k in 0..count {
+        let (group, child) = (d.take_id(), d.take_id())
+        let square = shape.rectangle(shape.Bounds.of(k.to_f64() * 20.0, 10.0, 10.0, 10.0))
+        d.nodes.push(document.Node { id: group, content: .Group, children: [document.Node { id: child, content: .Shape(document.Drawing { path: move square, marks: [document.Mark.fill(paint.BLACK)] }) }] })
+    }
+    d
+}
+
+test "many nodes are found in the order they were asked for" {
+    let tab = Tab { key: 1, document: many_squares(10) }
+    let children = [node.children[0].id for node in tab.document.nodes]
+    let wanted: Vec<u64> = [children[7], 999, children[2], tab.document.nodes[4].id, children[5], children[0]]
+    tab.pick(wanted)
+    assert(tab.picked == [children[7], children[2], tab.document.nodes[4].id, children[5], children[0]])
+    assert([id for (id, _) in tab.paths_of(tab.picked)] == [children[7], children[2], children[5], children[0]])
+    assert(tab.frame() is .Some(frame) && frame == shape.Bounds { left: 0.0, top: 10.0, right: 150.0, bottom: 20.0 })
+}
+
+test "points of several paths move together, and those that are gone are dropped" {
+    let tab = Tab { key: 1, document: many_squares(6) }
+    let children = [node.children[0].id for node in tab.document.nodes]
+    tab.pick(children)
+    tab.points = [PointRef { node: children[k], contour: 0, anchor: k % 4 } for k in 0..6]
+    tab.points.push(PointRef { node: children[1], contour: 0, anchor: 4 })
+    tab.points.push(PointRef { node: 999, contour: 0, anchor: 0 })
+    tab.tidy()
+    assert(tab.points.len() == 6)
+    tab.move_points(shape.at(0.0, 5.0))
+    for k in 0..6u64 {
+        let path = tab.path_of(children[k]) ?? shape.Path {}
+        let still = shape.rectangle(shape.Bounds.of(k.to_f64() * 20.0, 10.0, 10.0, 10.0)).contours[0].anchors.clone()
+        for a in 0..4u64 { assert(path.contours[0].anchors[a].point.y == still[a].point.y + if a == k % 4 { 5.0 } else { 0.0 }) }
+    }
+}
+
+priv fn point_at(mut app: App, kind: bloodyui.ViewerPointerKind, x: f32, y: f32) needs { lettering.Native, std.tasks.Tasks } {
+    let cmds = ui.Cmds.new<Msg>()
+    app.use_tool(bloodyui.ViewerPointer { kind, x, y, window_x: x, window_y: y, mods: PLAIN }, mut cmds)
+}
+
+test "each drag snaps to where things are when it starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let app = App {}
+        app.open_document(many_squares(3), "")
+        app.set_tool(.Move)
+        // The first square goes near the one at 40, and then sticks to it.
+        point_at(mut app, .Down { clicks: 1 }, 5.0, 15.0)
+        point_at(mut app, .Move, 48.0, 55.0)
+        assert(app.tools.snap_lines is .Some(_) && !app.tools.snaps.is_empty())
+        point_at(mut app, .Move, 43.0, 55.0)
+        point_at(mut app, .Up, 43.0, 55.0)
+        assert(app.tools.snap_lines is .None && app.tools.snaps.is_empty())
+        assert(app.tabs[0].frame() is .Some(frame) && frame.left == 40.0)
+        // The one at 40 moves away, so that the next drag has nothing left to stick to there.
+        point_at(mut app, .Down { clicks: 1 }, 45.0, 15.0)
+        point_at(mut app, .Move, 445.0, 75.0)
+        point_at(mut app, .Up, 445.0, 75.0)
+        point_at(mut app, .Down { clicks: 1 }, 25.0, 15.0)
+        point_at(mut app, .Move, 425.0, 35.0)
+        assert(app.tabs[0].frame() is .Some(frame) && frame.left == 420.0)
+    }
 }

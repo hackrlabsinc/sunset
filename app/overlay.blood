@@ -66,7 +66,13 @@ fn overlay_marks(app: App, tab: Tab, space: bloodyui.ViewerSpace) -> Marks needs
     for guide in app.tools.snaps { m.guide(space, guide, SNAP) }
     if app.operation is .Some(op) { m.operation(space, app, op); return move m }
     let edits_points = app.tools.tool == .Points || app.tools.tool == .Pen
-    for id in tab.picked { if tab.path_of(id) is .Some(path) && (edits_points || tab.picked.len() < 20) { m.path(space, path, thin(ACCENT)); if edits_points { m.points(space, tab, id, path) } } }
+    if edits_points || tab.picked.len() < 20 {
+        let points = if edits_points { tab.points_by_node() } else { PointsByNode {} }
+        for (id, path) in tab.paths_of(tab.picked) {
+            m.path(space, path, thin(ACCENT))
+            if edits_points { m.points(space, path, points.on_path(id, path)) }
+        }
+    }
     if app.tools.tool == .Move && app.tools.typing is .None { m.frame(space, app, tab) }
     m.drag(space, app)
     if app.tools.crop is .Some(frame) { m.crop(space, frame) }
@@ -114,8 +120,7 @@ fn Marks.path(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, style
 }
 
 /// The points of a path, with the handles of those that are selected.
-priv fn Marks.points(mut m: Marks, space: bloodyui.ViewerSpace, tab: Tab, id: u64, path: shape.Path) {
-    let picked = tab.picked_points(id, path)
+priv fn Marks.points(mut m: Marks, space: bloodyui.ViewerSpace, path: shape.Path, picked: [Vec<bool>]) {
     for c in 0..path.contours.len() {
         for a in 0..path.contours[c].anchors.len() {
             let anchor = path.contours[c].anchors[a]

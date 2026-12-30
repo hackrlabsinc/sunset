@@ -123,9 +123,35 @@ pub fn Tab.title(tab: Tab) -> str {
 
 pub fn Tab.has_changes(tab: Tab) -> bool { tab.document.history.position != tab.saved_at }
 
+/// Calls `visit` with each of these nodes that exists, in any order. A search for each one would go
+/// through the whole document every time.
+pub fn Tab.visit(tab: Tab, ids: [u64], visit: (document.Node) -> ()) {
+    if ids.len() < 4 {
+        for id in ids { if tab.document.find(id) is .Some(node) { visit(node) } }
+        return
+    }
+    let wanted: Set<u64> = Set.new()
+    for id in ids { wanted.insert(id) }
+    visit_in(tab.document.nodes, wanted, visit)
+}
+
+priv fn visit_in(nodes: [document.Node], wanted: Set<u64>, visit: (document.Node) -> ()) {
+    for node in nodes {
+        if wanted.contains(node.id) { visit(node) }
+        visit_in(node.children, wanted, visit)
+    }
+}
+
+/// Those of `ids` that are in the document, in the same order.
+priv fn Tab.existing(tab: Tab, ids: [u64]) -> Vec<u64> {
+    let found: Set<u64> = Set.new()
+    tab.visit(ids) { node => let _ = found.insert(node.id) }
+    [id for id in ids if found.contains(id)]
+}
+
 /// Selects nodes that exist.
 pub fn Tab.pick(mut tab: Tab, ids: [u64]) {
-    tab.picked = [id for id in ids if tab.document.find(id) is .Some(_)]
+    tab.picked = tab.existing(ids)
     tab.layers.select(tab.picked)
     tab.points.clear()
     tab.edits_mask = false
@@ -133,10 +159,27 @@ pub fn Tab.pick(mut tab: Tab, ids: [u64]) {
 
 /// Drops what no longer exists from the selection, such as after an undo.
 pub fn Tab.tidy(mut tab: Tab) {
-    tab.picked = [id for id in tab.picked if tab.document.find(id) is .Some(_)]
+    tab.picked = tab.existing(tab.picked)
     if tab.layers.selected != tab.picked { tab.layers.select(tab.picked) }
-    tab.points = [point for point in tab.points if tab.has_point(point)]
+    tab.points = tab.existing_points()
     if tab.document.find(tab.active()) is .Some(node) && node.mask is .None { tab.edits_mask = false }
+}
+
+priv fn Tab.existing_points(tab: Tab) -> Vec<PointRef> {
+    if tab.points.is_empty() { return [] }
+    let counts: Map<u64, Vec<u64>> = Map.new()
+    tab.visit(tab.point_nodes()) { node =>
+        if editable_path(node) is .Some(path) { counts.insert(node.id, [contour.anchors.len() for contour in path.contours]) }
+    }
+    [p for p in tab.points if counts.get_view(p.node) is .Some(anchors) && p.contour < anchors.len() && p.anchor < anchors[p.contour]]
+}
+
+/// The nodes that have selected points, each once.
+pub fn Tab.point_nodes(tab: Tab) -> Vec<u64> {
+    let known: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for point in tab.points { if known.insert(point.node) { out.push(point.node) } }
+    out
 }
 
 /// Looks at the path in its place, because `path_of` would copy all of it for each point.
@@ -151,16 +194,47 @@ priv fn has_anchor(path: shape.Path, p: PointRef) -> bool { p.contour < path.con
 /// The path of a node that can be edited: that of a shape, or else its vector mask.
 pub fn Tab.path_of(tab: Tab, id: u64) -> Option<shape.Path> {
     let node = tab.document.find(id)?
-    if node.content is .Shape(drawing) { return .Some(drawing.path.clone()) }
-    if node.props.vector_mask is .Some(mask) { return .Some(mask.path.clone()) }
+    if editable_path(node) is .Some(path) { .Some(path.to_owned()) } else { .None }
+}
+
+/// The path itself, without a copy.
+fn editable_path(node: document.Node) -> Option<view shape.Path> {
+    if node.content is .Shape(drawing) { return .Some(drawing.path) }
+    if node.props.vector_mask is .Some(mask) { return .Some(mask.path) }
     .None
 }
 
-/// Which points of a path are selected, by contour and anchor. Quicker than a search for each one.
-pub fn Tab.picked_points(tab: Tab, id: u64, path: shape.Path) -> Vec<Vec<bool>> {
+/// The paths of nodes that have one, in the order of `ids`.
+pub fn Tab.paths_of(tab: Tab, ids: [u64]) -> Vec<(u64, shape.Path)> {
+    let found: Map<u64, shape.Path> = Map.new()
+    tab.visit(ids) { node => if editable_path(node) is .Some(path) { found.insert(node.id, path.to_owned()) } }
+    let out: Vec<(u64, shape.Path)> = []
+    for id in ids { if found.remove(id) is .Some(path) { out.push((id, move path)) } }
+    out
+}
+
+/// The selected points of each node.
+pub struct PointsByNode { points: Map<u64, Vec<PointRef>> = Map.new() }
+
+pub fn Tab.points_by_node(tab: Tab) -> PointsByNode {
+    let out = PointsByNode {}
+    for point in tab.points {
+        if !out.points.contains(point.node) { out.points.insert(point.node, []) }
+        let _ = out.points.modify(point.node) { mut points => points.push(point) }
+    }
+    out
+}
+
+/// Which points of the path of a node are selected, by contour and anchor.
+pub fn PointsByNode.on_path(p: PointsByNode, id: u64, path: shape.Path) -> Vec<Vec<bool>> {
+    if p.points.get_view(id) is .Some(points) { picked_in(path, points.view_of()) } else { picked_in(path, []) }
+}
+
+/// Quicker than a search for each point.
+priv fn picked_in(path: shape.Path, points: [PointRef]) -> Vec<Vec<bool>> {
     let out: Vec<Vec<bool>> = [Vec.filled(contour.anchors.len(), false) for contour in path.contours]
-    for p in tab.points {
-        if p.node == id && p.contour < out.len() && p.anchor < out[p.contour].len() { out[p.contour][p.anchor] = true }
+    for p in points {
+        if p.contour < out.len() && p.anchor < out[p.contour].len() { out[p.contour][p.anchor] = true }
     }
     out
 }

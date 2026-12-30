@@ -54,8 +54,11 @@ priv fn start_drag(mut tab: Tab) -> Drag {
 }
 
 pub fn Tab.all_points(tab: Tab, id: u64) -> Vec<PointRef> {
+    if tab.path_of(id) is .Some(path) { points_on(id, path) } else { [] }
+}
+
+priv fn points_on(id: u64, path: shape.Path) -> Vec<PointRef> {
     let out: Vec<PointRef> = []
-    let .Some(path) = tab.path_of(id) else { return move out }
     for contour in 0..path.contours.len() { for anchor in 0..path.contours[contour].anchors.len() { out.push(PointRef { node: id, contour, anchor }) } }
     out
 }
@@ -92,15 +95,11 @@ fn drag_points(mut tab: Tab, node: u64, touch: Touch) {
 
 /// Moves the selected points in the open step.
 pub fn Tab.move_points(mut tab: Tab, by: shape.Point) {
-    let nodes: Vec<u64> = []
-    for point in tab.points { if !has(nodes, point.node) { nodes.push(point.node) } }
-    for id in nodes {
-        let .Some(path) = tab.path_of(id) else { continue }
-        for point in tab.points {
-            if point.node != id { continue }
-            path.contours[point.contour].anchors[point.anchor] = path.contours[point.contour].anchors[point.anchor].moved(by)
-        }
-        tab.set_path(id, move path)
+    let points = tab.points_by_node()
+    for (id, path) in move tab.paths_of(tab.point_nodes()) {
+        let moved = move path
+        for point in points.points.get_cloned(id) ?? [] { moved.contours[point.contour].anchors[point.anchor] = moved.contours[point.contour].anchors[point.anchor].moved(by) }
+        tab.set_path(id, move moved)
     }
 }
 
@@ -146,16 +145,17 @@ fn drag_curve(mut tab: Tab, node: u64, contour: u64, curve: u64, t: f64, touch: 
 fn band_points(mut tab: Tab, band: shape.Bounds, adds: bool) {
     if !adds { tab.points.clear() }
     if tab.picked.is_empty() {
-        let ids: Vec<u64> = []
-        for (id, _) in tab.document.flat() {
-            if tab.document.find(id) is .Some(node) && !node.is_group() && !node.props.is_locked && node.props.is_visible && tab.path_of(id) is .Some(path) && path.bounds().overlaps(band) { ids.push(id) }
+        let every = [id for (id, _) in tab.document.flat()]
+        let touched: Set<u64> = Set.new()
+        tab.visit(every) { node =>
+            if !node.is_group() && !node.props.is_locked && node.props.is_visible && editable_path(node) is .Some(path) && path.bounds().overlaps(band) { let _ = touched.insert(node.id) }
         }
-        tab.pick(ids)
+        tab.pick([id for id in every if touched.contains(id)])
     }
-    for id in tab.picked.clone() {
-        let .Some(path) = tab.path_of(id) else { continue }
-        let picked = tab.picked_points(id, path)
-        for point in tab.all_points(id) {
+    let before = tab.points_by_node()
+    for (id, path) in tab.paths_of(tab.picked) {
+        let picked = before.on_path(id, path)
+        for point in points_on(id, path) {
             let is_new = !picked[point.contour][point.anchor]
             if is_new && band.contains(path.contours[point.contour].anchors[point.anchor].point) { tab.points.push(point) }
         }
@@ -182,18 +182,19 @@ pub fn Tab.toggle_smooth(mut tab: Tab, point: PointRef) {
 pub fn Tab.delete_points(mut tab: Tab) -> bool {
     if tab.points.is_empty() { return false }
     tab.document.begin("Delete points")
-    for id in tab.picked.clone() {
-        let .Some(path) = tab.path_of(id) else { continue }
-        let picked = tab.picked_points(id, path)
-        for c in 0..path.contours.len() {
+    let points = tab.points_by_node()
+    for (id, path) in move tab.paths_of(tab.picked) {
+        let picked = points.on_path(id, path)
+        let left = move path
+        for c in 0..left.contours.len() {
             let anchors: Vec<shape.Anchor> = []
-            for a in 0..path.contours[c].anchors.len() {
-                if !picked[c][a] { anchors.push(path.contours[c].anchors[a]) }
+            for a in 0..left.contours[c].anchors.len() {
+                if !picked[c][a] { anchors.push(left.contours[c].anchors[a]) }
             }
-            path.contours[c].anchors = move anchors
+            left.contours[c].anchors = move anchors
         }
-        path.contours = [contour.clone() for contour in path.contours if contour.anchors.len() > 1]
-        if path.contours.is_empty() { tab.document.change(.Remove { id }) } else { tab.set_path(id, move path) }
+        left.contours = [contour.clone() for contour in left.contours if contour.anchors.len() > 1]
+        if left.contours.is_empty() { tab.document.change(.Remove { id }) } else { tab.set_path(id, move left) }
     }
     tab.points.clear()
     tab.document.commit()
