@@ -166,9 +166,11 @@ test "any lines cover what a look at each of them gives" (seed: u64) {
 test "edges of parts are the same as those of all lines" {
     let lines = [ellipse(Bounds.of((k * 7).to_f64(), (k * 5 % 9).to_f64(), 20.0, 14.0)).flatten(Matrix {}, 0.1)[0].clone() for k in 0..9u64]
     let whole = Edges.of(lines)
-    let joined = Edges.joined([Edges.part(lines[0..4]), Edges.part([]), Edges.part(lines[4..9])])
+    let joined = Edges.joined([Edges.of(lines[0..4]), Edges.of([]), Edges.of(lines[4..9])])
     let (one, other): (Vec<f32>, Vec<f32>) = (Vec.filled(100 * 40, 0.0), Vec.filled(100 * 40, 0.0))
     whole.cover(.NonZero, 0, 0, 100, mut one)
     joined.cover(.NonZero, 0, 0, 100, mut other)
     assert whole.bounds == joined.bounds && one == other && one.contains(1.0)
+    let parts = joined.apart()
+    assert parts.len() == 3 && parts[1].is_empty() && parts[0].bounds == Edges.of(lines[0..4]).bounds
 }

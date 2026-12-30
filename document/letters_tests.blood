@@ -1,0 +1,108 @@
+namespace document
+
+priv const WORDS: [str; 9] = ["sun", "sets", " ", "  ", "\n", "over the sea and rises", "f", "ö", "W. "]
+
+priv fn roll(mut state: u64, count: u64) -> u64 {
+    state = state.wrapping_add(0x9E3779B97F4A7C15)
+    (std.hash.mix64(state) >> 8) % count
+}
+
+/// A byte that a letter starts at, or the end.
+priv fn some_place(mut state: u64, text: str) -> u64 {
+    let at = roll(mut state, text.len() + 1)
+    while at < text.len() && text.byte(at) / 64 == 2 { at += 1 }
+    at
+}
+
+priv fn text_in(d: Document, id: u64) -> Text { if d.find(id) is .Some(node) && node.content is .Text(text) { text.clone() } else { Text {} } }
+
+/// Puts the parts of `next` that are in the damage over `shown`.
+priv fn patch(mut shown: paint.Picture, next: paint.Picture, damage: Damage) {
+    if damage.is_all { shown = next.clone(); return }
+    let part = damage.area.common(next.area)
+    if !part.is_empty() { shown.replace(next.part(part)) }
+}
+
+test "text that changes shows the same as new text, and all that changed is drawn again" (seed: u64) {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let state = seed.wrapping_mul(0x632BE59BD9B4E019)
+        let d = Document.new(160, 120)
+        let id = d.take_id()
+        let style = TextStyle { font: lettering.Type { size: 13.0 } }
+        d.nodes = [Node { id, content: .Text(Text { text: "The sun sets over the sea and the sun rises over the sea", runs: [TextRun { length: 56, style }], width: .Some(130.0), matrix: shape.Matrix { e: 8.0, f: 16.0 } }.measured()) }]
+        let kept = Cache {}
+        kept.prepare(mut d, 1.0)
+        let shown = kept.render(d, d.area(), 1.0)
+        let _ = d.take_damage()
+        let names: Vec<str> = []
+        for _ in 0..25u64 {
+            let text = text_in(d, id)
+            let (a, b) = (some_place(mut state, text.text), some_place(mut state, text.text))
+            let (from, to) = (std.num.min(a, b), std.num.max(a, b))
+            let what = roll(mut state, 16)
+            match what {
+                0 => { let _ = d.undo() }
+                1 => { let _ = d.redo() }
+                2 => { text.matrix.e += 3.25; d.make("Move", [.Matrix { id, matrix: text.matrix }]) }
+                3 => { text.restyle(from, to) { mut style => style.color = paint.Color { r: 1.0 } }; d.retype("Color", id, text.measured()) }
+                4 => { let size = 9.0 + roll(mut state, 8).to_f64(); text.restyle(from, to) { mut style => style.font.size = size; style.is_underlined = !style.is_underlined }; d.retype("Size", id, text.measured()) }
+                5 => { text.align = [TextAlign.Left, .Center, .Right, .Justify][roll(mut state, 4)]; d.retype("Align", id, text.measured()) }
+                6 => { text.marks = if text.marks.is_empty() { [Mark { kind: .Stroke(shape.Stroke { width: 1.5 }), ink: .Solid(paint.Color { b: 1.0 }) }] } else { [] }; d.retype("Stroke", id, text.measured()) }
+                7 => { text.path = if text.path is .None { .Some(shape.ellipse(shape.Bounds.of(0.0, 0.0, 90.0, 60.0))) } else { .None }; d.retype("Path", id, text.measured()) }
+                8 => { let node = d.nodes[0].props.clone(); node.opacity = if node.opacity == 1.0 { 0.5 } else { 1.0 }; d.make("Fade", [.Props { id, props: move node }]) }
+                9 => { let node = d.nodes[0].props.clone(); node.is_visible = !node.is_visible; d.make("Hide", [.Props { id, props: move node }]) }
+                10 => { let node = d.nodes[0].props.clone(); node.effects = if node.effects.is_empty() { Effects { drop_shadows: [Shadow { size: 6.0, distance: 5.0 }] } } else { Effects {} }; d.make("Shadow", [.Props { id, props: move node }]) }
+                11 => { text.replace(from, std.num.min(to, after_letter(text.text, from)), ""); d.retype("Delete", id, text.measured()) }
+                12 => { text.replace(from, to, ""); d.retype("Delete", id, text.measured()) }
+                _ => { text.replace(from, from, WORDS[roll(mut state, 9)]); d.retype("Type", id, text.measured()) }
+            }
+            kept.prepare(mut d, 1.0)
+            let next = kept.render(d, d.area(), 1.0)
+            names.push("$what")
+            let wrong = ""
+            if difference(next, render_all(d), paint.Area {}, 0.004) is .Some(place) { wrong = "seed $seed, ${std.text.join(names, ", ")}: old letters $place" }
+            patch(mut shown, next, d.take_damage())
+            if difference(shown, next, paint.Area {}, 0.004) is .Some(place) { wrong = "seed $seed, ${std.text.join(names, ", ")}: outside of the damage $place" }
+            assert wrong == ""
+        }
+    }
+}
+
+priv fn after_letter(text: str, at: u64) -> u64 {
+    let end = std.num.min(at + 1, text.len())
+    while end < text.len() && text.byte(end) / 64 == 2 { end += 1 }
+    end
+}
+
+test "only the lines that change are drawn again" {
+    provide { lettering.Native } {
+        let d = Document.new(400, 400)
+        let id = d.take_id()
+        let words = "One line\nand another\nand a third one\nand the last"
+        d.nodes = [Node { id, content: .Text(Text { text: words.clone(), runs: [TextRun { length: words.len(), style: TextStyle { font: lettering.Type { size: 20.0 } } }], matrix: shape.Matrix { e: 10.0, f: 30.0 } }.measured()) }]
+        let _ = d.take_damage()
+        let text = text_in(d, id)
+        let line = text.layout().lines[2]
+        text.replace(25, 25, "x")
+        d.retype("Type", id, text.measured())
+        let damage = d.take_damage()
+        assert !damage.is_all && !damage.area.is_empty()
+        assert damage.area.y.to_f64() > 30.0 + line.baseline - 24.0 && damage.area.bottom().to_f64() < 30.0 + line.baseline + 12.0
+    }
+}
+
+test "places of a text that changes are those of a new one" (seed: u64) {
+    provide { lettering.Native } {
+        let state = seed
+        let (places, text) = (Places {}, Text { width: .Some(120.0) })
+        for _ in 0..12u64 {
+            let at = some_place(mut state, text.text)
+            text.replace(at, at, WORDS[roll(mut state, 9)])
+            if roll(mut state, 4) == 0 { text.restyle(at, text.text.len()) { mut style => style.font.size += 5.0 } }
+            places.follow(text)
+            let new = text.places()
+            assert places.laid.glyphs.len() == new.glyphs.len() && places.laid.lines.len() == new.lines.len()
+            for i in 0..=text.text.len() { assert places.laid.caret(i) == new.caret(i) }
+        }
+    }
+}

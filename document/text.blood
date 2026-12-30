@@ -139,25 +139,51 @@ priv fn Text.tidy(mut t: Text) {
 
 /// Words and spaces of one style, which stay on one line.
 @derive(Copy)
-priv struct Piece { start: u64, end: u64, run: u64, word: u64, width: f64, is_space: bool }
+struct Piece { start: u64, end: u64, run: u64, word: u64, width: f64, is_space: bool }
 
 /// A word or some spaces in the style of a run. Most text has the same ones many times.
-priv struct Word { width: f64, uses: u64 = 1, glyphs: Option<Vec<lettering.Glyph>> = .None }
+priv struct Word { width: f64, glyphs: Option<Vec<lettering.Glyph>> = .None }
 
 /// The words of a text so far, and for each run where they are in `all`.
-priv struct Words { all: Vec<Word> = [], places: Vec<Map<str, u64>> }
+struct Words { all: Vec<Word> = [], places: Vec<Map<str, u64>> = [] }
+
+fn Words.of(t: Text) -> Words { Words { places: [Map.new() for _ in t.runs] } }
 
 /// The word in the style of a run, which is measured only once.
 priv fn Words.find(mut w: Words, text: str, run: u64, style: TextStyle) -> u64 needs { lettering.Native } {
-    if w.places[run].get_cloned(text) is .Some(place) { w.all[place].uses += 1; return place }
+    if w.places[run].get_cloned(text) is .Some(place) { return place }
     w.all.push(Word { width: lettering.measure(text, style.font).width })
     w.places[run].insert(text.clone(), w.all.len() - 1)
     w.all.len() - 1
 }
 
+/// Gets the letters of some pieces, for `place_line`.
+fn Words.outline(mut w: Words, t: Text, pieces: [Piece]) needs { lettering.Native } {
+    for piece in pieces {
+        if w.all[piece.word].glyphs is .Some(_) { continue }
+        w.all[piece.word].glyphs = .Some(lettering.outline(t.text[piece.start..piece.end].clone(), t.runs[piece.run].style.font))
+    }
+}
+
+/// A line before its letters have their places.
+@derive(Copy)
+struct Row {
+    /// Its pieces, without spaces at the end of a wrapped line.
+    first: u64
+    last: u64
+    line: LaidLine
+    /// Added to each space.
+    stretch: f64
+}
+
+/// Which words go on which line.
+struct Arranged { pieces: Vec<Piece> = [], rows: Vec<Row> = [] }
+
+fn Arranged.pieces_of(a: Arranged, row: Row) -> [Piece] { a.pieces.view_of()[row.first..row.last] }
+
 /// How much of a layout is needed. Less is much quicker, and the rest is the same.
 @derive(Copy, Eq)
-priv enum Detail {
+enum Detail {
     Lines
     /// Glyphs with empty paths.
     Places
@@ -165,31 +191,40 @@ priv enum Detail {
 }
 
 /// Places every letter.
-pub fn Text.layout(t: Text) -> LaidText needs { lettering.Native } { t.lay_out(.Paths) }
+pub fn Text.layout(t: Text) -> LaidText needs { lettering.Native } { t.lay_out(.Paths, mut Words.of(t)) }
 
 /// The same without the paths of the letters, to find the place of a caret.
-pub fn Text.places(t: Text) -> LaidText needs { lettering.Native } { t.lay_out(.Places) }
+pub fn Text.places(t: Text) -> LaidText needs { lettering.Native } { t.lay_out(.Places, mut Words.of(t)) }
 
-priv fn Text.lay_out(t: Text, detail: Detail) -> LaidText needs { lettering.Native } {
-    let out = LaidText {}
-    let words = Words { places: [Map.new() for _ in t.runs] }
+fn Text.lay_out(t: Text, detail: Detail, mut words: Words) -> LaidText needs { lettering.Native } {
+    let arranged = t.arrange(mut words)
+    let out = LaidText { lines: [row.line for row in arranged.rows] }
+    if detail == .Lines { return move out }
+    words.outline(t, arranged.pieces)
+    for row in arranged.rows { t.place_line(arranged.pieces_of(row), row, words, detail == .Paths, mut out) }
+    if detail == .Paths { t.bend(mut out) }
+    out
+}
+
+fn Text.arrange(t: Text, mut words: Words) -> Arranged needs { lettering.Native } {
+    let out = Arranged {}
     let baseline: f64 = 0.0
     let at: u64 = 0
-    let paragraphs = t.text.split("\n")
-    for p in 0..paragraphs.len() {
-        let end = at + paragraphs[p].len()
-        let pieces = t.pieces(at, end, mut words)
-        let first: u64 = 0
+    for paragraph in t.text.split("\n") {
+        let end = at + paragraph.len()
+        let first = out.pieces.len()
+        t.add_pieces(at, end, mut words, mut out.pieces)
         let is_first = true
         loop {
             let indent = if is_first { t.indent } else { 0.0 }
-            let last = t.break_line(pieces, first, indent)
-            let line_end = if last > first { pieces[last - 1].end } else { end }
-            let line_start = if first < pieces.len() { pieces[first].start } else { at }
+            let last = t.break_line(out.pieces, first, indent)
+            let line_end = if last > first { out.pieces[last - 1].end } else { end }
+            let line_start = if first < out.pieces.len() { out.pieces[first].start } else { at }
             let (ascent, descent, leading) = t.metrics(line_start, line_end)
-            if !out.lines.is_empty() { baseline += leading }
-            let ends_paragraph = last >= pieces.len()
-            t.place_line(pieces.view_of()[first..last], line_start, line_end, baseline, ascent, descent, indent, ends_paragraph, detail, mut words, mut out)
+            if !out.rows.is_empty() { baseline += leading }
+            let ends_paragraph = last >= out.pieces.len()
+            let line = LaidLine { start: line_start, end: line_end, baseline, ascent, descent, left: 0.0, right: 0.0 }
+            out.rows.push(t.align_line(out.pieces, first, last, line, indent, ends_paragraph))
             is_first = false
             first = last
             if ends_paragraph { break }
@@ -197,13 +232,12 @@ priv fn Text.lay_out(t: Text, detail: Detail) -> LaidText needs { lettering.Nati
         baseline += t.space_after
         at = end + 1
     }
-    if detail == .Paths && t.path is .Some(path) { bend_line(path, mut out) }
     out
 }
 
 /// The text with its `extent`, which has to follow every change of what it looks like.
 pub fn Text.measured(move t: Text) -> Text needs { lettering.Native } {
-    let laid = t.lay_out(if t.path is .Some(_) { .Paths } else { .Lines })
+    let laid = t.lay_out(if t.path is .Some(_) { .Paths } else { .Lines }, mut Words.of(t))
     let extent = shape.Bounds.nothing()
     for line in laid.lines { extent = extent.with(shape.Bounds { left: line.left, top: line.baseline - line.ascent, right: line.right, bottom: line.baseline + line.descent }) }
     if t.path is .Some(_) { for glyph in laid.glyphs { extent = extent.with(glyph.path.bounds()) } }
@@ -212,8 +246,7 @@ pub fn Text.measured(move t: Text) -> Text needs { lettering.Native } {
     move t
 }
 
-priv fn Text.pieces(t: Text, from: u64, to: u64, mut words: Words) -> Vec<Piece> needs { lettering.Native } {
-    let out: Vec<Piece> = []
+priv fn Text.add_pieces(t: Text, from: u64, to: u64, mut words: Words, mut out: Vec<Piece>) needs { lettering.Native } {
     let run_end: u64 = 0
     for run in 0..t.runs.len() {
         let run_start = run_end
@@ -229,7 +262,6 @@ priv fn Text.pieces(t: Text, from: u64, to: u64, mut words: Words) -> Vec<Piece>
             at = next
         }
     }
-    out
 }
 
 /// The first piece that doesn't fit on the line that starts at `first`.
@@ -260,34 +292,30 @@ priv fn Text.metrics(t: Text, start: u64, end: u64) -> (f64, f64, f64) needs { l
     (ascent, descent, leading)
 }
 
-priv fn Text.place_line(
-    t: Text, pieces: [Piece], start: u64, end: u64, baseline: f64, ascent: f64, descent: f64, indent: f64, ends_paragraph: bool,
-    detail: Detail, mut words: Words, mut out: LaidText,
-) needs { lettering.Native } {
-    let count = pieces.len()
+priv fn Text.align_line(t: Text, pieces: [Piece], first: u64, last: u64, move line: LaidLine, indent: f64, ends_paragraph: bool) -> Row {
     // Spaces at the end of a wrapped line don't count.
-    while count > 0 && pieces[count - 1].is_space && !ends_paragraph { count -= 1 }
+    let last = last
+    while last > first && pieces[last - 1].is_space && !ends_paragraph { last -= 1 }
     let (width, gaps): (f64, u64) = (0.0, 0)
-    for i in 0..count { width += pieces[i].width; if pieces[i].is_space { gaps += 1 } }
+    for i in first..last { width += pieces[i].width; if pieces[i].is_space { gaps += 1 } }
     let room = t.width ?? 0.0
     let left = match t.align { .Left | .Justify => indent, .Center => (room - width) * 0.5, .Right => room - width }
     let stretch = if t.align == .Justify && !ends_paragraph && gaps > 0 && t.width is .Some(_) { (room - indent - width) / gaps.to_f64() } else { 0.0 }
-    let x = left
-    for i in 0..count {
-        let piece = pieces[i]
-        let advance = piece.width + if piece.is_space { stretch } else { 0.0 }
-        if detail != .Lines {
-            let style = t.runs[piece.run].style.clone()
-            let to = shape.at(x, baseline - style.shift)
-            let is_kept = words.all[piece.word].glyphs is .Some(_)
-            let made: Vec<lettering.Glyph> = if is_kept { [] } else { lettering.outline(t.text[piece.start..piece.end].clone(), style.font) }
-            if !is_kept && words.all[piece.word].uses > 1 { words.all[piece.word].glyphs = .Some(std.mem.take(mut made)) }
-            if words.all[piece.word].glyphs is .Some(glyphs) { out.place_glyphs(glyphs, piece, to, baseline, detail == .Paths) } else { out.place_glyphs(made, piece, to, baseline, detail == .Paths) }
-            add_lines(style, x, x + advance, baseline, piece, mut out)
-        }
+    let right = left
+    for i in first..last { right += pieces[i].width + if pieces[i].is_space { stretch } else { 0.0 } }
+    Row { first, last, line: LaidLine { left, right, ..line }, stretch }
+}
+
+/// Adds the letters of a line, whose words have to have their outlines.
+fn Text.place_line(t: Text, pieces: [Piece], row: Row, words: Words, has_paths: bool, mut out: LaidText) {
+    let (x, baseline) = (row.line.left, row.line.baseline)
+    for piece in pieces {
+        let advance = piece.width + if piece.is_space { row.stretch } else { 0.0 }
+        let style = t.runs[piece.run].style.clone()
+        if words.all[piece.word].glyphs is .Some(glyphs) { out.place_glyphs(glyphs, piece, shape.at(x, baseline - style.shift), baseline, has_paths) }
+        add_lines(style, x, x + advance, baseline, piece, mut out)
         x += advance
     }
-    out.lines.push(LaidLine { start, end, baseline, ascent, descent, left, right: x })
 }
 
 priv fn LaidText.place_glyphs(mut out: LaidText, glyphs: [lettering.Glyph], piece: Piece, to: shape.Point, baseline: f64, has_paths: bool) {
@@ -308,8 +336,9 @@ priv fn add_lines(style: TextStyle, from: f64, to: f64, baseline: f64, piece: Pi
     }
 }
 
-/// Puts letters along a path, each turned with it.
-priv fn bend_line(path: shape.Path, mut out: LaidText) {
+/// Puts letters along the path of the text, each turned with it.
+fn Text.bend(t: Text, mut out: LaidText) {
+    let .Some(path) = t.path else { return }
     let lines = path.flatten(shape.Matrix {}, 0.05)
     if lines.is_empty() { return }
     for glyph in mut out.glyphs {

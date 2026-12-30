@@ -38,12 +38,12 @@ test "the caret is placed again when it or the text changes" {
         cmds = on(mut app, .Type(.Key { key: .Left, mods: PLAIN }), move cmds)
         assert(app.update_typed() && !app.update_typed())
         // The letters stay where they were for the next step, and those of new text are placed again.
-        assert(app.typed.places.glyphs.len() == 2)
+        assert(app.typed.places.laid.glyphs.len() == 2)
         cmds = on(mut app, .Type(.Insert("ey, ")), move cmds)
         let place = app.tools.typing
         cmds = on(mut app, .Type(.Key { key: .End, mods: PLAIN }), move cmds)
         assert(app.tools.typing is .Some(typing) && typing.caret == 6)
-        assert(app.update_typed() && app.typed.places.glyphs.len() == 6)
+        assert(app.update_typed() && app.typed.places.laid.glyphs.len() == 6)
         app.tools.typing = place
         cmds = on(mut app, .Type(.Key { key: .Right, mods: SHIFT }), move cmds)
         assert(app.update_typed() && !app.typed.picked.is_empty())

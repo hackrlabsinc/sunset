@@ -265,13 +265,13 @@ pub struct TypedMarks {
     frame: Vec<shape.Point> = []
     /// What they were placed for.
     of: Option<(Typing, document.Text)> = .None
-    /// The letters of that text, without their paths.
-    places: document.LaidText = document.LaidText {}
+    /// The letters of that text.
+    places: document.Places = document.Places {}
 }
 
 /// Reads where the letters of a text are, which is quick for the text that the marks are for.
 fn TypedMarks.read<T>(marks: TypedMarks, text: document.Text, read: (document.LaidText) -> T) -> T needs { lettering.Native } {
-    if marks.of is .Some((_, shown)) && shown == text { read(marks.places) } else { read(text.places()) }
+    if marks.of is .Some((_, shown)) && shown == text { read(marks.places.laid) } else { read(text.places()) }
 }
 
 /// Places the caret and the selected letters again if they or the text changed. Returns whether the
@@ -300,7 +300,10 @@ priv fn typed_marks(app: App, move old: TypedMarks) -> TypedMarks needs { letter
     let out = TypedMarks {}
     let .Some(typing) = app.tools.typing else { return move out }
     let .Some(text) = app.tabs[app.current].text_of(typing.node) else { return move out }
-    let laid = if old.of is .Some((_, shown)) && shown == text { std.mem.replace(mut old.places, document.LaidText {}) } else { text.places() }
+    let is_placed = old.of is .Some((_, shown)) && shown == text
+    let places = move old.places
+    if !is_placed { places.follow(text) }
+    let laid = places.laid
     let turn = text.matrix
     let (start, end) = typing.span()
     let (first, from) = laid.caret(start)
@@ -320,7 +323,7 @@ priv fn typed_marks(app: App, move old: TypedMarks) -> TypedMarks needs { letter
         out.caret = .Some((turn.apply(shape.at(x, row.baseline - row.ascent)), turn.apply(shape.at(x, row.baseline + row.descent))))
     }
     out.of = .Some((typing, move text))
-    out.places = move laid
+    out.places = move places
     out
 }
 

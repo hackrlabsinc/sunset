@@ -210,7 +210,7 @@ priv fn outline(d: Document) -> str {
 }
 
 /// The first pixel that differs, outside of `except`.
-priv fn difference(a: paint.Picture, b: paint.Picture, except: paint.Area, most: f32) -> Option<str> {
+fn difference(a: paint.Picture, b: paint.Picture, except: paint.Area, most: f32) -> Option<str> {
     for y in a.area.y..a.area.bottom() {
         for x in a.area.x..a.area.right() {
             if except.contains(x, y) { continue }

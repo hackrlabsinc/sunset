@@ -1,0 +1,204 @@
+/// The letters of a text, ready to fill. A change only makes the lines again that look different.
+namespace document
+
+/// What the shapes of a text were made from.
+struct Letters {
+    text: Text
+    words: Words
+    arranged: Arranged
+    /// From the text to the screen. None before the first shapes.
+    whole: Option<shape.Matrix> = .None
+}
+
+/// Words that were typed on the way to others stay until there are this many more than pieces.
+priv const SPARE_WORDS: u64 = 2000
+
+/// Drops words if they are for other fonts, or if too many aren't used any more.
+priv fn Words.fit(mut w: Words, of: Text, next: Text, pieces: u64) {
+    if w.places.is_empty() || !of.has_fonts_of(next) || w.all.len() > pieces + SPARE_WORDS { w = Words.of(next) }
+}
+
+/// Where the letters of a text are while it changes. The words of the text before are still known.
+pub struct Places {
+    pub laid: LaidText = LaidText {}
+    text: Text = Text {}
+    words: Words = Words {}
+}
+
+pub fn Places.follow(mut p: Places, text: Text) needs { lettering.Native } {
+    p.words.fit(p.text, text, p.laid.glyphs.len())
+    p.laid = text.lay_out(.Places, mut p.words)
+    p.text = text.clone()
+}
+
+/// Whether the same words look the same in both, except for their colors.
+priv fn Text.has_fonts_of(t: Text, other: Text) -> bool {
+    if t.runs.len() != other.runs.len() { return false }
+    for i in 0..t.runs.len() {
+        let color = t.runs[i].style.color
+        if t.runs[i].style != (TextStyle { color, ..other.runs[i].style.clone() }) { return false }
+    }
+    true
+}
+
+priv fn Text.has_styles_of(t: Text, other: Text) -> bool {
+    for i in 0..std.num.min(t.runs.len(), other.runs.len()) { if t.runs[i].style != other.runs[i].style { return false } }
+    t.runs.len() == other.runs.len()
+}
+
+/// How many lines at the start and at the end are the same in both, for texts that are alike.
+priv fn same_rows(a: Text, of_a: Arranged, b: Text, of_b: Arranged) -> (u64, u64) {
+    let shorter = std.num.min(of_a.rows.len(), of_b.rows.len())
+    let first: u64 = 0
+    while first < shorter && is_same_row(a, of_a, first, b, of_b, first) { first += 1 }
+    let last: u64 = 0
+    while last < shorter - first && is_same_row(a, of_a, of_a.rows.len() - 1 - last, b, of_b, of_b.rows.len() - 1 - last) { last += 1 }
+    (first, last)
+}
+
+priv fn is_same_row(a: Text, of_a: Arranged, i: u64, b: Text, of_b: Arranged, k: u64) -> bool {
+    let (one, other) = (of_a.rows[i], of_b.rows[k])
+    if one.line.left != other.line.left || one.line.baseline != other.line.baseline || one.stretch != other.stretch { return false }
+    let (ones, others) = (of_a.pieces_of(one), of_b.pieces_of(other))
+    if ones.len() != others.len() { return false }
+    for n in 0..ones.len() {
+        if ones[n].run != others[n].run || a.text[ones[n].start..ones[n].end] != b.text[others[n].start..others[n].end] { return false }
+    }
+    true
+}
+
+priv const FEW_ROWS: u64 = 8
+
+/// What the letters of the lines cover that are not in both, or none if all of the text can look
+/// different, or most of it does.
+fn Text.changed_part(t: Text, next: Text) -> Option<shape.Bounds> needs { lettering.Native } {
+    if t.matrix != next.matrix || !t.marks.is_empty() || !next.marks.is_empty() || t.path != next.path || !t.has_styles_of(next) { return .None }
+    let words = Words.of(t)
+    let (before, after) = (t.arrange(mut words), next.arrange(mut words))
+    let (first, last) = same_rows(t, before, next, after)
+    // Then a look at all of their letters takes longer than drawing the rest too.
+    if after.rows.len() - first - last > FEW_ROWS || before.rows.len() - first - last > FEW_ROWS { return .None }
+    .Some(t.part_bounds(before, first, last, mut words).with(next.part_bounds(after, first, last, mut words)))
+}
+
+/// Gives a text other letters, as `adjust` does, and draws only the lines again that look different.
+pub fn Document.retype(mut d: Document, name: str, id: u64, move text: Text) needs { lettering.Native } {
+    let part = if d.is_drawn_plainly(id) && d.find(id) is .Some(node) && node.content is .Text(old) { old.changed_part(text) } else { Option<shape.Bounds>.None }
+    let damage = d.damage
+    d.adjust(name, id, .Content { id, content: .Text(move text) })
+    let .Some(changed) = part else { return }
+    d.damage = damage
+    if !changed.is_nothing() { d.damage.add(.Some(changed)) }
+}
+
+/// Whether a change only shows where it is, as no filter or effect around it spreads it.
+priv fn Document.is_drawn_plainly(d: Document, id: u64) -> bool {
+    let at = id
+    while at != 0 {
+        if d.find(at) is .Some(node) && !(node.props.effects.is_empty() && node.props.filters.is_empty()) { return false }
+        at = if d.place_of(at) is .Some((parent, _)) { parent } else { 0 }
+    }
+    true
+}
+
+/// What the letters cover without so many lines at the start and at the end.
+priv fn Text.part_bounds(t: Text, arranged: Arranged, first: u64, last: u64, mut words: Words) -> shape.Bounds needs { lettering.Native } {
+    let laid = LaidText {}
+    for row in arranged.rows.view_of()[first..arranged.rows.len() - last] {
+        let pieces = arranged.pieces_of(row)
+        words.outline(t, pieces)
+        t.place_line(pieces, row, words, true, mut laid)
+    }
+    t.bend(mut laid)
+    let out = shape.Bounds.nothing()
+    for glyph in laid.glyphs { out = out.with(glyph.path.bounds()) }
+    if out.is_nothing() { out } else { t.matrix.apply_bounds(out) }
+}
+
+fn Letters.of(text: Text) -> Letters needs { lettering.Native } {
+    let words = Words.of(text)
+    let arranged = text.arrange(mut words)
+    Letters { text: text.clone(), words: move words, arranged: move arranged }
+}
+
+/// Goes on with another text, and tells how many lines at the start and at the end look the same.
+/// Without an edit, only its colors, its marks or its place can be new.
+fn Letters.follow(mut l: Letters, text: Text, whole: shape.Matrix, is_edited: bool) -> (u64, u64) needs { lettering.Native } {
+    let keeps_shapes = l.whole == .Some(whole) && l.text.path == text.path && l.text.marks.is_empty() && text.marks.is_empty()
+    let same: (u64, u64) = (l.arranged.rows.len(), 0)
+    if !l.text.has_fonts_of(text) || l.words.all.len() > l.arranged.pieces.len() + SPARE_WORDS {
+        l = Letters.of(text)
+        same = (0, 0)
+    } else if is_edited {
+        let next = text.arrange(mut l.words)
+        same = same_rows(l.text, l.arranged, text, next)
+        l.arranged = move next
+        l.text = text.clone()
+    }
+    l.whole = .Some(whole)
+    if keeps_shapes { same } else { (0, 0) }
+}
+
+/// The runs with something on a line.
+priv fn Arranged.runs_of(a: Arranged, row: Row) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for piece in a.pieces_of(row) { if out.is_empty() || out[out.len() - 1] != piece.run { out.push(piece.run) } }
+    out
+}
+
+/// A line on the screen: what each run of it fills, and all of it for the marks.
+priv struct DrawnRow { runs: Vec<(u64, shape.Edges)>, lines: Vec<shape.Polyline> }
+
+priv fn Letters.draw_row(l: Letters, row: Row) -> DrawnRow {
+    let laid = LaidText {}
+    let whole = l.whole ?? shape.Matrix {}
+    l.text.place_line(l.arranged.pieces_of(row), row, l.words, true, mut laid)
+    l.text.bend(mut laid)
+    let out = DrawnRow { runs: [], lines: [] }
+    for run in l.arranged.runs_of(row) {
+        let lines: Vec<shape.Polyline> = []
+        for glyph in laid.glyphs { if glyph.run == run { for line in move glyph.path.flatten(whole, TOLERANCE) { lines.push(move line) } } }
+        out.runs.push((run, shape.Edges.of(lines)))
+        if !l.text.marks.is_empty() { for line in move lines { out.lines.push(move line) } }
+    }
+    out
+}
+
+/// Fills `out` with the letters for `scale`. `old` is what `l` made the last time, which gives the
+/// lines that look the same.
+fn Letters.draw(mut l: Letters, text: Text, move old: Vec<Ready>, is_edited: bool, scale: f64, mut out: Vec<Ready>) needs { lettering.Native, std.tasks.Tasks } {
+    let (first, last) = l.follow(text, text.matrix.then(shape.Matrix.scaling(scale, scale)), is_edited)
+    let count = l.arranged.rows.len()
+    let changed = l.arranged.rows.view_of()[first..count - last].to_vec()
+    for row in changed { l.words.outline(l.text, l.arranged.pieces_of(row)) }
+    let letters = l
+    let made = std.tasks.par_map_dynamic(changed, 1) { row => letters.draw_row(row) }
+    // Each run has one part for each line that it is on, from the top to the bottom.
+    let (above, below): (Vec<u64>, Vec<u64>) = (Vec.filled(text.runs.len(), 0), Vec.filled(text.runs.len(), 0))
+    for i in 0..first { for run in l.arranged.runs_of(l.arranged.rows[i]) { above[run] += 1 } }
+    for i in count - last..count { for run in l.arranged.runs_of(l.arranged.rows[i]) { below[run] += 1 } }
+    let (parts, ends): (Vec<Vec<shape.Edges>>, Vec<Vec<shape.Edges>>) = ([[] for _ in text.runs], [[] for _ in text.runs])
+    let run: u64 = 0
+    for ready in move old {
+        if run >= text.runs.len() || first + last == 0 { break }
+        let all = ready.edges.apart()
+        let (i, size): (u64, u64) = (0, all.len())
+        for part in move all {
+            if i < above[run] { parts[run].push(move part) } else if i >= size - below[run] { ends[run].push(move part) }
+            i += 1
+        }
+        run += 1
+    }
+    let every: Vec<shape.Polyline> = []
+    for row in move made {
+        for (run, edges) in move row.runs { parts[run].push(move edges) }
+        for line in move row.lines { every.push(move line) }
+    }
+    let bounds = text.matrix.apply_bounds(text.extent)
+    for run in 0..text.runs.len() {
+        let all = std.mem.take(mut parts[run])
+        for part in move std.mem.take(mut ends[run]) { all.push(move part) }
+        out.push(Ready { edges: shape.Edges.joined(move all), ink: .Solid(text.runs[run].style.color), bounds })
+    }
+    if !text.marks.is_empty() { add_marks(every, .NonZero, bounds, text.marks, scale * text.matrix.scale(), mut out) }
+}

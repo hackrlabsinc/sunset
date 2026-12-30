@@ -47,33 +47,44 @@ priv struct Edge {
     winding: i32
 }
 
+/// Edges from the top to the bottom.
+priv struct EdgePart { edges: Vec<Edge>, bounds: Bounds }
+
 /// Lines that are ready to fill. Closed or not, every polyline is filled as if it were closed.
 pub struct Edges {
-    edges: Vec<Edge> = []
+    /// Each is in order by itself, so that some of them can be replaced without a look at the others.
+    parts: Vec<EdgePart> = []
     pub bounds: Bounds = Bounds.nothing()
 }
 
-pub fn Edges.of(lines: [Polyline]) -> Edges { Edges.joined([Edges.part(lines)]) }
-
-/// Some of the lines, which have to go through `joined` before they are filled.
-pub fn Edges.part(lines: [Polyline]) -> Edges {
+pub fn Edges.of(lines: [Polyline]) -> Edges {
     let count: u64 = 0
     for line in lines { count += line.points.len() }
-    let out = Edges { edges: Vec.with_capacity(count) }
-    for line in lines { out.add(line) }
+    let part = EdgePart { edges: Vec.with_capacity(count), bounds: Bounds.nothing() }
+    for line in lines { part.add(line) }
+    part.edges = sorted_by_top(move part.edges)
+    let bounds = part.bounds
+    Edges { parts: [move part], bounds }
+}
+
+/// Fills all of them as one, like `of` with the lines of all.
+pub fn Edges.joined(move all: Vec<Edges>) -> Edges {
+    let out = Edges {}
+    for one in move all {
+        out.bounds = out.bounds.with(one.bounds)
+        for part in move one.parts { out.parts.push(move part) }
+    }
     out
 }
 
-/// The same as `of` with the lines of all parts, so that they can be made at the same time.
-pub fn Edges.joined(move parts: Vec<Edges>) -> Edges {
-    let count: u64 = 0
-    for part in parts { count += part.edges.len() }
-    let (edges, bounds): (Vec<Edge>, Bounds) = (Vec.with_capacity(count), Bounds.nothing())
-    for part in move parts {
-        bounds = bounds.with(part.bounds)
-        if edges.is_empty() { edges = move part.edges } else { for edge in part.edges { edges.push(edge) } }
+/// What `joined` put together.
+pub fn Edges.apart(move e: Edges) -> Vec<Edges> {
+    let out: Vec<Edges> = Vec.with_capacity(e.parts.len())
+    for part in move e.parts {
+        let bounds = part.bounds
+        out.push(Edges { parts: [move part], bounds })
     }
-    Edges { edges: sorted_by_top(move edges), bounds }
+    out
 }
 
 /// Edges with the same top keep their order. Most drawings have their edges spread over their
@@ -125,7 +136,7 @@ priv fn by_top(move edges: Vec<Edge>) -> Vec<Edge> {
     move edges
 }
 
-priv fn Edges.add(mut e: Edges, line: Polyline) {
+priv fn EdgePart.add(mut e: EdgePart, line: Polyline) {
     let count = line.points.len()
     for i in 0..count {
         let (a, b) = (line.points[i], line.points[(i + 1) % count])
@@ -136,14 +147,17 @@ priv fn Edges.add(mut e: Edges, line: Polyline) {
     }
 }
 
-pub fn Edges.is_empty(e: Edges) -> bool { e.edges.is_empty() }
+pub fn Edges.is_empty(e: Edges) -> bool { e.parts.all { part => part.edges.is_empty() } }
 
 /// Rows of samples in each row of pixels.
 priv const SAMPLES: u64 = 8
 
 /// An edge that crosses the current row of pixels, and where it crosses the current samples.
 @derive(Copy)
-priv struct Crossing { edge: u64, x: f64 }
+priv struct Crossing { part: u32, edge: u32, x: f64 }
+
+@inline(always)
+priv fn Edges.edge(e: Edges, c: Crossing) -> Edge { e.parts[c.part.to_u64()].edges[c.edge.to_u64()] }
 
 /// Writes how much of each pixel is inside, from 0 to 1. The first pixel of `out` is at `(x, y)`,
 /// and each row has `width` of them.
@@ -154,16 +168,21 @@ pub fn Edges.cover(e: Edges, rule: FillRule, x: i64, y: i64, width: u64, mut out
     let changes: Vec<f32> = Vec.filled(width + 2, 0.0)
     // From left to right. Edges mostly keep their order from one row of samples to the next.
     let active: Vec<Crossing> = []
-    let next: u64 = 0
+    // The parts that reach these rows, each with its next edge.
+    let (first, last) = (y.to_f64(), y.to_f64() + height.to_f64())
+    let waiting: Vec<(u64, u64)> = [(i, 0) for i in 0..e.parts.len() if e.parts[i].bounds.top < last && e.parts[i].bounds.bottom > first]
     for row in 0..height {
         let top = (y + row.to_i64()).to_f64()
         for i in 0..width { out[row * width + i] = 0.0 }
-        active.retain { c => e.edges[c.edge].bottom > top }
+        active.retain { c => e.edge(c).bottom > top }
         let kept = active.len()
-        while next < e.edges.len() && e.edges[next].top < top + 1.0 {
-            let edge = e.edges[next]
-            if edge.bottom > top && !edge.is_right_of(right) { active.push(Crossing { edge: next, x: edge.at(top, left) }) }
-            next += 1
+        for (i, next) in mut waiting {
+            let edges = e.parts[i].edges.view_of()
+            while next < edges.len() && edges[next].top < top + 1.0 {
+                let edge = edges[next]
+                if edge.bottom > top && !edge.is_right_of(right) { active.push(Crossing { part: i.to_u32(), edge: next.to_u32(), x: edge.at(top, left) }) }
+                next += 1
+            }
         }
         if active.is_empty() { continue }
         if active.len() > kept + FEW { active.sort_by { (a: Crossing, b: Crossing) -> std.Ordering => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } } }
@@ -171,7 +190,7 @@ pub fn Edges.cover(e: Edges, rule: FillRule, x: i64, y: i64, width: u64, mut out
         let has_any = false
         for sample in 0..SAMPLES {
             let at = top + (sample.to_f64() + 0.5) / SAMPLES.to_f64()
-            for c in mut active { c.x = e.edges[c.edge].at(at, left) }
+            for c in mut active { c.x = e.edge(c).at(at, left) }
             sort_crossings(mut active)
             if e.add_spans(active, at, rule, left, right, mut changes) { has_any = true }
         }
@@ -213,7 +232,7 @@ priv fn Edges.add_spans(e: Edges, crossings: [Crossing], y: f64, rule: FillRule,
     let start: f64 = 0.0
     let has_any = false
     for crossing in crossings {
-        let edge = e.edges[crossing.edge]
+        let edge = e.edge(crossing)
         if edge.top > y || edge.bottom <= y { continue }
         let was_inside = is_inside(winding, rule)
         winding += edge.winding

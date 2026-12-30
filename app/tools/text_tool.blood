@@ -144,7 +144,7 @@ priv fn App.move_caret(mut app: App, typing: Typing, to: u64, extends: bool) {
 
 priv fn App.replace_letters(mut app: App, typing: Typing, move text: document.Text, start: u64, end: u64, with: str) needs { lettering.Native } {
     text.replace(start, end, with)
-    app.tabs[app.current].document.adjust("Edit text", typing.node, .Content { id: typing.node, content: .Text(text.measured()) })
+    app.tabs[app.current].document.retype("Edit text", typing.node, text.measured())
     let caret = start + with.len()
     app.tools.typing = .Some(Typing { caret, anchor: caret, ..typing })
 }

@@ -43,6 +43,8 @@ struct Shapes {
     /// That of a text, and the mask of any node. They change without a touch.
     matrix: Option<shape.Matrix> = .None
     masked_by: Option<VectorMask> = .None
+    /// For a text that changed, which can still use some of its lines.
+    is_old: bool = false
     ready: Vec<Ready> = []
     mask: Option<shape.Edges> = .None
 }
@@ -64,8 +66,8 @@ pub struct Cache {
     /// For filters that reach far.
     filtered: Map<u64, Filtered> = Map.new()
     frames: Map<u64, Frame> = Map.new()
-    /// Where the letters of texts go, which their matrix doesn't change.
-    laid: Map<u64, LaidText> = Map.new()
+    /// What the shapes of texts were made from.
+    letters: Map<u64, Letters> = Map.new()
     /// The part of each tile of a layer that nothing shows through.
     solid: Map<u64, Map<paint.TileKey, paint.Area>> = Map.new()
     /// The part of the content of nodes that changed since the last `prepare`, in pixels of their
@@ -79,7 +81,7 @@ pub struct Cache {
 }
 
 /// Curves are at most this far from their true place, in pixels of the screen.
-priv const TOLERANCE: f64 = 0.08
+const TOLERANCE: f64 = 0.08
 
 /// Gets everything ready to draw at `scale`.
 pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
@@ -99,7 +101,7 @@ priv fn Cache.drop_gone(mut c: Cache, d: Document) {
     note_ids(d.nodes, mut kept)
     c.filtered.retain { id, _ => kept.contains(id) }
     c.shapes.retain { id, _ => kept.contains(id) }
-    c.laid.retain { id, _ => kept.contains(id) }
+    c.letters.retain { id, _ => kept.contains(id) }
     c.solid.retain { id, _ => kept.contains(id) }
     c.frames.retain { id, _ => kept.contains(id) }
     c.placed.retain { version, _ => kept.contains(version) }
@@ -129,8 +131,7 @@ priv fn Cache.note_edits(mut c: Cache, d: Document) {
     for touch in d.touched {
         if touch.layer != .Content { continue }
         let .Some(key) = touch.key else {
-            let _ = c.shapes.remove(touch.id)
-            let _ = c.laid.remove(touch.id)
+            if c.letters.contains(touch.id) { let _ = c.shapes.modify(touch.id) { mut old => old.is_old = true } } else { let _ = c.shapes.remove(touch.id) }
             let _ = c.solid.remove(touch.id)
             continue
         }
@@ -352,29 +353,40 @@ priv fn Cache.prepare_content(mut c: Cache, d: Document, node: Node, scale: f64)
         _ => ()
     }
     if c.has_shapes(node, scale) { let _ = c.shapes.modify(node.id) { mut old => old.revision = node.revision }; return }
-    c.lay_out(node)
-    let _ = c.shapes.put(node.id, prepare_shapes(node, c.laid.get_view(node.id), scale))
+    if node.content is .Text(text) {
+        let (letters, shapes) = draw_letters(node, text, c.letters.remove(node.id), c.shapes.remove(node.id), scale)
+        c.letters.insert(node.id, move letters)
+        c.shapes.insert(node.id, move shapes)
+        return
+    }
+    let _ = c.letters.remove(node.id)
+    let _ = c.shapes.put(node.id, prepare_shapes(node, scale))
 }
 
 priv fn Cache.has_shapes(c: Cache, node: Node, scale: f64) -> bool {
     let .Some(old) = c.shapes.get_view(node.id) else { return false }
-    old.scale == scale && (old.revision == node.revision || (old.matrix == node.text_matrix() && old.masked_by == node.props.vector_mask))
-}
-
-priv fn Cache.lay_out(mut c: Cache, node: Node) needs { lettering.Native } {
-    if node.content is .Text(text) && !c.laid.contains(node.id) { c.laid.insert(node.id, text.layout()) }
+    !old.is_old && old.scale == scale && (old.revision == node.revision || (old.matrix == node.text_matrix() && old.masked_by == node.props.vector_mask))
 }
 
 /// Gets the shapes of many nodes ready at the same time.
 priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
     let wanted = [i for i in 0..nodes.len() if nodes[i].props.is_visible && !c.has_shapes(nodes[i], scale)]
     if wanted.len() < 2 { return }
-    for i in wanted { c.lay_out(nodes[i]) }
-    let made = std.tasks.par_map_dynamic(wanted, 4) { i => prepare_shapes(nodes[i], c.laid.get_view(nodes[i].id), scale) }
-    let at: u64 = 0
-    for one in move made {
-        let _ = c.shapes.put(nodes[wanted[at]].id, move one)
-        at += 1
+    // Workers change what is known about the letters, so they get it for themselves.
+    let work: Vec<(u64, Option<Letters>, Option<Shapes>)> = [(i, c.letters.remove(nodes[i].id), c.shapes.remove(nodes[i].id)) for i in wanted]
+    std.tasks.par_for_chunks_mut(mut work, 4) { _, mut part =>
+        for (i, letters, shapes) in mut part {
+            let node = nodes[i]
+            if node.content is .Text(text) {
+                let (next, made) = draw_letters(node, text, letters.take(), shapes.take(), scale)
+                letters = .Some(move next)
+                shapes = .Some(move made)
+            } else { letters = .None; shapes = .Some(prepare_shapes(node, scale)) }
+        }
+    }
+    for (i, letters, shapes) in move work {
+        if move letters is .Some(one) { c.letters.insert(nodes[i].id, move one) }
+        if move shapes is .Some(one) { c.shapes.insert(nodes[i].id, move one) }
     }
 }
 
@@ -391,49 +403,35 @@ priv fn Cache.halve(mut c: Cache, source: Source, tiles: paint.Tiles, level: u64
 
 priv fn Node.text_matrix(n: Node) -> Option<shape.Matrix> { if n.content is .Text(text) { .Some(text.matrix) } else { .None } }
 
-/// So many letters are flattened by one task.
-priv const LETTERS: u64 = 256
+/// Shapes without anything to fill yet.
+priv fn Node.no_shapes(n: Node, scale: f64) -> Shapes {
+    let out = Shapes { revision: n.revision, scale, matrix: n.text_matrix(), masked_by: n.props.vector_mask.clone() }
+    if n.props.vector_mask is .Some(mask) && mask.is_on { out.mask = .Some(shape.Edges.of(mask.path.flatten(shape.Matrix.scaling(scale, scale), TOLERANCE))) }
+    out
+}
 
-priv fn prepare_shapes(node: Node, letters: Option<view LaidText>, scale: f64) -> Shapes needs { std.tasks.Tasks } {
-    let view_matrix = shape.Matrix.scaling(scale, scale)
-    let out = Shapes { revision: node.revision, scale, matrix: node.text_matrix(), masked_by: node.props.vector_mask.clone() }
-    if node.props.vector_mask is .Some(mask) && mask.is_on { out.mask = .Some(shape.Edges.of(mask.path.flatten(view_matrix, TOLERANCE))) }
-    match node.content {
-        .Shape(drawing) => {
-            let lines = drawing.path.flatten(view_matrix, TOLERANCE)
-            add_marks(lines, drawing.rule, drawing.path.bounds(), drawing.marks, scale, mut out.ready)
-        }
-        .Text(text) => {
-            let .Some(laid) = letters else { return move out }
-            let whole = text.matrix.then(view_matrix)
-            let bounds = text.matrix.apply_bounds(text.extent)
-            let has_marks = !text.marks.is_empty()
-            let every: Vec<shape.Polyline> = []
-            for run in 0..text.runs.len() {
-                let letters = [i for i in 0..laid.glyphs.len() if laid.glyphs[i].run == run && !laid.glyphs[i].path.is_empty()]
-                if letters.is_empty() { continue }
-                let starts = [i * LETTERS for i in 0..(letters.len() + LETTERS - 1) / LETTERS]
-                let made = std.tasks.par_map_dynamic(starts, 1) { start =>
-                    let lines: Vec<shape.Polyline> = []
-                    for i in start..std.num.min(start + LETTERS, letters.len()) { for line in move laid.glyphs[letters[i]].path.flatten(whole, TOLERANCE) { lines.push(move line) } }
-                    let edges = shape.Edges.part(lines)
-                    (move edges, if has_marks { move lines } else { [] })
-                }
-                let parts: Vec<shape.Edges> = []
-                for (edges, lines) in move made {
-                    parts.push(move edges)
-                    for line in move lines { every.push(move line) }
-                }
-                out.ready.push(Ready { edges: shape.Edges.joined(move parts), ink: .Solid(text.runs[run].style.color), bounds })
-            }
-            if has_marks { add_marks(every, .NonZero, bounds, text.marks, scale * text.matrix.scale(), mut out.ready) }
-        }
-        _ => ()
+priv fn prepare_shapes(node: Node, scale: f64) -> Shapes {
+    let out = node.no_shapes(scale)
+    if node.content is .Shape(drawing) {
+        let lines = drawing.path.flatten(shape.Matrix.scaling(scale, scale), TOLERANCE)
+        add_marks(lines, drawing.rule, drawing.path.bounds(), drawing.marks, scale, mut out.ready)
     }
     out
 }
 
-priv fn add_marks(lines: [shape.Polyline], rule: shape.FillRule, bounds: shape.Bounds, marks: [Mark], scale: f64, mut out: Vec<Ready>) {
+/// The shapes of a text, with those from before for what is still the same.
+priv fn draw_letters(node: Node, text: Text, move known: Option<Letters>, move old: Option<Shapes>, scale: f64) -> (Letters, Shapes) needs { lettering.Native, std.tasks.Tasks } {
+    let out = node.no_shapes(scale)
+    if move known is .Some(letters) && move old is .Some(before) {
+        letters.draw(text, move before.ready, before.is_old, scale, mut out.ready)
+        return (move letters, move out)
+    }
+    let letters = Letters.of(text)
+    letters.draw(text, [], false, scale, mut out.ready)
+    (move letters, move out)
+}
+
+fn add_marks(lines: [shape.Polyline], rule: shape.FillRule, bounds: shape.Bounds, marks: [Mark], scale: f64, mut out: Vec<Ready>) {
     for mark in marks {
         if !mark.is_visible || mark.ink == .None { continue }
         let (opacity, blend) = (mark.opacity, mark.blend)
