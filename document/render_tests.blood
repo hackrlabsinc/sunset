@@ -1,0 +1,114 @@
+/// Tests that what is kept between frames, and drawing in parts, never changes the picture.
+namespace document
+
+/// Spots with soft edges, so that no part looks like another.
+fn spots(area: paint.Area) -> paint.Picture {
+    let p = paint.Picture.clear(area)
+    for i in 0..area.pixels() {
+        let (x, y) = (area.x + (i % area.width).to_i64(), area.y + (i / area.width).to_i64())
+        let a = std.num.max(paint.chance(x / 9, y / 9) * 1.5 - 0.5, 0.0)
+        for k in 0..3u64 { p.pixels[i * 4 + k] = paint.chance(x / 4, y / 4 + k.to_i64() * 50) * a }
+        p.pixels[i * 4 + 3] = a
+    }
+    p
+}
+
+fn spotted(id: u64, x: i64, y: i64, side: u64) -> Node { Node { id, content: .Pixels(Pixels { tiles: paint.Tiles.of(spots(paint.Area { width: side, height: side })), x, y }) } }
+
+/// Paper with pixels, a shape and a group.
+fn mixed(props: Props) -> Document {
+    let d = Document.new(400, 300)
+    let b = shape.Bounds.of(150.5, 60.25, 120.0, 90.0)
+    let nodes: Vec<Node> = [
+        block(1, 0, 0, 400, paint.WHITE)
+        spotted(2, 60, 40, 90)
+        square(3, b, [Mark.fill(RED), Mark.stroke(BLUE, 9.0)])
+        Node { id: 4, content: .Group, children: [spotted(5, 260, 150, 70), square(6, b.grown(-30.0), [Mark.fill(BLUE)])] }
+    ]
+    for node in move nodes {
+        if node.id > 1 { node.props = props.clone() }
+        let _ = d.apply(.Insert { parent: 0, index: d.nodes.len(), node: move node })
+    }
+    d.reserve_ids()
+    d
+}
+
+fn largest_change(a: paint.Picture, b: paint.Picture) -> f32 {
+    let out: f32 = 0.0
+    for i in 0..a.pixels.len() { out = std.num.max(out, std.f32.abs(a.pixels[i] - b.pixels[i])) }
+    out
+}
+
+fn shadowed() -> Props { Props { opacity: 0.8, effects: Effects { drop_shadows: [Shadow {}], outlines: [Outline {}] } } }
+fn blurred() -> Props { Props { filters: [LiveFilter { filter: .GaussianBlur { radius: 6.0 } }] } }
+
+const SCALES: [f64; 4] = [0.2, 0.7, 1.0, 1.6]
+
+test "small parts show the same as the whole" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        for props in [Props {}, shadowed(), blurred()] {
+            let d = mixed(props)
+            let (checked, parts): (u64, u64) = (0, 0)
+            for scale in SCALES {
+                let cache = Cache {}
+                cache.prepare(mut d, scale)
+                let area = paint.Area { width: (400.0 * scale).to_u64(), height: (300.0 * scale).to_u64() }
+                let whole = cache.render(d, area, scale)
+                let (x, y): (i64, i64) = (0, 0)
+                while y < area.bottom() {
+                    let part = paint.Area { x, y, width: 37, height: 29 }.common(area)
+                    if largest_change(cache.render(d, part, scale), whole.part(part)) < 0.0001 { checked += 1 }
+                    parts += 1
+                    x += 37
+                    if x >= area.right() { x = 0; y += 29 }
+                }
+            }
+            assert checked == parts && parts > 100
+        }
+    }
+}
+
+/// Makes a change with a cache that is in use, and compares with a new one. Pixels that change have to
+/// be in the damage.
+fn check_change(d: Document, scale: f64, move change: Change) needs { lettering.Native, std.tasks.Tasks, std.test.Asserts } {
+    let kept = d.copied()
+    let area = paint.Area { width: (400.0 * scale).to_u64(), height: (300.0 * scale).to_u64() }
+    let cache = Cache {}
+    cache.prepare(mut kept, scale)
+    let before = cache.render(kept, area, scale)
+    let _ = kept.take_damage()
+    let _ = kept.apply(move change)
+    let damage = kept.take_damage()
+    cache.prepare(mut kept, scale)
+    let after = cache.render(kept, area, scale)
+    assert largest_change(after, render_part(kept, area, scale)) < 0.0001
+    let b = damage.area.bounds()
+    let shown = paint.Area.of_bounds(scaled_bounds(b, scale)).grown(3)
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if damage.is_all || shown.contains(x, y) { continue }
+            let (one, two) = (before.at(x, y), after.at(x, y))
+            for k in 0..4u64 { assert std.f32.abs(one[k] - two[k]) < 0.0001 }
+        }
+    }
+}
+
+test "changes show with a cache in use, and only where the damage is" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        for props in [Props {}, shadowed(), blurred()] {
+            let d = mixed(props)
+            for scale in SCALES {
+                check_change(d, scale, .Shift { id: 2, x: 31, y: -17 })
+                check_change(d, scale, .Lift { id: 2, lift: .Some(shape.Matrix.turning(0.4)) })
+                check_change(d, scale, .Props { id: 3, props: Props { opacity: 0.4 } })
+                check_change(d, scale, .Props { id: 4, props: Props { opacity: 0.4, blend: .Multiply } })
+                check_change(d, scale, .Content { id: 6, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 20.0, 60.0, 70.0)), marks: [Mark.fill(RED)] }) })
+                check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
+                check_change(d, scale, .Mask { id: 2, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(spots(paint.Area { width: 60, height: 60 }).alpha()), x: 80, y: 60, feather: 3.0 }) })
+                check_change(d, scale, .Props { id: 3, props: Props { vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(170.0, 70.0, 60.0, 60.0)) }) } })
+                check_change(d, scale, .Remove { id: 5 })
+                check_change(d, scale, .Move { id: 5, parent: 0, index: 0 })
+            }
+        }
+    }
+}

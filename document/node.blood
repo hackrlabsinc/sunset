@@ -182,9 +182,14 @@ pub fn Drawing.fill_place(d: Drawing) -> Option<u64> {
 
 /// The part of the document that the marks touch.
 pub fn Drawing.bounds(d: Drawing) -> shape.Bounds {
+    d.path.bounds().grown(stroke_reach(d.marks))
+}
+
+/// How far strokes go past the path that they are on.
+priv fn stroke_reach(marks: [Mark]) -> f64 {
     let reach: f64 = 0.0
-    for mark in d.marks { if mark.is_visible && mark.kind is .Stroke(stroke) { reach = std.num.max(reach, stroke.reach()) } }
-    d.path.bounds().grown(reach)
+    for mark in marks { if mark.is_visible && mark.kind is .Stroke(stroke) { reach = std.num.max(reach, stroke.reach()) } }
+    reach
 }
 
 pub fn Drawing.transformed(d: Drawing, m: shape.Matrix, scales_strokes: bool) -> Drawing {
@@ -290,8 +295,7 @@ pub fn Node.bounds(n: Node) -> Option<shape.Bounds> {
     }
 }
 
-/// The same with everything around it that effects and strokes draw. Tiles count as a whole, which is
-/// quicker.
+/// The same with everything around it that effects and strokes draw.
 pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
     let base = match n.content {
         .Group => {
@@ -299,9 +303,9 @@ pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
             for child in n.children { out = out.with(child.reach()?) }
             out
         }
-        .Pixels(pixels) => pixels.shown(pixels.tiles.area())
+        .Pixels(pixels) => pixels.shown(pixels.tiles.used_area())
         .Shape(drawing) => drawing.bounds()
-        .Text(text) => text.matrix.apply_bounds(text.extent).grown(text.size_of_largest())
+        .Text(text) => text.matrix.apply_bounds(text.extent).grown(text.size_of_largest() + stroke_reach(text.marks) * text.matrix.scale())
         _ => n.bounds()?
     }
     let extra = n.props.effects.reach()

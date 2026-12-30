@@ -131,8 +131,10 @@ priv fn soften(mut m: paint.Mask, size: f32, spread: f32) {
 
 /// Fills `where` with an ink and puts it over or under what is there.
 priv fn lay(mut on: paint.Picture, ink: Ink, share: paint.Mask, blend: paint.Blend, opacity: f32, keeps_alpha: bool, canvas: Canvas) {
-    let layer = canvas.draw_ink(ink, on.area)
-    if share.area == on.area { layer.fade_by(share) } else { layer.fade_by(share.part(on.area)) }
+    let area = on.area.common(share.area)
+    if area.is_empty() { return }
+    let layer = canvas.draw_ink(ink, area)
+    if share.area == area { layer.fade_by(share) } else { layer.fade_by(share.part(area)) }
     on.blend(layer, blend, opacity, keeps_alpha)
 }
 
@@ -164,7 +166,6 @@ priv fn lay_glow(mut on: paint.Picture, glow: Glow, share: paint.Mask, opacity: 
         let c = gradient.color_at(1.0 - share.values[i]).multiplied()
         for k in 0..4u64 { layer.pixels[i * 4 + k] = c[k] * share.values[i] }
     }
-    if share.area != on.area { layer = layer.part(on.area) }
     on.blend(layer, glow.blend, glow.opacity * opacity, keeps_alpha)
 }
 

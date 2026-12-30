@@ -18,6 +18,10 @@ struct Ready {
 /// A node after its filters, in pixels of the screen.
 struct Filtered { stamp: u64, scale: f64, picture: paint.Picture }
 
+/// What a node covers, as `Node.bounds` and `Node.reach` tell. Paths with many points take a while.
+@derive(Copy)
+struct Frame { stamp: u64, bounds: shape.Bounds, reach: Option<shape.Bounds> }
+
 struct Shapes { revision: u64, scale: f64, ready: Vec<Ready> = [], mask: Option<shape.Edges> = .None }
 
 @derive(Copy, Eq, Hash)
@@ -36,6 +40,10 @@ pub struct Cache {
     placed: Map<u64, paint.Tiles> = Map.new()
     /// For filters that reach far.
     filtered: Map<u64, Filtered> = Map.new()
+    frames: Map<u64, Frame> = Map.new()
+    /// Whether some of the nodes need more than the pixels in an area to draw it, such as for a blur.
+    /// Then many small areas take longer than a few large ones.
+    pub reads_around: bool = false
 }
 
 /// Curves are at most this far from their true place, in pixels of the screen.
@@ -46,6 +54,7 @@ pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { letterin
     c.follow_touches(d)
     for id in c.filtered.keys_view().to_vec() { if d.find(id) is .None { let _ = c.filtered.remove(id) } }
     d.touched.clear()
+    c.reads_around = false
     c.prepare_nodes(d, d.nodes, scale)
 }
 
@@ -84,9 +93,22 @@ priv fn Cache.prepare_nodes(mut c: Cache, d: Document, nodes: [Node], scale: f64
 }
 
 priv fn Cache.prepare_node(mut c: Cache, d: Document, node: Node, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    if node.reads_around() { c.reads_around = true }
     c.prepare_content(d, node, scale)
+    let stamp = node.stamp()
+    if !(c.frames.get_view(node.id) is .Some(old) && old.stamp == stamp) { let _ = c.frames.put(node.id, node.frame(stamp)) }
     c.prepare_filters(d, node, scale)
 }
+
+priv fn Node.reads_around(n: Node) -> bool {
+    if !n.props.filters.is_empty() || !n.props.effects.is_empty() { return true }
+    (n.mask is .Some(mask) && mask.feather > 0.0) || (n.props.vector_mask is .Some(path) && path.feather > 0.0)
+}
+
+priv fn Node.frame(n: Node, stamp: u64) -> Frame { Frame { stamp, bounds: n.bounds() ?? shape.Bounds.nothing(), reach: n.reach() } }
+
+/// The frame of a node, which `prepare` keeps.
+priv fn Scene.frame(s: Scene, node: Node) -> Frame { if s.cache.frames.get_cloned(node.id) is .Some(kept) { kept } else { node.frame(0) } }
 
 /// Filters that reach further than this are drawn once for the whole node. Each tile would need most
 /// of it anyway.
@@ -99,13 +121,13 @@ priv fn Cache.prepare_filters(mut c: Cache, d: Document, node: Node, scale: f64)
     let stamp = node.stamp()
     if c.filtered.get_view(node.id) is .Some(done) && done.stamp == stamp && done.scale == scale { return }
     let _ = c.filtered.remove(node.id)
-    let .Some(reach) = node.reach() else { return }
-    if reach.is_nothing() { return }
     let scene = Scene { cache: c, patterns: d.patterns, scale, page: d.bounds() }
-    let area = scene.on_screen(reach)
+    let .Some(reach) = scene.frame(node).reach else { return }
+    if reach.is_nothing() { return }
+    let area = scene.on_screen(reach).grown(AROUND)
     if area.is_empty() || area.pixels() > MAX_FILTERED { return }
     let picture = scene.content(node, area)
-    scene.filter(node, scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), scale), mut picture)
+    scene.filter(node, scaled_bounds(scene.frame(node).bounds, scale), mut picture)
     c.filtered.insert(node.id, Filtered { stamp, scale, picture: move picture })
 }
 
@@ -274,27 +296,27 @@ priv fn Scene.draw(s: Scene, node: Node, clipped: [Node], mut below: paint.Pictu
 priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut below: paint.Picture) {
     if props.opacity <= 0.0 { return }
     if node.content is .Adjustment(adjustment) { return s.adjust(node, adjustment, mut below) }
-    let reach = node.reach()
-    if reach is .Some(bounds) {
-        if bounds.is_nothing() || !s.on_screen(bounds).overlaps(below.area) { return }
-    }
+    let frame = s.frame(node)
+    // Nothing changes outside of what the node reaches.
+    let part = if frame.reach is .Some(reach) { if reach.is_nothing() { return }; s.on_screen(reach).grown(AROUND).common(below.area) } else { below.area }
+    if part.is_empty() { return }
     let has_effects = !props.effects.is_empty()
     if node.is_group() && props.blend == .PassThrough && !has_effects && props.filters.is_empty() && clipped.is_empty() {
         let is_plain = props.opacity == 1.0 && props.fill == 1.0 && !node.has_masks()
         if is_plain { return s.compose(node.children, mut below) }
-        let changed = below.clone()
+        let changed = below.part(part)
         s.compose(node.children, mut changed)
-        match s.masks(node, below.area) {
+        match s.masks(node, part) {
             .Some(mask) => below.mix(changed, props.opacity * props.fill, .Some(mask))
             .None => below.mix(changed, props.opacity * props.fill, .None)
         }
         return
     }
     let extra = if has_effects { props.effects.reach() } else { 0.0 }
-    let bounds = scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), s.scale)
+    let bounds = scaled_bounds(frame.bounds, s.scale)
     let filter_reach: f64 = 0.0
     for live in props.filters { if live.is_on { filter_reach += live.filter.scaled(s.scale.to_f32()).reach(bounds).to_f64() } }
-    let effects_area = below.area.grown(std.f64.ceil(extra * s.scale).to_u64())
+    let effects_area = part.grown(std.f64.ceil(extra * s.scale).to_u64())
     let area = effects_area.grown(std.f64.ceil(filter_reach).to_u64())
     let content = if s.cache.filtered.get_view(node.id) is .Some(done) && done.scale == s.scale && done.stamp == node.stamp() { done.picture.part(effects_area) } else {
         let fresh = s.content(node, area)
@@ -311,11 +333,14 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
         content.fade(props.fill)
         props.effects.draw_behind(mut below, alpha, canvas, props.opacity)
         props.effects.draw_inside(mut content, alpha, canvas)
-        if effects_area != below.area { content = content.part(below.area) }
+        if effects_area != part { content = content.part(part) }
     } else { content.fade(props.fill) }
     for other in clipped { if other.props.is_visible { s.draw_clipped(other, mut content) } }
     below.blend(content, props.blend, props.opacity, false)
 }
+
+/// Pixels of the screen that drawing at another size or angle can add around a node.
+priv const AROUND: u64 = 3
 
 priv fn Scene.draw_clipped(s: Scene, node: Node, mut base: paint.Picture) {
     if node.content is .Adjustment(adjustment) { return s.adjust(node, adjustment, mut base) }

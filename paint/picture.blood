@@ -92,11 +92,17 @@ pub fn Picture.is_clear(p: Picture) -> bool {
     true
 }
 
-/// Goes from `p` to `other` by `share`, and by a mask with the same area if there is one.
+/// Goes from `p` to `other` by `share` where `other` is, and by a mask with the area of `other` if
+/// there is one.
 pub fn Picture.mix(mut p: Picture, other: Picture, share: f32, mask: Option<view Mask>) {
-    for i in 0..p.area.pixels() {
-        let t = share * if mask is .Some(m) { m.values[i] } else { 1.0 }
-        for k in 0..4u64 { p.pixels[i * 4 + k] += (other.pixels[i * 4 + k] - p.pixels[i * 4 + k]) * t }
+    let shared = p.area.common(other.area)
+    let (values, others) = (p.pixels.view_of_mut(), other.pixels.view_of())
+    for y in shared.y..shared.bottom() {
+        let (to, from) = (p.area.index(shared.x, y), other.area.index(shared.x, y))
+        for i in 0..shared.width {
+            let t = share * if mask is .Some(m) { m.values[from + i] } else { 1.0 }
+            for k in 0..4u64 { values[(to + i) * 4 + k] += (others[(from + i) * 4 + k] - values[(to + i) * 4 + k]) * t }
+        }
     }
 }
 
