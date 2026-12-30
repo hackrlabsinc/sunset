@@ -581,7 +581,8 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
     let effects_area = part.grown(std.f64.ceil(extra * s.scale).to_u64())
     let content = if s.cache.filtered.get_view(node.id) is .Some(done) && done.scale == s.scale && done.stamp == node.stamp() { done.picture.part(effects_area) } else { s.with_filters(node, bounds, effects_area) }
     if s.masks(node, effects_area) is .Some(mask) { content.fade_by(mask) }
-    let canvas = Canvas { scale: s.scale.to_f32(), bounds, patterns: s.patterns }
+    // What covers everything has no edges, so gradients go over the page.
+    let canvas = Canvas { scale: s.scale.to_f32(), bounds: if bounds.is_nothing() { scaled_bounds(s.page, s.scale) } else { bounds }, patterns: s.patterns }
     if has_effects {
         let alpha = content.alpha()
         content.fade(props.fill)
