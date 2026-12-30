@@ -1,0 +1,60 @@
+namespace shape
+
+fn farthest(points: [Point], from: Contour) -> f64 {
+    let path = Path.of(from.clone())
+    let most: f64 = 0.0
+    for point in points { most = std.f64.max(most, distance_to(path, point)) }
+    most
+}
+
+test "a shaky circle becomes a few smooth curves" {
+    let r = std.rand.seeded(3)
+    let points: Vec<Point> = []
+    for i in 0..300 {
+        let angle = i.to_f64() / 300.0 * 2.0 * std.f64.PI
+        points.push(at(100.0 + 80.0 * std.f64.cos(angle) + r.range_f64(-0.3, 0.3), 100.0 + 80.0 * std.f64.sin(angle) + r.range_f64(-0.3, 0.3)))
+    }
+    let c = fit_points(points, 1.5, true)
+    assert c.is_closed && c.anchors.len() <= 8
+    for anchor in c.anchors { assert anchor.is_smooth }
+    assert farthest(points, c) <= 1.6
+    assert is_close(c.area(), std.f64.PI * 6400.0, 200.0)
+}
+
+test "freehand lines keep their corners" {
+    let points: Vec<Point> = []
+    for i in 0..50 { points.push(at(i.to_f64() * 2.0, 0.0)) }
+    for i in 0..=50 { points.push(at(100.0, i.to_f64() * 2.0)) }
+    let c = fit_points(points, 1.0, false)
+    assert !c.is_closed && c.anchors.len() == 3
+    assert c.anchors[1].point == at(100.0, 0.0) && c.curve(0).is_straight() && c.curve(1).is_straight()
+}
+
+test "a closed freehand square has four corners" {
+    let square = rectangle(Bounds.of(10.0, 10.0, 100.0, 60.0)).contours[0].clone()
+    let ruler = Ruler.of(square)
+    let points: Vec<Point> = []
+    for i in 0..107 { if ruler.place_at(i.to_f64() * 3.0) is .Some(place) { points.push(place.point) } }
+    let c = fit_points(points, 1.0, true)
+    assert c.anchors.len() == 4 && is_close(c.area(), 6000.0, 60.0)
+}
+
+test "points of a curve give it back" {
+    let curve = Cubic { a: at(0.0, 0.0), b: at(30.0, 80.0), c: at(90.0, -40.0), d: at(120.0, 30.0) }
+    let points = [curve.at(i.to_f64() / 100.0) for i in 0..=100]
+    let c = fit_points(points, 0.5, false)
+    assert c.anchors.len() <= 3 && farthest(points, c) <= 0.5
+}
+
+test "a wave is followed as closely as wanted" {
+    let out: Vec<Cubic> = []
+    fit_line(0.0, 20.0, 0.01, mut out) { t => (at(t * 10.0, 30.0 * std.f64.sin(t)), at(10.0, 30.0 * std.f64.cos(t))) }
+    assert out.len() < 60
+    for curve in out {
+        for i in 0..=20 {
+            let p = curve.at(i.to_f64() / 20.0)
+            // How far it is up or down, which is further than the closest distance.
+            assert is_close(p.y, 30.0 * std.f64.sin(p.x * 0.1), 0.04)
+        }
+    }
+}

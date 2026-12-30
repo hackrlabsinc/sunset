@@ -158,8 +158,43 @@ pub fn Ruler.place_at(r: Ruler, distance: f64) -> Option<Place> {
     .Some(Place { curve, t, point: q.at(t), ahead: q.slope(t).unit() })
 }
 
+/// The curves between two distances from the start. On a closed contour, `to` can be past the end.
+pub fn Ruler.between(r: Ruler, from: f64, to: f64) -> Vec<Cubic> {
+    let out: Vec<Cubic> = []
+    if to <= from || r.length <= 0.0 { return out }
+    let start = if r.is_closed { std.f64.rem_euclid(from, r.length) } else { std.num.clamp(from, 0.0, r.length) }
+    let left = if r.is_closed { std.num.min(to - from, r.length) } else { std.num.min(to, r.length) - start }
+    let .Some(place) = r.place_at(start) else { return out }
+    let (curve, t) = (place.curve, place.t)
+    // How far the current curve is from the start, and how far to go.
+    let at = start - r.marks[curve * MARKS]
+    while left > 0.0000001 && out.len() <= r.curves.len() * 2 {
+        let length = r.marks[(curve + 1) * MARKS] - r.marks[curve * MARKS]
+        if at + left < length - 0.0000001 {
+            let end = r.place_at(r.marks[curve * MARKS] + at + left)
+            if end is .Some(last) { out.push(r.curves[curve].between(t, last.t)) }
+            break
+        }
+        if length - at > 0.0000001 { out.push(r.curves[curve].between(t, 1.0)) }
+        left -= length - at
+        curve = (curve + 1) % r.curves.len()
+        t = 0.0
+        at = 0.0
+        if curve == 0 && !r.is_closed { break }
+    }
+    out
+}
+
+/// The part from `from` to `to`, which is a straight line again if the curve is one.
+pub fn Cubic.between(q: Cubic, from: f64, to: f64) -> Cubic {
+    if q.is_straight() { Cubic.line(q.at(from), q.at(to)) } else if from <= 0.0 && to >= 1.0 { q } else { q.part(from, to) }
+}
+
+/// The part between two distances from the start, as an open contour.
+pub fn Contour.between(c: Contour, from: f64, to: f64) -> Contour { Contour.from_curves(Ruler.of(c).between(from, to), false) }
+
 /// The `t` that is `distance` after `from`, in a part that is `length` long.
-priv fn Cubic.go_on(q: Cubic, from: f64, to: f64, distance: f64, length: f64) -> f64 {
+fn Cubic.go_on(q: Cubic, from: f64, to: f64, distance: f64, length: f64) -> f64 {
     if distance <= 0.0 || length <= 0.0 { return from }
     if distance >= length { return to }
     let (low, high) = (from, to)

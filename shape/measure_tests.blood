@@ -58,3 +58,15 @@ test "curvature is one over the radius" {
     let q = ellipse(Bounds.of(0.0, 0.0, 40.0, 40.0)).contours[0].curve(0)
     assert is_close(q.curvature(0.5), 1.0 / 20.0, 0.0005)
 }
+
+test "a part of a contour has the length that was asked for" {
+    let round = ellipse(Bounds.of(0.0, 0.0, 100.0, 100.0)).contours[0].clone()
+    let whole = round.length()
+    assert is_near(round.between(20.0, 130.0).length(), 110.0)
+    // Past the end, it goes on from the start.
+    let around = round.between(whole - 10.0, whole + 30.0)
+    assert is_near(around.length(), 40.0) && !around.is_closed
+    let square = rectangle(Bounds.of(0.0, 0.0, 10.0, 10.0)).contours[0].clone()
+    let corner = square.between(5.0, 15.0)
+    assert corner.anchors.len() == 3 && corner.curve(0).is_straight() && corner.anchors[1].point == at(10.0, 0.0)
+}

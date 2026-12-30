@@ -1,0 +1,246 @@
+/// Finds few curves for many points: for freehand lines, for simplifying, and for everything that
+/// bends a path in a way that a curve can't follow exactly.
+namespace shape
+
+/// Joins that turn by more than this are corners. In radians.
+pub const CORNER: f64 = 0.7
+
+/// A curve through points, how far the worst of them is from it, and which one that is.
+@derive(Copy)
+struct Fit { curve: Cubic, error: f64, worst: u64 }
+
+/// The best curve that starts and ends like the points do. `ahead` is the direction at the start,
+/// and `back` is the direction from the end to the inside. The method is from Philip Schneider's
+/// "An Algorithm for Automatically Fitting Digitized Curves".
+fn fit_curve(points: [Point], ahead: Point, back: Point, tolerance: f64) -> Fit {
+    let last = points.len() - 1
+    let (a, d) = (points[0], points[last])
+    if last < 2 {
+        let reach = a.distance(d) / 3.0
+        return Fit { curve: Cubic { a, b: a.plus(ahead.times(reach)), c: d.plus(back.times(reach)), d }, error: 0.0, worst: 0 }
+    }
+    let places: Vec<f64> = Vec.with_capacity(points.len())
+    places.push(0.0)
+    let length: f64 = 0.0
+    for i in 1..=last {
+        length += points[i - 1].distance(points[i])
+        places.push(length)
+    }
+    if length > 0.0 { for place in mut places { place = place / length } }
+    let best = measure_fit(points, places, solve_handles(points, places, ahead, back))
+    for _ in 0..12 {
+        if best.error <= tolerance * 0.1 || best.error > tolerance * 20.0 { break }
+        for i in 1..last { places[i] = best.curve.closer(points[i], places[i]) }
+        let next = measure_fit(points, places, solve_handles(points, places, ahead, back))
+        if next.error >= best.error * 0.98 {
+            if next.error < best.error { best = next }
+            break
+        }
+        best = next
+    }
+    best
+}
+
+/// The handle lengths with the smallest squared distances.
+priv fn solve_handles(points: [Point], places: [f64], ahead: Point, back: Point) -> Cubic {
+    let last = points.len() - 1
+    let (a, d) = (points[0], points[last])
+    let (c00, c01, c11, x0, x1): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    let along = ahead.dot(back)
+    for i in 0..=last {
+        let t = places[i]
+        let u = 1.0 - t
+        let (first, second) = (3.0 * t * u * u, 3.0 * t * t * u)
+        let rest = points[i].minus(a.times(u * u * u + first)).minus(d.times(t * t * t + second))
+        c00 += first * first
+        c01 += first * second * along
+        c11 += second * second
+        x0 += rest.dot(ahead) * first
+        x1 += rest.dot(back) * second
+    }
+    let determinant = c00 * c11 - c01 * c01
+    let reach = a.distance(d)
+    let (before, after) = if std.f64.abs(determinant) > 0.000000000001 * c00 * c11 { ((x0 * c11 - x1 * c01) / determinant, (c00 * x1 - c01 * x0) / determinant) } else { (0.0f64, 0.0f64) }
+    // Handles that are missing or point the wrong way make cusps.
+    if !(before > reach * 0.000001 && after > reach * 0.000001) { before = reach / 3.0; after = reach / 3.0 }
+    Cubic { a, b: a.plus(ahead.times(before)), c: d.plus(back.times(after)), d }
+}
+
+priv fn measure_fit(points: [Point], places: [f64], curve: Cubic) -> Fit {
+    let (error, worst): (f64, u64) = (0.0, points.len() / 2)
+    for i in 1..points.len() - 1 {
+        let away = curve.at(places[i]).distance(points[i])
+        if away > error { error = away; worst = i }
+    }
+    Fit { curve, error, worst }
+}
+
+/// One step from `t` towards the place on the curve that is closest to `p`.
+priv fn Cubic.closer(q: Cubic, p: Point, t: f64) -> f64 {
+    let off = q.at(t).minus(p)
+    let velocity = q.velocity(t)
+    let below = velocity.dot(velocity) + off.dot(q.bending(t))
+    if std.f64.abs(below) < 0.000000000001 { return t }
+    std.num.clamp(t - off.dot(velocity) / below, 0.0, 1.0)
+}
+
+/// Fits as many curves as `tolerance` needs, splitting at the worst point each time.
+fn fit_run(points: [Point], ahead: Point, back: Point, tolerance: f64, mut out: Vec<Cubic>) {
+    if points.len() < 2 { return }
+    if is_straight_run(points, ahead, back, tolerance * 0.05) { out.push(Cubic.line(points[0], points[points.len() - 1])); return }
+    let fit = fit_curve(points, ahead, back, tolerance)
+    if fit.error <= tolerance || points.len() < 4 { out.push(fit.curve); return }
+    let middle = std.num.clamp(fit.worst, 1, points.len() - 2)
+    let along = direction_at(points, middle, tolerance * 4.0, false)
+    fit_run(points[0..middle + 1], ahead, along.times(-1.0), tolerance, mut out)
+    fit_run(points[middle..points.len()], along, back, tolerance, mut out)
+}
+
+/// Whether a line goes through all points, and also leaves in the wanted directions.
+priv fn is_straight_run(points: [Point], ahead: Point, back: Point, tolerance: f64) -> bool {
+    let (a, d) = (points[0], points[points.len() - 1])
+    let along = d.minus(a).unit()
+    if ahead.dot(along) < 0.99999 || back.dot(along) > -0.99999 { return false }
+    for point in points { if std.f64.abs(along.cross(point.minus(a))) > tolerance { return false } }
+    true
+}
+
+/// The direction of a line of points at one of them, from those up to `reach` away.
+priv fn direction_at(points: [Point], index: u64, reach: f64, is_closed: bool) -> Point {
+    let count = points.len()
+    let (before, after) = (index, index)
+    for _ in 0..count {
+        if !is_closed && before == 0 { break }
+        before = (before + count - 1) % count
+        if points[before].distance(points[index]) >= reach { break }
+    }
+    for _ in 0..count {
+        if !is_closed && after == count - 1 { break }
+        after = (after + 1) % count
+        if points[after].distance(points[index]) >= reach { break }
+    }
+    let (first, second) = (points[index].minus(points[before]), points[after].minus(points[index]))
+    // The closer side says more about the direction right here.
+    let (x, y) = (first.length(), second.length())
+    let along = if x > 0.0 && y > 0.0 { first.times(y / x).plus(second.times(x / y)) } else { first.plus(second) }
+    if along.length() > 0.0 { along.unit() } else { first.minus(second).turned().unit() }
+}
+
+/// A freehand line as few smooth curves with corners where it turns sharply. No point is much
+/// further from it than `tolerance`.
+pub fn fit_points(points: [Point], tolerance: f64, is_closed: bool) -> Contour { fit_points_with(points, tolerance, is_closed, CORNER) }
+
+/// Like `fit_points`, with the angle in radians that makes a corner.
+pub fn fit_points_with(points: [Point], tolerance: f64, is_closed: bool, corner: f64) -> Contour {
+    let clean: Vec<Point> = []
+    for point in points { if clean.is_empty() || clean[clean.len() - 1].distance(point) > 0.000001 { clean.push(point) } }
+    while is_closed && clean.len() > 1 && clean[0].distance(clean[clean.len() - 1]) <= 0.000001 { clean.truncate(clean.len() - 1) }
+    let count = clean.len()
+    if count < 3 { return Contour { anchors: [Anchor.corner(point) for point in clean], is_closed: false } }
+    let reach = std.num.max(tolerance * 3.0, 0.000001)
+    let corners = find_corners(clean, reach, is_closed, corner)
+    let out: Vec<Cubic> = []
+    if is_closed {
+        // Starts at a corner if there is one, so that no curve goes around it.
+        let start = if corners.is_empty() { 0 } else { corners[0] }
+        let round: Vec<Point> = [clean[(start + i) % count] for i in 0..=count]
+        let stops: Vec<u64> = [(at + count - start) % count for at in corners]
+        if stops.is_empty() {
+            let along = direction_at(clean, 0, reach, true)
+            // Halves, as one curve can't be a whole circle.
+            let middle = count / 2
+            let across = direction_at(round, middle, reach, false)
+            fit_run(round.view_of()[0..middle + 1], along, across.times(-1.0), tolerance, mut out)
+            fit_run(round.view_of()[middle..count + 1], across, along.times(-1.0), tolerance, mut out)
+            return Contour.from_curves(out, true)
+        }
+        stops.push(count)
+        fit_between(round, stops, reach, tolerance, mut out)
+        return Contour.from_curves(out, true)
+    }
+    let stops: Vec<u64> = [0]
+    for at in corners { stops.push(at) }
+    stops.push(count - 1)
+    fit_between(clean, stops, reach, tolerance, mut out)
+    Contour.from_curves(out, false)
+}
+
+priv fn fit_between(points: [Point], stops: [u64], reach: f64, tolerance: f64, mut out: Vec<Cubic>) {
+    for i in 1..stops.len() {
+        let part = points[stops[i - 1]..stops[i] + 1]
+        if part.len() < 2 { continue }
+        let (ahead, along) = (direction_at(part, 0, reach, false), direction_at(part, part.len() - 1, reach, false))
+        fit_run(part, ahead, along.times(-1.0), tolerance, mut out)
+    }
+}
+
+/// The points where a line turns by more than `corner` within `reach`.
+priv fn find_corners(points: [Point], reach: f64, is_closed: bool, corner: f64) -> Vec<u64> {
+    let count = points.len()
+    let turns: Vec<f64> = Vec.filled(count, 0.0)
+    for i in 0..count {
+        if !is_closed && (i == 0 || i == count - 1) { continue }
+        let (before, after) = (reached(points, i, reach, false, is_closed), reached(points, i, reach, true, is_closed))
+        let (first, second) = (points[i].minus(before), after.minus(points[i]))
+        turns[i] = std.f64.abs(std.f64.atan2(first.cross(second), first.dot(second)))
+    }
+    let out: Vec<u64> = []
+    for i in 0..count {
+        if turns[i] <= corner { continue }
+        // Only the sharpest of those that are close together.
+        let is_sharpest = true
+        for is_after in [false, true] {
+            let j = i
+            for _ in 0..count {
+                if !is_closed && ((is_after && j == count - 1) || (!is_after && j == 0)) { break }
+                j = if is_after { (j + 1) % count } else { (j + count - 1) % count }
+                if j == i || points[j].distance(points[i]) > reach { break }
+                if turns[j] > turns[i] || (turns[j] == turns[i] && j < i) { is_sharpest = false; break }
+            }
+        }
+        if is_sharpest { out.push(i) }
+    }
+    out
+}
+
+/// The place `reach` away along the points.
+priv fn reached(points: [Point], from: u64, reach: f64, is_after: bool, is_closed: bool) -> Point {
+    let count = points.len()
+    let i = from
+    for _ in 0..count {
+        if !is_closed && ((is_after && i == count - 1) || (!is_after && i == 0)) { break }
+        let next = if is_after { (i + 1) % count } else { (i + count - 1) % count }
+        let (near, far) = (points[i].distance(points[from]), points[next].distance(points[from]))
+        if far >= reach { return points[i].mix(points[next], if far > near { std.num.clamp((reach - near) / (far - near), 0.0, 1.0) } else { 1.0 }) }
+        i = next
+    }
+    points[i]
+}
+
+/// How many places of a line are compared with each curve that replaces it.
+priv const CHECKS: u64 = 16
+
+/// Curves that follow any smooth line. `line` gives the place at `t` and the direction there, which
+/// may have any length. Adds the curves from `from` to `to`.
+fn fit_line(from: f64, to: f64, tolerance: f64, mut out: Vec<Cubic>, line: f64 -> (Point, Point)) {
+    let points: Vec<Point> = Vec.with_capacity(CHECKS + 1)
+    // Small parts one after the other, starting with the whole line and halving what doesn't fit.
+    let waiting: Vec<(f64, f64, u64)> = [(from, to, 0)]
+    while waiting.try_pop() is .Some((start, end, depth)) {
+        points.clear()
+        let (first, last) = (line(start), line(end))
+        points.push(first.0)
+        for i in 1..CHECKS { points.push(line(start + (end - start) * i.to_f64() / CHECKS.to_f64()).0) }
+        points.push(last.0)
+        let (ahead, back) = (first.1.unit(), last.1.unit().times(-1.0))
+        if is_straight_run(points, ahead, back, std.num.min(tolerance * 0.05, 0.001)) {
+            if first.0 != last.0 { out.push(Cubic.line(first.0, last.0)) }
+            continue
+        }
+        let fit = fit_curve(points, ahead, back, tolerance)
+        if fit.error <= tolerance || depth >= 12 { out.push(fit.curve); continue }
+        let middle = (start + end) * 0.5
+        waiting.push((middle, end, depth + 1))
+        waiting.push((start, middle, depth + 1))
+    }
+}
