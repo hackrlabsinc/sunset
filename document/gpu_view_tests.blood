@@ -308,6 +308,47 @@ test "the graphics card keeps pictures of what only moved or faded" {
     provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_kept() }
 }
 
+test "every kind of change reaches the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            for props in wide_props() {
+                let d = mixed(props)
+                for scale in [0.2f64, 0.7] {
+                    let changes = every_change(props)
+                    for i in 0..changes.len() {
+                        let kept = d.copied()
+                        let cache = Cache {}
+                        let area = paint.Area { width: (400.0 * scale).to_u64(), height: (300.0 * scale).to_u64() }
+                        g.owner = 0
+                        let (before, _) = gpu_difference(mut g, mut kept, mut cache, area, scale)
+                        let _ = kept.apply(changes[i].clone())
+                        let (after, count) = gpu_difference(mut g, mut kept, mut cache, area, scale)
+                        assert problem(before <= 1 && after <= 1, "change $i at $scale: $before, then $after, $count") == ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "pictures are whole where they come into view later" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            for props in [shadowed(), blurred(30.0)] {
+                let d = mixed(props)
+                let cache = Cache {}
+                g.owner = 0
+                for y in 0..6i64 {
+                    for x in 0..5i64 {
+                        let (most, count) = gpu_difference(mut g, mut d, mut cache, paint.Area { x: x * 80, y: y * 50, width: 80, height: 50 }, 1.0)
+                        assert problem(most <= 1, "$x $y: $most, $count") == ""
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A graphics card with little memory.
 priv fn check_room() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
     if graphics.Gpu.open_own() is .Some(gpu) {

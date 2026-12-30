@@ -195,6 +195,12 @@ priv fn Node.frame(n: Node, stamp: u64) -> Frame { Frame { stamp, bounds: n.boun
 /// The frame of a node, which `prepare` keeps.
 fn Scene.frame(s: Scene, node: Node) -> Frame { if s.cache.frames.get_cloned(node.id) is .Some(kept) { kept } else { node.frame(0) } }
 
+/// The part of the screen that a node can change, or none if that is everything.
+fn Scene.shown_part(s: Scene, node: Node) -> Option<paint.Area> {
+    let reach = s.frame(node).reach?
+    .Some(if reach.is_nothing() { paint.Area {} } else { s.on_screen(reach).grown(AROUND) })
+}
+
 /// Filters that reach further than this are drawn once for the whole node. Each tile would need most
 /// of it anyway.
 priv const FAR: f64 = 48.0
@@ -710,7 +716,7 @@ fn cover(edges: shape.Edges, rule: shape.FillRule, area: paint.Area) -> paint.Ma
 }
 
 /// The pixels of a node before masks and effects.
-priv fn Scene.content(s: Scene, node: Node, area: paint.Area) -> paint.Picture {
+fn Scene.content(s: Scene, node: Node, area: paint.Area) -> paint.Picture {
     match node.content {
         .Group => {
             let out = paint.Picture.clear(area)

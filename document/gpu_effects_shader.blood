@@ -1,0 +1,193 @@
+/// The shaders for effects and filters, which need the pixels around each one. `gpu_effects.blood`
+/// says which run after another.
+///
+/// They work in the scratch memory, which has planes: one or four numbers for each pixel of an area.
+/// `Op.source` and what is like it are the first numbers of planes.
+namespace document
+
+priv const OP_CODE: str = r#"
+struct Op {
+    kind: u32,
+    how: u32,
+    size: vec2<i32>,  // of the area
+    source: u32,
+    other: u32,
+    to: u32,
+    alpha: u32,       // the plane with the alpha of the content
+    by: vec2<i32>,
+    place: vec2<i32>, // of the area, in pixels of the screen
+    numbers: vec4<f32>,
+    color: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> op: Op;
+@group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
+
+fn color_of(plane: u32, i: u32) -> vec4<f32> {
+    let at = plane + i * 4u;
+    return vec4<f32>(scratch[at], scratch[at + 1u], scratch[at + 2u], scratch[at + 3u]);
+}
+
+fn keep_color(plane: u32, i: u32, c: vec4<f32>) {
+    let at = plane + i * 4u;
+    scratch[at] = c.r;
+    scratch[at + 1u] = c.g;
+    scratch[at + 2u] = c.b;
+    scratch[at + 3u] = c.a;
+}
+
+fn is_inside(p: vec2<i32>) -> bool { return all(p >= vec2<i32>(0)) && all(p < op.size); }
+fn index_of(p: vec2<i32>) -> u32 { return u32(p.y * op.size.x + p.x); }
+"#
+
+/// One pixel at a time, from some planes to another.
+priv const MIX_CODE: str = r#"
+const FAR: f32 = 1.0e12;
+// Less than this is what sums leave behind, like `LEAST` in `paint`.
+const LEAST: f32 = 0.00001;
+
+// Whether to look at what isn't covered instead.
+fn value_of(p: vec2<i32>) -> f32 {
+    let value = scratch[op.source + index_of(p)];
+    return select(value, 1.0 - value, op.how == 1u);
+}
+
+fn moved_value(p: vec2<i32>) -> f32 { if (is_inside(p)) { return value_of(p); } return op.numbers.z; }
+
+fn squared_gap(p: vec2<i32>) -> f32 {
+    let value = value_of(p);
+    let gap = clamp(1.0 - value, 0.0, 1.0);
+    return select(gap * gap, FAR, value < LEAST);
+}
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if (!is_inside(p)) { return; }
+    let i = index_of(p);
+    switch (op.kind) {
+        // Takes the alpha of a picture, and fades the picture after that.
+        case 0u: {
+            let c = color_of(op.source, i);
+            scratch[op.to + i] = c.a;
+            keep_color(op.source, i, c * op.numbers.x);
+        }
+        // Moves a mask.
+        case 1u: {
+            let q = p + op.by;
+            let t = op.numbers.xy;
+            scratch[op.to + i] = moved_value(q) * (1.0 - t.x) * (1.0 - t.y) + moved_value(q + vec2<i32>(1, 0)) * t.x * (1.0 - t.y)
+                + moved_value(q + vec2<i32>(0, 1)) * (1.0 - t.x) * t.y + moved_value(q + vec2<i32>(1, 1)) * t.x * t.y;
+        }
+        // The squared distance to what a mask covers in the same column, up to `by.x` away.
+        case 2u: {
+            var least = FAR;
+            for (var y = max(p.y - op.by.x, 0); y <= min(p.y + op.by.x, op.size.y - 1); y++) {
+                let away = f32(y - p.y);
+                least = min(least, away * away + squared_gap(vec2<i32>(p.x, y)));
+            }
+            scratch[op.to + i] = least;
+        }
+        // Grows a mask by `numbers.x`, with those distances in `other`.
+        case 3u: {
+            var least = FAR;
+            for (var x = max(p.x - op.by.x, 0); x <= min(p.x + op.by.x, op.size.x - 1); x++) {
+                let away = f32(x - p.x);
+                least = min(least, away * away + scratch[op.other + index_of(vec2<i32>(x, p.y))]);
+            }
+            let value = max(value_of(p), clamp(op.numbers.x + 1.0 - sqrt(least), 0.0, 1.0));
+            scratch[op.to + i] = select(value, 1.0 - value, op.how == 1u);
+        }
+        // Cuts a mask to where it shows.
+        case 4u: {
+            let value = scratch[op.source + i];
+            let alpha = scratch[op.alpha + i];
+            var out = value * alpha;
+            switch (op.how) {
+                case 1u: { out = value * (1.0 - alpha); }
+                case 2u: { out = (1.0 - value) * alpha; }
+                case 3u: { out = abs(value - scratch[op.other + i]) * alpha; }
+                case 4u: { out = (1.0 - abs(value - scratch[op.other + i])) * alpha; }
+                case 5u: { out = max(value - scratch[op.other + i], 0.0); }
+                default: {}
+            }
+            scratch[op.to + i] = out;
+        }
+        // Puts an ink on a picture where a mask is, or with a blend number of 255 only the ink.
+        case 5u: {
+            let share = scratch[op.source + i];
+            let place = p + op.place;
+            var ink = op.color;
+            if (op.how == 1u) { ink = gradient_color(op.other, p, place); }
+            if (op.how == 2u) { ink = ramp_color(op.other, 1.0 - share); }
+            ink *= share;
+            if (op.by.x != 255) { ink = blended(color_of(op.to, i), ink, u32(op.by.x), op.numbers.x, false, place); }
+            keep_color(op.to, i, ink);
+        }
+        // Puts a filtered picture on the one before.
+        case 6u: {
+            let before = color_of(op.to, i);
+            let after = color_of(op.source, i);
+            if (op.how == 0u) { keep_color(op.to, i, before + (after - before) * op.numbers.x); }
+            else { keep_color(op.to, i, blended(before, after, u32(op.by.x), op.numbers.x, true, p + op.place)); }
+        }
+        case 7u: { keep_color(op.to, i, color_of(op.source, i)); }
+        default: {}
+    }
+}
+"#
+
+/// Averages along lines, like `box_rows` and `box_columns` in `paint`. Each invocation takes one
+/// line, as every average follows from the one before it.
+priv const LINES_CODE: str = r#"
+struct Lines {
+    count: u32,    // of the lines
+    length: u32,
+    channels: u32, // of a pixel, each of which is a line of its own
+    half_size: u32,    // how far the box goes to each side
+    source: u32,
+    to: u32,
+    step: u32,     // from one number of a line to the next
+    next: u32,     // from one line to the next with the same channel
+}
+@group(0) @binding(0) var<uniform> lines: Lines;
+@group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
+
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= lines.count) { return; }
+    let start = (id.x / lines.channels) * lines.next + id.x % lines.channels;
+    let source = lines.source + start;
+    let to = lines.to + start;
+    let end = lines.length - 1u;
+    let half_size = lines.half_size;
+    let share = 1.0 / f32(half_size * 2u + 1u);
+    let first = scratch[source];
+    var sum = first * f32(half_size);
+    for (var i = 0u; i < half_size; i++) { sum += scratch[source + min(i, end) * lines.step]; }
+    for (var x = 0u; x <= end; x++) {
+        sum += scratch[source + min(x + half_size, end) * lines.step];
+        scratch[to + x * lines.step] = sum * share;
+        if (x >= half_size) { sum -= scratch[source + (x - half_size) * lines.step]; } else { sum -= first; }
+    }
+}
+"#
+
+/// Writes a picture to a tile, like `Tiles.write`.
+priv const STORE_CODE: str = r#"
+@group(0) @binding(4) var<storage, read_write> stored: array<u32>;
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = op.to + (id.y * 256u + id.x) * 2u;
+    let p = vec2<i32>(id.xy) + op.by;
+    var c = vec4<f32>(0.0);
+    if (is_inside(p)) { c = color_of(op.source, index_of(p)); }
+    var color = vec3<f32>(0.0);
+    if (c.a > 0.0) { color = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0)); }
+    stored[at] = pack2x16unorm(color.rg);
+    stored[at + 1u] = pack2x16unorm(vec2<f32>(color.b, clamp(c.a, 0.0, 1.0)));
+}
+"#
+
+fn mix_code() -> str { mixing_code("$OP_CODE$MIX_CODE") }
+
+fn lines_code() -> str { LINES_CODE }
+
+fn store_code() -> str { "$OP_CODE$STORE_CODE" }

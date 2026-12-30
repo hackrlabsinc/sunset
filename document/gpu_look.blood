@@ -36,16 +36,17 @@ priv fn place_look(x: i64, y: i64, lift: Option<shape.Matrix>) -> PlaceLook {
     }
 }
 
-fn Node.picture_look(n: Node) -> PictureLook {
+/// `has_effects` and `has_filters` are whether the picture has those of the node in it.
+fn Node.picture_look(n: Node, has_effects: bool, has_filters: bool) -> PictureLook {
     let props = n.props
-    let has_effects = !props.effects.is_empty()
-    let out = PictureLook { vector_mask: props.vector_mask.clone(), filters: props.filters.clone() }
+    let out = PictureLook { vector_mask: props.vector_mask.clone() }
+    if has_filters { out.filters = props.filters.clone(); out.filter_masks = [place_look(part.mask.x, part.mask.y, part.mask.lift) for part in n.filter_masks] }
     if has_effects { out.effects = props.effects.clone(); out.fill = props.fill }
     if n.mask is .Some(mask) { out.mask = .Some(MaskLook { is_on: mask.is_on, density: mask.density, feather: mask.feather, place: place_look(mask.x, mask.y, mask.lift) }) }
-    out.can_move = n.filter_masks.is_empty() && props.effects.can_move()
-    for live in props.filters { if !live.filter.is_same_everywhere() || live.blend == .Dissolve { out.can_move = false } }
+    out.can_move = n.filter_masks.is_empty() && (!has_effects || props.effects.can_move())
     // The noise in a gradient stays where it is on the screen. It only shows when a filter makes it strong.
     let is_strong = for live in props.filters { if live.is_on && live.blend != .Normal { break true } } else { false }
+    for live in out.filters { if !live.filter.is_same_everywhere() || live.blend == .Dissolve { out.can_move = false } }
     match n.content {
         .Pixels(pixels) => out.place = .Some(place_look(pixels.x, pixels.y, pixels.lift))
         .Text(text) => {
@@ -138,6 +139,39 @@ priv fn shape.Path.is_moved(a: shape.Path, b: shape.Path, by: shape.Point) -> bo
         }
     }
     true
+}
+
+/// What a picture was made for.
+struct PictureOrigin {
+    scale: f64
+    stamp: u64
+    plan: NodePlan
+    look: PictureLook
+    /// How far the node moved since then, in pixels of the screen.
+    x: i64 = 0
+    y: i64 = 0
+}
+
+/// What a change leaves of a picture: `All`, `Some` that wasn't damaged, or `Nothing`.
+@derive(Copy, Eq)
+enum Kept { All, Some, Nothing }
+
+fn PictureOrigin.follow(mut o: PictureOrigin, node: Node, plan: NodePlan, move look: PictureLook, scale: f64, is_edited: bool, damage: Damage) -> Kept {
+    if o.scale != scale || o.plan != plan { return .Nothing }
+    let stamp = node.stamp()
+    if o.stamp == stamp { return .All }
+    let way: Option<(i64, i64)> = if o.look.moved_to(look) is .Some(by) { whole_pixels(by, scale) } else { .None }
+    let .Some((x, y)) = way else {
+        if damage.is_all || o.x != 0 || o.y != 0 { return .Nothing }
+        o.stamp = stamp
+        o.look = move look
+        return .Some
+    }
+    if is_edited && (damage.is_all || x != o.x || y != o.y) { return .Nothing }
+    o.stamp = stamp
+    o.x = x
+    o.y = y
+    if is_edited { .Some } else { .All }
 }
 
 /// The same way in whole pixels of the screen, or none if it ends between them. Then every pixel

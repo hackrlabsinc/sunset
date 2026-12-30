@@ -56,6 +56,8 @@ pub enum Binding {
     /// A part of a uniform buffer. `offset` is a multiple of `UNIFORM_STEP`.
     Uniform { buffer: Buffer, offset: u64, size: u64 }
     Target(Texture)
+    /// For a number that the shader doesn't use.
+    Unused
 }
 
 pub const UNIFORM_STEP: u64 = 256
@@ -123,6 +125,7 @@ pub fn Gpu.dispatch(gpu: Gpu, pipeline: Pipeline, bindings: [Binding], across: u
             .Storage(buffer) => RawBinding { handle: buffer.raw }
             .Uniform { buffer, offset, size } => RawBinding { handle: buffer.raw, offset, size, kind: 1 }
             .Target(texture) => RawBinding { handle: texture.raw, kind: 2 }
+            .Unused => RawBinding { handle: 0, kind: 3 }
         })
     }
     Native.dispatch(gpu.raw, pipeline.raw, raw, across.to_u32(), down.to_u32())

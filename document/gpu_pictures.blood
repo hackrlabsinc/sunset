@@ -4,12 +4,7 @@ namespace document
 
 /// Pictures of a node, in pixels of the screen.
 struct NodePictures {
-    scale: f64
-    stamp: u64
-    look: PictureLook
-    /// How far the node moved since they were drawn.
-    x: i64 = 0
-    y: i64 = 0
+    origin: PictureOrigin
     /// What goes below the content, such as shadows, and then the content.
     pictures: Vec<paint.Tiles> = []
     blends: Vec<paint.Blend> = []
@@ -25,16 +20,35 @@ priv const PART_TILES: i64 = 2
 
 fn part_area(key: paint.TileKey) -> paint.Area { paint.Area { x: key.column * PART.to_i64(), y: key.row * PART.to_i64(), width: PART, height: PART } }
 
-/// What the CPU draws of a node.
-@derive(Copy)
-struct CpuPart { has_content: bool, has_mask: bool }
+/// Who draws what of a node.
+@derive(Copy, Eq)
+struct NodePlan {
+    /// The CPU draws the content.
+    has_content: bool = false
+    /// Its picture also has the filters in it.
+    has_filters: bool = false
+    /// And the masks and effects. Then the graphics card only puts it in its place.
+    is_whole: bool = false
+    /// The CPU draws both masks as one.
+    has_mask: bool = false
+    /// The graphics card makes pictures with the filters, and with the masks and effects.
+    makes_filters: bool = false
+    makes_effects: bool = false
+}
 
-/// Effects and filters look at the masked content, so all of it is one picture then.
-fn Node.cpu_part(n: Node) -> CpuPart {
+fn NodePlan.is_made(p: NodePlan) -> bool { p.makes_filters || p.makes_effects }
+
+fn Node.plan(n: Node, scale: f64) -> NodePlan {
+    let out = NodePlan {}
     let has_effects = !n.props.effects.is_empty()
+    for live in n.props.filters { if live.is_on { out.makes_filters = true } }
+    if out.makes_filters && !n.has_easy_filters() { out.makes_filters = false; out.has_filters = true }
+    if has_effects { out.makes_effects = n.props.effects.are_easy(scale) }
+    if has_effects && !out.makes_effects { return NodePlan { has_content: true, has_filters: true, is_whole: true } }
     let is_drawn = match n.content { .Shape(_) | .Text(_) => true, .Fill(ink) => !(ink is .Solid(_) | .Gradient(_)), _ => false }
-    let is_soft = (n.mask is .Some(mask) && mask.is_on && mask.feather > 0.0) || (n.props.vector_mask is .Some(path) && path.is_on)
-    CpuPart { has_content: has_effects || !n.props.filters.is_empty() || is_drawn, has_mask: !has_effects && is_soft }
+    out.has_content = out.has_filters || is_drawn
+    out.has_mask = (n.mask is .Some(mask) && mask.is_on && mask.feather > 0.0) || (n.props.vector_mask is .Some(path) && path.is_on)
+    out
 }
 
 /// One square of the pictures of a node.
@@ -52,17 +66,20 @@ fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey, x: i64, y: i64) -> 
 priv fn Scene.drawn_part(s: Scene, node: Node, key: paint.TileKey, square: paint.Area) -> DrawnPart {
     let out = DrawnPart { id: node.id, key }
     // Text is often much smaller than a square.
-    let area = if node.reach() is .Some(reach) { square.common(s.on_screen(reach).grown(1)) } else { square }
+    let area = if s.shown_part(node) is .Some(part) { square.common(part) } else { square }
     if area.is_empty() { return move out }
-    let part = node.cpu_part()
-    if part.has_mask { out.mask = s.masks(node, area) }
-    if !part.has_content { return move out }
+    let plan = node.plan(s.scale)
+    if plan.has_mask { out.mask = s.masks(node, area) }
+    if !plan.has_content { return move out }
     let effects = node.props.effects
-    let has_effects = !effects.is_empty()
-    let bounds = scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), s.scale)
-    let around = area.grown(std.f64.ceil((if has_effects { effects.reach() } else { 0.0 }) * s.scale).to_u64())
+    let bounds = scaled_bounds(s.frame(node).bounds, s.scale)
+    if !plan.is_whole {
+        out.pictures.push(if plan.has_filters { s.finished_content(node, bounds, area) } else { s.content(node, area) })
+        out.blends.push(.Normal)
+        return move out
+    }
+    let around = area.grown(std.f64.ceil(effects.reach() * s.scale).to_u64())
     let content = s.finished_content(node, bounds, around)
-    if !has_effects { out.pictures.push(move content); out.blends.push(.Normal); return move out }
     if s.masks(node, around) is .Some(mask) { content.fade_by(mask) }
     let canvas = Canvas { scale: s.scale.to_f32(), bounds: s.gradient_bounds(bounds), patterns: s.patterns }
     let alpha = content.alpha()
@@ -88,16 +105,35 @@ priv fn Scene.drawn_part(s: Scene, node: Node, key: paint.TileKey, square: paint
     out
 }
 
+/// Where a node can show, in an area of the screen. None if it can't.
+fn Scene.used_part(s: Scene, node: Node, area: paint.Area) -> Option<paint.Area> {
+    if !node.props.is_visible || node.props.opacity <= 0.0 { return .None }
+    let out = if s.shown_part(node) is .Some(part) { part.common(area) } else { area }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// What the graphics card reads to make the pictures of a node for an area, which are whole tiles.
+/// `x` and `y` are how far the node moved since the first ones.
+fn Scene.around(s: Scene, node: Node, plan: NodePlan, area: paint.Area, x: i64, y: i64) -> paint.Area {
+    if !plan.is_made() { return area }
+    let whole = paint.Area {}
+    for key in paint.keys_in(area.moved(-x, -y)) { whole = whole.with(key.area().moved(x, y)) }
+    let extra: u64 = 2
+    if plan.makes_effects { extra += std.f64.ceil(node.props.effects.reach() * s.scale).to_u64() }
+    whole.grown(extra)
+}
+
 /// Adds the squares that nodes still need for an area of the screen.
-fn Scene.missing_parts(s: Scene, nodes: [Node], area: paint.Area, known: Map<u64, NodePictures>, mut out: Vec<(u64, paint.TileKey)>) {
-    for node in nodes {
-        if !node.props.is_visible || node.props.opacity <= 0.0 { continue }
-        let part = node.cpu_part()
-        if !part.has_content { s.missing_parts(node.children, area, known, mut out) }
-        if !part.has_content && !part.has_mask { continue }
-        let used = if node.reach() is .Some(reach) { if reach.is_nothing() { continue }; s.on_screen(reach).grown(1).common(area) } else { area }
-        if used.is_empty() { continue }
-        let (x, y): (i64, i64) = if known.get_view(node.id) is .Some(old) { (old.x, old.y) } else { (0, 0) }
+fn Scene.missing_parts(s: Scene, nodes: [Node], area: paint.Area, known: Map<u64, NodePictures>, made: Map<u64, MadePictures>, mut out: Vec<(u64, paint.TileKey)>) {
+    for node in nodes[s.first_shown(nodes, area)..nodes.len()] {
+        let .Some(shown) = s.used_part(node, area) else { continue }
+        let plan = node.plan(s.scale)
+        let (left, top): (i64, i64) = if made.get_view(node.id) is .Some(old) { (old.origin.x, old.origin.y) } else { (0, 0) }
+        let read = s.around(node, plan, shown, left, top)
+        if !plan.has_content { s.missing_parts(node.children, read, known, made, mut out) }
+        if !plan.has_content && !plan.has_mask { continue }
+        let .Some(used) = s.used_part(node, read) else { continue }
+        let (x, y): (i64, i64) = if known.get_view(node.id) is .Some(old) { (old.origin.x, old.origin.y) } else { (0, 0) }
         for key in parts_in(used.moved(-x, -y)) {
             if known.get_view(node.id) is .Some(old) && old.done.contains(key) { continue }
             let wanted = (node.id, key)

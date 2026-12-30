@@ -11,6 +11,8 @@ enum GpuKind {
     Selection
     /// A picture that the CPU made, by its place in `NodePictures.pictures`.
     Picture { place: u64 }
+    /// A picture that the graphics card made, by its place in `MadePictures.blends`.
+    Made { place: u64 }
 }
 
 @derive(Copy, Eq, Hash)
@@ -83,11 +85,31 @@ fn GpuStore.forget_all(mut s: GpuStore, of: GpuKey -> bool) {
     for key in s.slots.keys_view().to_vec() { if of(key) { s.forget(key) } }
 }
 
+/// A place for a tile that the graphics card will write itself. None if there is no room.
+fn GpuStore.reserve(mut s: GpuStore, key: GpuKey) -> Option<u64> needs { graphics.Native } {
+    if s.is_counting || s.slots.contains(key) { return s.find(key) }
+    let place = s.color_room()?
+    s.slots.insert(key, GpuSlot { place, is_mask: false, used: s.frame })
+    .Some(place)
+}
+
+/// Where a tile with colors is, if it is there. It stays for the next work.
+fn GpuStore.find(mut s: GpuStore, key: GpuKey) -> Option<u64> {
+    if s.is_counting { s.note(key, false); return .Some(0) }
+    let frame = s.frame
+    let .Some(slot) = s.slots.get_view(key) else { return .None }
+    let place = slot.place
+    let _ = s.slots.modify(key) { mut slot => slot.used = frame }
+    .Some(place)
+}
+
+priv fn GpuStore.note(mut s: GpuStore, key: GpuKey, is_mask: bool) { if s.counted.insert(key) { s.count += if is_mask { 1 } else { 4 } } }
+
 /// The unit where a tile is, after sending it if it isn't there yet. None if there is no room.
 fn GpuStore.place(mut s: GpuStore, key: GpuKey, tile: [u16]) -> Option<u64> needs { graphics.Native } {
     let is_mask = tile.len() == paint.SIDE * paint.SIDE
     if s.is_counting {
-        if s.counted.insert(key) { s.count += if is_mask { 1 } else { 4 } }
+        s.note(key, is_mask)
         return .Some(0)
     }
     let frame = s.frame

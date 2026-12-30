@@ -1,0 +1,63 @@
+/// Effects and filters that the graphics card draws have to look like those of the CPU.
+namespace document
+
+priv fn colors_between() -> Ink { .Gradient(paint.Gradient { from: shape.at(0.2, 0.1), to: shape.at(0.81, 0.93), ..paint.Gradient.between(RED, paint.Color { g: 0.8, b: 0.3, a: 0.4 }) }) }
+
+/// Every kind of effect that the graphics card can draw.
+priv fn easy_effects() -> Vec<(str, Effects)> {
+    let far = Shadow { color: BLUE, blend: .Normal, opacity: 0.8, angle: 33.0, distance: 21.3, spread: 0.4, size: 17.0 }
+    [
+        ("shadow", Effects { drop_shadows: [Shadow {}] })
+        ("shadows", Effects { drop_shadows: [Shadow { size: 0.0, distance: 5.5 }, far, Shadow { is_on: false }, Shadow { blend: .Dissolve, distance: 0.0, size: 30.0 }] })
+        ("solid shadow", Effects { drop_shadows: [Shadow { spread: 1.0, size: 11.0 }] })
+        ("inner shadow", Effects { inner_shadows: [Shadow {}, far] })
+        ("outer glow", Effects { outer_glow: .Some(Glow {}) })
+        ("solid outer glow", Effects { outer_glow: .Some(Glow { ink: colors_between(), spread: 0.5, size: 24.0, blend: .Normal }) })
+        ("inner glow", Effects { inner_glow: .Some(Glow { spread: 0.2 }) })
+        ("inner glow from the middle", Effects { inner_glow: .Some(Glow { ink: colors_between(), is_from_center: true, blend: .HardLight }) })
+        ("satin", Effects { satin: .Some(Satin {}) })
+        ("other satin", Effects { satin: .Some(Satin { color: RED, blend: .Screen, angle: 200.0, distance: 6.5, size: 9.0, is_inverted: false }) })
+        ("overlays", Effects { overlays: [Overlay { opacity: 0.5 }, Overlay { ink: colors_between(), blend: .Overlay }] })
+        ("outside", Effects { outlines: [Outline { size: 4.5 }] })
+        ("inside", Effects { outlines: [Outline { side: .Inside, ink: colors_between(), opacity: 0.6 }] })
+        ("both sides", Effects { outlines: [Outline { side: .Center, size: 7.0, blend: .Multiply, ink: .Solid(RED) }, Outline { size: 12.0 }] })
+        ("all", Effects {
+            drop_shadows: [Shadow {}], inner_shadows: [Shadow {}], outer_glow: .Some(Glow {}), inner_glow: .Some(Glow {}), satin: .Some(Satin {})
+            overlays: [Overlay { opacity: 0.3 }], outlines: [Outline {}]
+        })
+    ]
+}
+
+priv fn check_effects() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(g) = open_view() else { return }
+    for (name, effects) in easy_effects() {
+        assert problem(effects.are_easy(1.0), name) == ""
+        let marked = square(2, shape.Bounds.of(50.0, 40.0, 180.0, 150.0), [Mark.fill(BLUE)])
+        marked.props = Props { effects: effects.clone(), fill: 0.4, opacity: 0.8 }
+        // Parts that are half there, a mask and a filter that comes before it.
+        let soft = colorful(3, 90, 80, 2)
+        soft.props = Props { effects: effects.clone(), filters: [LiveFilter { filter: .GaussianBlur { radius: 3.0 } }] }
+        soft.mask = .Some(LayerMask { tiles: soft_mask_tiles(4), x: 100, y: 90 })
+        g.owner = 0
+        check_same(mut g, name, [colorful(1, 0, 0, 1), move marked, move soft])
+    }
+}
+
+test "effects are the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_effects() }
+}
+
+priv fn check_groups() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(g) = open_view() else { return }
+    let effects = Effects { drop_shadows: [Shadow { distance: 14.0 }], inner_glow: .Some(Glow {}) }
+    let inner = square(5, shape.Bounds.of(120.0, 100.0, 90.0, 70.0), [Mark.fill(RED)])
+    inner.props.effects = Effects { drop_shadows: [Shadow {}] }
+    let clipped = colorful(4, 30, 60, 3)
+    clipped.props = Props { is_clipped: true, effects: effects.clone(), opacity: 0.7, blend: .Screen }
+    let group = Node { id: 2, props: Props { effects: move effects }, content: .Group, children: [colorful(3, 60, 50, 9), move inner] }
+    check_same(mut g, "Group", [colorful(1, 0, 0, 1), move group, move clipped])
+}
+
+test "groups and clipped layers with effects are the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_groups() }
+}

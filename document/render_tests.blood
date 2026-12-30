@@ -101,30 +101,40 @@ fn check_change(d: Document, scale: f64, move change: Change) needs { lettering.
     }
 }
 
+/// One of each kind of change to `mixed(props)`.
+fn every_change(props: Props) -> Vec<Change> {
+    [
+        .Shift { id: 2, x: 31, y: -17 }
+        .Lift { id: 2, lift: .Some(shape.Matrix.turning(0.4)) }
+        .Props { id: 3, props: Props { opacity: 0.4 } }
+        .Props { id: 4, props: Props { opacity: 0.4, blend: .Multiply } }
+        .Content { id: 6, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 20.0, 60.0, 70.0)), marks: [Mark.fill(RED)] }) }
+        .Shift { id: 5, x: 40, y: -60 }
+        .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] }
+        // It gets larger.
+        .Tiles { id: 2, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] }
+        .Mask { id: 2, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(spots(paint.Area { width: 60, height: 60 }).alpha()), x: 80, y: 60, feather: 3.0 }) }
+        .Props { id: 3, props: Props { vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(170.0, 70.0, 60.0, 60.0)) }) } }
+        .Shift { id: 2, x: 30, y: 10 }
+        .Shift { id: 8, x: -40, y: 25 }
+        .Tiles { id: 8, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] }
+        .Props { id: 8, props: Props { opacity: 0.5 } }
+        .Matrix { id: 7, matrix: shape.Matrix.moving(shape.at(40.0, 250.0)) }
+        .Props { id: 7, props: Props { opacity: 0.5, filters: props.filters.clone() } }
+        .Remove { id: 5 }
+        .Move { id: 5, parent: 0, index: 0 }
+    ]
+}
+
+/// Looks that need what is around each pixel.
+fn wide_props() -> Vec<Props> { [Props {}, shadowed(), blurred(30.0), moved_around(), Props { effects: Effects { overlays: [Overlay { ink: .Gradient(paint.Gradient {}) }] } }] }
+
 test "changes show with a cache in use, and only where the damage is" {
     provide { lettering.Native, std.tasks.PoolTasks } {
-        for props in [Props {}, shadowed(), blurred(30.0), moved_around(), Props { effects: Effects { overlays: [Overlay { ink: .Gradient(paint.Gradient {}) }] } }] {
+        for props in wide_props() {
             let d = mixed(props)
             for scale in [0.2f64, 0.7] {
-                check_change(d, scale, .Shift { id: 2, x: 31, y: -17 })
-                check_change(d, scale, .Lift { id: 2, lift: .Some(shape.Matrix.turning(0.4)) })
-                check_change(d, scale, .Props { id: 3, props: Props { opacity: 0.4 } })
-                check_change(d, scale, .Props { id: 4, props: Props { opacity: 0.4, blend: .Multiply } })
-                check_change(d, scale, .Content { id: 6, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 20.0, 60.0, 70.0)), marks: [Mark.fill(RED)] }) })
-                check_change(d, scale, .Shift { id: 5, x: 40, y: -60 })
-                check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
-                // It gets larger.
-                check_change(d, scale, .Tiles { id: 2, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] })
-                check_change(d, scale, .Mask { id: 2, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(spots(paint.Area { width: 60, height: 60 }).alpha()), x: 80, y: 60, feather: 3.0 }) })
-                check_change(d, scale, .Props { id: 3, props: Props { vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(170.0, 70.0, 60.0, 60.0)) }) } })
-                check_change(d, scale, .Shift { id: 2, x: 30, y: 10 })
-                check_change(d, scale, .Shift { id: 8, x: -40, y: 25 })
-                check_change(d, scale, .Tiles { id: 8, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] })
-                check_change(d, scale, .Props { id: 8, props: Props { opacity: 0.5 } })
-                check_change(d, scale, .Matrix { id: 7, matrix: shape.Matrix.moving(shape.at(40.0, 250.0)) })
-                check_change(d, scale, .Props { id: 7, props: Props { opacity: 0.5, filters: props.filters.clone() } })
-                check_change(d, scale, .Remove { id: 5 })
-                check_change(d, scale, .Move { id: 5, parent: 0, index: 0 })
+                for change in every_change(props) { check_change(d, scale, change.clone()) }
             }
         }
     }

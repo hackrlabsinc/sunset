@@ -20,7 +20,6 @@ struct Job {
 @group(0) @binding(0) var<uniform> job: Job;
 @group(0) @binding(1) var<storage, read> words: array<u32>;
 @group(0) @binding(2) var<storage, read> tiles: array<u32>;
-@group(0) @binding(3) var target_image: texture_storage_2d<rgba8unorm, write>;
 
 fn number(at: u32) -> f32 { return bitcast<f32>(words[at]); }
 fn numbers(at: u32) -> vec3<f32> { return vec3<f32>(number(at), number(at + 1u), number(at + 2u)); }
@@ -445,8 +444,17 @@ fn adjusted(at: u32, c: vec3<f32>, p: vec2<i32>) -> vec3<f32> {
 }
 "#
 
-/// Goes through the steps, and puts paper behind the result.
-priv const MAIN_CODE: str = r#"
+/// Colors along a gradient, and at a place.
+priv const GRADIENT_CODE: str = r#"
+fn ramp_color(ramp: u32, part: f32) -> vec4<f32> {
+    let spot = clamp(part, 0.0, 1.0) * 1023.0;
+    let low = u32(spot);
+    let first = ramp + low * 4u;
+    let next = ramp + min(low + 1u, 1023u) * 4u;
+    let a = vec4<f32>(numbers(first), number(first + 3u));
+    return a + (vec4<f32>(numbers(next), number(next + 3u)) - a) * (spot - f32(low));
+}
+
 // Like `Gradient.draw`. Words: the kind, whether it has noise, where the colors are, the start, and
 // the way to the end.
 fn gradient_color(at: u32, p: vec2<i32>, place: vec2<i32>) -> vec4<f32> {
@@ -467,44 +475,23 @@ fn gradient_color(at: u32, p: vec2<i32>, place: vec2<i32>) -> vec4<f32> {
         case 4u: { part = abs(along) + abs(across); }
         default: {}
     }
-    let spot = clamp(part, 0.0, 1.0) * 1023.0;
-    let low = u32(spot);
-    let first = words[at + 2u] + low * 4u;
-    let next = words[at + 2u] + min(low + 1u, 1023u) * 4u;
-    let a = vec4<f32>(numbers(first), number(first + 3u));
-    let color = a + (vec4<f32>(numbers(next), number(next + 3u)) - a) * (spot - f32(low));
+    let color = ramp_color(words[at + 2u], part);
     var noise = 0.0;
     if (words[at + 1u] == 1u) { noise = (chance(place) - 0.5) / 255.0; }
     return vec4<f32>(clamp(color.rgb + noise * color.a, vec3<f32>(0.0), vec3<f32>(color.a)), color.a);
 }
+"#
 
-fn covers(at: u32, p: vec2<i32>) -> bool {
-    let size = number(at + 1u);
-    let source = vec2<i32>(i32(words[at + 2u]), i32(words[at + 3u])) + vec2<i32>(floor(vec2<f32>(number(at + 4u), number(at + 5u)) + (vec2<f32>(p) + 0.5) * size));
-    return value_at(words[at], source, number(at + 6u)) >= 0.5;
-}
-
-@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let spot = vec2<i32>(id.xy);
-    if (any(spot < job.shown.xy) || any(spot >= job.shown.zw)) {
-        textureStore(target_image, spot, vec4<f32>(0.0));
-        return;
-    }
-    var p = spot;
-    var cover = 1.0;
-    if (job.has_boards == 0u) {
-        let left = clamp(job.ends - vec2<f32>(spot), vec2<f32>(0.0), vec2<f32>(1.0));
-        cover = left.x * left.y;
-        // The window mixes the colors of neighbors, also with those that are transparent.
-        p -= select(vec2<i32>(0), vec2<i32>(1), left <= vec2<f32>(0.0));
-    }
-    let place = p + vec2<i32>(job.x, job.y);
+/// Goes through the steps. It needs a `loaded`, which gives what earlier work left for a pixel.
+priv const RUN_CODE: str = r#"
+// Goes through the steps from `start` on, for one pixel.
+fn run(start: u32, p: vec2<i32>, place: vec2<i32>) -> vec4<f32> {
     var stack = array<vec4<f32>, 16>();
     var depth = 0u;
     var below = vec4<f32>(0.0);
     var above = vec4<f32>(0.0);
     var share = 1.0;
-    var at = job.start;
+    var at = start;
     loop {
         let step = words[at];
         let own = at + 1u;
@@ -530,11 +517,44 @@ fn covers(at: u32, p: vec2<i32>) -> bool {
                 if (all(p >= board.xy) && all(p < board.zw)) { below += 1.0 - below.a; }
             }
             case 14u: { above = gradient_color(own, p, place); share = 1.0; }
+            case 15u: { above = loaded(p); share = 1.0; }
             default: {}
         }
         if ((step & 255u) == 0u) { break; }
         at += step >> 8u;
     }
+    return below;
+}
+"#
+
+/// Draws a part of the screen, with paper behind the document.
+priv const VIEW_CODE: str = r#"
+@group(0) @binding(3) var target_image: texture_storage_2d<rgba8unorm, write>;
+
+fn loaded(p: vec2<i32>) -> vec4<f32> { return vec4<f32>(0.0); }
+
+fn covers(at: u32, p: vec2<i32>) -> bool {
+    let size = number(at + 1u);
+    let source = vec2<i32>(i32(words[at + 2u]), i32(words[at + 3u])) + vec2<i32>(floor(vec2<f32>(number(at + 4u), number(at + 5u)) + (vec2<f32>(p) + 0.5) * size));
+    return value_at(words[at], source, number(at + 6u)) >= 0.5;
+}
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let spot = vec2<i32>(id.xy);
+    if (any(spot < job.shown.xy) || any(spot >= job.shown.zw)) {
+        textureStore(target_image, spot, vec4<f32>(0.0));
+        return;
+    }
+    var p = spot;
+    var cover = 1.0;
+    if (job.has_boards == 0u) {
+        let left = clamp(job.ends - vec2<f32>(spot), vec2<f32>(0.0), vec2<f32>(1.0));
+        cover = left.x * left.y;
+        // The window mixes the colors of neighbors, also with those that are transparent.
+        p -= select(vec2<i32>(0), vec2<i32>(1), left <= vec2<f32>(0.0));
+    }
+    let place = p + vec2<i32>(job.x, job.y);
+    let below = run(job.start, p, place);
     if (job.has_boards != 0u) { cover = below.a; }
     var out = vec4<f32>(0.0);
     if (cover > 0.0 || job.has_boards == 0u) {
@@ -552,3 +572,39 @@ fn covers(at: u32, p: vec2<i32>) -> bool {
     textureStore(target_image, spot, floor(clamp(out, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0);
 }
 "#
+
+/// Draws a layer by itself into the scratch memory, as numbers that aren't rounded.
+priv const LAYER_CODE: str = r#"
+@group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
+
+fn scratch_at(p: vec2<i32>) -> u32 { return job.unused + u32(p.y * job.shown.z + p.x) * 4u; }
+
+fn loaded(p: vec2<i32>) -> vec4<f32> {
+    let at = scratch_at(p);
+    return vec4<f32>(scratch[at], scratch[at + 1u], scratch[at + 2u], scratch[at + 3u]);
+}
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if (any(p >= job.shown.zw)) { return; }
+    let c = run(job.start, p, p + vec2<i32>(job.x, job.y));
+    let at = scratch_at(p);
+    scratch[at] = c.r;
+    scratch[at + 1u] = c.g;
+    scratch[at + 2u] = c.b;
+    scratch[at + 3u] = c.a;
+}
+"#
+
+fn view_code() -> str { joined_code([STEPS_CODE, COLORS_CODE, GRADIENT_CODE, RUN_CODE, VIEW_CODE]) }
+
+fn layer_code() -> str { joined_code([STEPS_CODE, COLORS_CODE, GRADIENT_CODE, RUN_CODE, LAYER_CODE]) }
+
+/// For `gpu_effects_shader.blood`, which has other jobs.
+fn mixing_code(own: str) -> str { joined_code([STEPS_CODE, COLORS_CODE, GRADIENT_CODE, own.clone()]) }
+
+priv fn joined_code(parts: [str]) -> str {
+    let out: str = ""
+    for part in parts { out.push(part) }
+    out
+}

@@ -1,0 +1,416 @@
+/// Has the graphics card make pictures of nodes with their filters and effects, which need the
+/// pixels around each one. They stay with the tiles of layers until the node changes.
+///
+/// The work happens in the scratch memory, in the order of `GpuView.tasks`. It has room for three
+/// pictures of an area, and four masks fit in the room of one.
+namespace document
+
+/// Pictures of a node that the graphics card made.
+struct MadePictures {
+    origin: PictureOrigin
+    /// How the pictures below the content mix with what is there. The content comes after them.
+    blends: Vec<(paint.Blend, f32)> = []
+    /// The tiles that are made. Others can have taken their room since.
+    done: Set<paint.TileKey> = Set.new()
+}
+
+/// Work for the graphics card, and which of the jobs it is for.
+@derive(Copy)
+struct GpuTask { work: GpuWork, job: u64 }
+
+@derive(Copy)
+enum GpuWork {
+    /// Draws a part of the screen.
+    View(graphics.Texture)
+    /// Draws a node by itself into the scratch memory.
+    Layer { width: u64, height: u64 }
+    /// Changes planes in the scratch memory.
+    Mix { width: u64, height: u64 }
+    /// Averages along this many lines.
+    Lines { count: u64 }
+    /// Keeps a tile.
+    Store
+}
+
+/// The shaders for all of this. They are only made when a document needs them.
+@derive(Copy)
+struct EffectPipelines { layer: graphics.Pipeline, mix: graphics.Pipeline, lines: graphics.Pipeline, store: graphics.Pipeline }
+
+fn EffectPipelines.open(gpu: graphics.Gpu) -> Option<EffectPipelines> needs { graphics.Native } {
+    .Some(EffectPipelines { layer: gpu.pipeline(layer_code())?, mix: gpu.pipeline(mix_code())?, lines: gpu.pipeline(lines_code())?, store: gpu.pipeline(store_code())? })
+}
+
+/// The numbers for each pixel in the scratch memory.
+priv const PLANES: u64 = 12
+/// The most pixels that are worked on at once.
+priv const MAX_PIXELS: u64 = 4_000_000
+/// The pixels that growing a mask can look at to each side. It takes long with more.
+priv const MAX_GROWTH: f64 = 64.0
+
+/// Whether the graphics card can do all filters of a node.
+fn Node.has_easy_filters(n: Node) -> bool {
+    for live in n.props.filters { if live.is_on { return false } }
+    true
+}
+
+/// Whether the graphics card can draw the effects.
+fn Effects.are_easy(e: Effects, scale: f64) -> bool {
+    if e.bevel is .Some(bevel) && bevel.is_on { return false }
+    let growth: f32 = 0.0
+    for shadow in e.drop_shadows { if shadow.is_on { growth = std.num.max(growth, shadow.spread * shadow.size) } }
+    for shadow in e.inner_shadows { if shadow.is_on { growth = std.num.max(growth, shadow.spread * shadow.size) } }
+    for glow in [e.outer_glow.clone(), e.inner_glow.clone()] {
+        let .Some(on) = glow else { continue }
+        if !on.is_on { continue }
+        if !on.ink.is_easy() { return false }
+        growth = std.num.max(growth, on.spread * on.size)
+    }
+    for overlay in e.overlays { if overlay.is_on && !overlay.ink.is_easy() { return false } }
+    for outline in e.outlines {
+        if !outline.is_on { continue }
+        if !outline.ink.is_easy() { return false }
+        growth = std.num.max(growth, outline.size)
+    }
+    growth.to_f64() * scale <= MAX_GROWTH
+}
+
+priv fn Ink.is_easy(ink: Ink) -> bool { match ink { .None | .Solid(_) | .Gradient(_) => true, _ => false } }
+
+/// What is below the content, from the bottom up.
+priv fn Effects.blends_behind(e: Effects) -> Vec<(paint.Blend, f32)> {
+    let out: Vec<(paint.Blend, f32)> = []
+    for i in 0..e.drop_shadows.len() {
+        let shadow = e.drop_shadows[e.drop_shadows.len() - 1 - i]
+        if shadow.is_on { out.push((shadow.blend, shadow.opacity)) }
+    }
+    if e.outer_glow is .Some(glow) && glow.is_on { out.push((glow.blend, glow.opacity)) }
+    out
+}
+
+/// Adds work and the numbers it gets.
+fn GpuView.add_task(mut g: GpuView, work: GpuWork, words: [u32]) {
+    g.tasks.push(GpuTask { work, job: g.tasks.len() })
+    for word in words { g.job_words.push(word) }
+    for _ in words.len()..graphics.UNIFORM_STEP / 4 { g.job_words.push(0) }
+}
+
+/// Makes what nodes need in an area of the screen. Returns false if the graphics card can't.
+fn GpuView.make_nodes(mut g: GpuView, s: Scene, nodes: [Node], area: paint.Area) -> bool needs { graphics.Native } {
+    for node in nodes[s.first_shown(nodes, area)..nodes.len()] {
+        let .Some(shown) = s.used_part(node, area) else { continue }
+        let plan = node.plan(s.scale)
+        let (x, y): (i64, i64) = if g.made.get_view(node.id) is .Some(old) { (old.origin.x, old.origin.y) } else { (0, 0) }
+        if !plan.has_content && !g.make_nodes(s, node.children, s.around(node, plan, shown, x, y)) { return false }
+        if plan.is_made() && !g.make_node(s, node, plan, shown) { return false }
+    }
+    true
+}
+
+priv fn GpuView.make_node(mut g: GpuView, s: Scene, node: Node, plan: NodePlan, shown: paint.Area) -> bool needs { graphics.Native } {
+    if !g.made.contains(node.id) {
+        let origin = PictureOrigin { scale: s.scale, stamp: node.stamp(), plan, look: node.picture_look(plan.makes_effects, plan.makes_filters) }
+        g.made.insert(node.id, MadePictures { origin: move origin, blends: if plan.makes_effects { node.props.effects.blends_behind() } else { [] } })
+    }
+    let .Some(known) = g.made.get_view(node.id) else { return false }
+    let (x, y, count) = (known.origin.x, known.origin.y, known.blends.len() + 1)
+    let done = known.done.clone()
+    let missing: Vec<paint.TileKey> = []
+    for key in paint.keys_in(shown.moved(-x, -y)) {
+        let is_there = done.contains(key)
+        for place in 0..count {
+            let made = made_key(node.id, place, key)
+            // Finding it also keeps it from making room for others.
+            if !g.store.slots.contains(made) || g.store.find(made) is .None { is_there = false }
+        }
+        if !is_there { missing.push(key) }
+    }
+    missing.is_empty() || g.make_tiles(s, node, plan, missing, count, x, y)
+}
+
+fn made_key(id: u64, place: u64, key: paint.TileKey) -> GpuKey { GpuKey { id, kind: .Made { place }, level: 0, key } }
+
+/// The place of an area in the scratch memory, whose planes start at multiples of its pixels.
+@derive(Copy)
+priv struct Workplace { area: paint.Area, pixels: u64 }
+
+/// Makes tiles of all pictures of a node, which moved by `x` and `y` since the first ones.
+priv fn GpuView.make_tiles(mut g: GpuView, s: Scene, node: Node, plan: NodePlan, keys: [paint.TileKey], count: u64, x: i64, y: i64) -> bool needs { graphics.Native } {
+    let area = paint.Area {}
+    for key in keys { area = area.with(key.area().moved(x, y)) }
+    let .Some(used) = s.used_part(node, area) else { return true }
+    area = s.around(node, plan, used, x, y)
+    // There is nothing outside of what the node reaches.
+    if s.shown_part(node) is .Some(part) { area = area.common(part.grown(1)) }
+    let most = std.num.min(MAX_PIXELS, g.gpu.largest_buffer() / (PLANES * 4))
+    if area.pixels() > most {
+        if keys.len() < 2 { return false }
+        let half = keys.len() / 2
+        return g.make_tiles(s, node, plan, keys[0..half], count, x, y) && g.make_tiles(s, node, plan, keys[half..keys.len()], count, x, y)
+    }
+    let places: Vec<u64> = []
+    for place in 0..count {
+        for key in keys {
+            g.fresh.push((node.id, key))
+            let .Some(room) = g.store.reserve(made_key(node.id, place, key)) else { return false }
+            places.push(room)
+        }
+    }
+    let w = Workplace { area, pixels: area.pixels() }
+    g.scratch_size = std.num.max(g.scratch_size, w.pixels * PLANES * 4)
+    if !g.add_layer(s, node, plan, w) { return false }
+    let content: u64 = 0
+    if plan.makes_effects { g.add_effects(s, node, w, content, keys, places, x, y) }
+    g.add_stores(w, content, keys, places.view_of()[(count - 1) * keys.len()..places.len()], x, y)
+    true
+}
+
+/// Draws the content into the first plane, with its masks if nothing comes before them.
+priv fn GpuView.add_layer(mut g: GpuView, s: Scene, node: Node, plan: NodePlan, w: Workplace) -> bool needs { graphics.Native } {
+    g.depth = 0
+    let steps = Steps { words: [] }
+    let made = if plan.has_content { g.add_picture(node.id, 0, w.area, w.area, mut steps) } else { g.make_content(s, node, w.area, w.area, mut steps) }
+    if made == .Failed { return false }
+    if made == .Layer {
+        if !plan.makes_filters && !g.mask(s, node, w.area, w.area, mut steps) { return false }
+        put(.Normal, 1.0, false, mut steps)
+    }
+    g.add_layer_task(w, 0, mut steps)
+    true
+}
+
+priv fn GpuView.add_layer_task(mut g: GpuView, w: Workplace, plane: u64, mut steps: Steps) {
+    steps.add(0, [])
+    let start = g.words.len()
+    g.words.append_copy(steps.words)
+    let (width, height) = (w.area.width.to_u32(), w.area.height.to_u32())
+    g.add_task(.Layer { width: w.area.width, height: w.area.height }, [start.to_u32(), 1, whole(w.area.x), whole(w.area.y), 0, 0, width, height, 0, 0, 0, plane.to_u32(), 0, 0, 0, 0])
+}
+
+/// One change of planes. The shader says what the numbers mean for each kind.
+priv struct MixOp { kind: u32, how: u32 = 0, source: u64 = 0, other: u64 = 0, to: u64 = 0, alpha: u64 = 0, x: i64 = 0, y: i64 = 0, numbers: [f32; 3] = [0.0; 3], color: [f32; 4] = [0.0; 4] }
+
+priv fn GpuView.add_mix(mut g: GpuView, w: Workplace, op: MixOp) {
+    let words: [u32; 20] = [
+        op.kind, op.how, w.area.width.to_u32(), w.area.height.to_u32(), op.source.to_u32(), op.other.to_u32(), op.to.to_u32(), op.alpha.to_u32()
+        whole(op.x), whole(op.y), whole(w.area.x), whole(w.area.y), op.numbers[0].to_bits(), op.numbers[1].to_bits(), op.numbers[2].to_bits(), 0
+        op.color[0].to_bits(), op.color[1].to_bits(), op.color[2].to_bits(), op.color[3].to_bits()
+    ]
+    g.add_task(.Mix { width: w.area.width, height: w.area.height }, words)
+}
+
+/// Keeps a plane as tiles.
+priv fn GpuView.add_stores(mut g: GpuView, w: Workplace, plane: u64, keys: [paint.TileKey], places: [u64], x: i64, y: i64) {
+    for i in 0..keys.len() {
+        let tile = keys[i].area().moved(x, y)
+        let words: [u32; 20] = [
+            0, 0, w.area.width.to_u32(), w.area.height.to_u32(), plane.to_u32(), 0, (places[i] * UNIT / 4).to_u32(), 0
+            whole(tile.x - w.area.x), whole(tile.y - w.area.y), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+        g.add_task(.Store, words)
+    }
+}
+
+/// Like `blur_values`: averages over boxes from `source` to `first`, from there to `second` and back.
+/// Returns the plane with the result. `second` can be `source`.
+priv fn GpuView.add_blur(mut g: GpuView, w: Workplace, channels: u64, radius: f32, source: u64, first: u64, second: u64) -> u64 {
+    if radius <= 0.05 { return source }
+    let (width, height) = (w.area.width, w.area.height)
+    let (plane, next, last) = (source, first, second)
+    for is_down in [false, true] {
+        let (count, length, step, line) = if is_down { (width * channels, height, width * channels, channels) } else { (height * channels, width, channels, width * channels) }
+        for size in paint.box_sizes(radius) {
+            if size < 2 { continue }
+            g.add_task(.Lines { count }, [count.to_u32(), length.to_u32(), channels.to_u32(), (size / 2).to_u32(), plane.to_u32(), next.to_u32(), step.to_u32(), line.to_u32()])
+            plane = next
+            next = last
+            last = plane
+        }
+    }
+    plane
+}
+
+/// The planes for masks while effects are drawn.
+@derive(Copy)
+priv struct MaskPlanes { alpha: u64, a: u64, b: u64, c: u64 }
+
+/// Two planes besides one that is in use.
+priv fn MaskPlanes.others(m: MaskPlanes, used: u64) -> (u64, u64) { if used == m.a { (m.b, m.c) } else if used == m.b { (m.a, m.c) } else { (m.a, m.b) } }
+
+/// Like `Effects.draw_behind` and `Effects.draw_inside`, on the content in a plane.
+priv fn GpuView.add_effects(mut g: GpuView, s: Scene, node: Node, w: Workplace, content: u64, keys: [paint.TileKey], places: [u64], x: i64, y: i64) {
+    let effects = node.props.effects
+    let scale = s.scale.to_f32()
+    let bounds = s.gradient_bounds(scaled_bounds(s.frame(node).bounds, s.scale))
+    let masks = if content == w.pixels * 4 { 0 } else { w.pixels * 4 }
+    let layer = if content == w.pixels * 8 { 0 } else { w.pixels * 8 }
+    let m = MaskPlanes { alpha: masks, a: masks + w.pixels, b: masks + w.pixels * 2, c: masks + w.pixels * 3 }
+    g.add_mix(w, MixOp { kind: 0, source: content, to: m.alpha, numbers: [node.props.fill, 0.0, 0.0] })
+    let place: u64 = 0
+    for i in 0..effects.drop_shadows.len() {
+        let shadow = effects.drop_shadows[effects.drop_shadows.len() - 1 - i]
+        if !shadow.is_on { continue }
+        let moved = g.add_move(w, m, m.a, shadow_offset(shadow.angle, shadow.distance * scale), false)
+        let soft = g.add_soften(w, m, moved, shadow.size * scale, shadow.spread)
+        let share = g.add_share(w, m, soft, 1)
+        g.add_mix(w, MixOp { kind: 5, source: share, to: layer, x: ONLY_INK, color: shadow.color.multiplied() })
+        g.add_stores(w, layer, keys, places[place * keys.len()..(place + 1) * keys.len()], x, y)
+        place += 1
+    }
+    if effects.outer_glow is .Some(glow) && glow.is_on {
+        let soft = g.add_soften(w, m, m.alpha, glow.size * scale, glow.spread)
+        let share = g.add_share(w, m, soft, 1)
+        g.add_glow(w, glow, share, layer, ONLY_INK, 1.0)
+        g.add_stores(w, layer, keys, places[place * keys.len()..(place + 1) * keys.len()], x, y)
+    }
+    for i in 0..effects.overlays.len() {
+        let overlay = effects.overlays[effects.overlays.len() - 1 - i].clone()
+        if overlay.is_on { g.add_ink(w, overlay.ink, bounds, m.alpha, content, overlay.blend, overlay.opacity) }
+    }
+    if effects.satin is .Some(satin) && satin.is_on {
+        let one = g.add_move(w, m, m.a, shadow_offset(satin.angle, satin.distance * scale), false)
+        let first = g.add_blur(w, 1, satin.size * scale * 0.5, one, m.b, one)
+        let (p, q) = m.others(first)
+        let other = g.add_move(w, m, p, shadow_offset(satin.angle, -satin.distance * scale), false)
+        let second = g.add_blur(w, 1, satin.size * scale * 0.5, other, q, other)
+        g.add_mix(w, MixOp { kind: 4, how: if satin.is_inverted { 4 } else { 3 }, source: first, other: second, to: first, alpha: m.alpha })
+        g.add_ink(w, .Solid(satin.color), bounds, first, content, satin.blend, satin.opacity)
+    }
+    if effects.inner_glow is .Some(glow) && glow.is_on {
+        let outside = g.add_move(w, m, m.a, shape.at(0.0, 0.0), true)
+        let soft = g.add_soften(w, m, outside, glow.size * scale, glow.spread)
+        let share = g.add_share(w, m, soft, if glow.is_from_center { 2 } else { 0 })
+        g.add_glow(w, glow, share, content, blend_number(glow.blend).to_i64(), glow.opacity)
+    }
+    for i in 0..effects.inner_shadows.len() {
+        let shadow = effects.inner_shadows[effects.inner_shadows.len() - 1 - i]
+        if !shadow.is_on { continue }
+        let outside = g.add_move(w, m, m.a, shadow_offset(shadow.angle, shadow.distance * scale), true)
+        let soft = g.add_soften(w, m, outside, shadow.size * scale, shadow.spread)
+        let share = g.add_share(w, m, soft, 0)
+        g.add_ink(w, .Solid(shadow.color), bounds, share, content, shadow.blend, shadow.opacity)
+    }
+    for i in 0..effects.outlines.len() {
+        let outline = effects.outlines[effects.outlines.len() - 1 - i].clone()
+        if !outline.is_on { continue }
+        let size = outline.size * scale
+        let (outside, inside): (f32, f32) = match outline.side { .Outside => (size, 0.0), .Inside => (0.0, size), .Center => (size * 0.5, size * 0.5) }
+        let outer = g.add_growth(w, m.alpha, outside, m.b, m.a)
+        let inner = g.add_growth(w, m.alpha, -inside, m.b, m.c)
+        g.add_mix(w, MixOp { kind: 4, how: 5, source: outer, other: inner, to: m.b, alpha: m.alpha })
+        g.add_ink(w, outline.ink, bounds, m.b, content, outline.blend, outline.opacity)
+    }
+}
+
+/// Instead of the number of a blend mode, for a picture of only the ink.
+priv const ONLY_INK: i64 = 255
+
+/// Moves the alpha to another plane, or what it leaves free.
+priv fn GpuView.add_move(mut g: GpuView, w: Workplace, m: MaskPlanes, to: u64, by: shape.Point, is_inverted: bool) -> u64 {
+    let (column, row) = (std.f64.floor(-by.x), std.f64.floor(-by.y))
+    let outside: f32 = if is_inverted { 1.0 } else { 0.0 }
+    g.add_mix(w, MixOp { kind: 1, how: if is_inverted { 1 } else { 0 }, source: m.alpha, to, x: column.to_i64(), y: row.to_i64(), numbers: [(-by.x - column).to_f32(), (-by.y - row).to_f32(), outside] })
+    to
+}
+
+/// Like `Mask.grow`. Returns `to`, or `source` if there is nothing to do.
+priv fn GpuView.add_growth(mut g: GpuView, w: Workplace, source: u64, by: f32, spare: u64, to: u64) -> u64 {
+    if by == 0.0 { return source }
+    let reach = std.f32.abs(by)
+    let (how, far): (u32, i64) = (if by < 0.0 { 1 } else { 0 }, std.f32.ceil(reach).to_i64() + 1)
+    g.add_mix(w, MixOp { kind: 2, how, source, to: spare, x: far })
+    g.add_mix(w, MixOp { kind: 3, how, source, other: spare, to, x: far, numbers: [reach, 0.0, 0.0] })
+    to
+}
+
+/// Like `soften`. It leaves the alpha alone.
+priv fn GpuView.add_soften(mut g: GpuView, w: Workplace, m: MaskPlanes, source: u64, size: f32, spread: f32) -> u64 {
+    let plane = source
+    let solid = size * std.num.clamp(spread, 0.0, 1.0)
+    if solid > 0.1 {
+        let (spare, to) = m.others(plane)
+        plane = g.add_growth(w, plane, solid, spare, to)
+    }
+    let (first, second) = m.others(plane)
+    g.add_blur(w, 1, (size - solid) * 0.5, plane, first, second)
+}
+
+/// Cuts a mask by the alpha of the content.
+priv fn GpuView.add_share(mut g: GpuView, w: Workplace, m: MaskPlanes, source: u64, how: u32) -> u64 {
+    let to = if source == m.alpha { m.a } else { source }
+    g.add_mix(w, MixOp { kind: 4, how, source, to, alpha: m.alpha })
+    to
+}
+
+/// Like `lay`.
+priv fn GpuView.add_ink(mut g: GpuView, w: Workplace, ink: Ink, bounds: shape.Bounds, share: u64, to: u64, blend: paint.Blend, opacity: f32) {
+    if opacity <= 0.0 { return }
+    let op = MixOp { kind: 5, source: share, to, x: blend_number(blend).to_i64(), numbers: [opacity, 0.0, 0.0] }
+    match ink {
+        .Solid(color) => op.color = color.multiplied()
+        .Gradient(gradient) => {
+            op.how = 1
+            let ramp = g.add_ramp(gradient)
+            op.other = g.words.len()
+            g.words.append_copy(gradient_words(gradient, ramp, bounds, w.area))
+        }
+        _ => return
+    }
+    g.add_mix(w, op)
+}
+
+/// Like `lay_glow`.
+priv fn GpuView.add_glow(mut g: GpuView, w: Workplace, glow: Glow, share: u64, to: u64, blend: i64, opacity: f32) {
+    if opacity <= 0.0 && blend != ONLY_INK { return }
+    let op = MixOp { kind: 5, source: share, to, x: blend, numbers: [opacity, 0.0, 0.0] }
+    match glow.ink {
+        .Solid(color) => op.color = color.multiplied()
+        .Gradient(gradient) => { op.how = 2; op.other = g.add_ramp(gradient) }
+        // Clears a picture of its own.
+        _ => if blend != ONLY_INK { return }
+    }
+    g.add_mix(w, op)
+}
+
+/// Makes a layer of a picture that the graphics card made.
+fn GpuView.add_made(mut g: GpuView, id: u64, place: u64, shown: paint.Area, area: paint.Area, mut out: Steps) -> Made {
+    let .Some(known) = g.made.get_view(id) else { return .Nothing }
+    let (x, y) = (known.origin.x, known.origin.y)
+    let at = SourcePlace.of(area, 1.0, x.to_f64(), y.to_f64())
+    let keys = paint.keys_in(shown.moved(-x, -y))
+    if keys.is_empty() { return .Nothing }
+    let (first, last) = (keys[0], keys[keys.len() - 1])
+    let table = g.words.len()
+    g.words.push((last.column - first.column + 1).to_u32())
+    g.words.push((last.row - first.row + 1).to_u32())
+    let is_empty = true
+    for key in keys {
+        let .Some(room) = g.store.find(made_key(id, place, key)) else { g.words.push(0); continue }
+        is_empty = false
+        g.words.push(room.to_u32() + 1)
+    }
+    if is_empty { return .Nothing }
+    out.add(4, at.words(table, first.area()))
+    .Layer
+}
+
+/// Forgets what a change damaged.
+fn GpuView.follow_made(mut g: GpuView, id: u64, d: Document, damage: Damage, scale: f64, is_edited: bool) {
+    let .Some(made) = g.made.remove(id) else { return }
+    let kept: Kept = .Nothing
+    if d.find(id) is .Some(node) {
+        let plan = node.plan(scale)
+        if plan.is_made() { kept = made.origin.follow(node, plan, node.picture_look(plan.makes_effects, plan.makes_filters), scale, is_edited, damage) }
+    }
+    if kept == .Nothing { g.store.forget_all() { key => key.id == id && key.kind is .Made { .. } }; return }
+    if kept == .Some {
+        let changed = damage.on_screen(scale).moved(-made.origin.x, -made.origin.y)
+        for key in made.done.items_view().to_vec() {
+            if !key.area().overlaps(changed) { continue }
+            let _ = made.done.remove(key)
+            // The node may not reach this tile any more, and then nothing makes it again.
+            for place in 0..made.blends.len() + 1 { g.store.forget(made_key(id, place, key)) }
+        }
+        if d.find(id) is .Some(node) && node.plan(scale).makes_effects { made.blends = node.props.effects.blends_behind() }
+    }
+    g.made.insert(id, move made)
+}

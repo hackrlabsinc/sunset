@@ -9,12 +9,24 @@ pub struct GpuView {
     gpu: graphics.Gpu
     pipeline: graphics.Pipeline
     store: GpuStore
+    /// What the CPU drew, and what the graphics card made.
     pictures: Map<u64, NodePictures> = Map.new()
+    made: Map<u64, MadePictures> = Map.new()
+    effects: Option<EffectPipelines> = .None
+    /// Tiles of `made` that the next work makes.
+    fresh: Vec<(u64, paint.TileKey)> = []
+    tasks: Vec<GpuTask> = []
+    job_words: Vec<u32> = []
+    /// Where effects are worked out, and how much of it the next work needs.
+    scratch: Option<graphics.Buffer> = .None
+    scratch_size: u64 = 0
+    /// The last frame that needed it.
+    scratch_used: u64 = 0
     /// Which document this is about, from the app.
     owner: u64 = 0
     /// The size of the page and how many patterns there are, which pictures can depend on.
     page: [u64; 3] = [0; 3]
-    /// How many squares the CPU drew, for tests.
+    /// How many squares of pictures were drawn or made, for tests.
     drawn: u64 = 0
     words: Vec<u32> = []
     word_memory: graphics.Buffer
@@ -46,15 +58,13 @@ priv const MAX_DEPTH: u64 = 16
 /// The parts that are drawn together.
 pub const MAX_TARGETS: u64 = 32
 priv const FIRST_WORDS: u64 = 1024 * 1024
-priv const JOB_SIZE: u64 = 64
+priv const JOB_SIZE: u64 = 96
 /// The side of the groups of pixels in the shader.
 priv const GROUP: u64 = 8
 
 /// Takes at most `budget` bytes for tiles. None if the graphics card can't do it.
 pub fn GpuView.open(gpu: graphics.Gpu, budget: u64) -> Option<GpuView> needs { graphics.Native } {
-    let code: str = ""
-    for part in [STEPS_CODE, COLORS_CODE, MAIN_CODE] { code.push(part) }
-    let pipeline = gpu.pipeline(code)?
+    let pipeline = gpu.pipeline(view_code())?
     let store = GpuStore.new(gpu, budget)?
     let jobs = gpu.uniform_buffer(MAX_TARGETS * graphics.UNIFORM_STEP)?
     .Some(GpuView { gpu, pipeline, store: move store, word_memory: gpu.buffer(FIRST_WORDS)?, jobs })
@@ -74,6 +84,7 @@ pub fn GpuView.follow(mut g: GpuView, owner: u64, d: Document, damage: Damage, s
     if owner != g.owner {
         g.owner = owner
         g.pictures.clear()
+        g.made.clear()
         g.store.reset()
     }
     for touch in d.touched { g.follow_touch(touch) }
@@ -86,32 +97,37 @@ pub fn GpuView.follow(mut g: GpuView, owner: u64, d: Document, damage: Damage, s
     // The content of shapes is in their look, as they also change to move.
     let edited: Set<u64> = Set.new()
     for touch in d.touched { if touch.layer == .Mask || !(d.find(touch.id) is .Some(node) && node.content is .Shape(_)) { let _ = edited.insert(touch.id) } }
-    for id in g.pictures.keys_view().to_vec() {
-        let .Some(node) = d.find(id) else { g.forget_pictures(id); continue }
-        let .Some(old) = g.pictures.get_view(id) else { continue }
-        let stamp = node.stamp()
-        if old.scale != scale || is_other_page { g.forget_pictures(id); continue }
-        if old.stamp == stamp { continue }
-        let look = node.picture_look()
-        let way: Option<(i64, i64)> = if old.look.moved_to(look) is .Some(by) { whole_pixels(by, scale) } else { .None }
-        if way is .Some((x, y)) && !edited.contains(id) {
-            let _ = g.pictures.modify(id) { mut kept => kept.stamp = stamp; kept.x = x; kept.y = y }
-            continue
-        }
-        let is_in_place = if way is .Some(at) { at == (old.x, old.y) } else { old.x == 0 && old.y == 0 }
-        if damage.is_all || !is_in_place { g.forget_pictures(id); continue }
-        let changed = paint.Area.of_bounds(scaled_bounds(damage.area.bounds(), scale)).grown(1).moved(-old.x, -old.y)
+    if is_other_page {
+        for id in g.pictures.keys_view().to_vec() { g.forget_pictures(id) }
+        g.made.clear()
+        g.store.forget_all() { key => key.kind is .Made { .. } }
+    }
+    for id in g.pictures.keys_view().to_vec() { g.follow_pictures(id, d, damage, scale, edited.contains(id)) }
+    for id in g.made.keys_view().to_vec() { g.follow_made(id, d, damage, scale, edited.contains(id)) }
+    if g.scratch is .Some(memory) && g.store.frame > g.scratch_used + SCRATCH_FRAMES { memory.release(); g.scratch = .None }
+}
+
+/// Frames until the scratch memory goes back.
+priv const SCRATCH_FRAMES: u64 = 600
+
+fn Damage.on_screen(damage: Damage, scale: f64) -> paint.Area { paint.Area.of_bounds(scaled_bounds(damage.area.bounds(), scale)).grown(AROUND) }
+
+priv fn GpuView.follow_pictures(mut g: GpuView, id: u64, d: Document, damage: Damage, scale: f64, is_edited: bool) {
+    let .Some(pictures) = g.pictures.remove(id) else { return }
+    let kept: Kept = .Nothing
+    if d.find(id) is .Some(node) {
+        let plan = node.plan(scale)
+        if plan.has_content || plan.has_mask { kept = pictures.origin.follow(node, plan, node.picture_look(plan.is_whole, plan.has_filters), scale, is_edited, damage) }
+    }
+    if kept == .Nothing { g.store.forget_all() { key => key.id == id && key.kind is .Picture { .. } }; return }
+    if kept == .Some {
+        let changed = damage.on_screen(scale).moved(-pictures.origin.x, -pictures.origin.y)
         let stale: Vec<paint.TileKey> = []
-        for key in old.done.keys_view() { if part_area(key).overlaps(changed) { stale.push(key) } }
-        let has_other_look = way is .None
-        let next: Option<PictureLook> = .Some(move look)
-        let _ = g.pictures.modify(id) { mut kept =>
-            kept.stamp = stamp
-            if has_other_look && std.mem.take(mut next) is .Some(fresh) { kept.look = move fresh }
-            for key in stale { kept.drop_part(key) }
-        }
+        for key in pictures.done.keys_view() { if part_area(key).overlaps(changed) { stale.push(key) } }
+        for key in stale { pictures.drop_part(key) }
         g.store.forget_all() { key => key.id == id && key.kind is .Picture { .. } && stale.contains(paint.halved_key(key.key)) }
     }
+    g.pictures.insert(id, move pictures)
 }
 
 priv fn GpuView.follow_touch(mut g: GpuView, touch: Touch) {
@@ -136,58 +152,122 @@ priv fn GpuView.forget_pictures(mut g: GpuView, id: u64) {
 /// false if it can't, and then nothing changed.
 pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarget], scale: f64, paper: Paper) -> bool needs { graphics.Native, std.tasks.Tasks } {
     let scene = Scene { cache, patterns: d.patterns, scale, page: d.bounds() }
-    g.draw_missing(scene, d, targets)
+    g.draw_missing(scene, d, targets, paper)
     // What was sent for earlier parts can leave, as they are submitted.
     g.store.frame += 1
     if g.store.is_full() {
         // Sending tiles only to find out that others don't fit takes long.
         g.store.start_count()
-        let is_possible = g.write_jobs(scene, d, targets, paper) is .Some(_)
+        let is_possible = g.write_jobs(scene, d, targets, paper)
         if !g.store.end_count() || !is_possible { return false }
     }
-    let .Some(jobs) = g.write_jobs(scene, d, targets, paper) else { return false }
-    if !g.send_words() { return false }
-    g.gpu.write_words(g.jobs, 0, jobs)
-    for i in 0..targets.len() {
-        let bindings: [graphics.Binding; 4] = [.Uniform { buffer: g.jobs, offset: i * graphics.UNIFORM_STEP, size: JOB_SIZE }, .Storage(g.word_memory), .Storage(g.store.memory), .Target(targets[i].texture)]
-        g.gpu.dispatch(g.pipeline, bindings, (targets[i].area.width + GROUP - 1) / GROUP, (targets[i].area.height + GROUP - 1) / GROUP)
+    if g.write_jobs(scene, d, targets, paper) && g.run_tasks() {
+        g.drawn += g.fresh.len()
+        for (id, key) in g.fresh { let _ = g.made.modify(id) { mut made => let _ = made.done.insert(key) } }
+        return true
     }
-    g.gpu.submit()
+    // Nobody wrote to these.
+    for (id, key) in g.fresh {
+        let count = if g.made.get_view(id) is .Some(made) { made.blends.len() + 1 } else { 0 }
+        for place in 0..count { g.store.forget(made_key(id, place, key)) }
+    }
+    false
 }
 
-/// Writes `words`, and returns the jobs for them. None if the graphics card can't draw it.
-priv fn GpuView.write_jobs(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) -> Option<Vec<u32>> needs { graphics.Native } {
+/// Writes `words` and `tasks`. Returns false if the graphics card can't draw it.
+priv fn GpuView.write_jobs(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) -> bool needs { graphics.Native } {
     // The shader takes 0 for nothing.
     g.words.clear()
     g.words.push(0)
     g.tables.clear()
-    let jobs: Vec<u32> = []
+    g.tasks.clear()
+    g.job_words.clear()
+    g.fresh.clear()
+    g.scratch_size = 0
+    let all = paper.shown_together(targets)
+    if !all.is_empty() && !g.make_nodes(s, d.nodes, all) { return false }
     for target in targets {
-        let shown = if paper.has_boards { target.area } else { target.area.common(paper.canvas) }
-        if !g.write_job(s, d, target.area, shown, paper, mut jobs) { return .None }
+        if !g.write_job(s, d, target, paper.shown(target.area), paper) { return false }
     }
-    .Some(move jobs)
+    true
+}
+
+/// All of what shows, as pictures are drawn and made for all targets at once.
+priv fn Paper.shown_together(p: Paper, targets: [GpuTarget]) -> paint.Area {
+    let out = paint.Area {}
+    for target in targets { out = out.with(p.shown(target.area)) }
+    out
+}
+
+priv fn Paper.shown(p: Paper, area: paint.Area) -> paint.Area { if p.has_boards { area } else { area.common(p.canvas) } }
+
+/// Sends what the tasks need and starts them.
+priv fn GpuView.run_tasks(mut g: GpuView) -> bool needs { graphics.Native } {
+    let size = g.job_words.len() * 4
+    if size > g.jobs.size {
+        let .Some(larger) = g.gpu.uniform_buffer(size * 2) else { return false }
+        g.jobs.release()
+        g.jobs = larger
+    }
+    if g.scratch_size > 0 && !g.open_scratch() { return false }
+    if !g.send_words() { return false }
+    g.gpu.write_words(g.jobs, 0, g.job_words)
+    let scratch: graphics.Binding = if g.scratch is .Some(memory) { .Storage(memory) } else { .Unused }
+    let (words, tiles): (graphics.Binding, graphics.Binding) = (.Storage(g.word_memory), .Storage(g.store.memory))
+    for task in g.tasks {
+        let job: graphics.Binding = .Uniform { buffer: g.jobs, offset: task.job * graphics.UNIFORM_STEP, size: JOB_SIZE }
+        if task.work is .View(texture) { g.gpu.dispatch(g.pipeline, [job, words, tiles, .Target(texture)], groups(texture.width), groups(texture.height)); continue }
+        let .Some(effects) = g.effects else { return false }
+        match task.work {
+            .Layer { width, height } => g.gpu.dispatch(effects.layer, [job, words, tiles, scratch], groups(width), groups(height))
+            .Mix { width, height } => g.gpu.dispatch(effects.mix, [job, words, .Unused, scratch], groups(width), groups(height))
+            .Lines { count } => g.gpu.dispatch(effects.lines, [job, .Unused, .Unused, scratch], (count + 63) / 64, 1)
+            .Store => g.gpu.dispatch(effects.store, [job, .Unused, .Unused, scratch, tiles], groups(paint.SIDE), groups(paint.SIDE))
+            .View(_) => ()
+        }
+    }
+    g.gpu.submit()
+}
+
+priv fn groups(pixels: u64) -> u64 { (pixels + GROUP - 1) / GROUP }
+
+priv fn GpuView.open_scratch(mut g: GpuView) -> bool needs { graphics.Native } {
+    if g.effects is .None { g.effects = EffectPipelines.open(g.gpu) }
+    if g.effects is .None { return false }
+    g.scratch_used = g.store.frame
+    if g.scratch is .Some(memory) {
+        if memory.size >= g.scratch_size { return true }
+        memory.release()
+    }
+    g.scratch = g.gpu.buffer(g.scratch_size)
+    g.scratch is .Some(_)
 }
 
 /// Has the CPU draw what it has to, on all cores.
-priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget]) needs { std.tasks.Tasks } {
+priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) needs { std.tasks.Tasks } {
     let missing: Vec<(u64, paint.TileKey)> = []
-    for target in targets { s.missing_parts(d.nodes, target.area, g.pictures, mut missing) }
+    let all = paper.shown_together(targets)
+    if !all.is_empty() { s.missing_parts(d.nodes, all, g.pictures, g.made, mut missing) }
     if missing.is_empty() { return }
     let known = g.pictures
     let drawn = std.tasks.par_map_dynamic(missing, 1) { wanted =>
         let .Some(node) = d.find(wanted.0) else { return DrawnPart { id: wanted.0, key: wanted.1 } }
-        let (x, y): (i64, i64) = if known.get_view(node.id) is .Some(old) { (old.x, old.y) } else { (0, 0) }
+        let (x, y): (i64, i64) = if known.get_view(node.id) is .Some(old) { (old.origin.x, old.origin.y) } else { (0, 0) }
         s.draw_part(node, wanted.1, x, y)
     }
     g.drawn += drawn.len()
     for part in move drawn {
         let id = part.id
         let .Some(node) = d.find(id) else { continue }
-        let kept = g.pictures.remove(id) ?? NodePictures { scale: s.scale, stamp: node.stamp(), look: node.picture_look() }
+        let kept = g.pictures.remove(id) ?? NodePictures { origin: s.picture_origin(node) }
         kept.add(move part)
         g.pictures.insert(id, move kept)
     }
+}
+
+priv fn Scene.picture_origin(s: Scene, node: Node) -> PictureOrigin {
+    let plan = node.plan(s.scale)
+    PictureOrigin { scale: s.scale, stamp: node.stamp(), plan, look: node.picture_look(plan.is_whole, plan.has_filters) }
 }
 
 priv fn GpuView.send_words(mut g: GpuView) -> bool needs { graphics.Native } {
@@ -204,7 +284,8 @@ priv fn GpuView.send_words(mut g: GpuView) -> bool needs { graphics.Native } {
 }
 
 /// Writes the steps for one target, and what the shader has to know about it.
-priv fn GpuView.write_job(mut g: GpuView, s: Scene, d: Document, area: paint.Area, shown: paint.Area, paper: Paper, mut jobs: Vec<u32>) -> bool needs { graphics.Native } {
+priv fn GpuView.write_job(mut g: GpuView, s: Scene, d: Document, target: GpuTarget, shown: paint.Area, paper: Paper) -> bool needs { graphics.Native } {
+    let area = target.area
     g.depth = 0
     let outline: u64 = 0
     let steps = Steps { words: [] }
@@ -229,13 +310,11 @@ priv fn GpuView.write_job(mut g: GpuView, s: Scene, d: Document, area: paint.Are
     g.words.append_copy(steps.words)
     let is_shown = !shown.is_empty()
     let place: [i64; 4] = if is_shown { [shown.x - area.x, shown.y - area.y, shown.right() - area.x, shown.bottom() - area.y] } else { [0; 4] }
-    let job: [u32; 16] = [
+    g.add_task(.View(target.texture), [
         start.to_u32(), if paper.has_boards { 1 } else { 0 }, whole(area.x), whole(area.y)
         whole(place[0]), whole(place[1]), whole(place[2]), whole(place[3])
-        end_of(paper.right, area.x), end_of(paper.bottom, area.y), outline.to_u32(), 0, 0, 0, 0, 0
-    ]
-    for word in job { jobs.push(word) }
-    for _ in 16..graphics.UNIFORM_STEP / 4 { jobs.push(0) }
+        end_of(paper.right, area.x), end_of(paper.bottom, area.y), outline.to_u32(), 0
+    ])
     true
 }
 
@@ -276,13 +355,17 @@ fn SourcePlace.covered(p: SourcePlace, shown: paint.Area, area: paint.Area) -> p
     paint.Area.around(left, top, left + shown.width.to_f64() * p.size, top + shown.height.to_f64() * p.size).moved(p.x, p.y).grown(1)
 }
 
+fn SourcePlace.words(at: SourcePlace, table: u64, corner: paint.Area) -> Vec<u32> {
+    [table.to_u32(), at.size.to_f32().to_bits(), whole(at.x - corner.x), whole(at.y - corner.y), at.rest_x.to_f32().to_bits(), at.rest_y.to_f32().to_bits()]
+}
+
 /// The words of a table and a place, for steps that draw scaled tiles.
 struct PlacedTable { words: Vec<u32>, is_empty: bool }
 
 /// Sends the tiles in `from` and writes a table of them. None if there is no room.
 priv fn GpuView.write_table(mut g: GpuView, of: GpuKey, tiles: paint.Tiles, from: paint.Area, at: SourcePlace) -> Option<PlacedTable> needs { graphics.Native } {
     let (table, corner, is_empty) = g.table(of, tiles, from)?
-    .Some(PlacedTable { words: [table.to_u32(), at.size.to_f32().to_bits(), whole(at.x - corner.x), whole(at.y - corner.y), at.rest_x.to_f32().to_bits(), at.rest_y.to_f32().to_bits()], is_empty })
+    .Some(PlacedTable { words: at.words(table, corner), is_empty })
 }
 
 /// The table, the pixel where it starts, and whether it has no tiles.
@@ -308,7 +391,7 @@ enum Made { Layer, Nothing, Failed }
 
 /// Like `Scene.compose`. Returns false if the graphics card can't draw it.
 priv fn GpuView.compose(mut g: GpuView, s: Scene, nodes: [Node], shown: paint.Area, area: paint.Area, mut out: Steps) -> bool needs { graphics.Native } {
-    let i: u64 = 0
+    let i = s.first_shown(nodes, shown)
     while i < nodes.len() {
         let base = i
         i += 1
@@ -325,9 +408,9 @@ priv fn GpuView.draw_node(
 ) -> bool needs { graphics.Native } {
     if opacity <= 0.0 { return true }
     if node.content is .Adjustment(adjustment) { return g.adjust(s, node, adjustment, shown, area, mut out) }
-    if node.reach() is .Some(reach) && (reach.is_nothing() || !s.on_screen(reach).overlaps(shown)) { return true }
-    let part = node.cpu_part()
-    if node.is_group() && blend == .PassThrough && !part.has_content && clipped.is_empty() {
+    if s.shown_part(node) is .Some(part) && !part.overlaps(shown) { return true }
+    let plan = node.plan(s.scale)
+    if node.is_group() && blend == .PassThrough && !plan.has_content && !plan.is_made() && clipped.is_empty() {
         if opacity == 1.0 && node.props.fill == 1.0 && !node.has_masks() { return g.compose(s, node.children, shown, area, mut out) }
         if !g.push(2, mut out) || !g.compose(s, node.children, shown, area, mut out) { return false }
         g.pop(mut out)
@@ -335,7 +418,7 @@ priv fn GpuView.draw_node(
         out.add(11, [(opacity * node.props.fill).to_bits()])
         return true
     }
-    if part.has_content && !g.draw_behind(node, opacity, shown, area, mut out) { return false }
+    if (plan.is_whole || plan.makes_effects) && !g.draw_behind(node, opacity, shown, area, mut out) { return false }
     match g.make_layer(s, node, clipped, shown, area, mut out) {
         .Failed => false
         .Nothing => true
@@ -357,6 +440,11 @@ priv fn GpuView.pop(mut g: GpuView, mut out: Steps) { g.depth -= 1; out.add(3, [
 
 /// Shadows and what else is below the content of a node.
 priv fn GpuView.draw_behind(mut g: GpuView, node: Node, opacity: f32, shown: paint.Area, area: paint.Area, mut out: Steps) -> bool needs { graphics.Native } {
+    if g.made.get_view(node.id) is .Some(known) {
+        let blends = known.blends.clone()
+        for i in 0..blends.len() { if g.add_made(node.id, i, shown, area, mut out) == .Layer { put(blends[i].0, blends[i].1 * opacity, false, mut out) } }
+        return true
+    }
     let blends = if g.pictures.get_view(node.id) is .Some(known) { known.blends.clone() } else { return true }
     if blends.is_empty() { return true }
     for i in 0..blends.len() - 1 {
@@ -372,11 +460,11 @@ priv fn GpuView.draw_behind(mut g: GpuView, node: Node, opacity: f32, shown: pai
 }
 
 /// Makes a layer of a picture from the CPU.
-priv fn GpuView.add_picture(mut g: GpuView, id: u64, place: u64, shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
+fn GpuView.add_picture(mut g: GpuView, id: u64, place: u64, shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
     let .Some(known) = g.pictures.remove(id) else { return .Nothing }
     let made: Made = .Nothing
     if place < known.pictures.len() {
-        made = g.add_scaled(GpuKey { id, kind: .Picture { place }, level: 0, key: paint.TileKey { column: 0, row: 0 } }, known.pictures[place], SourcePlace.of(area, 1.0, known.x.to_f64(), known.y.to_f64()), shown, area, mut out)
+        made = g.add_scaled(GpuKey { id, kind: .Picture { place }, level: 0, key: paint.TileKey { column: 0, row: 0 } }, known.pictures[place], SourcePlace.of(area, 1.0, known.origin.x.to_f64(), known.origin.y.to_f64()), shown, area, mut out)
     }
     g.pictures.insert(id, move known)
     made
@@ -390,9 +478,12 @@ priv fn GpuView.add_scaled(mut g: GpuView, of: GpuKey, tiles: paint.Tiles, at: S
 }
 
 /// Makes a layer of a node with its masks and all that is clipped to it.
-priv fn GpuView.make_layer(mut g: GpuView, s: Scene, node: Node, clipped: [Node], shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
-    let part = node.cpu_part()
-    let made = if part.has_content {
+fn GpuView.make_layer(mut g: GpuView, s: Scene, node: Node, clipped: [Node], shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
+    let plan = node.plan(s.scale)
+    let made = if plan.is_made() {
+        let last = if g.made.get_view(node.id) is .Some(known) { known.blends.len() } else { 0 }
+        g.add_made(node.id, last, shown, area, mut out)
+    } else if plan.has_content {
         let last = if g.pictures.get_view(node.id) is .Some(known) { known.pictures.len() } else { 0 }
         if last == 0 { Made.Nothing } else { g.add_picture(node.id, last - 1, shown, area, mut out) }
     } else { g.make_content(s, node, shown, area, mut out) }
@@ -414,7 +505,7 @@ priv fn GpuView.make_layer(mut g: GpuView, s: Scene, node: Node, clipped: [Node]
 priv fn GpuView.draw_clipped(mut g: GpuView, s: Scene, node: Node, shown: paint.Area, area: paint.Area, mut out: Steps) -> bool needs { graphics.Native } {
     if node.content is .Adjustment(adjustment) { return g.adjust(s, node, adjustment, shown, area, mut out) }
     if node.props.opacity <= 0.0 { return true }
-    if node.reach() is .Some(reach) && (reach.is_nothing() || !s.on_screen(reach).overlaps(shown)) { return true }
+    if s.shown_part(node) is .Some(part) && !part.overlaps(shown) { return true }
     if !node.props.effects.is_empty() {
         if !g.push(1, mut out) || !g.draw_node(s, node, 1.0, .Normal, [], shown, area, mut out) { return false }
         g.pop(mut out)
@@ -439,13 +530,13 @@ priv fn GpuView.adjust(mut g: GpuView, s: Scene, node: Node, adjustment: paint.A
 }
 
 /// Like `Scene.masks`: fades the layer.
-priv fn GpuView.mask(mut g: GpuView, s: Scene, node: Node, shown: paint.Area, area: paint.Area, mut out: Steps) -> bool needs { graphics.Native } {
+fn GpuView.mask(mut g: GpuView, s: Scene, node: Node, shown: paint.Area, area: paint.Area, mut out: Steps) -> bool needs { graphics.Native } {
     let first = paint.TileKey { column: 0, row: 0 }
-    if node.cpu_part().has_mask {
+    if node.plan(s.scale).has_mask {
         let .Some(known) = g.pictures.remove(node.id) else { return true }
         let table: Option<PlacedTable> = .None
         if known.mask is .Some(tiles) {
-            let at = SourcePlace.of(area, 1.0, known.x.to_f64(), known.y.to_f64())
+            let at = SourcePlace.of(area, 1.0, known.origin.x.to_f64(), known.origin.y.to_f64())
             table = g.write_table(GpuKey { id: node.id, kind: .Picture { place: MASK_PLACE }, level: 0, key: first }, tiles, at.covered(shown, area), at)
         }
         g.pictures.insert(node.id, move known)
@@ -490,7 +581,7 @@ fn with_ends(words: [u32], empty: f32, density: f32) -> Vec<u32> {
 }
 
 /// Like `Scene.content`, for what needs no CPU.
-priv fn GpuView.make_content(mut g: GpuView, s: Scene, node: Node, shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
+fn GpuView.make_content(mut g: GpuView, s: Scene, node: Node, shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
     match node.content {
         .Group => {
             if !g.push(1, mut out) || !g.compose(s, node.children, shown, area, mut out) { return .Failed }
@@ -523,18 +614,25 @@ priv fn GpuView.make_content(mut g: GpuView, s: Scene, node: Node, shown: paint.
 }
 
 priv fn GpuView.add_gradient(mut g: GpuView, id: u64, gradient: paint.Gradient, bounds: shape.Bounds, area: paint.Area, mut out: Steps) {
-    if !g.tables.contains(id) {
-        g.tables.insert(id, g.words.len())
-        for color in gradient.ramp() { for part in color { g.words.push(part.to_bits()) } }
-    }
-    let at = g.tables.get_cloned(id) ?? 0
+    if !g.tables.contains(id) { let ramp = g.add_ramp(gradient); g.tables.insert(id, ramp) }
+    out.add(14, gradient_words(gradient, g.tables.get_cloned(id) ?? 0, bounds, area))
+}
+
+/// Writes the colors of a gradient, and returns where they are.
+fn GpuView.add_ramp(mut g: GpuView, gradient: paint.Gradient) -> u64 {
+    let at = g.words.len()
+    for color in gradient.ramp() { for part in color { g.words.push(part.to_bits()) } }
+    at
+}
+
+fn gradient_words(gradient: paint.Gradient, ramp: u64, bounds: shape.Bounds, area: paint.Area) -> Vec<u32> {
     let whole = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), bounds)
     let (from, to) = (whole.apply(gradient.from), whole.apply(gradient.to))
     let kind: u32 = match gradient.kind { .Linear => 0, .Radial => 1, .Angle => 2, .Reflected => 3, .Diamond => 4 }
     let places = [from.x - area.x.to_f64(), from.y - area.y.to_f64(), to.x - from.x, to.y - from.y]
-    let words: Vec<u32> = [kind, if gradient.has_dither { 1 } else { 0 }, at.to_u32()]
+    let words: Vec<u32> = [kind, if gradient.has_dither { 1 } else { 0 }, ramp.to_u32()]
     for place in places { words.push(place.to_f32().to_bits()) }
-    out.add(14, words)
+    words
 }
 
 /// Like `Scene.transformed`.

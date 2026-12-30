@@ -2,7 +2,7 @@
 namespace paint
 
 /// The boxes whose averages, one after another, come close to a bell curve.
-priv fn box_sizes(radius: f32) -> [u64; 3] {
+pub fn box_sizes(radius: f32) -> [u64; 3] {
     // The width of a box that spreads as much as a third of the curve.
     let ideal = std.f32.sqrt(4.0 * radius * radius + 1.0)
     let low = std.f32.floor(ideal).to_u64()

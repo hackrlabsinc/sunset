@@ -17,7 +17,7 @@ typedef struct sunset_graphics_binding {
     uint64_t handle; // of a buffer or a texture
     uint64_t offset;
     uint64_t size; // 0 for the whole buffer
-    uint32_t kind; // 0 a storage buffer, 1 a uniform buffer, 2 a texture to write to
+    uint32_t kind; // 0 a storage buffer, 1 a uniform buffer, 2 a texture to write to, 3 nothing
     uint32_t unused;
 } sunset_graphics_binding;
 
@@ -324,20 +324,23 @@ void sunset_graphics_dispatch(uint64_t handle, uint64_t pipeline, const sunset_g
     if (!pipeline || count > MAX_BINDINGS || !begin(gpu)) return;
     WGPUComputePipeline wanted = (WGPUComputePipeline)(uintptr_t)pipeline;
     WGPUBindGroupEntry entries[MAX_BINDINGS];
+    size_t used = 0;
     for (size_t i = 0; i < count; i++) {
-        entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
-        entries[i].binding = (uint32_t)i;
+        if (bindings[i].kind == 3) continue;
+        WGPUBindGroupEntry *entry = &entries[used++];
+        *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+        entry->binding = (uint32_t)i;
         if (!bindings[i].handle) { gpu->is_lost = true; return; }
-        if (bindings[i].kind == 2) { entries[i].textureView = ((Texture *)(uintptr_t)bindings[i].handle)->written; continue; }
-        entries[i].buffer = (WGPUBuffer)(uintptr_t)bindings[i].handle;
-        entries[i].offset = bindings[i].offset;
-        entries[i].size = bindings[i].size ? bindings[i].size : WGPU_WHOLE_SIZE;
+        if (bindings[i].kind == 2) { entry->textureView = ((Texture *)(uintptr_t)bindings[i].handle)->written; continue; }
+        entry->buffer = (WGPUBuffer)(uintptr_t)bindings[i].handle;
+        entry->offset = bindings[i].offset;
+        entry->size = bindings[i].size ? bindings[i].size : WGPU_WHOLE_SIZE;
     }
     push_scopes(gpu);
     WGPUBindGroupLayout layout = wgpuComputePipelineGetBindGroupLayout(wanted, 0);
     WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     desc.layout = layout;
-    desc.entryCount = count;
+    desc.entryCount = used;
     desc.entries = entries;
     WGPUBindGroup group = wgpuDeviceCreateBindGroup(gpu->device, &desc);
     pop_scopes(gpu);
