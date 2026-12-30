@@ -402,3 +402,50 @@ test "radial blurs are the average of all samples on the way that are in the fra
         }
     }
 }
+
+test "each pixel finds the two points that are closest" {
+    for size in [1.7f32, 5.0, 13.3, 60.0] {
+        let area = Area { x: -21, y: 34, width: 75, height: 40 }
+        let points = Points.over(area, size, 0.9, 7)
+        let near = NearRow.new(area.width)
+        for y in area.y..area.bottom() {
+            points.find_row(area, area.x, y, mut near)
+            for i in 0..area.width {
+                let (least, second): (f32, f32) = (1.0e30, 1.0e30)
+                let (column, row) = points.grid.place((area.x + i.to_i64()).to_f64() + 0.5, y.to_f64() + 0.5)
+                for n in 0..9i64 {
+                    let place = points.places[points.grid.index(column + n % 3 - 1, row + n / 3 - 1)]
+                    let (dx, dy) = (place[0] - i.to_f32() - 0.5, place[1] - (y - area.y).to_f32() - 0.5)
+                    let square = dx * dx + dy * dy
+                    if square < least { second = least; least = square } else if square < second { second = square }
+                }
+                let place = points.places[near.points[i].to_u64()]
+                let (dx, dy) = (place[0] - i.to_f32() - 0.5, place[1] - (y - area.y).to_f32() - 0.5)
+                assert is_close(near.least[i], least, 0.001 * (1.0 + least)) && is_close(near.second[i], second, 0.001 * (1.0 + second))
+                assert is_close(dx * dx + dy * dy, least, 0.001 * (1.0 + least))
+            }
+        }
+    }
+}
+
+test "tiles show the last one that got to a pixel, and gaps between them" {
+    let p = Picture.clear(Area { x: -13, y: 5, width: 80, height: 60 })
+    for i in 0..p.area.pixels() { if i % 7 != 0 { for k in 0..4u64 { p.pixels[i * 4 + k] = if k == 3 { 1.0 } else { chance(i.to_i64(), k.to_i64()) } } } }
+    for (size, offset) in [(7.5f32, 90.0f32), (20.0, 35.0), (4.0, 10.0)] {
+        let out = on(.Tiles { size, offset, gaps: WHITE }, p)
+        let side = size.to_f64()
+        for y in p.area.y..p.area.bottom() {
+            for x in p.area.x..p.area.right() {
+                let a = p.at(x, y)[3]
+                let expected = [a, a, a, a]
+                for n in 0..9i64 {
+                    let (column, row) = (tile_at(x, side) + n % 3 - 1, tile_at(y, side) + n / 3 - 1)
+                    let dx = std.f32.round((chance_of(column, row, 91) * 2.0 - 1.0) * offset / 100.0 * size).to_i64()
+                    let dy = std.f32.round((chance_of(column, row, 92) * 2.0 - 1.0) * offset / 100.0 * size).to_i64()
+                    if tile_at(x - dx, side) == column && tile_at(y - dy, side) == row && p.at(x - dx, y - dy)[3] > 0.0 { expected = p.at(x - dx, y - dy) }
+                }
+                for k in 0..4u64 { assert is_close(out.at(x, y)[k], expected[k], 0.00001) }
+            }
+        }
+    }
+}

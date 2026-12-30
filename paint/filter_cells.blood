@@ -3,7 +3,7 @@ namespace paint
 
 /// A grid over the plane, and how many pixels of a picture touch its columns and rows.
 @derive(Copy)
-priv struct Grid { size: f64, column: i64, row: i64, columns: u64, rows: u64 }
+struct Grid { size: f64, column: i64, row: i64, columns: u64, rows: u64 }
 
 priv fn Grid.over(area: Area, size: f32) -> Grid {
     let side = std.num.max(size, 1.0).to_f64()
@@ -14,10 +14,10 @@ priv fn Grid.over(area: Area, size: f32) -> Grid {
 }
 
 @inline(always)
-priv fn Grid.place(g: Grid, x: f64, y: f64) -> (i64, i64) { (std.f64.floor(x / g.size).to_i64(), std.f64.floor(y / g.size).to_i64()) }
+fn Grid.place(g: Grid, x: f64, y: f64) -> (i64, i64) { (std.f64.floor(x / g.size).to_i64(), std.f64.floor(y / g.size).to_i64()) }
 
 @inline(always)
-priv fn Grid.index(g: Grid, column: i64, row: i64) -> u64 { (row - g.row).to_u64() * g.columns + (column - g.column).to_u64() }
+fn Grid.index(g: Grid, column: i64, row: i64) -> u64 { (row - g.row).to_u64() * g.columns + (column - g.column).to_u64() }
 
 fn Picture.mosaic(mut p: Picture, inner: Area, size: f32) {
     if size <= 1.0 { return }
@@ -41,10 +41,10 @@ fn Picture.mosaic(mut p: Picture, inner: Area, size: f32) {
 }
 
 /// Points at about the same distance from each other, one for each cell of a grid.
-priv struct Points { grid: Grid, places: Vec<[f32; 2]> }
+struct Points { grid: Grid, places: Vec<[f32; 2]> }
 
 /// `looseness` is how far from the middle of its cell a point can be, up to 1.
-priv fn Points.over(area: Area, size: f32, looseness: f32, seed: u32) -> Points {
+fn Points.over(area: Area, size: f32, looseness: f32, seed: u32) -> Points {
     let grid = Grid.over(area.grown(whole(size) + 1), size)
     let places: Vec<[f32; 2]> = []
     for row in grid.row..grid.row + grid.rows.to_i64() {
@@ -57,45 +57,102 @@ priv fn Points.over(area: Area, size: f32, looseness: f32, seed: u32) -> Points 
     Points { grid, places: move places }
 }
 
-/// The point closest to a pixel, how far it is, and how far the pixel is from the border with the
-/// next one.
-@derive(Copy)
-priv struct Nearest { point: u64, away: f32, inside: f32 }
+/// The points closest to each pixel in a row, those that come next, and the squares of how far both are.
+struct NearRow { points: Vec<u32>, others: Vec<u32>, least: Vec<f32>, second: Vec<f32> }
+
+fn NearRow.new(width: u64) -> NearRow { NearRow { points: Vec.filled(width, 0), others: Vec.filled(width, 0), least: Vec.filled(width, 0.0), second: Vec.filled(width, 0.0) } }
+
+/// How far a pixel is from its point.
+@inline(always)
+priv fn NearRow.away(r: NearRow, i: u64) -> f32 { std.f32.sqrt(r.least[i]) }
+
+/// How far a pixel is from the border with the next point.
+@inline(always)
+priv fn NearRow.inside(r: NearRow, i: u64, s: Points) -> f32 {
+    let (a, b) = (s.places[r.points[i].to_u64()], s.places[r.others[i].to_u64()])
+    let apart = std.f32.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]))
+    (r.second[i] - r.least[i]) / (2.0 * std.num.max(apart, 0.001))
+}
+
+/// Looks for the points of the pixels in row `y` from `left` on. `area` is that of the points.
+fn Points.find_row(s: Points, area: Area, left: i64, y: i64, mut to: NearRow) {
+    let row = std.f64.floor((y.to_f64() + 0.5) / s.grid.size).to_i64()
+    let start: u64 = 0
+    while start < to.points.len() {
+        // All pixels in a cell have the same nine points around them.
+        let column = s.grid.column_of(left + start.to_i64())
+        // The last pixel that is surely in it, or the first one.
+        let end = std.num.clamp(std.f64.floor((column + 1).to_f64() * s.grid.size).to_i64() - left, start.to_i64() + 1, to.points.len().to_i64()).to_u64()
+        while end < to.points.len() && s.grid.column_of(left + end.to_i64()) == column { end += 1 }
+        let first = s.grid.index(column - 1, row - 1)
+        s.find_part(first, (left + start.to_i64() - area.x).to_f32() + 0.5, (y - area.y).to_f32() + 0.5, start, end, mut to)
+        start = end
+    }
+}
 
 @inline(always)
-priv fn Points.nearest(s: Points, area: Area, x: i64, y: i64) -> Nearest {
-    let (column, row) = s.grid.place(x.to_f64() + 0.5, y.to_f64() + 0.5)
-    let (px, py) = ((x - area.x).to_f32() + 0.5, (y - area.y).to_f32() + 0.5)
-    let (best, other): (u64, u64) = (0, 0)
-    let (least, second): (f32, f32) = (1.0e30, 1.0e30)
-    for j in 0..3i64 {
-        let first = s.grid.index(column - 1, row + j - 1)
-        for i in 0..3u64 {
-            let place = s.places[first + i]
-            let (dx, dy) = (place[0] - px, place[1] - py)
-            let square = dx * dx + dy * dy
-            if square < least { second = least; other = best; least = square; best = first + i } else if square < second { second = square; other = first + i }
+priv fn Grid.column_of(g: Grid, x: i64) -> i64 { std.f64.floor((x.to_f64() + 0.5) / g.size).to_i64() }
+
+/// Looks at the nine points from `first` on, for eight pixels at a time.
+priv fn Points.find_part(s: Points, first: u64, px: f32, py: f32, start: u64, end: u64, mut to: NearRow) {
+    let numbers: [u32; 9] = [0; 9]
+    for n in 0..9u64 { numbers[n] = (first + n / 3 * s.grid.columns + n % 3).to_u32() }
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let at = start
+    while at < end {
+        let x = std.simd.f32x8.splat(px + (at - start).to_f32()) + steps
+        let (least, second) = (std.simd.f32x8.splat(1.0e30), std.simd.f32x8.splat(1.0e30))
+        let (best, other) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+        for n in 0..9u64 {
+            let place = s.places[numbers[n].to_u64()]
+            let (dx, dy) = (std.simd.f32x8.splat(place[0]) - x, place[1] - py)
+            let square = dx * dx + std.simd.f32x8.splat(dy * dy)
+            let number = std.simd.f32x8.splat(n.to_f32())
+            let is_best = square < least
+            other = std.simd.f32x8.select(is_best, best, std.simd.f32x8.select(square < second, number, other))
+            second = std.simd.f32x8.select(is_best, least, std.simd.f32x8.min(square, second))
+            best = std.simd.f32x8.select(is_best, number, best)
+            least = std.simd.f32x8.min(square, least)
         }
+        let (bests, others, leasts, seconds) = (std.simd.f32x8.to_array(best), std.simd.f32x8.to_array(other), std.simd.f32x8.to_array(least), std.simd.f32x8.to_array(second))
+        for n in 0..std.num.min(end - at, 8) {
+            to.points[at + n] = numbers[bests[n].to_u64()]
+            to.others[at + n] = numbers[others[n].to_u64()]
+            to.least[at + n] = leasts[n]
+            to.second[at + n] = seconds[n]
+        }
+        at += 8
     }
-    let (a, b) = (s.places[best], s.places[other])
-    let apart = std.f32.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]))
-    Nearest { point: best, away: std.f32.sqrt(least), inside: (second - least) / (2.0 * std.num.max(apart, 0.001)) }
 }
 
 /// The average color of the pixels closest to each point.
 priv fn Points.colors(s: Points, p: Picture) -> Vec<[f32; 3]> {
     let sums: Vec<[f32; 4]> = Vec.filled(s.places.len(), [0.0; 4])
-    let i: u64 = 0
+    let near = NearRow.new(p.area.width)
+    let at: u64 = 0
     for y in p.area.y..p.area.bottom() {
-        for x in p.area.x..p.area.right() {
-            if p.pixels[i + 3] > 0.0 {
-                let point = s.nearest(p.area, x, y).point
-                for k in 0..4u64 { sums[point][k] += p.pixels[i + k] }
+        s.find_row(p.area, p.area.x, y, mut near)
+        for i in 0..p.area.width {
+            if p.pixels[at + 3] > 0.0 {
+                let point = near.points[i].to_u64()
+                for k in 0..4u64 { sums[point][k] += p.pixels[at + k] }
             }
-            i += 4
+            at += 4
         }
     }
     [if sum[3] > 0.0 { [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]] } else { [0.0; 3] } for sum in sums]
+}
+
+/// Repaints `inner`. `f` gets the row with the points of its pixels and the place there, then what
+/// `Picture.repaint` gives.
+@inline(always)
+priv fn Picture.repaint_near(mut p: Picture, inner: Area, points: Points, f: (NearRow, u64, u64, i64, i64) -> [f32; 3]) {
+    let area = p.area
+    let near = NearRow.new(inner.width)
+    for row in inner.y..inner.bottom() {
+        points.find_row(area, inner.x, row, mut near)
+        p.repaint(Area { y: row, height: 1, ..inner }) { i, x, y => f(near, (x - inner.x).to_u64(), i, x, y) }
+    }
 }
 
 /// Pieces with straight edges, each in one color.
@@ -103,8 +160,7 @@ fn Picture.crystallize(mut p: Picture, inner: Area, size: f32) {
     if size <= 1.0 { return }
     let points = Points.over(p.area, size, 0.9, 21)
     let colors = points.colors(p)
-    let area = p.area
-    p.repaint(inner) { _, x, y => colors[points.nearest(area, x, y).point] }
+    p.repaint_near(inner, points) { near, n, _, _, _ => colors[near.points[n].to_u64()] }
 }
 
 /// Loose dots of paint on paper.
@@ -112,11 +168,7 @@ fn Picture.pointillize(mut p: Picture, inner: Area, size: f32, paper: Color) {
     if size <= 1.0 { return }
     let points = Points.over(p.area, size, 0.8, 31)
     let colors = points.colors(p)
-    let area = p.area
-    p.repaint(inner) { _, x, y =>
-        let near = points.nearest(area, x, y)
-        mix_rgb(paper.parts(), colors[near.point], unit(size * 0.56 - near.away + 0.5))
-    }
+    p.repaint_near(inner, points) { near, n, _, _, _ => mix_rgb(paper.parts(), colors[near.points[n].to_u64()], unit(size * 0.56 - near.away(n) + 0.5)) }
 }
 
 /// Pieces of glass in lead of the width `border`. `light` in percent shines from behind the middle.
@@ -124,13 +176,11 @@ fn Picture.stained_glass(mut p: Picture, frame: shape.Bounds, inner: Area, size:
     if size <= 1.0 { return }
     let points = Points.over(p.area, size, 0.9, 41)
     let colors = points.colors(p)
-    let area = p.area
     let (middle, reach) = (place_in_frame(frame, 50.0, 50.0), std.num.max(half_diagonal(frame), 1.0))
-    p.repaint(inner) { _, x, y =>
-        let near = points.nearest(area, x, y)
+    p.repaint_near(inner, points) { near, n, _, x, y =>
         let away = (shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).distance(middle) / reach).to_f32()
-        let glass = times_rgb(colors[near.point], 1.0 + share_of(light) * std.num.max(1.0 - away, 0.0))
-        mix_rgb(lead.parts(), glass, unit(near.inside - border * 0.5 + 0.5))
+        let glass = times_rgb(colors[near.points[n].to_u64()], 1.0 + share_of(light) * std.num.max(1.0 - away, 0.0))
+        mix_rgb(lead.parts(), glass, unit(near.inside(n, points) - border * 0.5 + 0.5))
     }
 }
 
@@ -140,14 +190,14 @@ fn Picture.mosaic_tiles(mut p: Picture, inner: Area, size: f32, grout: f32, brig
     let points = Points.over(p.area, size, 0.35, 51)
     let from = p.divided()
     let area = p.area
-    p.repaint(inner) { i, x, y =>
-        let near = points.nearest(area, x, y)
+    p.repaint_near(inner, points) { near, n, i, x, y =>
         let c = rgb_at(from.pixels, i)
-        let stone = unit(near.inside - grout * 0.5 + 0.5)
+        let inside = near.inside(n, points)
+        let stone = unit(inside - grout * 0.5 + 0.5)
         // The upper left edges of a stone get light, and the lower right ones are in the shade.
-        let place = points.places[near.point]
+        let place = points.places[near.points[n].to_u64()]
         let side = ((x - area.x).to_f32() + 0.5 - place[0] + (y - area.y).to_f32() + 0.5 - place[1]) / size
-        let bevel = unit(1.0 - (near.inside - grout * 0.5) / std.num.max(size * 0.1, 1.0)) * std.num.clamp(-side, -1.0, 1.0) * 0.25
+        let bevel = unit(1.0 - (inside - grout * 0.5) / std.num.max(size * 0.1, 1.0)) * std.num.clamp(-side, -1.0, 1.0) * 0.25
         mix_rgb(times_rgb(c, share_of(brightness)), [c[0] + bevel, c[1] + bevel, c[2] + bevel], stone)
     }
 }

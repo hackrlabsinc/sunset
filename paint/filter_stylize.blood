@@ -119,23 +119,42 @@ fn Picture.cut_tiles(mut p: Picture, inner: Area, size: f32, offset: f32, gaps: 
     let from = p.clone()
     let side = size.to_f64()
     let by = share_of(offset) * size
-    p.redraw(inner) { i, x, y =>
-        let (column, row) = (std.f64.floor((x.to_f64() + 0.5) / side).to_i64(), std.f64.floor((y.to_f64() + 0.5) / side).to_i64())
-        let out = from.pixels[i * 4 + 3]
-        let c = [gaps.r * out, gaps.g * out, gaps.b * out, out]
-        for j in 0..3i64 {
-            for n in 0..3i64 {
-                let (tx, ty) = (column + n - 1, row + j - 1)
-                let dx = std.f32.round((chance_of(tx, ty, 91) * 2.0 - 1.0) * by).to_i64()
-                let dy = std.f32.round((chance_of(tx, ty, 92) * 2.0 - 1.0) * by).to_i64()
-                let (px, py) = (x - dx, y - dy)
-                if std.f64.floor((px.to_f64() + 0.5) / side).to_i64() != tx || std.f64.floor((py.to_f64() + 0.5) / side).to_i64() != ty { continue }
-                let one = from.at(px, py)
-                if one[3] >= TRACE { c = one }
+    p.redraw(inner) { i, _, _ => let out = from.pixels[i * 4 + 3]; [gaps.r * out, gaps.g * out, gaps.b * out, out] }
+    // Those further down and to the right lie on top. A tile only gets as far as the ones next to it.
+    let (left, top) = (tile_at(inner.x, side) - 1, tile_at(inner.y, side) - 1)
+    for row in top..tile_at(inner.bottom() - 1, side) + 2 {
+        for column in left..tile_at(inner.right() - 1, side) + 2 {
+            let dx = std.f32.round((chance_of(column, row, 91) * 2.0 - 1.0) * by).to_i64()
+            let dy = std.f32.round((chance_of(column, row, 92) * 2.0 - 1.0) * by).to_i64()
+            let own = tiles_area(column, row, 1, side).common(from.area).moved(dx, dy)
+            let shown = own.common(tiles_area(column - 1, row - 1, 3, side)).common(inner)
+            for y in shown.y..shown.bottom() {
+                let (at, to) = (from.area.index(shown.x - dx, y - dy) * 4, p.area.index(shown.x, y) * 4)
+                let line = p.pixels.slice_mut(to, to + shown.width * 4)
+                for i in 0..shown.width {
+                    let a = unit(from.pixels[at + i * 4 + 3])
+                    if a < TRACE { continue }
+                    for k in 0..3u64 { line[i * 4 + k] = std.num.clamp(from.pixels[at + i * 4 + k], 0.0, a) }
+                    line[i * 4 + 3] = a
+                }
             }
         }
-        c
     }
+}
+
+/// The number of the tile that a column or row of pixels is in.
+fn tile_at(x: i64, side: f64) -> i64 { std.f64.floor((x.to_f64() + 0.5) / side).to_i64() }
+
+/// The first column or row of pixels in a tile.
+priv fn tile_start(tile: i64, side: f64) -> i64 {
+    let x = std.f64.floor(tile.to_f64() * side).to_i64() - 1
+    while tile_at(x, side) < tile { x += 1 }
+    x
+}
+
+/// The pixels of `count` tiles in both directions.
+priv fn tiles_area(column: i64, row: i64, count: i64, side: f64) -> Area {
+    Area.between(tile_start(column, side), tile_start(row, side), tile_start(column + count, side), tile_start(row + count, side))
 }
 
 /// Adds the weighted colors around each pixel, row by row from the top left. The sum is divided by
