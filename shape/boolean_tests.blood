@@ -1,0 +1,242 @@
+namespace shape
+
+fn box(x: f64, y: f64, width: f64, height: f64) -> Path { rectangle(Bounds.of(x, y, width, height)) }
+fn disc(x: f64, y: f64, radius: f64) -> Path { ellipse(Bounds.of(x - radius, y - radius, radius * 2.0, radius * 2.0)) }
+
+/// The areas of unite, minus front, minus back, intersect and exclude.
+fn areas_of(a: Path, b: Path) -> Vec<f64> {
+    [combine([a.clone(), b.clone()], [], op).area() for op in [Combine.Unite, Combine.MinusFront, Combine.MinusBack, Combine.Intersect, Combine.Exclude]]
+}
+
+fn are_close(got: [f64], want: [f64], by: f64) -> bool {
+    for i in 0..want.len() { if std.f64.abs(got[i] - want[i]) > by { dbg(got.to_vec()); return false } }
+    true
+}
+
+/// The area that two circles with the same radius share.
+fn lens_area(radius: f64, apart: f64) -> f64 {
+    2.0 * radius * radius * std.f64.acos(apart / (2.0 * radius)) - apart * 0.5 * std.f64.sqrt(4.0 * radius * radius - apart * apart)
+}
+
+test "overlapping boxes" {
+    assert are_close(areas_of(box(0.0, 0.0, 10.0, 10.0), box(5.0, 5.0, 10.0, 10.0)), [175.0, 75.0, 75.0, 25.0, 150.0], 0.000001)
+    let united = combine([box(0.0, 0.0, 10.0, 10.0), box(5.0, 5.0, 10.0, 10.0)], [], .Unite)
+    assert united.contours.len() == 1 && united.anchor_count() == 8
+}
+
+test "boxes that share an edge become one without anchors between them" {
+    let (a, b) = (box(0.0, 0.0, 10.0, 10.0), box(10.0, 0.0, 10.0, 10.0))
+    assert are_close(areas_of(a, b), [200.0, 100.0, 100.0, 0.0, 200.0], 0.000001)
+    let united = combine([a.clone(), b.clone()], [], .Unite)
+    assert united.contours.len() == 1 && united.anchor_count() == 4
+    assert combine([a.clone(), b.clone()], [], .Intersect).is_empty()
+}
+
+test "boxes that share a part of an edge" {
+    assert are_close(areas_of(box(0.0, 0.0, 10.0, 10.0), box(10.0, 3.0, 5.0, 4.0)), [120.0, 100.0, 20.0, 0.0, 120.0], 0.000001)
+    assert are_close(areas_of(box(0.0, 0.0, 10.0, 10.0), box(5.0, 3.0, 5.0, 4.0)), [100.0, 80.0, 0.0, 20.0, 80.0], 0.000001)
+}
+
+test "corners that touch stay two shapes" {
+    let (a, b) = (box(0.0, 0.0, 10.0, 10.0), box(10.0, 10.0, 10.0, 10.0))
+    assert are_close(areas_of(a, b), [200.0, 100.0, 100.0, 0.0, 200.0], 0.000001)
+    assert combine([a.clone(), b.clone()], [], .Unite).contours.len() == 2
+}
+
+test "identical shapes" {
+    let circle = disc(50.0, 50.0, 40.0)
+    let area = circle.area()
+    assert are_close(areas_of(circle, circle), [area, 0.0, 0.0, area, 0.0], 0.000001)
+    assert are_close(areas_of(circle, circle.reversed()), [area, 0.0, 0.0, area, 0.0], 0.000001)
+    // The curves come back as they were.
+    let united = combine([circle.clone(), circle.clone()], [], .Unite)
+    assert united.anchor_count() == 4 && united.bounds() == circle.bounds()
+}
+
+test "circles over circles" {
+    let area = disc(0.0, 0.0, 50.0).area()
+    let lens = lens_area(50.0, 30.0)
+    let got = areas_of(disc(100.0, 100.0, 50.0), disc(130.0, 100.0, 50.0))
+    assert are_close(got, [2.0 * area - lens, area - lens, area - lens, lens, 2.0 * (area - lens)], 4.0)
+    assert is_close(got[0] + got[3], 2.0 * area, 0.00001) && is_close(got[1] + got[3], area, 0.00001)
+    // The crossings are the only new anchors, and the curves next to them stay curves.
+    let united = combine([disc(100.0, 100.0, 50.0), disc(130.0, 100.0, 50.0)], [], .Unite)
+    assert united.contours.len() == 1 && united.anchor_count() == 8
+}
+
+test "a circle that touches a box from inside" {
+    let (outer, inner) = (box(0.0, 0.0, 100.0, 100.0), disc(50.0, 50.0, 50.0))
+    let area = inner.area()
+    assert are_close(areas_of(outer, inner), [10000.0, 10000.0 - area, 0.0, area, 10000.0 - area], 0.0001)
+    assert combine([outer.clone(), inner.clone()], [], .MinusFront).separated().len() == 4
+}
+
+test "circles that touch from outside and from inside" {
+    let area = disc(0.0, 0.0, 20.0).area()
+    assert are_close(areas_of(disc(0.0, 0.0, 20.0), disc(40.0, 0.0, 20.0)), [2.0 * area, area, area, 0.0, 2.0 * area], 0.0001)
+    let small = disc(10.0, 0.0, 10.0)
+    assert are_close(areas_of(disc(0.0, 0.0, 20.0), small), [area, area - small.area(), 0.0, small.area(), area - small.area()], 0.0001)
+}
+
+test "the same circle with other anchors is almost the same shape" {
+    let circle = disc(60.0, 60.0, 50.0)
+    let turned = circle.transformed(Matrix.turning(0.6).around(at(60.0, 60.0)))
+    let got = areas_of(circle, turned)
+    assert is_close(got[0], circle.area(), 5.0) && is_close(got[3], circle.area(), 5.0)
+    assert is_close(got[0] + got[3], 2.0 * circle.area(), 0.0001) && is_close(got[0] - got[3], got[4], 0.0001)
+}
+
+test "a part of a circle on the same circle" {
+    let circle = disc(60.0, 60.0, 50.0)
+    // A slice whose curve is a part of the curve of the circle.
+    let arc = circle.contours[0].curve(1).part(0.2, 0.7)
+    let slice = Path {}
+    slice.move_to(at(60.0, 60.0))
+    slice.line_to(arc.a)
+    slice.curve_to(arc.b, arc.c, arc.d)
+    slice.close()
+    let (whole, area) = (circle.area(), slice.area())
+    assert area > 100.0
+    assert are_close(areas_of(circle, slice), [whole, whole - area, 0.0, area, whole - area], 0.0001)
+}
+
+test "holes" {
+    let ring = box(0.0, 0.0, 30.0, 30.0)
+    ring.append(box(10.0, 10.0, 10.0, 10.0))
+    let rules = [FillRule.EvenOdd, FillRule.NonZero]
+    let bar = box(-5.0, 12.0, 40.0, 5.0)
+    assert is_near(combine([ring.clone()], [.EvenOdd], .Unite).area(), 800.0)
+    assert is_near(combine([ring.clone()], [.NonZero], .Unite).area(), 900.0)
+    assert is_near(combine([ring.clone(), bar.clone()], rules, .Intersect).area(), 100.0)
+    assert is_near(combine([ring.clone(), bar.clone()], rules, .MinusFront).area(), 700.0)
+    assert is_near(combine([ring.clone(), bar.clone()], rules, .Unite).area(), 900.0)
+    // Taking out the middle makes a hole that goes the other way.
+    let framed = combine([box(0.0, 0.0, 30.0, 30.0), box(10.0, 10.0, 10.0, 10.0)], [], .MinusFront)
+    assert framed.contours.len() == 2 && is_near(framed.contours[0].area() * framed.contours[1].area(), -90000.0)
+}
+
+test "lines that cross themselves" {
+    let bow = polygon([at(0.0, 0.0), at(10.0, 10.0), at(10.0, 0.0), at(0.0, 10.0)])
+    assert is_near(bow.cleaned(.NonZero).area(), 50.0)
+    let tips = star(at(50.0, 50.0), 40.0, 1.0, 5, 0.0)
+    let points = [tips.contours[0].anchors[i * 4 % 10].point for i in 0..5]
+    let pentagram = polygon(points)
+    let (full, tips_only) = (pentagram.cleaned(.NonZero), pentagram.cleaned(.EvenOdd))
+    let middle = (full.area() - tips_only.area()) / full.area()
+    // The share of the inner pentagon in a pentagram.
+    assert is_close(middle, 0.3090170, 0.0001)
+    // One curve with a loop in it.
+    let curl = Path {}
+    curl.move_to(at(0.0, 0.0))
+    curl.curve_to(at(150.0, 100.0), at(-50.0, 100.0), at(100.0, 0.0))
+    curl.close()
+    let clean = curl.cleaned(.NonZero)
+    assert clean.contours.len() == 2 || clean.anchor_count() >= 4
+    let covered = sum(filled(curl, .NonZero, 100, 100))
+    assert is_close(clean.area(), covered, 1.0)
+}
+
+test "open contours count as closed" {
+    let corner = Path.of(Contour { anchors: [Anchor.corner(at(0.0, 0.0)), Anchor.corner(at(10.0, 0.0)), Anchor.corner(at(10.0, 10.0))] })
+    assert is_near(combine([corner.clone(), box(0.0, 0.0, 10.0, 5.0)], [], .Intersect).area(), 37.5)
+}
+
+test "many shapes at once" {
+    let boxes: Vec<Path> = [box(i.to_f64() * 7.0, (i % 2).to_f64() * 5.0, 10.0, 10.0) for i in 0..100]
+    assert is_near(combine(boxes, [], .Unite).area(), 100.0 * 100.0 - 99.0 * 15.0)
+    let grid = Path {}
+    for i in 0..20 {
+        grid.append(box(0.0, i.to_f64() * 10.0, 200.0, 5.0))
+        grid.append(box(i.to_f64() * 10.0, 0.0, 5.0, 200.0))
+    }
+    assert is_near(grid.cleaned(.NonZero).area(), 2.0 * 20.0 * 1000.0 - 400.0 * 25.0)
+}
+
+test "the pathfinders keep every visible part" {
+    let paths = [box(0.0, 0.0, 10.0, 10.0), box(5.0, 0.0, 10.0, 10.0), box(8.0, 2.0, 4.0, 4.0)]
+    let trimmed = trim(paths, [])
+    assert trimmed.len() == 3 && is_near(trimmed[0].path.area(), 50.0) && is_near(trimmed[1].path.area(), 84.0) && is_near(trimmed[2].path.area(), 16.0)
+    let merged = merge(paths, [], [7, 7, 3])
+    assert merged.len() == 2 && is_near(merged[0].path.area(), 134.0) && merged[0].source == 0 && merged[1].source == 2
+    let cropped = crop(paths, [])
+    assert cropped.len() == 1 && cropped[0].source == 1 && is_near(cropped[0].path.area(), 16.0)
+    let parts = divide(paths, [])
+    let total: f64 = 0.0
+    for part in parts { total += part.path.area() }
+    assert parts.len() == 5 && is_near(total, 150.0)
+    // Two boxes that cross have 4 lines between their 2 crossings.
+    let lines = outline([box(0.0, 0.0, 10.0, 10.0), box(5.0, 5.0, 10.0, 10.0)])
+    let length: f64 = 0.0
+    for line in lines { length += line.path.length() }
+    assert lines.len() == 4 && is_near(length, 80.0) && !lines[0].path.contours[0].is_closed
+}
+
+/// A shape that a seed picks: a polygon that may cross itself, an ellipse, or a round blob.
+fn random_shape(mut r: std.rand.Rng) -> Path {
+    let kind = r.below(4)
+    let center = at(r.range_f64(30.0, 70.0), r.range_f64(30.0, 70.0))
+    if kind == 0 { return polygon([at(r.range_f64(2.0, 98.0), r.range_f64(2.0, 98.0)) for _ in 0..3 + r.below(6)]) }
+    if kind == 1 {
+        let oval = ellipse(Bounds.of(center.x - 20.0, center.y - 12.0, r.range_f64(5.0, 45.0), r.range_f64(5.0, 35.0)))
+        return oval.transformed(Matrix.turning(r.range_f64(0.0, 6.0)).around(center))
+    }
+    // Whole numbers make shared corners and edges likely.
+    if kind == 2 { return box(r.below(8).to_f64() * 10.0, r.below(8).to_f64() * 10.0, 10.0 + r.below(3).to_f64() * 10.0, 10.0 + r.below(3).to_f64() * 10.0) }
+    let path = Path {}
+    path.move_to(center)
+    for _ in 0..2 + r.below(4) {
+        path.curve_to(at(r.range_f64(2.0, 98.0), r.range_f64(2.0, 98.0)), at(r.range_f64(2.0, 98.0), r.range_f64(2.0, 98.0)), at(r.range_f64(2.0, 98.0), r.range_f64(2.0, 98.0)))
+    }
+    path.close()
+    path
+}
+
+test "200 random pairs cover what their pixels say" {
+    let r = std.rand.seeded(20)
+    let ops = [Combine.Unite, Combine.MinusFront, Combine.MinusBack, Combine.Intersect, Combine.Exclude]
+    for round in 0..200 {
+        let (a, b) = (random_shape(mut r), random_shape(mut r))
+        let rules = [if r.below(2) == 0 { FillRule.NonZero } else { FillRule.EvenOdd }, FillRule.NonZero]
+        let (lines_a, lines_b) = (a.flatten(Matrix {}, 0.001), b.flatten(Matrix {}, 0.001))
+        let parts = [combine([a.clone(), b.clone()], rules, op).area() for op in ops]
+        // Together, the parts are as large as both shapes.
+        let both = a.cleaned(rules[0]).area() + b.cleaned(rules[1]).area()
+        if !is_close(parts[0] + parts[3], both, 0.001) || !is_close(parts[1] + parts[2] + parts[3], parts[0], 0.001) || !is_close(parts[0] - parts[3], parts[4], 0.001) {
+            dbg("$round $both ${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]} ${parts[4]}")
+            assert false
+        }
+        for op in ops {
+            let result = combine([a.clone(), b.clone()], rules, op)
+            let lines = result.flatten(Matrix {}, 0.001)
+            let covered: Vec<f32> = Vec.filled(10000, 0.0)
+            Edges.of(lines).cover(.NonZero, 0, 0, 100, mut covered.view_of_mut())
+            // Rows of samples are 1/8 of a pixel apart, which level lines can miss by half of that.
+            if !is_close(result.area(), sum(covered), 0.1 + result.length() / 16.0) { dbg((round, result.area(), sum(covered))); assert false }
+            for i in 0..625u64 {
+                let p = at((i % 25).to_f64() * 4.0 + 1.7317, (i / 25).to_f64() * 4.0 + 2.1713)
+                let (in_a, in_b) = (is_inside(winding_at(lines_a, p), rules[0]), is_inside(winding_at(lines_b, p), rules[1]))
+                let wanted = match op {
+                    .Unite => in_a || in_b, .MinusFront => in_a && !in_b, .MinusBack => in_b && !in_a, .Intersect => in_a && in_b, .Exclude => in_a != in_b
+                }
+                let winding = winding_at(lines, p)
+                if (winding == 1) == wanted && (winding == 0) != wanted { continue }
+                let away = std.f64.min(distance_to(a, p), distance_to(b, p))
+                if away > 0.002 { dbg("$round ${p.x} ${p.y} $winding $away"); assert false }
+            }
+        }
+    }
+}
+
+fn distance_to(path: Path, p: Point) -> f64 { if path.nearest(p) is .Some(near) { near.distance } else { 1000.0 } }
+
+test "shapes that are almost on top of each other" {
+    for seed in [2563u64, 3364] {
+        let r = std.rand.seeded(seed)
+        let shape = random_shape(mut r)
+        for by in [0.0000001f64, 0.00001, 0.00002, 0.001] {
+            let moved = shape.transformed(Matrix.moving(at(by, 0.0)))
+            let got = areas_of(shape, moved)
+            assert is_close(got[0], shape.cleaned(.NonZero).area(), 0.3) && is_close(got[0] - got[3], got[4], 0.001)
+        }
+    }
+}

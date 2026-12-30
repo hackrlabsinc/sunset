@@ -1,0 +1,154 @@
+/// Makes new paths out of the areas that paths cover together.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Combine {
+    /// Everything that any of them covers.
+    Unite
+    /// The last path without all that is behind it.
+    MinusBack
+    /// The first path without all that is in front of it.
+    MinusFront
+    /// Only what all of them cover.
+    Intersect
+    /// What an odd number of them covers.
+    Exclude
+}
+
+/// A part of a drawing, and the path that shows there.
+@derive(Eq, Show)
+pub struct Piece { pub path: Path, pub source: u64 }
+
+/// The rule of a path. Those without one of their own use `NonZero`.
+priv fn rule_of(rules: [FillRule], path: u64) -> FillRule { if path < rules.len() { rules[path] } else { .NonZero } }
+
+/// Combines paths, which are in order from back to front. Curves stay curves, and holes go around
+/// the other way, so the result looks the same with both rules. Open contours count as closed.
+pub fn combine(paths: [Path], rules: [FillRule], op: Combine) -> Path {
+    if paths.is_empty() { return Path {} }
+    let a = Arrangement.of(paths, false)
+    let last = paths.len() - 1
+    let labels: Vec<u64> = []
+    for i in 0..a.loop_count {
+        let count: u64 = 0
+        for path in 0..paths.len() { if is_inside(a.winding(i, path), rule_of(rules, path)) { count += 1 } }
+        let is_kept = match op {
+            .Unite => count > 0
+            .MinusFront => count == 1 && is_inside(a.winding(i, 0), rule_of(rules, 0))
+            .MinusBack => count == 1 && is_inside(a.winding(i, last), rule_of(rules, last))
+            .Intersect => count == paths.len()
+            .Exclude => count % 2 == 1
+        }
+        labels.push(if is_kept { 1 } else { 0 })
+    }
+    Path { contours: [found.1.clone() for found in a.outlines(labels)] }
+}
+
+/// The area of one path, without lines that cross or cover each other.
+pub fn Path.cleaned(p: Path, rule: FillRule) -> Path { combine([p.clone()], [rule], .Unite) }
+
+/// The path that is in front at each loop, counted from 1, or 0 where there is none.
+priv fn Arrangement.tops(a: Arrangement, rules: [FillRule]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.loop_count {
+        let top: u64 = 0
+        for path in 0..a.paths { if is_inside(a.winding(i, path), rule_of(rules, path)) { top = path + 1 } }
+        out.push(top)
+    }
+    out
+}
+
+/// One piece for each label from 1, with its number less 1 as the source.
+priv fn Arrangement.pieces(a: Arrangement, labels: [u64], count: u64) -> Vec<Piece> {
+    let paths: Vec<Path> = [Path {} for _ in 0..count]
+    for (label, contour) in move a.outlines(labels) { paths[label - 1].contours.push(move contour) }
+    let out: Vec<Piece> = []
+    let source: u64 = 0
+    for path in move paths {
+        if !path.is_empty() { out.push(Piece { path: move path, source }) }
+        source += 1
+    }
+    out
+}
+
+/// Every area that the lines enclose, as a piece of the path in front there.
+pub fn divide(paths: [Path], rules: [FillRule]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for found in move regions_of(paths, rules, false) {
+        let source: u64 = 0
+        for i in 0..found.sources.len() { if found.sources[i] { source = i } }
+        out.push(Piece { path: found.path.clone(), source })
+    }
+    out
+}
+
+/// What can be seen of each path.
+pub fn trim(paths: [Path], rules: [FillRule]) -> Vec<Piece> {
+    let a = Arrangement.of(paths, false)
+    a.pieces(a.tops(rules), paths.len())
+}
+
+/// Like `trim`, but paths with the same number in `colors` become one piece. Its source is the
+/// first of them.
+pub fn merge(paths: [Path], rules: [FillRule], colors: [u64]) -> Vec<Piece> {
+    let a = Arrangement.of(paths, false)
+    let firsts: Vec<u64> = []
+    for i in 0..paths.len() {
+        let first = i
+        for j in 0..i { if colors[j] == colors[i] { first = j; break } }
+        firsts.push(first)
+    }
+    let labels: Vec<u64> = [if top == 0 { 0 } else { firsts[top - 1] + 1 } for top in a.tops(rules)]
+    a.pieces(labels, paths.len())
+}
+
+/// What can be seen of each path inside of the last one, which is only used as a frame.
+pub fn crop(paths: [Path], rules: [FillRule]) -> Vec<Piece> {
+    if paths.is_empty() { return [] }
+    let a = Arrangement.of(paths, false)
+    let last = paths.len() - 1
+    let labels: Vec<u64> = []
+    for i in 0..a.loop_count {
+        let top: u64 = 0
+        if is_inside(a.winding(i, last), rule_of(rules, last)) {
+            for path in 0..last { if is_inside(a.winding(i, path), rule_of(rules, path)) { top = path + 1 } }
+        }
+        labels.push(top)
+    }
+    a.pieces(labels, paths.len())
+}
+
+/// All lines, cut at each crossing, as open paths. The source is the front one of the paths that
+/// have the line.
+pub fn outline(paths: [Path]) -> Vec<Piece> {
+    let a = Arrangement.of(paths, false)
+    let degrees: Vec<u64> = Vec.filled(a.nodes.len(), 0)
+    for link in a.links { degrees[link.start] += 1; degrees[link.end] += 1 }
+    let is_done: Vec<bool> = Vec.filled(a.links.len(), false)
+    let out: Vec<Piece> = []
+    // First the lines that start at a crossing, then loops without any.
+    for is_loop in [false, true] {
+        for first in 0..a.links.len() * 2 {
+            if is_done[first / 2] || (!is_loop && degrees[a.start_of(first)] == 2) { continue }
+            let chain: Vec<u64> = []
+            let side = first
+            while !is_done[side / 2] {
+                is_done[side / 2] = true
+                chain.push(side)
+                if degrees[a.end_of(side)] != 2 { break }
+                side = a.next[side]
+            }
+            let .Some(contour) = a.contour_of(chain, is_loop) else { continue }
+            let link = a.links[first / 2]
+            let source: u64 = 0
+            for i in link.first_use..link.first_use + link.uses { source = std.num.max(source, a.uses[i].path) }
+            out.push(Piece { path: Path.of(contour.clone()), source })
+        }
+    }
+    out
+}
+
+/// The parts that don't touch, each with its own holes.
+pub fn Path.separated(p: Path) -> Vec<Path> {
+    [found.path.clone() for found in regions_of([p.clone()], [.NonZero], true)]
+}

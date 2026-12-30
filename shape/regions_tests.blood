@@ -1,0 +1,46 @@
+namespace shape
+
+test "three circles have seven areas" {
+    let circles = [disc(40.0, 40.0, 30.0), disc(70.0, 40.0, 30.0), disc(55.0, 65.0, 30.0)]
+    let found = regions(circles, [])
+    assert found.len() == 7
+    let total: f64 = 0.0
+    for part in found { total += part.path.area() }
+    assert is_close(total, combine(circles, [], .Unite).area(), 0.0001)
+    let .Some(middle) = region_at(found, at(55.0, 48.0)) else { assert false; return }
+    assert found[middle].sources == [true, true, true]
+    let .Some(left) = region_at(found, at(20.0, 40.0)) else { assert false; return }
+    assert found[left].sources == [true, false, false]
+    assert region_at(found, at(1.0, 1.0)) is .None
+    let both = merge_regions([found[left].clone(), found[middle].clone()])
+    assert is_close(both.area(), found[left].path.area() + found[middle].path.area(), 0.0001)
+}
+
+test "an area inside of another one is a hole in it" {
+    let found = regions([box(0.0, 0.0, 30.0, 30.0), box(10.0, 10.0, 10.0, 10.0), box(12.0, 12.0, 2.0, 2.0)], [])
+    let areas = [part.path.area() for part in found]
+    areas.sort_by { (a: f64, b: f64) -> std.Ordering => order(a, b) }
+    assert areas.len() == 3 && is_near(areas[0], 4.0) && is_near(areas[1], 96.0) && is_near(areas[2], 800.0)
+}
+
+test "an open line divides what it crosses" {
+    let cut = line(at(-5.0, 5.0), at(15.0, 5.0))
+    let found = regions([box(0.0, 0.0, 10.0, 10.0), cut.clone()], [])
+    assert found.len() == 2 && is_near(found[0].path.area(), 50.0) && is_near(found[1].path.area(), 50.0)
+    // One that ends inside divides nothing.
+    let short = line(at(-5.0, 5.0), at(5.0, 5.0))
+    let whole = regions([box(0.0, 0.0, 10.0, 10.0), short.clone()], [])
+    assert whole.len() == 1 && is_near(whole[0].path.area(), 100.0)
+}
+
+test "open lines enclose areas together" {
+    let found = regions([line(at(0.0, 2.0), at(10.0, 2.0)), line(at(0.0, 8.0), at(10.0, 8.0)), line(at(2.0, 0.0), at(2.0, 10.0)), line(at(8.0, 0.0), at(8.0, 10.0))], [])
+    assert found.len() == 1 && is_near(found[0].path.area(), 36.0) && !found[0].sources.contains(true)
+}
+
+test "dragging over regions collects them" {
+    let found = regions([box(0.0, 0.0, 10.0, 10.0), box(5.0, 0.0, 10.0, 10.0)], [])
+    assert found.len() == 3
+    assert regions_along(found, [at(2.0, 5.0), at(7.0, 5.0)]).len() == 2
+    assert regions_along(found, [at(2.0, 5.0), at(13.0, 5.0)]).len() == 3
+}

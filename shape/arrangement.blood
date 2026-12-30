@@ -1,0 +1,445 @@
+/// The areas that crossing paths split the plane into. Everything that combines paths is made of them.
+namespace shape
+
+/// A line between two crossings.
+@derive(Copy)
+struct Link {
+    /// With its ends moved to the crossings.
+    curve: Cubic
+    is_line: bool
+    bounds: Bounds
+    start: u64
+    end: u64
+    /// The part of a curve in `sources`.
+    source: u64
+    from: f64
+    to: f64
+    /// Where its uses start, and how many there are.
+    first_use: u64
+    uses: u64
+}
+
+/// How often a path goes along a link, less how often it goes back.
+@derive(Copy)
+struct Use { path: u64, winding: i32 }
+
+/// Links that touch only at their ends. Side `2 * i` is link `i` seen forwards, and `2 * i + 1`
+/// backwards. The area of a side is the one that is a turn from x towards y from its direction.
+struct Arrangement {
+    near: f64
+    sources: Vec<Cubic>
+    nodes: Vec<Point>
+    links: Vec<Link>
+    uses: Vec<Use>
+    /// The side that goes on along the same area, and the one before.
+    next: Vec<u64>
+    /// For each side, the one that leaves the same crossing just before it in the turn.
+    turn: Vec<u64>
+    /// The loop of sides around the same area that each side is in.
+    loops: Vec<u64>
+    loop_count: u64
+    paths: u64
+    /// How many times each path goes around the area of a loop, for each loop and path.
+    windings: Vec<i32>
+}
+
+/// How close places have to be to count as the same one.
+priv fn nearness(bounds: Bounds) -> f64 {
+    if bounds.is_nothing() { return 0.000001 }
+    let farthest = std.num.max(
+        std.num.max(std.f64.abs(bounds.left), std.f64.abs(bounds.right)), std.num.max(std.f64.abs(bounds.top), std.f64.abs(bounds.bottom)),
+    )
+    std.num.clamp(farthest * 0.000000001, 0.0000001, 0.0001)
+}
+
+/// Splits paths at all of their crossings. With `keeps_lines`, open contours stay open and only
+/// divide areas. Without it, they are closed with a straight line.
+fn Arrangement.of(paths: [Path], keeps_lines: bool) -> Arrangement {
+    let bounds = Bounds.nothing()
+    for path in paths { bounds = bounds.with(path.bounds()) }
+    let near = nearness(bounds)
+    let strands: Vec<Strand> = []
+    let sources: Vec<Cubic> = []
+    let nodes = Nodes { near }
+    for p in 0..paths.len() {
+        for contour in paths[p].contours {
+            let is_divider = keeps_lines && !contour.is_closed
+            let winding: i32 = if is_divider { 0 } else { 1 }
+            for anchor in contour.anchors { nodes.find(anchor.point) }
+            for i in 0..contour.len() { add_strands(contour.curve(i), p, winding, mut strands, mut sources) }
+            if contour.is_closed || is_divider || contour.anchors.len() < 2 { continue }
+            add_strands(Cubic.line(contour.anchors[contour.anchors.len() - 1].point, contour.anchors[0].point), p, winding, mut strands, mut sources)
+        }
+    }
+    let out = Arrangement {
+        near, sources: move sources, nodes: [], links: [], uses: [], next: [], turn: [], loops: [], loop_count: 0, paths: paths.len(), windings: []
+    }
+    let pieces = cut_strands(strands, near, mut nodes)
+    out.nodes = std.mem.take(mut nodes.points)
+    out.add_links(pieces, strands, keeps_lines)
+    if keeps_lines { out.drop_loose_ends() }
+    out.connect()
+    out.count_windings()
+    out
+}
+
+/// Places that are never closer to each other than `near`.
+priv struct Nodes {
+    near: f64
+    points: Vec<Point> = []
+    /// The last point in each square, and the one before each point in the same square.
+    last: Map<Square, u64> = Map.new()
+    before: Vec<u64> = []
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Square { x: i64, y: i64 }
+
+priv const NO_NODE: u64 = 0xffffffffffffffff
+
+/// The square that a place is in. Squares are much larger than `near`, so most places need only one.
+priv fn Nodes.square(n: Nodes, x: f64, y: f64) -> Square {
+    let size = n.near * 64.0
+    Square { x: std.f64.floor(x / size).to_i64(), y: std.f64.floor(y / size).to_i64() }
+}
+
+/// The place at `p`, which is a new one unless there is one close to it.
+priv fn Nodes.find(mut n: Nodes, p: Point) -> u64 {
+    let (low, high) = (n.square(p.x - n.near, p.y - n.near), n.square(p.x + n.near, p.y + n.near))
+    for x in low.x..=high.x {
+        for y in low.y..=high.y {
+            let i = n.last.get(Square { x, y }) ?? NO_NODE
+            while i != NO_NODE {
+                if n.points[i].distance(p) <= n.near { return i }
+                i = n.before[i]
+            }
+        }
+    }
+    let own = n.square(p.x, p.y)
+    let index = n.points.len()
+    n.points.push(p)
+    n.before.push(n.last.get(own) ?? NO_NODE)
+    n.last.insert(own, index)
+    index
+}
+
+/// A part of a strand between two cuts.
+@derive(Copy)
+priv struct Snippet { strand: u64, from: f64, to: f64, start: u64, end: u64 }
+
+/// The crossings at its ends, the one with the lower number first.
+priv fn Snippet.ends(s: Snippet) -> (u64, u64) { (std.num.min(s.start, s.end), std.num.max(s.start, s.end)) }
+
+/// Cuts strands at the crossings of others that they pass, so that no line goes through a crossing
+/// without ending there.
+priv fn cut_at_nodes(strands: [Strand], points: [Point], near: f64, mut cuts: Vec<Cut>) {
+    let by_left: Vec<u64> = [i for i in 0..strands.len()]
+    by_left.sort_by { (a: u64, b: u64) -> std.Ordering => order(strands[a].bounds.left, strands[b].bounds.left) }
+    let by_x: Vec<u64> = [i for i in 0..points.len()]
+    by_x.sort_by { (a: u64, b: u64) -> std.Ordering => order(points[a].x, points[b].x) }
+    let open: Vec<u64> = []
+    let next: u64 = 0
+    for i in by_x {
+        let p = points[i]
+        while next < by_left.len() && strands[by_left[next]].bounds.left <= p.x + near { open.push(by_left[next]); next += 1 }
+        open.retain { j => strands[j].bounds.right >= p.x - near }
+        for j in open { if strands[j].find(p, near) is .Some(t) { cuts.push(Cut { strand: j, t, point: p }) } }
+    }
+}
+
+priv fn cut_strands(strands: [Strand], near: f64, mut nodes: Nodes) -> Vec<Snippet> {
+    let cuts = find_cuts(strands, near)
+    for cut in cuts { nodes.find(cut.point) }
+    cut_at_nodes(strands, nodes.points, near, mut cuts)
+    cuts.sort_by { (a: Cut, b: Cut) -> std.Ordering =>
+        if a.strand != b.strand { return a.strand.cmp(b.strand) }
+        order(a.t, b.t)
+    }
+    let out: Vec<Snippet> = []
+    let next: u64 = 0
+    for i in 0..strands.len() {
+        let (t, node): (f64, u64) = (0.0, nodes.find(strands[i].curve.a))
+        while next < cuts.len() && cuts[next].strand == i {
+            let cut = cuts[next]
+            next += 1
+            let here = nodes.find(cut.point)
+            if here == node { continue }
+            out.push(Snippet { strand: i, from: t, to: cut.t, start: node, end: here })
+            t = cut.t
+            node = here
+        }
+        let last = nodes.find(strands[i].curve.d)
+        if last != node { out.push(Snippet { strand: i, from: t, to: 1.0, start: node, end: last }) }
+    }
+    out
+}
+
+/// Turns snippets into links. Those that cover each other become one.
+priv fn Arrangement.add_links(mut a: Arrangement, snippets: [Snippet], strands: [Strand], keeps_lines: bool) {
+    let sorted: Vec<u64> = [i for i in 0..snippets.len()]
+    sorted.sort_by { (i: u64, j: u64) -> std.Ordering =>
+        let (s, t) = (snippets[i].ends(), snippets[j].ends())
+        if s.0 != t.0 { return s.0.cmp(t.0) }
+        if s.1 != t.1 { return s.1.cmp(t.1) }
+        i.cmp(j)
+    }
+    let is_used: Vec<bool> = Vec.filled(snippets.len(), false)
+    for k in 0..sorted.len() {
+        if is_used[k] { continue }
+        let snippet = snippets[sorted[k]]
+        let strand = strands[snippet.strand]
+        let (start, end) = (a.nodes[snippet.start], a.nodes[snippet.end])
+        let whole = if strand.is_line { Cubic.line(start, end) } else { strand.curve.part(snippet.from, snippet.to).with_ends(start, end) }
+        let first_use = a.uses.len()
+        a.uses.push(Use { path: strand.path, winding: strand.winding })
+        for other in k + 1..sorted.len() {
+            let candidate = snippets[sorted[other]]
+            if candidate.ends() != snippet.ends() { break }
+            if is_used[other] || !is_same_line(strand, snippet, strands[candidate.strand], candidate, a.near) { continue }
+            is_used[other] = true
+            let (path, winding) = (strands[candidate.strand].path, strands[candidate.strand].winding)
+            a.add_use(first_use, path, if candidate.start == snippet.start { winding } else { -winding })
+        }
+        let has_winding = false
+        for i in first_use..a.uses.len() { if a.uses[i].winding != 0 { has_winding = true } }
+        // A line that goes there and back again is the outline of nothing.
+        if !has_winding && !keeps_lines { a.uses.truncate(first_use); continue }
+        let span = strand.to - strand.from
+        a.links.push(Link {
+            curve: whole, is_line: strand.is_line, bounds: Bounds.between(start, end), start: snippet.start, end: snippet.end, source: strand.source
+            from: if snippet.from == 0.0 { strand.from } else { strand.from + span * snippet.from }
+            to: if snippet.to == 1.0 { strand.to } else { strand.from + span * snippet.to }
+            first_use, uses: a.uses.len() - first_use
+        })
+    }
+}
+
+priv fn Arrangement.add_use(mut a: Arrangement, first: u64, path: u64, winding: i32) {
+    for i in first..a.uses.len() { if a.uses[i].path == path { a.uses[i].winding += winding; return } }
+    a.uses.push(Use { path, winding })
+}
+
+/// Whether two snippets with the same ends lie on each other.
+priv fn is_same_line(a: Strand, s: Snippet, b: Strand, t: Snippet, near: f64) -> bool {
+    if a.is_line && b.is_line { return true }
+    for share in [0.5f64, 0.25, 0.75] { if b.find(a.at(s.from + (s.to - s.from) * share), near * 3.0) is .None { return false } }
+    true
+}
+
+/// The same curve between slightly other places.
+fn Cubic.with_ends(q: Cubic, a: Point, d: Point) -> Cubic { Cubic { a, b: q.b.plus(a.minus(q.a)), c: q.c.plus(d.minus(q.d)), d } }
+
+/// Takes out lines that end somewhere without dividing anything.
+priv fn Arrangement.drop_loose_ends(mut a: Arrangement) {
+    let degrees: Vec<u64> = Vec.filled(a.nodes.len(), 0)
+    for link in a.links { degrees[link.start] += 1; degrees[link.end] += 1 }
+    while true {
+        let count = a.links.len()
+        a.links.retain { link =>
+            let is_kept = degrees[link.start] > 1 && degrees[link.end] > 1
+            if !is_kept { degrees[link.start] -= 1; degrees[link.end] -= 1 }
+            is_kept
+        }
+        if a.links.len() == count { break }
+    }
+}
+
+/// The crossing that a side starts at.
+@inline
+fn Arrangement.start_of(a: Arrangement, side: u64) -> u64 { if side % 2 == 0 { a.links[side / 2].start } else { a.links[side / 2].end } }
+
+@inline
+fn Arrangement.end_of(a: Arrangement, side: u64) -> u64 { a.start_of(side ^ 1) }
+
+/// Finds which side goes on after each one, and the loops that this makes.
+priv fn Arrangement.connect(mut a: Arrangement) {
+    let sides = a.links.len() * 2
+    let first: Vec<u64> = Vec.filled(a.nodes.len() + 1, 0)
+    for side in 0..sides { first[a.start_of(side) + 1] += 1 }
+    for i in 0..a.nodes.len() { first[i + 1] += first[i] }
+    let filled = first.clone()
+    let around: Vec<u64> = Vec.filled(sides, 0)
+    for side in 0..sides {
+        let node = a.start_of(side)
+        around[filled[node]] = side
+        filled[node] += 1
+    }
+    a.turn = Vec.filled(sides, 0)
+    let angles: Vec<(f64, u64)> = []
+    for node in 0..a.nodes.len() {
+        let (from, to) = (first[node], first[node + 1])
+        if to - from > 2 {
+            // All of them cross a small circle once, in the order that they leave in.
+            let radius = std.f64.INFINITY
+            for i in from..to { radius = std.num.min(radius, a.nodes[node].distance(a.nodes[a.end_of(around[i])])) }
+            angles.clear()
+            for i in from..to { angles.push((a.angle_of(around[i], radius * 0.5), around[i])) }
+            angles.sort_by { (p: (f64, u64), q: (f64, u64)) -> std.Ordering => order(p.0, q.0) }
+            for i in from..to { around[i] = angles[i - from].1 }
+        }
+        for i in from..to { a.turn[around[i]] = around[if i == from { to - 1 } else { i - 1 }] }
+    }
+    a.next = [a.turn[side ^ 1] for side in 0..sides]
+    a.loops = Vec.filled(sides, NO_NODE)
+    for side in 0..sides {
+        if a.loops[side] != NO_NODE { continue }
+        let at = side
+        while a.loops[at] == NO_NODE {
+            a.loops[at] = a.loop_count
+            at = a.next[at]
+        }
+        a.loop_count += 1
+    }
+}
+
+/// The direction from the start of a side to where it is `radius` away.
+priv fn Arrangement.angle_of(a: Arrangement, side: u64, radius: f64) -> f64 {
+    let link = a.links[side / 2]
+    let q = if side % 2 == 0 { link.curve } else { link.curve.reversed() }
+    if link.is_line { return std.f64.atan2(q.d.y - q.a.y, q.d.x - q.a.x) }
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    for _ in 0..40 {
+        let middle = (low + high) * 0.5
+        if q.at(middle).distance(q.a) < radius { low = middle } else { high = middle }
+    }
+    let p = q.at(high)
+    std.f64.atan2(p.y - q.a.y, p.x - q.a.x)
+}
+
+/// Counts how many times each path goes around each loop, seen from the longest link of the loop.
+priv fn Arrangement.count_windings(mut a: Arrangement) {
+    let longest: Vec<u64> = Vec.filled(a.loop_count, NO_NODE)
+    let lengths: Vec<f64> = Vec.filled(a.loop_count, -1.0)
+    for side in 0..a.loops.len() {
+        let bounds = a.links[side / 2].bounds
+        let length = std.num.max(bounds.right - bounds.left, bounds.bottom - bounds.top)
+        if length > lengths[a.loops[side]] { lengths[a.loops[side]] = length; longest[a.loops[side]] = side }
+    }
+    a.windings = Vec.filled(a.loop_count * a.paths, 0)
+    for i in 0..a.loop_count { a.count_around(longest[i], i * a.paths) }
+}
+
+/// Follows a straight ray from the middle of a side, and adds up what it crosses.
+priv fn Arrangement.count_around(mut a: Arrangement, side: u64, out: u64) {
+    let own = side / 2
+    let link = a.links[own]
+    let width = link.bounds.right - link.bounds.left
+    let is_down = width >= link.bounds.bottom - link.bounds.top
+    let from = if link.is_line { link.curve.a.mix(link.curve.d, 0.5) } else { link.curve.at(0.5) }
+    let (here, ahead) = if is_down { (from.x, from.y) } else { (from.y, from.x) }
+    for i in 0..a.links.len() {
+        let other = a.links[i].bounds
+        let (low, high, end, start) = if is_down { (other.left, other.right, other.bottom, other.top) } else { (other.top, other.bottom, other.right, other.left) }
+        if here < low || here >= high || end < ahead || i == own { continue }
+        let q = a.links[i].curve
+        if start <= ahead {
+            let place = if a.links[i].is_line {
+                if is_down { q.a.y + (here - q.a.x) / (q.d.x - q.a.x) * (q.d.y - q.a.y) } else { q.a.x + (here - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) }
+            } else if is_down { q.at(solve(q.a.x, q.b.x, q.c.x, q.d.x, here, 0.0, 1.0)).y } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, here, 0.0, 1.0)).x }
+            if place <= ahead { continue }
+        }
+        let is_towards = if is_down { q.d.x < q.a.x } else { q.d.y > q.a.y }
+        a.add_windings(i, out, if is_towards { 1 } else { -1 })
+    }
+    // The ray starts on one side of its own link. The other side is across it.
+    let is_towards = if is_down { link.curve.d.x < link.curve.a.x } else { link.curve.d.y > link.curve.a.y }
+    let is_across = is_towards == (side % 2 == 0)
+    if is_across { a.add_windings(own, out, if is_towards { 1 } else { -1 }) }
+}
+
+priv fn Arrangement.add_windings(mut a: Arrangement, link: u64, out: u64, by: i32) {
+    let first = a.links[link].first_use
+    for i in first..first + a.links[link].uses { a.windings[out + a.uses[i].path] += a.uses[i].winding * by }
+}
+
+/// How many times a path goes around the area of a loop.
+@inline
+fn Arrangement.winding(a: Arrangement, r#loop: u64, path: u64) -> i32 { a.windings[r#loop * a.paths + path] }
+
+/// Whether a side has a label, and another one is across its link.
+@inline
+priv fn Arrangement.is_edge(a: Arrangement, side: u64, labels: [u64]) -> bool {
+    let label = labels[a.loops[side]]
+    label != 0 && label != labels[a.loops[side ^ 1]]
+}
+
+/// The outlines of all loops with the same label, except those with label 0. Outer lines go
+/// clockwise, and holes go the other way.
+fn Arrangement.outlines(a: Arrangement, labels: [u64]) -> Vec<(u64, Contour)> {
+    let out: Vec<(u64, Contour)> = []
+    let is_done: Vec<bool> = Vec.filled(a.loops.len(), false)
+    let chain: Vec<u64> = []
+    for first in 0..a.loops.len() {
+        if is_done[first] || !a.is_edge(first, labels) { continue }
+        chain.clear()
+        let side = first
+        while !is_done[side] {
+            is_done[side] = true
+            chain.push(side)
+            side = a.next[side]
+            // Links inside of the label are skipped by turning on.
+            while !a.is_edge(side, labels) { side = a.turn[side] }
+        }
+        if a.contour_of(chain, true) is .Some(contour) { out.push((labels[a.loops[first]], contour.clone())) }
+    }
+    out
+}
+
+/// The curves along a chain of sides. Parts of the same curve become one again. None if nothing is
+/// between them.
+fn Arrangement.contour_of(a: Arrangement, chain: [u64], is_closed: bool) -> Option<Contour> {
+    let spans: Vec<Span> = []
+    for side in chain {
+        let span = a.span_of(side)
+        let last = spans.len()
+        if last > 0 && spans[last - 1].join(span, a.near) is .Some(joined) { spans[last - 1] = joined } else { spans.push(span) }
+    }
+    while is_closed && spans.len() > 1 {
+        let last = spans.len() - 1
+        let .Some(joined) = spans[last].join(spans[0], a.near) else { break }
+        spans[0] = joined
+        spans.truncate(last)
+    }
+    let curves: Vec<Cubic> = [span.curve(a.sources[span.source]) for span in spans]
+    if is_closed && curves.len() == 1 {
+        let (first, second) = curves[0].split(0.5)
+        curves = [first, second]
+    }
+    let out = Contour.from_curves(curves, is_closed)
+    if is_closed {
+        let around: f64 = 0.0
+        for curve in curves { around += curve.a.distance(curve.d) }
+        if std.f64.abs(out.area()) <= around * a.near * 2.0 { return .None }
+    }
+    .Some(move out)
+}
+
+/// A part of a source, in the direction it is used.
+@derive(Copy)
+priv struct Span { source: u64, is_line: bool, from: f64, to: f64, start: Point, end: Point }
+
+priv fn Arrangement.span_of(a: Arrangement, side: u64) -> Span {
+    let link = a.links[side / 2]
+    let (start, end) = (a.nodes[a.start_of(side)], a.nodes[a.end_of(side)])
+    let (from, to) = if side % 2 == 0 { (link.from, link.to) } else { (link.to, link.from) }
+    Span { source: link.source, is_line: link.is_line, from, to, start, end }
+}
+
+/// Both as one, if the second one goes on along the same curve or straight line.
+priv fn Span.join(s: Span, next: Span, near: f64) -> Option<Span> {
+    if s.is_line && next.is_line {
+        let whole = next.end.minus(s.start)
+        let length = whole.length()
+        if length <= near || s.end.minus(s.start).dot(next.end.minus(next.start)) <= 0.0 { return .None }
+        if std.f64.abs(whole.cross(s.end.minus(s.start))) > length * near { return .None }
+        return .Some(Span { end: next.end, ..s })
+    }
+    if s.is_line || next.is_line || s.source != next.source || s.to != next.from || (s.from < s.to) != (next.from < next.to) { return .None }
+    .Some(Span { to: next.to, end: next.end, ..s })
+}
+
+priv fn Span.curve(s: Span, source: Cubic) -> Cubic {
+    if s.is_line { return Cubic.line(s.start, s.end) }
+    let part = if s.from < s.to { source.part(s.from, s.to) } else { source.part(s.to, s.from).reversed() }
+    part.with_ends(s.start, s.end)
+}

@@ -1,0 +1,137 @@
+/// The areas between lines, to build shapes from or to fill one by one.
+namespace shape
+
+/// An area that no line goes through, with a hole for everything that lies in it.
+@derive(Eq, Show)
+pub struct Region {
+    pub path: Path
+    /// Which of the paths cover it.
+    pub sources: Vec<bool>
+}
+
+/// All areas that paths enclose alone or together. Open contours divide what they cross, and
+/// parts of them that end inside of an area are left out.
+pub fn regions(paths: [Path], rules: [FillRule]) -> Vec<Region> {
+    let a = Arrangement.of(paths, true)
+    a.regions(a.areas(), rules, true)
+}
+
+/// Like `regions`, but only what the paths cover, with open contours closed. With `is_joined`,
+/// areas that touch along a line and are both covered become one.
+fn regions_of(paths: [Path], rules: [FillRule], is_joined: bool) -> Vec<Region> {
+    if !is_joined {
+        let a = Arrangement.of(paths, false)
+        return a.regions(a.areas(), rules, false)
+    }
+    let clean = [path.cleaned(rule_of(rules, 0)) for path in paths]
+    let a = Arrangement.of(clean, false)
+    a.regions(a.areas(), [.NonZero], false)
+}
+
+/// The area that each loop belongs to, counted from 1, and 0 outside of everything. Several loops
+/// belong to an area with holes.
+priv fn Arrangement.areas(a: Arrangement) -> Vec<u64> {
+    let sizes: Vec<f64> = Vec.filled(a.loop_count, 0.0)
+    let firsts: Vec<u64> = Vec.filled(a.loop_count, 0)
+    let bounds: Vec<Bounds> = Vec.filled(a.loop_count, Bounds.nothing())
+    let groups = a.groups()
+    for side in 0..a.loops.len() {
+        let i = a.loops[side]
+        let area = a.links[side / 2].curve.swept_area()
+        sizes[i] += if side % 2 == 0 { area } else { -area }
+        firsts[i] = side
+        bounds[i] = bounds[i].with(a.links[side / 2].bounds)
+    }
+    let out: Vec<u64> = Vec.filled(a.loop_count, 0)
+    let count: u64 = 0
+    for i in 0..a.loop_count { if sizes[i] > 0.0 { count += 1; out[i] = count } }
+    // The outside of everything that is connected lies in the smallest area around it.
+    for i in 0..a.loop_count {
+        if sizes[i] > 0.0 { continue }
+        let point = a.nodes[a.start_of(firsts[i])]
+        let smallest = std.f64.INFINITY
+        for j in 0..a.loop_count {
+            if sizes[j] <= 0.0 || sizes[j] >= smallest || !bounds[j].contains(point) { continue }
+            if groups[a.start_of(firsts[j])] == groups[a.start_of(firsts[i])] || !a.loop_contains(firsts[j], point) { continue }
+            smallest = sizes[j]
+            out[i] = out[j]
+        }
+    }
+    out
+}
+
+/// A number for each crossing that is the same for connected ones.
+priv fn Arrangement.groups(a: Arrangement) -> Vec<u64> {
+    let parents: Vec<u64> = [i for i in 0..a.nodes.len()]
+    for link in a.links {
+        let (x, y) = (root_of(mut parents, link.start), root_of(mut parents, link.end))
+        parents[x] = y
+    }
+    [root_of(mut parents, i) for i in 0..a.nodes.len()]
+}
+
+priv fn root_of(mut parents: Vec<u64>, from: u64) -> u64 {
+    let i = from
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+/// Whether the loop of a side goes around a point.
+priv fn Arrangement.loop_contains(a: Arrangement, first: u64, p: Point) -> bool {
+    let is_in = false
+    let side = first
+    while true {
+        let q = a.links[side / 2].curve
+        if (q.a.y <= p.y) != (q.d.y <= p.y) {
+            let x = if a.links[side / 2].is_line { q.a.x + (p.y - q.a.y) / (q.d.y - q.a.y) * (q.d.x - q.a.x) } else { q.at(solve(q.a.y, q.b.y, q.c.y, q.d.y, p.y, 0.0, 1.0)).x }
+            if x > p.x { is_in = !is_in }
+        }
+        side = a.next[side]
+        if side == first { break }
+    }
+    is_in
+}
+
+/// The areas with their outlines. With `has_empty`, also those that lines enclose without covering.
+priv fn Arrangement.regions(a: Arrangement, areas: [u64], rules: [FillRule], has_empty: bool) -> Vec<Region> {
+    let count: u64 = 0
+    for area in areas { count = std.num.max(count, area) }
+    let out: Vec<Region> = [Region { path: Path {}, sources: Vec.filled(a.paths, false) } for _ in 0..count]
+    let is_seen: Vec<bool> = Vec.filled(count, false)
+    for i in 0..a.loop_count {
+        if areas[i] == 0 || is_seen[areas[i] - 1] { continue }
+        is_seen[areas[i] - 1] = true
+        for path in 0..a.paths { out[areas[i] - 1].sources[path] = is_inside(a.winding(i, path), rule_of(rules, path)) }
+    }
+    for (label, contour) in move a.outlines(areas) { out[label - 1].path.contours.push(move contour) }
+    out.retain { found => !found.path.is_empty() && (has_empty || found.sources.contains(true)) }
+    out
+}
+
+/// Several regions as one path.
+pub fn merge_regions(regions: [Region]) -> Path { combine([found.path.clone() for found in regions], [], .Unite) }
+
+/// The region at a place.
+pub fn region_at(regions: [Region], p: Point) -> Option<u64> {
+    for i in 0..regions.len() { if regions[i].path.contains(p, .NonZero) { return .Some(i) } }
+    .None
+}
+
+/// The regions that a line passes through, in order, as when dragging over them.
+pub fn regions_along(regions: [Region], points: [Point]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let shapes = [found.path.flatten(Matrix {}, 0.1) for found in regions]
+    let smallest: f64 = 4.0
+    for i in 0..points.len() {
+        let before = points[if i > 0 { i - 1 } else { 0 }]
+        let steps = std.num.clamp(std.f64.ceil(before.distance(points[i]) / smallest), 1.0, 1000.0).to_u64()
+        for step in 1..=steps {
+            let p = before.mix(points[i], step.to_f64() / steps.to_f64())
+            for r in 0..shapes.len() { if !out.contains(r) && winding_at(shapes[r], p) != 0 { out.push(r) } }
+        }
+    }
+    out
+}
