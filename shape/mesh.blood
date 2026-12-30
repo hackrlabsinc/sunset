@@ -1,0 +1,249 @@
+/// Grids of patches with curved sides, for gradients that follow a shape and for envelopes.
+namespace shape
+
+/// A point where rows and columns of a mesh cross. The handles are places, as those of anchors.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MeshPoint {
+    pub point: Point
+    pub left: Point
+    pub right: Point
+    pub up: Point
+    pub down: Point
+    /// An index into the colors that belong to the mesh.
+    pub color: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mesh {
+    /// How many patches there are.
+    pub columns: u64
+    pub rows: u64
+    /// Row by row from the top left, one more in each direction than there are patches.
+    pub points: Vec<MeshPoint>
+}
+
+/// A point that was added between two others, so that its color can be mixed from theirs.
+@derive(Copy, Eq, Show)
+pub struct AddedPoint { pub index: u64, pub before: u64, pub after: u64, pub share: f64 }
+
+pub fn Mesh.index(m: Mesh, column: u64, row: u64) -> u64 { row * (m.columns + 1) + column }
+
+/// A mesh from a function that says where each place goes, given by its shares of the width and height.
+pub fn Mesh.from_places(columns: u64, rows: u64, place: (f64, f64) -> Point) -> Mesh {
+    let (across, down) = (std.num.max(columns, 1), std.num.max(rows, 1))
+    let step: f64 = 0.0001
+    let points: Vec<MeshPoint> = []
+    for row in 0..=down {
+        for column in 0..=across {
+            let (x, y) = (column.to_f64() / across.to_f64(), row.to_f64() / down.to_f64())
+            let point = place(x, y)
+            // A handle is a third of the way to the next point, as fast as the function goes here.
+            let (x0, x1, y0, y1) = (std.num.max(x - step, 0.0), std.num.min(x + step, 1.0), std.num.max(y - step, 0.0), std.num.min(y + step, 1.0))
+            let by_x = place(x1, y).minus(place(x0, y)).times(1.0 / ((x1 - x0) * 3.0 * across.to_f64()))
+            let by_y = place(x, y1).minus(place(x, y0)).times(1.0 / ((y1 - y0) * 3.0 * down.to_f64()))
+            points.push(MeshPoint { point, left: point.minus(by_x), right: point.plus(by_x), up: point.minus(by_y), down: point.plus(by_y) })
+        }
+    }
+    Mesh { columns: across, rows: down, points: move points }
+}
+
+/// An even mesh.
+pub fn Mesh.grid(b: Bounds, columns: u64, rows: u64) -> Mesh {
+    Mesh.from_places(columns, rows) { (x: f64, y: f64) -> Point => at(b.left + (b.right - b.left) * x, b.top + (b.bottom - b.top) * y) }
+}
+
+pub fn Mesh.of_warp(w: Warp, b: Bounds, columns: u64, rows: u64) -> Mesh {
+    Mesh.from_places(columns, rows) { (x: f64, y: f64) -> Point => w.place(b, at(b.left + b.width() * x, b.top + b.height() * y)) }
+}
+
+pub fn Mesh.of_envelope(e: Envelope, columns: u64, rows: u64) -> Mesh { Mesh.from_places(columns, rows) { (x: f64, y: f64) -> Point => e.place(x, y) } }
+
+/// The curve to the right of a point.
+pub fn Mesh.across(m: Mesh, column: u64, row: u64) -> Cubic {
+    let (a, d) = (m.points[m.index(column, row)], m.points[m.index(column + 1, row)])
+    Cubic { a: a.point, b: a.right, c: d.left, d: d.point }
+}
+
+/// The curve below a point.
+pub fn Mesh.down(m: Mesh, column: u64, row: u64) -> Cubic {
+    let (a, d) = (m.points[m.index(column, row)], m.points[m.index(column, row + 1)])
+    Cubic { a: a.point, b: a.down, c: d.up, d: d.point }
+}
+
+/// The four curves around a patch, ready to find many places in it.
+@derive(Copy)
+pub struct Patch { pub top: Cubic, pub bottom: Cubic, pub left: Cubic, pub right: Cubic }
+
+pub fn Mesh.patch(m: Mesh, column: u64, row: u64) -> Patch {
+    Patch { top: m.across(column, row), bottom: m.across(column, row + 1), left: m.down(column, row), right: m.down(column + 1, row) }
+}
+
+/// The colors at the corners of a patch, clockwise from the top left.
+pub fn Mesh.patch_colors(m: Mesh, column: u64, row: u64) -> [u64; 4] {
+    [m.points[m.index(column, row)].color, m.points[m.index(column + 1, row)].color, m.points[m.index(column + 1, row + 1)].color, m.points[m.index(column, row + 1)].color]
+}
+
+/// The place in a patch, with both numbers from 0 to 1. The middle blends all four sides.
+pub fn Patch.at(p: Patch, x: f64, y: f64) -> Point {
+    let across = p.top.at(x).mix(p.bottom.at(x), y)
+    let along = p.left.at(y).mix(p.right.at(y), x)
+    let flat = p.top.a.mix(p.top.d, x).mix(p.bottom.a.mix(p.bottom.d, x), y)
+    across.plus(along).minus(flat)
+}
+
+/// The curve from the top to the bottom of a patch at `x`.
+priv fn Patch.down_at(p: Patch, x: f64) -> Cubic {
+    let (top, bottom) = (p.top.at(x), p.bottom.at(x))
+    let (flat_top, flat_bottom) = (p.top.a.mix(p.top.d, x), p.bottom.a.mix(p.bottom.d, x))
+    let (from, to) = (top.minus(flat_top), bottom.minus(flat_bottom))
+    Cubic {
+        a: top, b: p.left.b.mix(p.right.b, x).plus(from.mix(to, 1.0 / 3.0))
+        c: p.left.c.mix(p.right.c, x).plus(from.mix(to, 2.0 / 3.0)), d: bottom
+    }
+}
+
+/// The same patch with rows and columns swapped.
+priv fn Patch.turned(p: Patch) -> Patch { Patch { top: p.left, bottom: p.right, left: p.top, right: p.bottom } }
+
+/// The place in the whole mesh, given by shares of its width and height.
+pub fn Mesh.at(m: Mesh, x: f64, y: f64) -> Point {
+    let (across, down) = (std.num.clamp(x, 0.0, 1.0) * m.columns.to_f64(), std.num.clamp(y, 0.0, 1.0) * m.rows.to_f64())
+    let (column, row) = (std.num.min(across.to_u64(), m.columns - 1), std.num.min(down.to_u64(), m.rows - 1))
+    m.patch(column, row).at(across - column.to_f64(), down - row.to_f64())
+}
+
+/// Splits a column of patches at `share` of its width, without changing what the mesh looks like.
+/// New points have the color of the closer neighbor.
+pub fn Mesh.split_column(mut m: Mesh, column: u64, share: f64) -> Vec<AddedPoint> {
+    let t = std.num.clamp(share, 0.0001, 0.9999)
+    let (points, added): (Vec<MeshPoint>, Vec<AddedPoint>) = ([], [])
+    for row in 0..=m.rows {
+        let (first, second) = m.across(column, row).split(t)
+        let up = if row > 0 { m.patch(column, row - 1).down_at(t).c } else { first.d }
+        let down = if row < m.rows { m.patch(column, row).down_at(t).b } else { first.d }
+        for k in 0..=m.columns {
+            let old = m.points[m.index(k, row)]
+            if k == column { old.right = first.b }
+            if k == column + 1 {
+                let before = points.len() - 1
+                added.push(AddedPoint { index: before + 1, before, after: before + 2, share: t })
+                points.push(MeshPoint { point: first.d, left: first.c, right: second.b, up, down, color: if t < 0.5 { points[before].color } else { old.color } })
+                old.left = second.c
+            }
+            points.push(old)
+        }
+    }
+    // The outer sides have no neighbor to take a handle from, so it mirrors the inner one.
+    m.columns += 1
+    m.points = move points
+    for point in added {
+        if point.index <= m.columns { m.points[point.index].up = mirror_of(m.points[point.index].down, m.points[point.index].point) }
+        if point.index >= m.rows * (m.columns + 1) { m.points[point.index].down = mirror_of(m.points[point.index].up, m.points[point.index].point) }
+    }
+    added
+}
+
+priv fn mirror_of(p: Point, middle: Point) -> Point { middle.times(2.0).minus(p) }
+
+/// Splits a row of patches, like `split_column`.
+pub fn Mesh.split_row(mut m: Mesh, row: u64, share: f64) -> Vec<AddedPoint> {
+    let turned = m.turned()
+    let added = turned.split_column(row, share)
+    m = turned.turned()
+    [AddedPoint { index: m.unturned(a.index), before: m.unturned(a.before), after: m.unturned(a.after), share: a.share } for a in added]
+}
+
+/// The index of a point that has `index` in the turned mesh, which counts down each column first.
+priv fn Mesh.unturned(m: Mesh, index: u64) -> u64 { m.index(index / (m.rows + 1), index % (m.rows + 1)) }
+
+/// The same mesh with rows and columns swapped.
+priv fn Mesh.turned(m: Mesh) -> Mesh {
+    let points: Vec<MeshPoint> = []
+    for column in 0..=m.columns {
+        for row in 0..=m.rows {
+            let p = m.points[m.index(column, row)]
+            points.push(MeshPoint { left: p.up, right: p.down, up: p.left, down: p.right, ..p })
+        }
+    }
+    Mesh { columns: m.rows, rows: m.columns, points: move points }
+}
+
+/// Takes out a line of points between two columns. The outer ones have to stay.
+pub fn Mesh.remove_column(mut m: Mesh, column: u64) {
+    if column == 0 || column >= m.columns { return }
+    let points: Vec<MeshPoint> = []
+    for i in 0..m.points.len() { if i % (m.columns + 1) != column { points.push(m.points[i]) } }
+    m.points = move points
+    m.columns -= 1
+}
+
+pub fn Mesh.remove_row(mut m: Mesh, row: u64) {
+    if row == 0 || row >= m.rows { return }
+    let turned = m.turned()
+    turned.remove_column(row)
+    m = turned.turned()
+}
+
+/// Moves a point with its handles.
+pub fn Mesh.move_point(mut m: Mesh, index: u64, by: Point) {
+    let p = m.points[index]
+    m.points[index] = MeshPoint { point: p.point.plus(by), left: p.left.plus(by), right: p.right.plus(by), up: p.up.plus(by), down: p.down.plus(by), color: p.color }
+}
+
+pub fn Mesh.transformed(m: Mesh, by: Matrix) -> Mesh {
+    let points = [MeshPoint { point: by.apply(p.point), left: by.apply(p.left), right: by.apply(p.right), up: by.apply(p.up), down: by.apply(p.down), color: p.color } for p in m.points]
+    Mesh { columns: m.columns, rows: m.rows, points: move points }
+}
+
+/// The line around the whole mesh, clockwise.
+pub fn Mesh.outline(m: Mesh) -> Path {
+    let curves: Vec<Cubic> = []
+    for i in 0..m.columns { curves.push(m.across(i, 0)) }
+    for i in 0..m.rows { curves.push(m.down(m.columns, i)) }
+    for i in 0..m.columns { curves.push(m.across(m.columns - 1 - i, m.rows).reversed()) }
+    for i in 0..m.rows { curves.push(m.down(0, m.rows - 1 - i).reversed()) }
+    Path.of(Contour.from_curves(curves, true))
+}
+
+/// The patch at a place, and where in it that is: column, row, and the shares of both sides.
+pub fn Mesh.find(m: Mesh, p: Point) -> Option<(u64, u64, f64, f64)> {
+    for row in 0..m.rows {
+        for column in 0..m.columns {
+            let patch = m.patch(column, row)
+            let reach = patch.top.bounds().with(patch.bottom.bounds()).with(patch.left.bounds()).with(patch.right.bounds())
+            if !reach.grown(std.num.max(reach.width(), reach.height()) * 0.25 + 0.001).contains(p) { continue }
+            if patch.find(p) is .Some((x, y)) { return .Some((column, row, x, y)) }
+        }
+    }
+    .None
+}
+
+/// Where in a patch a place is, by Newton's method from the closest of a few starts.
+priv fn Patch.find(patch: Patch, p: Point) -> Option<(f64, f64)> {
+    let (x, y, nearest): (f64, f64, f64) = (0.5, 0.5, std.f64.INFINITY)
+    for i in 0..25u64 {
+        let (u, v) = ((i % 5).to_f64() * 0.25, (i / 5).to_f64() * 0.25)
+        let away = patch.at(u, v).distance(p)
+        if away < nearest { nearest = away; x = u; y = v }
+    }
+    let step: f64 = 0.00001
+    for _ in 0..30 {
+        let off = p.minus(patch.at(x, y))
+        if off.length() < 0.0000001 { break }
+        let by_x = patch.at(x + step, y).minus(patch.at(x - step, y)).times(0.5 / step)
+        let by_y = patch.at(x, y + step).minus(patch.at(x, y - step)).times(0.5 / step)
+        let turn = by_x.cross(by_y)
+        if std.f64.abs(turn) < 0.000000000001 { return .None }
+        x = std.num.clamp(x + off.cross(by_y) / turn, -0.5, 1.5)
+        y = std.num.clamp(y - off.cross(by_x) / turn, -0.5, 1.5)
+    }
+    let near: f64 = 0.000001
+    if patch.at(x, y).distance(p) > 0.0001 || x < -near || x > 1.0 + near || y < -near || y > 1.0 + near { return .None }
+    .Some((std.num.clamp(x, 0.0, 1.0), std.num.clamp(y, 0.0, 1.0)))
+}
+
+/// Bends a path from `bounds` into a mesh.
+pub fn Path.meshed(p: Path, m: Mesh, bounds: Bounds, tolerance: f64) -> Path {
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return p.clone() }
+    p.mapped(tolerance) { q => m.at((q.x - bounds.left) / bounds.width(), (q.y - bounds.top) / bounds.height()) }
+}
