@@ -189,7 +189,7 @@ pub fn render_nodes(d: Document, ids: [u64], area: paint.Area) -> paint.Picture 
     for id in ids { if d.find(id) is .Some(node) { cache.prepare_node(node, 1.0) } }
     let parts = std.tasks.par_map(strips(area)) { strip =>
         let out = paint.Picture.clear(strip)
-        let scene = Scene { cache, patterns: d.patterns, scale: 1.0 }
+        let scene = Scene { cache, patterns: d.patterns, scale: 1.0, page: d.bounds() }
         for i in 0..ids.len() {
             let .Some(node) = d.find(ids[i]) else { continue }
             if !node.props.is_visible { continue }

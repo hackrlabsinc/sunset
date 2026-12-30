@@ -90,7 +90,7 @@ fn full_document() -> document.Document needs { lettering.Native } {
     let text = document.Text { text: "Hé\nyo", runs: [document.TextRun { length: 3, style: document.TextStyle { is_underlined: true } }, document.TextRun { length: 3, style: document.TextStyle { shift: 2.0 } }], align: .Right, matrix: turn }
     let children: Vec<document.Node> = [
         document.Node { id: 4, content: .Shape(move drawing) }, document.Node { id: 5, content: .Text(text.measured()) }, document.Node { id: 6, content: .Fill(.Gradient(paint.Gradient {})) }
-        document.Node { id: 7, content: .Adjustment(.BrightnessContrast { brightness: 0.1, contrast: -0.2 }) }
+        document.Node { id: 7, content: .Adjustment(.BrightnessContrast { brightness: 0.1, contrast: -0.2, is_legacy: false }) }
     ]
     add(mut d, document.Node { id: 3, props: document.Props { blend: .PassThrough }, content: .Group, children: move children })
     for id in 8..10u64 { add(mut d, document.Node { id, content: .Placed(document.Placed { source: Box.new(inner.clone()), version: 50, matrix: turn }) }) }
