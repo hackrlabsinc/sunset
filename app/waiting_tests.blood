@@ -1,0 +1,115 @@
+/// Drags and sliders wait for the next frame. Nothing may see that they did.
+namespace sunset
+
+priv struct WaitDice { state: u64 }
+
+priv fn WaitDice.below(mut d: WaitDice, count: u64) -> u64 {
+    d.state = d.state.wrapping_add(0x9E3779B97F4A7C15)
+    (std.hash.mix64(d.state) >> 8) % count
+}
+
+/// Three shapes and some pixels.
+priv fn small_things(left: f64) -> document.Document {
+    let d = document.Document.new(120, 90)
+    for k in 0..3u64 {
+        let path = if k == 1 { shape.ellipse(shape.Bounds.of(left + 35.0, 20.0, 25.0, 30.0)) } else { shape.rectangle(shape.Bounds.of(left + k.to_f64() * 38.0, 12.0 + k.to_f64() * 9.0, 22.0, 26.0)) }
+        d.nodes.push(document.Node { id: d.take_id(), content: .Shape(document.Drawing { path: move path, marks: [document.Mark.fill(paint.Color { r: k.to_f32() * 0.4, g: 0.3 })] }) })
+    }
+    d.nodes.push(document.Node { id: d.take_id(), content: .Pixels(document.Pixels { x: 20, y: 60, tiles: paint.Tiles.of(paint.Picture.filled(paint.Area { width: 40, height: 20 }, paint.Color { b: 1.0 })) }) })
+    d
+}
+
+priv const WAITING_KINDS: [OperationKind; 14] = [.Roughen, .Corners, .Zigzag, .Twist, .Transform, .RepeatGrid, .RepeatAround, .Mirror, .Steps, .Bend, .Distort, .Mesh, .PerspectiveCrop, .Blend]
+
+priv fn WaitDice.pointer(mut d: WaitDice, kind: bloodyui.ViewerPointerKind) -> Msg {
+    let (x, y) = (d.below(130).to_f32(), d.below(95).to_f32())
+    .Viewer(.Pointer(bloodyui.ViewerPointer { kind, x, y, window_x: x, window_y: y, mods: ui.Mods { shift: d.below(6) == 0, opt: d.below(8) == 0 } }))
+}
+
+/// Several messages that come one after the other.
+priv fn WaitDice.messages(mut d: WaitDice) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    match d.below(16) {
+        0 | 1 | 2 | 3 | 4 | 5 => {
+            out.push(d.pointer(.Down { clicks: 1 }))
+            for _ in 0..d.below(5) { out.push(d.pointer(.Move)) }
+            // Something else can come before the button is let go.
+            if d.below(4) == 0 { out.push([Msg.Do(.Undo), .Do(.Escape), .Do(.Copy), .ShowTab(d.below(2)), .Do(.Duplicate), .Tool(.Points), .Do(.Save), .Do(.Nudge { x: 3.0, y: 1.0 })][d.below(8)].clone()) }
+            out.push(d.pointer(.Up))
+        }
+        6 | 7 | 8 => {
+            out.push(.Operate(WAITING_KINDS[d.below(14)]))
+            for _ in 0..d.below(4) { out.push(.Panel(.Set { field: .Operation(d.below(4)), value: d.below(9).to_f32() })) }
+        }
+        9 => out.push(.Panel(.Set { field: .Operation(d.below(4)), value: d.below(9).to_f32() }))
+        10 => out.push(.EndOperation { applies: d.below(4) != 0 })
+        11 => out.push(if d.below(3) == 0 { .Do(.Redo) } else { .Do(.Undo) })
+        12 => out.push(.Tool(if d.below(2) == 0 { .Move } else { .Points }))
+        13 => out.push(.ShowTab(d.below(2)))
+        14 => { out.push(.Do(.Copy)); out.push(.Do(.Paste)) }
+        _ => out.push(.Do(.PickAll))
+    }
+    out
+}
+
+priv fn words_for(msg: Msg) -> str {
+    match msg {
+        .Viewer(.Pointer(p)) => "${p.kind} ${p.x} ${p.y}${if p.mods.shift { " shift" } else { "" }}${if p.mods.opt { " opt" } else { "" }}"
+        .Do(command) => "$command"
+        .Operate(kind) => "$kind"
+        .Panel(.Set { field, value }) => "$field $value"
+        .EndOperation { applies } => "end $applies"
+        .Tool(tool) => "$tool"
+        .ShowTab(index) => "tab $index"
+        _ => "?"
+    }
+}
+
+/// What people can tell about a document. Numbers of nodes can differ.
+priv fn is_like(a: Tab, b: Tab) -> bool needs { lettering.Native, std.tasks.Tasks } {
+    let (one, two) = (a.document.flat(), b.document.flat())
+    if one.len() != two.len() || a.document.history.steps() != b.document.history.steps() || a.has_changes() != b.has_changes() || a.picked.len() != b.picked.len() { return false }
+    for i in 0..one.len() { if has(a.picked, one[i].0) != has(b.picked, two[i].0) || one[i].1 != two[i].1 { return false } }
+    let (seen, other) = (document.render_all(a.document), document.render_all(b.document))
+    if seen.area != other.area { return false }
+    for i in 0..seen.pixels.len() { if std.f32.abs(seen.pixels[i] - other.pixels[i]) > 0.002 { return false } }
+    true
+}
+
+priv fn is_same_app(a: App, b: App) -> bool needs { lettering.Native, std.tasks.Tasks } { a.current == b.current && is_like(a.tabs[0], b.tabs[0]) && is_like(a.tabs[1], b.tabs[1]) }
+
+priv fn two_tabs() -> App {
+    let app = App {}
+    app.open_document(small_things(3.0), "")
+    app.open_document(small_things(12.0), "")
+    app.set_tool(.Move)
+    app
+}
+
+test "what waits for a frame ends as if it had not waited" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let dice = WaitDice { state: seed.wrapping_mul(0x632BE59BD9B4E019) }
+        let (quick, slow) = (two_tabs(), two_tabs())
+        let (names, wrong) = ("", "")
+        for _ in 0..WAITING_STEPS {
+            for msg in dice.messages() {
+                // Repeating what was repeated soon makes thousands of nodes.
+                if msg is .Operate(_) && quick.tabs[quick.current].document.nodes.len() > 12 { continue }
+                names = "$names; ${words_for(msg)}"
+                let _ = on(mut quick, msg.clone(), ui.Cmds.new<Msg>())
+                quick.catch_up()
+                let _ = on(mut slow, msg.clone(), ui.Cmds.new<Msg>())
+                if dice.below(4) == 0 { slow.catch_up() }
+            }
+            if dice.below(2) == 0 { slow.catch_up() }
+            if slow.tools.waiting is .None && !slow.tools.has_old_preview && !is_same_app(quick, slow) { wrong = "seed $seed$names" }
+            if wrong != "" { break }
+        }
+        quick.catch_up()
+        slow.catch_up()
+        assert wrong == "" && is_same_app(quick, slow)
+    }
+}
+
+/// More of them find more.
+priv const WAITING_STEPS: u64 = 12
