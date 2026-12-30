@@ -43,6 +43,12 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .Facet { size: 1.0 }
             .Fragment { distance: 4.0 }
         ] }
+        FilterGroup { title: "Render", filters: [
+            .Clouds { size: 256.0, seed: 1.0, dark: BLACK, light: WHITE }
+            .DifferenceClouds { size: 256.0, seed: 1.0, dark: BLACK, light: WHITE }
+            .Fibers { variance: 16.0, strength: 8.0, size: 256.0, seed: 1.0, dark: BLACK, light: WHITE }
+            .LensFlare { x: 30.0, y: 30.0, brightness: 100.0 }
+        ] }
     ]
 }
 
@@ -185,6 +191,39 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
         }
         .Facet { size } => [pixels("Size", size, 1.0, 10.0)]
         .Fragment { distance } => [pixels("Distance", distance, 1.0, 50.0)]
+        .Clouds { size, seed, dark, light } => {
+            [
+                pixels("Size", size, 8.0, 2000.0)
+                number("Pattern", seed, 1.0, 9999.0)
+                color_of("First color", dark)
+                color_of("Second color", light)
+            ]
+        }
+        .DifferenceClouds { size, seed, dark, light } => {
+            [
+                pixels("Size", size, 8.0, 2000.0)
+                number("Pattern", seed, 1.0, 9999.0)
+                color_of("First color", dark)
+                color_of("Second color", light)
+            ]
+        }
+        .Fibers { variance, strength, size, seed, dark, light } => {
+            [
+                number("Variance", variance, 1.0, 64.0)
+                number("Strength", strength, 1.0, 64.0)
+                pixels("Size", size, 32.0, 2000.0)
+                number("Pattern", seed, 1.0, 9999.0)
+                color_of("First color", dark)
+                color_of("Second color", light)
+            ]
+        }
+        .LensFlare { x, y, brightness } => {
+            [
+                percent("Horizontal position", x, 0.0, 100.0)
+                percent("Vertical position", y, 0.0, 100.0)
+                percent("Brightness", brightness, 10.0, 300.0)
+            ]
+        }
         .Despeckle => []
     }
 }
@@ -220,6 +259,10 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .Mezzotint { .. } => .Mezzotint { kind: pick(MEZZOTINT_KINDS, v[0]), size: v[1] }
         .Facet { .. } => .Facet { size: v[0] }
         .Fragment { .. } => .Fragment { distance: v[0] }
+        .Clouds { dark, light, .. } => .Clouds { size: v[0], seed: v[1], dark: color_from(dark, v[2]), light: color_from(light, v[3]) }
+        .DifferenceClouds { dark, light, .. } => .DifferenceClouds { size: v[0], seed: v[1], dark: color_from(dark, v[2]), light: color_from(light, v[3]) }
+        .Fibers { dark, light, .. } => .Fibers { variance: v[0], strength: v[1], size: v[2], seed: v[3], dark: color_from(dark, v[4]), light: color_from(light, v[5]) }
+        .LensFlare { .. } => .LensFlare { x: v[0], y: v[1], brightness: v[2] }
         .Despeckle => f.clone()
     }
 }

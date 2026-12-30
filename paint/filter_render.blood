@@ -1,0 +1,83 @@
+/// Filters that draw something new.
+namespace paint
+
+/// Clouds between two colors, which cover all of the frame. `size` is that of the largest ones.
+fn Picture.clouds(area: Area, frame: shape.Bounds, size: f32, seed: f32, dark: Color, light: Color) -> Picture {
+    let out = Picture.clear(area)
+    let inside = if frame.is_nothing() { area } else { Area.of_bounds(frame).common(area) }
+    out.redraw(inside) { _, x, y =>
+        let c = mix_rgb(dark.parts(), light.parts(), unit(0.5 + 0.9 * cloud_at(x.to_f64() + 0.5, y.to_f64() + 0.5, size.to_f64(), seed.to_u32())))
+        [c[0], c[1], c[2], 1.0]
+    }
+    out
+}
+
+fn Picture.draw_clouds(mut p: Picture, frame: shape.Bounds, size: f32, seed: f32, dark: Color, light: Color) {
+    let clouds = Picture.clouds(p.area, frame, size, seed, dark, light)
+    p.blend(clouds, .Normal, 1.0, false)
+}
+
+fn Picture.difference_clouds(mut p: Picture, frame: shape.Bounds, size: f32, seed: f32, dark: Color, light: Color) {
+    let clouds = Picture.clouds(p.area, frame, size, seed, dark, light)
+    p.blend(clouds, .Difference, 1.0, false)
+}
+
+/// Threads from top to bottom. `variance` is how short their colors are, and `strength` how clear
+/// each one is, both from 1 to 64.
+fn Picture.draw_fibers(mut p: Picture, frame: shape.Bounds, variance: f32, strength: f32, size: f32, seed: f32, dark: Color, light: Color) {
+    let inside = if frame.is_nothing() { p.area } else { Area.of_bounds(frame).common(p.area) }
+    let long = std.num.max(size, 1.0).to_f64() / std.num.max(variance, 1.0).to_f64()
+    let wide = std.num.max(size, 1.0).to_f64() / 256.0
+    let number = seed.to_u32()
+    let hardness = 0.4 + strength / 16.0
+    p.redraw(inside) { _, x, y =>
+        let (px, py) = ((x.to_f64() + 0.5) / wide, y.to_f64() + 0.5)
+        // Threads sway a little.
+        let sway = noise_at(px / 40.0, py / (long * 6.0), number + 3).to_f64() * 3.0
+        let thread = noise_at((px + sway) / 1.7, py / (long * 8.0), number) * 0.55 + noise_at((px + sway) / 5.3, py / (long * 14.0), number + 1) * 0.45
+        let c = mix_rgb(dark.parts(), light.parts(), unit(0.5 + thread * hardness))
+        [c[0], c[1], c[2], 1.0]
+    }
+}
+
+/// A spot of a lens flare: where it is on the line from the light through the middle, its radius as
+/// a share of the frame, and its color.
+@derive(Copy)
+priv struct Ghost { along: f64, radius: f64, color: [f32; 3], is_ring: bool }
+
+priv const GHOSTS: [Ghost; 8] = [
+    Ghost { along: 0.45, radius: 0.028, color: [0.10, 0.16, 0.08], is_ring: false }
+    Ghost { along: 0.7, radius: 0.014, color: [0.22, 0.14, 0.05], is_ring: false }
+    Ghost { along: 0.85, radius: 0.05, color: [0.05, 0.09, 0.13], is_ring: false }
+    Ghost { along: 1.2, radius: 0.02, color: [0.14, 0.18, 0.20], is_ring: false }
+    Ghost { along: 1.4, radius: 0.075, color: [0.10, 0.06, 0.03], is_ring: false }
+    Ghost { along: 1.65, radius: 0.035, color: [0.06, 0.15, 0.09], is_ring: false }
+    Ghost { along: 1.9, radius: 0.11, color: [0.09, 0.07, 0.13], is_ring: true }
+    Ghost { along: 2.3, radius: 0.18, color: [0.07, 0.05, 0.04], is_ring: true }
+]
+
+/// The light of a lamp in the lens. `brightness` is in percent.
+fn Picture.lens_flare(mut p: Picture, frame: shape.Bounds, inner: Area, light: shape.Point, brightness: f32) {
+    let size = half_diagonal(frame) * 2.0
+    if size <= 0.0 { return }
+    let from = p.divided()
+    let way = place_in_frame(frame, 50.0, 50.0).minus(light)
+    let by = share_of(brightness)
+    p.repaint(inner) { i, x, y =>
+        let at = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let away = (at.distance(light) / size).to_f32()
+        let core = std.f32.exp(-away * 60.0) * 1.6 + std.f32.exp(-away * 14.0) * 0.45
+        let ring = std.num.max(1.0 - std.f32.abs(away - 0.11) * 70.0, 0.0) * 0.18
+        let shine = [core + ring, core * 0.86 + ring * 0.45, core * 0.66 + ring * 0.25]
+        for ghost in GHOSTS {
+            let share = (at.distance(light.plus(way.times(ghost.along))) / (ghost.radius * size)).to_f32()
+            let edge = unit((1.0 - share) * 12.0)
+            let strength = edge * if ghost.is_ring { share * share * share } else { 0.6 + 0.4 * share }
+            for k in 0..3u64 { shine[k] += ghost.color[k] * strength }
+        }
+        let out = rgb_at(from.pixels, i)
+        // As light on light, which never gets darker.
+        for k in 0..3u64 { out[k] = 1.0 - (1.0 - out[k]) * (1.0 - unit(shine[k] * by)) }
+        out
+    }
+}

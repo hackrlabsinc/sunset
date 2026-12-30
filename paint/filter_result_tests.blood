@@ -143,6 +143,22 @@ test "a mosaic has the average of each cell" {
     assert is_close(out.at(20, 20)[0], 0.01, 0.00001) && is_close(out.at(29, 29)[0], 0.01, 0.00001) && out.at(19, 20)[0] == 0.0 && out.at(30, 20)[0] == 0.0
 }
 
+test "clouds use both colors and difference clouds invert under white" {
+    let clouds = on(.Clouds { size: 20.0, seed: 4.0, dark: BLACK, light: WHITE }, Picture.clear(SQUARE))
+    let (low, high): (f32, f32) = (1.0, 0.0)
+    for i in 0..SQUARE.pixels() { low = std.num.min(low, clouds.pixels[i * 4]); high = std.num.max(high, clouds.pixels[i * 4]); assert clouds.pixels[i * 4 + 3] == 1.0 }
+    assert low < 0.25 && high > 0.75
+    let inverted = on(.DifferenceClouds { size: 20.0, seed: 4.0, dark: BLACK, light: WHITE }, gray(1.0))
+    assert is_close(inverted.at(9, 30)[0], 1.0 - clouds.at(9, 30)[0], 0.0001)
+    assert largest_change(clouds, on(.Clouds { size: 20.0, seed: 5.0, dark: BLACK, light: WHITE }, Picture.clear(SQUARE)), SQUARE) > 0.2
+}
+
+test "a lens flare only adds light, most at its place" {
+    let out = on(.LensFlare { x: 25.0, y: 25.0, brightness: 100.0 }, gray(0.3))
+    for i in 0..SQUARE.pixels() { assert out.pixels[i * 4] >= 0.2999 }
+    assert out.at(10, 10)[0] > 0.95 && out.at(10, 38)[0] < 0.6
+}
+
 /// A picture whose red and green tell where a pixel came from.
 fn places() -> Picture {
     let p = Picture.filled(SQUARE, WHITE)

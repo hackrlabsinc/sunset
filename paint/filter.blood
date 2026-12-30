@@ -35,6 +35,10 @@ pub enum Filter {
     Mezzotint { kind: MezzotintKind, size: f32 }
     Facet { size: f32 }
     Fragment { distance: f32 }
+    Clouds { size: f32, seed: f32, dark: Color, light: Color }
+    DifferenceClouds { size: f32, seed: f32, dark: Color, light: Color }
+    Fibers { variance: f32, strength: f32, size: f32, seed: f32, dark: Color, light: Color }
+    LensFlare { x: f32, y: f32, brightness: f32 }
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -47,7 +51,8 @@ pub fn Filter.title(f: Filter) -> str {
         .FilmGrain { .. } => "Film grain", .ReduceNoise { .. } => "Reduce noise", .Median { .. } => "Median"
         .DustAndScratches { .. } => "Dust and scratches", .Despeckle => "Despeckle", .Mosaic { .. } => "Mosaic", .Crystallize { .. } => "Crystallize"
         .Pointillize { .. } => "Pointillize", .ColorHalftone { .. } => "Color halftone", .Mezzotint { .. } => "Mezzotint", .Facet { .. } => "Facet"
-        .Fragment { .. } => "Fragment"
+        .Fragment { .. } => "Fragment", .Clouds { .. } => "Clouds", .DifferenceClouds { .. } => "Difference clouds", .Fibers { .. } => "Fibers"
+        .LensFlare { .. } => "Lens flare"
     }
 }
 
@@ -80,7 +85,7 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
         .ColorHalftone { size, .. } => enough(size.to_f64() * 1.5) + whole(size * 0.4) + 1
         .Facet { size } => whole(size) * 2
         .Fragment { distance } => whole(distance)
-        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } => 0
+        .AddNoise { .. } | .FilmGrain { .. } | .Mezzotint { .. } | .Clouds { .. } | .DifferenceClouds { .. } | .Fibers { .. } | .LensFlare { .. } => 0
     }
 }
 
@@ -131,6 +136,10 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Mezzotint { kind, size } => p.mezzotint(inner, kind, size)
         .Facet { size } => p.flatten(inner, whole(size))
         .Fragment { distance } => p.fragment(inner, distance)
+        .Clouds { size, seed, dark, light } => p.draw_clouds(frame, size, seed, dark, light)
+        .DifferenceClouds { size, seed, dark, light } => p.difference_clouds(frame, size, seed, dark, light)
+        .Fibers { variance, strength, size, seed, dark, light } => p.draw_fibers(frame, variance, strength, size, seed, dark, light)
+        .LensFlare { x, y, brightness } => p.lens_flare(frame, inner, place_in_frame(frame, x, y), brightness)
     }
 }
 
