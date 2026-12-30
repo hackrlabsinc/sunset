@@ -1,0 +1,17 @@
+/// Makes paths larger or smaller by the same distance everywhere.
+namespace shape
+
+/// Moves the outline of what `rule` fills outwards, or inwards if `by` is below 0. Open contours
+/// count as closed. What gets too thin disappears.
+pub fn Path.offset(p: Path, by: f64, join: Join, miter_limit: f64, rule: FillRule) -> Path {
+    let clean = p.cleaned(rule)
+    if by == 0.0 || clean.is_empty() { return clean }
+    let raw = Stroke { width: std.f64.abs(by) * 2.0, join, miter_limit }.raw_outline(clean)
+    combine([move clean, raw.path.clone(), raw.patches.clone()], [], if by > 0.0 { .Unite } else { .MinusFront })
+}
+
+/// Lines next to a path at equal distances, such as for contour lines around a shape. The first
+/// one is the closest.
+pub fn Path.offsets(p: Path, by: f64, count: u64, join: Join, miter_limit: f64, rule: FillRule) -> Vec<Path> {
+    [p.offset(by * (i + 1).to_f64(), join, miter_limit, rule) for i in 0..count]
+}

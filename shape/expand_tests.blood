@@ -1,0 +1,114 @@
+namespace shape
+
+/// Whether a stroke as a path covers the same points as the same stroke does when it is drawn.
+fn is_as_drawn(s: Stroke, path: Path, label: str) -> bool {
+    let expanded = s.expand(path)
+    let lines = expanded.flatten(Matrix {}, 0.002)
+    let drawn = s.outline(path.flatten(Matrix {}, 0.002), 0.002)
+    let bounds = path.bounds().grown(s.reach())
+    let is_same = true
+    for i in 0..2500u64 {
+        let p = at(bounds.left + bounds.width() * ((i % 50).to_f64() + 0.4142) / 50.0, bounds.top + bounds.height() * ((i / 50).to_f64() + 0.5772) / 50.0)
+        let winding = winding_at(lines, p)
+        if (winding == 1) == (winding_at(drawn, p) != 0) && (winding == 0 || winding == 1) { continue }
+        let away = distance_to(expanded, p)
+        if away > 0.06 { let _ = dbg("$label ${p.x} ${p.y} $winding ${winding_at(drawn, p)} $away"); is_same = false }
+    }
+    is_same
+}
+
+fn wavy() -> Path {
+    let path = Path {}
+    path.move_to(at(10.0, 10.0))
+    path.curve_to(at(60.0, 0.0), at(80.0, 90.0), at(30.0, 60.0))
+    path.line_to(at(90.0, 70.0))
+    path.curve_to(at(120.0, 75.0), at(100.0, 20.0), at(75.0, 30.0))
+    path
+}
+
+test "a line becomes a box" {
+    let out = Stroke { width: 4.0 }.expand(line(at(5.0, 10.0), at(15.0, 10.0)))
+    assert out.contours.len() == 1 && out.anchor_count() == 4 && is_near(out.area(), 40.0)
+    let square = Stroke { width: 4.0, cap: .Square }.expand(line(at(5.0, 10.0), at(15.0, 10.0)))
+    assert is_near(square.area(), 56.0)
+    let round = Stroke { width: 4.0, cap: .Round }.expand(line(at(5.0, 10.0), at(15.0, 10.0)))
+    assert is_close(round.area(), 40.0 + 4.0 * std.f64.PI, 0.01) && round.anchor_count() == 6
+}
+
+test "a stroked circle is a ring of curves" {
+    let out = Stroke { width: 10.0 }.expand(disc(50.0, 50.0, 30.0))
+    assert out.contours.len() == 2 && out.anchor_count() <= 24
+    assert is_close(out.area(), 2.0 * std.f64.PI * 30.0 * 10.0, 2.0)
+    // Wider than the circle, there is no hole left.
+    let full = Stroke { width: 70.0 }.expand(disc(50.0, 50.0, 30.0))
+    assert full.contours.len() == 1 && is_close(full.area(), std.f64.PI * 65.0 * 65.0, 10.0)
+}
+
+test "joins of a square" {
+    let square = box(10.0, 10.0, 20.0, 20.0)
+    assert is_near(Stroke { width: 4.0 }.expand(square).area(), 24.0 * 24.0 - 16.0 * 16.0)
+    assert is_near(Stroke { width: 4.0, join: .Bevel }.expand(square).area(), 24.0 * 24.0 - 16.0 * 16.0 - 4.0 * 2.0)
+    assert is_close(Stroke { width: 4.0, join: .Round }.expand(square).area(), 24.0 * 24.0 - 16.0 * 16.0 - (16.0 - 4.0 * std.f64.PI), 0.01)
+}
+
+test "strokes on one side of a square" {
+    let square = box(10.0, 10.0, 20.0, 20.0)
+    assert is_near(Stroke { width: 3.0, side: .Inside }.expand(square).area(), 400.0 - 14.0 * 14.0)
+    assert is_near(Stroke { width: 3.0, side: .Outside }.expand(square).area(), 26.0 * 26.0 - 400.0)
+}
+
+test "expanded strokes cover what drawn ones do" {
+    for width in [1.0f64, 6.0, 17.0, 40.0] {
+        for join in [Join.Miter, Join.Round, Join.Bevel] { assert is_as_drawn(Stroke { width, join, cap: .Round }, wavy(), "width $width") }
+        assert is_as_drawn(Stroke { width, cap: .Square }, wavy(), "square $width")
+    }
+    let closed = wavy()
+    closed.close()
+    assert is_as_drawn(Stroke { width: 9.0 }, closed, "closed")
+}
+
+test "expanded dashes, arrows and profiles cover what drawn ones do" {
+    assert is_as_drawn(Stroke { width: 5.0, dashes: [12.0, 6.0, 1.0], dash_offset: 4.0 }, wavy(), "dashes")
+    assert is_as_drawn(Stroke { width: 5.0, dashes: [0.0, 9.0], cap: .Round }, wavy(), "dots")
+    for arrow in [Arrow.Triangle, Arrow.Open, Arrow.Stealth, Arrow.Circle, Arrow.Square, Arrow.Diamond, Arrow.Bar] {
+        assert is_as_drawn(Stroke { width: 3.0, start: arrow, end: arrow }, wavy(), "arrow $arrow")
+    }
+    let profile: Vec<WidthPoint> = [WidthPoint { at: 0.0, left: 0.0, right: 0.2 }, WidthPoint { at: 0.4, left: 1.0, right: 1.5 }, WidthPoint { at: 1.0, left: 0.3, right: 0.0 }]
+    assert is_as_drawn(Stroke { width: 12.0, profile: profile.clone() }, wavy(), "profile")
+}
+
+test "a straight line with a profile" {
+    let profile: Vec<WidthPoint> = [WidthPoint { at: 0.0, left: 0.0, right: 0.0 }, WidthPoint { at: 0.5, left: 1.0, right: 1.0 }, WidthPoint { at: 1.0, left: 0.0, right: 0.0 }]
+    let out = Stroke { width: 10.0, profile: profile.clone() }.expand(line(at(0.0, 0.0), at(100.0, 0.0)))
+    assert is_close(out.area(), 500.0, 0.5) && out.contours.len() == 1
+}
+
+test "offsets of a square" {
+    let square = box(10.0, 10.0, 20.0, 20.0)
+    assert is_near(square.offset(3.0, .Miter, 4.0, .NonZero).area(), 26.0 * 26.0)
+    assert square.offset(3.0, .Miter, 4.0, .NonZero).anchor_count() == 4
+    assert is_near(square.offset(-3.0, .Miter, 4.0, .NonZero).area(), 14.0 * 14.0)
+    assert square.offset(-10.5, .Miter, 4.0, .NonZero).is_empty()
+    assert is_close(square.offset(3.0, .Round, 4.0, .NonZero).area(), 400.0 + 4.0 * 20.0 * 3.0 + std.f64.PI * 9.0, 0.01)
+    assert is_near(square.offset(3.0, .Bevel, 4.0, .NonZero).area(), 400.0 + 240.0 + 4.0 * 4.5)
+}
+
+test "offsets move holes the other way" {
+    let ring = combine([disc(50.0, 50.0, 40.0), disc(50.0, 50.0, 20.0)], [], .MinusFront)
+    assert is_close(ring.offset(5.0, .Round, 4.0, .NonZero).area(), std.f64.PI * (45.0 * 45.0 - 15.0 * 15.0), 3.0)
+    assert is_close(ring.offset(-5.0, .Round, 4.0, .NonZero).area(), std.f64.PI * (35.0 * 35.0 - 25.0 * 25.0), 3.0)
+    // The hole closes.
+    assert ring.offset(25.0, .Round, 4.0, .NonZero).contours.len() == 1
+}
+
+test "a thin waist splits when it gets thinner" {
+    let bone = combine([disc(20.0, 20.0, 15.0), box(20.0, 17.0, 60.0, 6.0), disc(80.0, 20.0, 15.0)], [], .Unite)
+    assert bone.contours.len() == 1
+    let thin = bone.offset(-4.0, .Miter, 4.0, .NonZero)
+    assert thin.contours.len() == 2 && is_close(thin.area(), 2.0 * std.f64.PI * 121.0, 1.0)
+    // Every point of an offset has the same distance to the path.
+    let wide = bone.offset(4.0, .Round, 4.0, .NonZero)
+    for contour in wide.contours {
+        for curve in contour.curves() { for t in [0.1f64, 0.5, 0.8] { assert is_close(distance_to(bone, curve.at(t)), 4.0, 0.02) } }
+    }
+}

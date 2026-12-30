@@ -1,0 +1,301 @@
+/// Strokes as paths of their own, with curves where the line is curved.
+namespace shape
+
+/// Outlines that can cover each other. The patches fill what the outlines miss inside of tight
+/// curves, so both have to be united.
+struct RawOutline { path: Path = Path {}, patches: Path = Path {} }
+
+/// How far the outline of a line may be from the exact one.
+priv fn precision(width: f64) -> f64 { std.num.clamp(width * 0.002, 0.0005, 0.01) }
+
+/// The area that a stroke covers, without lines that cross. A stroke on one side is on that side of
+/// what `rule` fills.
+pub fn Stroke.expand(s: Stroke, path: Path) -> Path { s.expand_with(path, .NonZero) }
+
+pub fn Stroke.expand_with(s: Stroke, path: Path, rule: FillRule) -> Path {
+    let is_closed = true
+    for contour in path.contours { if !contour.is_closed { is_closed = false } }
+    if s.side == .Center || !is_closed {
+        let raw = s.raw_outline(path)
+        return combine([raw.path.clone(), raw.patches.clone()], [], .Unite)
+    }
+    // A stroke on one side is one of twice the width that is cut at the path.
+    let raw = Stroke { width: s.width * 2.0, side: .Center, ..s.clone() }.raw_outline(path)
+    let band = combine([raw.path.clone(), raw.patches.clone()], [], .Unite)
+    combine([path.clone(), move band], [rule, .NonZero], if s.side == .Inside { .Intersect } else { .MinusBack })
+}
+
+fn Stroke.raw_outline(s: Stroke, path: Path) -> RawOutline {
+    let out = RawOutline {}
+    for contour in path.contours {
+        let curves: Vec<Cubic> = []
+        for i in 0..contour.len() {
+            let curve = contour.curve(i)
+            if !(curve.a == curve.d && curve.b == curve.a && curve.c == curve.a) { curves.push(curve) }
+        }
+        if curves.is_empty() {
+            if s.cap != .Butt && !contour.anchors.is_empty() { s.add_round_dot(contour.anchors[0].point, mut out) }
+            continue
+        }
+        let ruler = Ruler.of(Contour.from_curves(curves, contour.is_closed))
+        if s.dashes.is_empty() || !has_length(s.dashes) { s.add_run(curves, contour.is_closed, 0.0, ruler.length, mut out) } else {
+            for (from, to) in dash_places(s.dashes, s.dash_offset, ruler.length) {
+                // Dots have no length, but still a direction.
+                let part = ruler.between(from, std.num.max(to, from + 0.0001))
+                if !part.is_empty() { s.add_run(part, false, from, ruler.length, mut out) }
+            }
+        }
+        if contour.is_closed { continue }
+        let last = curves.len() - 1
+        s.add_head(s.start, curves[0].a, curves[0].slope(0.0).unit().times(-1.0), mut out)
+        s.add_head(s.end, curves[last].d, curves[last].slope(1.0).unit(), mut out)
+    }
+    out
+}
+
+/// Where the dashes of a line start and end.
+fn dash_places(dashes: [f64], offset: f64, length: f64) -> Vec<(f64, f64)> {
+    let period: f64 = 0.0
+    for dash in dashes { period += std.num.max(dash, 0.0) }
+    // An odd list goes on with lines and gaps swapped.
+    if dashes.len() % 2 != 0 { period = period * 2.0 }
+    let out: Vec<(f64, f64)> = []
+    let at = -std.f64.rem_euclid(offset, period)
+    let index: u64 = 0
+    while at < length && out.len() < 100000 {
+        let next = at + std.num.max(dashes[index % dashes.len()], 0.0)
+        if index % 2 == 0 && (next > 0.0 || (next == at && at >= 0.0)) { out.push((std.num.max(at, 0.0), std.num.min(next, length))) }
+        at = next
+        index += 1
+    }
+    out
+}
+
+/// What an end without a line looks like.
+priv fn Stroke.add_round_dot(s: Stroke, at: Point, mut out: RawOutline) {
+    let bounds = Bounds { left: at.x, top: at.y, right: at.x, bottom: at.y }.grown(s.width * 0.5)
+    out.patches.append(if s.cap == .Square { rectangle(bounds) } else { ellipse(bounds) })
+}
+
+priv fn Stroke.add_head(s: Stroke, arrow: Arrow, end: Point, ahead: Point, mut out: RawOutline) {
+    let size = std.num.max(s.width, 1.0) * s.arrow_scale
+    let side = ahead.turned()
+    let m = Matrix { a: ahead.x * size, b: ahead.y * size, c: side.x * size, d: side.y * size, e: end.x, f: end.y }
+    if arrow == .Circle { out.patches.append(ellipse(Bounds { left: end.x, top: end.y, right: end.x, bottom: end.y }.grown(1.8 * size))); return }
+    for part in arrow_parts(arrow) { add_patch([m.apply(point) for point in part], mut out.patches) }
+}
+
+/// Adds a polygon that goes clockwise, so that patches never cancel each other out.
+priv fn add_patch(points: [Point], mut out: Path) {
+    let patch = polygon(points)
+    out.append(if patch.area() < 0.0 { patch.reversed() } else { move patch })
+}
+
+/// The width of a stroke along one of its lines.
+struct Widths {
+    stroke: Stroke
+    /// How far the start of each curve is from the start of the path, as a share of all of it.
+    from: Vec<f64>
+    share: Vec<f64>
+}
+
+/// Half of the width at a place, on the side that `side` says: -1 for left, and 1 for right.
+priv fn Widths.half(w: Widths, q: Cubic, curve: u64, t: f64, side: f64) -> f64 {
+    if w.stroke.profile.is_empty() { return w.stroke.width * 0.5 }
+    let along = if t <= 0.0 || w.share[curve] <= 0.0 { 0.0 } else if t >= 1.0 { w.share[curve] } else { w.share[curve] * q.length_between(0.0, t) / q.length() }
+    let (left, right) = w.stroke.halves(w.from[curve] + along)
+    if side < 0.0 { left } else { right }
+}
+
+/// Adds the outline of connected curves that start `from` along a path of length `total`.
+priv fn Stroke.add_run(s: Stroke, curves: [Cubic], is_closed: bool, from: f64, total: f64, mut out: RawOutline) {
+    let widths = Widths { stroke: s.clone(), from: [], share: [] }
+    let along = from
+    for curve in curves {
+        let length = if s.profile.is_empty() { 0.0 } else { curve.length() }
+        widths.from.push(along / total)
+        widths.share.push(length / total)
+        along += length
+    }
+    let left = widths.side_of(curves, is_closed, -1.0, mut out.patches)
+    let right = reversed_curves(widths.side_of(curves, is_closed, 1.0, mut out.patches))
+    if left.is_empty() || right.is_empty() { return }
+    if is_closed {
+        out.path.contours.push(Contour.from_curves(left, true))
+        out.path.contours.push(Contour.from_curves(right, true))
+        return
+    }
+    let last = curves.len() - 1
+    s.add_end(curves[last].d, curves[last].slope(1.0).unit(), right[0].a, mut left)
+    for curve in right { left.push(curve) }
+    s.add_end(curves[0].a, curves[0].slope(0.0).unit().times(-1.0), left[0].a, mut left)
+    out.path.contours.push(Contour.from_curves(left, true))
+}
+
+fn reversed_curves(curves: [Cubic]) -> Vec<Cubic> { [curves[curves.len() - 1 - i].reversed() for i in 0..curves.len()] }
+
+fn add_line(to: Point, mut out: Vec<Cubic>) {
+    let from = out[out.len() - 1].d
+    if from != to { out.push(Cubic.line(from, to)) }
+}
+
+/// Adds the cap at the end of a line that goes towards `ahead`, up to the other side at `to`.
+priv fn Stroke.add_end(s: Stroke, end: Point, ahead: Point, to: Point, mut out: Vec<Cubic>) {
+    let half = std.num.max(out[out.len() - 1].d.distance(end), to.distance(end))
+    let (side, tip) = (ahead.turned().times(half), ahead.times(half))
+    match s.cap {
+        .Butt => ()
+        .Square => {
+            add_line(end.minus(side), mut out)
+            add_line(end.minus(side).plus(tip), mut out)
+            add_line(end.plus(side).plus(tip), mut out)
+            add_line(end.plus(side), mut out)
+        }
+        .Round => {
+            add_line(end.minus(side), mut out)
+            add_turn(end, std.f64.PI, mut out)
+        }
+    }
+    add_line(to, mut out)
+}
+
+/// Adds a part of a circle around `center`, from the last point on. An angle above 0 turns from x
+/// towards y.
+fn add_turn(center: Point, angle: f64, mut out: Vec<Cubic>) {
+    let count = std.num.max(std.f64.ceil(std.f64.abs(angle) / (std.f64.PI * 0.5) - 0.000001), 1.0)
+    let step = angle / count
+    let handle = 4.0 / 3.0 * std.f64.tan(step * 0.25)
+    let turn = Matrix.turning(step)
+    let from = out[out.len() - 1].d.minus(center)
+    for _ in 0..count.to_u64() {
+        let to = turn.apply(from)
+        out.push(Cubic {
+            a: center.plus(from), b: center.plus(from).plus(from.turned().times(handle)), c: center.plus(to).minus(to.turned().times(handle)), d: center.plus(to)
+        })
+        from = to
+    }
+}
+
+/// The line next to connected curves on one side, with its corners.
+priv fn Widths.side_of(w: Widths, curves: [Cubic], is_closed: bool, side: f64, mut patches: Path) -> Vec<Cubic> {
+    let out: Vec<Cubic> = []
+    for i in 0..curves.len() {
+        let start = out.len()
+        w.add_beside(curves[i], i, side, mut out, mut patches)
+        if out.len() == start || (i + 1 == curves.len() && !is_closed) { continue }
+        let next = curves[(i + 1) % curves.len()]
+        let (ahead, after) = (curves[i].slope(1.0).unit(), next.slope(0.0).unit())
+        w.stroke.add_corner(curves[i].d, ahead, after, w.half(curves[i], i, 1.0, side), side, mut out)
+    }
+    // The last corner of a closed line ends where the line starts.
+    if is_closed && !out.is_empty() { add_line(out[0].a, mut out) }
+    out
+}
+
+/// Adds the line around the corner at `corner`, up to where the next curve starts.
+priv fn Stroke.add_corner(s: Stroke, corner: Point, ahead: Point, after: Point, half: f64, side: f64, mut out: Vec<Cubic>) {
+    let (turn, along) = (ahead.cross(after), ahead.dot(after))
+    let to = corner.plus(after.turned().times(half * side))
+    if std.f64.abs(turn) < 0.0001 && along > 0.0 { return add_line(to, mut out) }
+    // The outer side is the one the path turns away from.
+    let is_outer = (turn > 0.0) == (side < 0.0)
+    if !is_outer {
+        add_line(corner, mut out)
+        return add_line(to, mut out)
+    }
+    match s.join {
+        .Round => {
+            let angle = std.f64.acos(std.num.clamp(along, -1.0, 1.0))
+            add_turn(corner, if turn > 0.0 { angle } else { -angle }, mut out)
+        }
+        .Miter => {
+            // The length of a corner is one over the sine of half its angle.
+            let sine = std.f64.sqrt(std.num.max((1.0 + along) * 0.5, 0.0))
+            if sine > 0.0001 && 1.0 / sine <= s.miter_limit {
+                add_line(corner.plus(ahead.plus(after).unit().turned().times(half * side / sine)), mut out)
+            }
+        }
+        .Bevel => ()
+    }
+    add_line(to, mut out)
+}
+
+/// Adds the line beside one curve.
+priv fn Widths.add_beside(w: Widths, q: Cubic, curve: u64, side: f64, mut out: Vec<Cubic>, mut patches: Path) {
+    let has_profile = !w.stroke.profile.is_empty()
+    if !out.is_empty() {
+        let ahead = q.slope(0.0).unit()
+        add_line(q.a.plus(ahead.turned().times(w.half(q, curve, 0.0, side) * side)), mut out)
+    }
+    if q.is_straight() && !has_profile {
+        let by = q.d.minus(q.a).unit().turned().times(w.half(q, curve, 0.0, side) * side)
+        return out.push(Cubic.line(q.a.plus(by), q.d.plus(by)))
+    }
+    let tolerance = precision(w.stroke.width)
+    let stops = w.stops_of(q, curve, side)
+    for i in 1..stops.len() {
+        let (from, to) = (stops[i - 1], stops[i])
+        // Where the curve is tighter than the line is wide, its inner side goes backwards.
+        let is_back = w.stretch(q, curve, (from + to) * 0.5, side) < 0.0
+        fit_line(from, to, tolerance, mut out) { t =>
+            let ahead = q.slope(t).unit()
+            let half = w.half(q, curve, t, side) * side
+            let along = if has_profile {
+                let step: f64 = 0.0001
+                let (before, after) = (std.num.max(t - step, from), std.num.min(t + step, to))
+                let by = (w.half(q, curve, after, side) - w.half(q, curve, before, side)) * side / (after - before)
+                ahead.times(q.velocity(t).length() * w.stretch(q, curve, t, side)).plus(ahead.turned().times(by))
+            } else { Point {} }
+            let direction = if along.length() > 0.000001 { along } else if is_back { ahead.times(-1.0) } else { ahead }
+            (q.at(t).plus(ahead.turned().times(half)), direction)
+        }
+        if is_back { w.add_patches(q, curve, from, to, side, mut patches) }
+    }
+}
+
+/// How much faster the line beside a curve is than the curve. Below 0, it goes back.
+priv fn Widths.stretch(w: Widths, q: Cubic, curve: u64, t: f64, side: f64) -> f64 { 1.0 - w.half(q, curve, t, side) * side * q.curvature(t) }
+
+/// Where the line beside a curve has to be cut: where it turns back, and at the points of a profile.
+priv fn Widths.stops_of(w: Widths, q: Cubic, curve: u64, side: f64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    let steps: u64 = 48
+    let before = w.stretch(q, curve, 0.5 / steps.to_f64(), side)
+    for i in 1..steps {
+        let next = w.stretch(q, curve, (i.to_f64() + 0.5) / steps.to_f64(), side)
+        if (next < 0.0) != (before < 0.0) {
+            let (low, high) = ((i.to_f64() - 0.5) / steps.to_f64(), (i.to_f64() + 0.5) / steps.to_f64())
+            for _ in 0..40 {
+                let middle = (low + high) * 0.5
+                if (w.stretch(q, curve, middle, side) < 0.0) == (before < 0.0) { low = middle } else { high = middle }
+            }
+            out.push(high)
+        }
+        before = next
+    }
+    let length = q.length()
+    for point in w.stroke.profile {
+        let along = point.at - w.from[curve]
+        if along <= 0.0 || along >= w.share[curve] { continue }
+        out.push(if q.is_straight() { solve(0.0, 0.0, 1.0, 1.0, along / w.share[curve], 0.0, 1.0) } else { q.go_on(0.0, 1.0, along / w.share[curve] * length, length) })
+    }
+    out.push(1.0)
+    out.sort_by { (a: f64, b: f64) -> std.Ordering => order(a, b) }
+    let kept: Vec<f64> = []
+    for t in out { if kept.is_empty() || t - kept[kept.len() - 1] > 0.0000001 { kept.push(t) } }
+    kept
+}
+
+/// Covers the area between a curve and the part of its side that goes back.
+priv fn Widths.add_patches(w: Widths, q: Cubic, curve: u64, from: f64, to: f64, side: f64, mut patches: Path) {
+    let turn = std.f64.abs(q.length_between(from, to) * q.curvature((from + to) * 0.5))
+    let count = std.num.clamp(std.f64.ceil(turn / 0.15), 2.0, 64.0)
+    for i in 0..count.to_u64() {
+        let (start, end) = (from + (to - from) * i.to_f64() / count, from + (to - from) * (i + 1).to_f64() / count)
+        let (p, r) = (q.at(start), q.at(end))
+        let beside = p.plus(q.slope(start).unit().turned().times(w.half(q, curve, start, side) * side))
+        let next = r.plus(q.slope(end).unit().turned().times(w.half(q, curve, end, side) * side))
+        add_patch([p, r, beside], mut patches)
+        add_patch([r, next, beside], mut patches)
+    }
+}
