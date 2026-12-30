@@ -1,0 +1,186 @@
+/// Shape layers and smart objects of PSD files.
+namespace files
+
+/// The marks of a shape layer. Without a block for the stroke, it only has a fill.
+fn read_marks(d: [u8], l: PsdLayer, patterns: PsdPatterns, bounds: shape.Bounds, resolution: f64) -> Option<Vec<document.Mark>> fails { Error } {
+    let content: Option<Descriptor> = .None
+    for key in ["SoCo", "GdFl", "PtFl"] { if l.block(key) is .Some(part) { let c = part; content = .Some(c.versioned_descriptor(d)?) } }
+    if l.block("vscg") is .Some(part) { let c = part; let _ = c.mark(d)?; content = .Some(c.versioned_descriptor(d)?) }
+    let .Some(fill) = content else { return .None }
+    let out: Vec<document.Mark> = [document.Mark { ink: patterns.content(fill, bounds) }]
+    let .Some(part) = l.block("vstk") else { return .Some(move out) }
+    let c = part
+    let s = c.versioned_descriptor(d)?
+    if !(s.flag("fillEnabled") ?? true) { out.truncate(0) }
+    if !(s.flag("strokeEnabled") ?? false) { return .Some(move out) }
+    let width = s.number("strokeStyleLineWidth") ?? 1.0
+    if s.get("strokeStyleLineWidth") is .Some(value) && value is .Measure { unit, .. } && unit == "#Pnt" { width = width * resolution / 72.0 }
+    let line = shape.Stroke {
+        width, miter_limit: s.number("strokeStyleMiterLimit") ?? 100.0, dash_offset: s.number("strokeStyleLineDashOffset") ?? 0.0
+        cap: match s.choice("strokeStyleLineCapType") ?? "" { "strokeStyleRoundCap" => .Round, "strokeStyleSquareCap" => .Square, _ => .Butt }
+        join: match s.choice("strokeStyleLineJoinType") ?? "" { "strokeStyleRoundJoin" => .Round, "strokeStyleBevelJoin" => .Bevel, _ => .Miter }
+        side: match s.choice("strokeStyleLineAlignment") ?? "" { "strokeStyleAlignInside" => .Inside, "strokeStyleAlignOutside" => .Outside, _ => .Center }
+    }
+    // Dashes are as many times as long as the line is wide.
+    for value in s.list("strokeStyleLineDashSet") { if value is .Measure { value: x, .. } { line.dashes.push(x * width) } else if value is .Number(x) { line.dashes.push(x * width) } }
+    if (line.dashes.all { dash => dash <= 0.0 }) { line.dashes = [] }
+    let ink = if s.object("strokeStyleContent") is .Some(inner) { patterns.content(inner, bounds) } else { document.Ink.Solid(paint.BLACK) }
+    out.push(document.Mark { kind: .Stroke(move line), ink: move ink, opacity: s.share("strokeStyleOpacity", 1.0), blend: s.blend("strokeStyleBlendMode") })
+    .Some(move out)
+}
+
+/// The shape that a program remembers for a path, if it is one of the simple ones and still fits.
+fn read_live(d: [u8], l: PsdLayer, path: shape.Path) -> document.Live fails { Error } {
+    let .Some(part) = l.block("vogk") else { return .None }
+    let c = part
+    let _ = c.word(d)?
+    let list = c.versioned_descriptor(d)?.list("keyDescriptorList")
+    if list.len() != 1 { return .None }
+    let .Object(only) = list[0] else { return .None }
+    let .Some(box) = only.object("keyOriginShapeBBox") else { return .None }
+    let bounds = shape.Bounds { left: box.number("Left") ?? 0.0, top: box.number("Top") ?? 0.0, right: box.number("Rght") ?? 0.0, bottom: box.number("Btom") ?? 0.0 }
+    let radii = only.object("keyOriginRRectRadii") ?? Descriptor {}
+    let live: document.Live = match (only.number("keyOriginType") ?? 0.0).to_u64() {
+        1 | 2 => .Rectangle { bounds, radii: [radii.number(key) ?? 0.0 for key in ["topLeft", "topRight", "bottomRight", "bottomLeft"]], matrix: shape.Matrix {} }
+        5 => .Ellipse { bounds, matrix: shape.Matrix {} }
+        _ => .None
+    }
+    let (have, want) = (path.bounds(), bounds)
+    let is_same = std.f64.abs(have.left - want.left) + std.f64.abs(have.top - want.top) + std.f64.abs(have.right - want.right) + std.f64.abs(have.bottom - want.bottom) < 1.0
+    if is_same { live } else { .None }
+}
+
+/// Whether a shape fits in a shape layer: at most a fill and a stroke above it.
+fn has_psd_shape(drawing: document.Drawing) -> bool {
+    let shown: Vec<document.Mark> = [mark.clone() for mark in drawing.marks if mark.is_visible && mark.ink != .None]
+    if shown.is_empty() || shown.len() > 2 || drawing.path.is_empty() { return false }
+    for i in 0..shown.len() {
+        if shown[i].kind is .Stroke(s) { if !is_plain_stroke(s) || !fits_content(shown[i].ink) { return false } } else {
+            if i > 0 || shown[i].blend != .Normal || shown[i].opacity < 1.0 || !fits_content(shown[i].ink) { return false }
+        }
+    }
+    shown.len() == 1 || !(shown[1].kind is .Fill)
+}
+
+/// Fills with one color have no alpha in PSD files.
+fn fits_content(ink: document.Ink) -> bool { if ink is .Solid(color) { color.a == 1.0 } else { ink != .None } }
+
+/// The blocks for the fill and stroke of a shape.
+fn shape_blocks(drawing: document.Drawing) -> Vec<(str, Vec<u8>)> {
+    let bounds = drawing.path.bounds()
+    let (fill, line): (Option<document.Ink>, Option<document.Mark>) = (.None, .None)
+    for mark in drawing.marks {
+        if !mark.is_visible || mark.ink == .None { continue }
+        if mark.kind is .Fill { fill = .Some(mark.ink.clone()) } else { line = .Some(mark.clone()) }
+    }
+    let has_fill = fill is .Some(_)
+    let (key, content) = ink_content(fill ?? .Solid(paint.BLACK), bounds) ?? ("SoCo", Descriptor {})
+    let body: Vec<u8> = []
+    let .Some(mark) = line else {
+        push_versioned(mut body, content)
+        return [(move key, move body)]
+    }
+    let .Stroke(s) = mark.kind else { return [] }
+    body.push_bytes(std.bytes.of_str(key))
+    push_versioned(mut body, content)
+    let (_, inner) = ink_content(mark.ink, bounds.grown(s.width * 0.5)) ?? ("", Descriptor {})
+    inner.class = match mark.ink { .Gradient(_) => "gradientLayer", .Pattern { .. } => "patternLayer", _ => "solidColorLayer" }
+    let look: Vec<u8> = []
+    push_versioned(mut look, Descriptor { class: "strokeStyle", items: [
+        ("strokeStyleVersion", .Whole(2)), ("strokeEnabled", .Flag(true)), ("fillEnabled", .Flag(has_fill)), ("strokeStyleLineWidth", pixels(s.width)), ("strokeStyleLineDashOffset", pixels(s.dash_offset))
+        ("strokeStyleMiterLimit", .Number(s.miter_limit)), ("strokeStyleLineCapType", choice("strokeStyleLineCapType", match s.cap { .Butt => "strokeStyleButtCap", .Round => "strokeStyleRoundCap", .Square => "strokeStyleSquareCap" }))
+        ("strokeStyleLineJoinType", choice("strokeStyleLineJoinType", match s.join { .Miter => "strokeStyleMiterJoin", .Round => "strokeStyleRoundJoin", .Bevel => "strokeStyleBevelJoin" }))
+        ("strokeStyleLineAlignment", choice("strokeStyleLineAlignment", match s.side { .Center => "strokeStyleAlignCenter", .Inside => "strokeStyleAlignInside", .Outside => "strokeStyleAlignOutside" }))
+        ("strokeStyleScaleLock", .Flag(false)), ("strokeStyleStrokeAdjust", .Flag(false))
+        ("strokeStyleLineDashSet", .List([Value.Measure { unit: "#Nne", value: dash / std.num.max(s.width, 0.001) } for dash in s.dashes]))
+        ("strokeStyleBlendMode", blend_value(mark.blend)), ("strokeStyleOpacity", percent(mark.opacity.to_f64() * 100.0)), ("strokeStyleContent", .Object(move inner)), ("strokeStyleResolution", .Number(72.0))
+    ] })
+    [("vstk", move look), ("vscg", move body)]
+}
+
+/// The file inside of a smart object.
+struct PsdSource { name: str, part: Cursor }
+
+/// The files that smart objects share, by their names in the layers.
+fn read_sources(d: [u8], blocks: [PsdBlock]) -> Map<str, PsdSource> {
+    let out: Map<str, PsdSource> = Map.new()
+    for block in blocks {
+        if block.key != "lnk2" && block.key != "lnkD" && block.key != "lnk3" { continue }
+        let c = block.part
+        while c.left() > 12 { let .Ok(_) = try read_source(d, mut c, mut out) else { break } }
+    }
+    out
+}
+
+priv fn read_source(d: [u8], mut c: Cursor, mut out: Map<str, PsdSource>) fails { Error } {
+    let size = c.long(d)?
+    let inside = c.part(size)?
+    c.at = std.num.min(c.at + (4 - size % 4) % 4, c.end)
+    let kind = inside.mark(d)?
+    let _ = inside.word(d)?
+    let length = inside.byte(d)?
+    let id = narrow_to_text(inside.bytes(d, length)?)
+    let name = inside.wide_text(d)?
+    let _ = inside.take(8)?
+    let count = inside.long(d)?
+    if inside.byte(d)? != 0 { let _ = inside.versioned_descriptor(d)? }
+    // Others are links to files elsewhere.
+    if kind == "liFD" { out.insert(move id, PsdSource { name: move name, part: inside.part(count)? }) }
+}
+
+/// The name of the source of a smart object, and the matrix from the size that it says it has.
+fn read_placement(d: [u8], part: Cursor) -> Option<(str, shape.Bounds, shape.Matrix)> fails { Error } {
+    let c = part
+    let _ = c.mark(d)?
+    let _ = c.word(d)?
+    let v = c.versioned_descriptor(d)?
+    let corners: Vec<f64> = []
+    for value in v.list("Trnf") { if value is .Number(x) { corners.push(x) } }
+    let size = v.object("Sz") ?? Descriptor {}
+    let (width, height) = (size.number("Wdth") ?? 0.0, size.number("Hght") ?? 0.0)
+    if corners.len() != 8 || width <= 0.0 || height <= 0.0 { return .None }
+    let (a, b, c2, e) = (shape.at(corners[0], corners[1]), shape.at(corners[2], corners[3]), shape.at(corners[4], corners[5]), shape.at(corners[6], corners[7]))
+    // Only a slanted box can be shown, and not one in perspective or bent.
+    if a.plus(c2).distance(b.plus(e)) > 0.5 { return .None }
+    if v.object("warp") is .Some(warp) && (warp.choice("warpStyle") ?? "warpNone") != "warpNone" { return .None }
+    let (x, y) = (b.minus(a).times(1.0 / width), e.minus(a).times(1.0 / height))
+    .Some((v.text("Idnt") ?? "", shape.Bounds.of(0.0, 0.0, width, height), shape.Matrix { a: x.x, b: x.y, c: y.x, d: y.y, e: a.x, f: a.y }))
+}
+
+/// The name for a source in a file, which looks like those that others make.
+priv fn source_name(version: u64) -> str {
+    let digits = ""
+    for i in 0..12u64 { digits.push_scalar(std.enc.hex_digit_lower(version >> ((11 - i) * 4).to_u32() & 15).to_u32()) }
+    "5e75e700-0000-4000-8000-$digits"
+}
+
+fn placement_block(p: document.Placed) -> Vec<u8> {
+    let (width, height) = (p.source.view().width.to_f64(), p.source.view().height.to_f64())
+    let corners: Vec<Value> = []
+    for corner in shape.Bounds.of(0.0, 0.0, width, height).corners() { let at = p.matrix.apply(corner); corners.push(.Number(at.x)); corners.push(.Number(at.y)) }
+    let out: Vec<u8> = b"soLD".to_vec()
+    out.push_u32_be(4)
+    push_versioned(mut out, Descriptor { items: [
+        ("Idnt", .Text(source_name(p.version))), ("placed", .Text(source_name(p.version))), ("PgNm", .Whole(1)), ("totalPages", .Whole(1)), ("Crop", .Whole(1)), ("Annt", .Whole(16)), ("Type", .Whole(2))
+        ("Trnf", .List(corners.clone())), ("nonAffineTransform", .List(move corners))
+        ("warp", .Object(Descriptor { class: "warp", items: [("warpStyle", choice("warpStyle", "warpNone")), ("warpValue", .Number(0.0)), ("warpPerspective", .Number(0.0)), ("warpPerspectiveOther", .Number(0.0)), ("warpRotate", choice("Ornt", "Hrzn"))] }))
+        ("Sz", .Object(Descriptor { class: "Pnt", items: [("Wdth", .Number(width)), ("Hght", .Number(height))] })), ("Rslt", .Measure { unit: "#Rsl", value: p.source.view().resolution })
+    ] })
+    out
+}
+
+fn push_source(mut out: Vec<u8>, version: u64, name: str, file: [u8]) {
+    let body: Vec<u8> = b"liFD".to_vec()
+    body.push_u32_be(2)
+    let id = source_name(version)
+    body.push(id.len().to_u8())
+    body.push_bytes(std.bytes.of_str(id))
+    push_wide_text(mut body, "$name.psd")
+    body.push_bytes(b"8BPS8BIM")
+    body.push_u64_be(file.len())
+    body.push(0)
+    body.push_bytes(file)
+    out.push_u64_be(body.len())
+    out.push_bytes(body)
+    while out.len() % 4 != 0 { out.push(0) }
+}

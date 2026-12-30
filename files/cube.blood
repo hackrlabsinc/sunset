@@ -1,0 +1,33 @@
+/// Color tables as .cube files. `paint.parse_cube` reads them.
+namespace files
+
+/// The entries along each side of tables that are made here.
+priv const CUBE_SIDE: u64 = 33
+
+/// What an adjustment does to every color, as a table that other programs can use.
+pub fn cube_of(a: paint.Adjustment) -> paint.ColorTable {
+    if a is .ColorLookup { table, strength } && strength == 100.0 && !table.values.is_empty() { return table.clone() }
+    let last = (CUBE_SIDE - 1).to_f32()
+    let p = paint.Picture.clear(paint.Area { width: CUBE_SIDE * CUBE_SIDE, height: CUBE_SIDE })
+    for i in 0..p.area.pixels() {
+        let color = [i % CUBE_SIDE, i / CUBE_SIDE % CUBE_SIDE, i / CUBE_SIDE / CUBE_SIDE]
+        for k in 0..3u64 { p.pixels[i * 4 + k] = color[k].to_f32() / last }
+        p.pixels[i * 4 + 3] = 1.0
+    }
+    a.apply(mut p)
+    let out = paint.ColorTable { title: a.title(), size: CUBE_SIDE }
+    for i in 0..p.area.pixels() { for k in 0..3u64 { out.values.push(p.pixels[i * 4 + k]) } }
+    out
+}
+
+/// The text of a .cube file.
+pub fn export_cube(table: paint.ColorTable) -> str {
+    let out = ""
+    if !table.title.is_empty() { out.push("TITLE \""); out.push(table.title.replace("\"", "'").replace("\n", " ")); out.push("\"\n") }
+    out.push("${if table.is_line { "LUT_1D_SIZE" } else { "LUT_3D_SIZE" }} ${table.size}\n")
+    if table.low != paint.BLACK || table.high != paint.WHITE {
+        for (word, c) in [("DOMAIN_MIN", table.low), ("DOMAIN_MAX", table.high)] { out.push("$word ${short_number(c.r.to_f64(), 6)} ${short_number(c.g.to_f64(), 6)} ${short_number(c.b.to_f64(), 6)}\n") }
+    }
+    for i in 0..table.values.len() { out.push(short_number(table.values[i].to_f64(), 6)); out.push(if i % 3 == 2 { "\n" } else { " " }) }
+    out
+}

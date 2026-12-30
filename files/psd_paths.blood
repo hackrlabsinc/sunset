@@ -1,0 +1,82 @@
+/// Paths in PSD files, whose points are shares of the document.
+namespace files
+
+struct PsdPath { path: shape.Path, rule: shape.FillRule = .NonZero, is_inverted: bool = false }
+
+priv const SHARE: f64 = 16777216.0
+priv const RECORD: u64 = 26
+
+fn read_psd_path(d: [u8], from: Cursor, width: f64, height: f64) -> PsdPath fails { Error } {
+    let c = from
+    let out = PsdPath { path: shape.Path {} }
+    // Contours of one component make holes in each other. Components join, or cut from what is there.
+    let parts: Vec<(i64, shape.Path)> = []
+    let starts_full = false
+    while c.left() >= RECORD {
+        let record = c.part(RECORD)?
+        let kind = record.short(d)?
+        if kind == 8 { starts_full = record.short(d)? == 1 }
+        if kind == 0 || kind == 3 {
+            let _ = record.short(d)?
+            let how = record.signed_short(d)?
+            if how >= 0 || parts.is_empty() { parts.push((how, shape.Path {})) }
+            let last = parts.len() - 1
+            parts[last].1.contours.push(shape.Contour { anchors: [], is_closed: kind == 0 })
+        }
+        if (kind == 1 || kind == 2 || kind == 4 || kind == 5) && !parts.is_empty() {
+            let points: [shape.Point; 3] = [shape.Point {}; 3]
+            for i in 0..3u64 {
+                let y = record.signed_word(d)?.to_f64() / SHARE * height
+                points[i] = shape.at(record.signed_word(d)?.to_f64() / SHARE * width, y)
+            }
+            let last = parts.len() - 1
+            let contour = parts[last].1.contours.len() - 1
+            let anchor = shape.Anchor { before: points[0], point: points[1], after: points[2], is_smooth: kind == 1 || kind == 4 }
+            parts[last].1.contours[contour].anchors.push(anchor)
+        }
+    }
+    if parts.is_empty() { return out }
+    if parts.len() == 1 || (parts.all { part => part.0 == 0 }) {
+        for part in parts { out.path.append(part.1.clone()) }
+        out.rule = .EvenOdd
+        out.is_inverted = starts_full || (!parts.is_empty() && parts[0].0 == 2)
+        return out
+    }
+    out.is_inverted = starts_full || parts[0].0 == 2
+    for (how, path) in parts {
+        let area = as_union(path, .EvenOdd)
+        out.path.append(if how == 2 && !out.is_inverted { area.reversed() } else { area })
+    }
+    out
+}
+
+fn push_psd_path(mut out: Vec<u8>, path: shape.Path, rule: shape.FillRule, width: f64, height: f64) {
+    let record: Vec<u8> = []
+    record.push_u16_be(6)
+    record.resize_u8(RECORD, 0)
+    record.push_u16_be(8)
+    record.resize_u8(RECORD * 2, 0)
+    out.push_bytes(record)
+    // With `NonZero`, holes go the other way than what they are in.
+    let areas: Vec<f64> = []
+    for contour in path.contours { let lines = shape.Path.of(contour.clone()).flatten(shape.Matrix {}, 0.1); areas.push(if lines.is_empty() { 0.0 } else { signed_area(lines[0]) }) }
+    let largest: f64 = 0.0
+    for area in areas { if std.f64.abs(area) > std.f64.abs(largest) { largest = area } }
+    for i in 0..path.contours.len() {
+        let contour = path.contours[i].clone()
+        if contour.anchors.is_empty() { continue }
+        let head: Vec<u8> = []
+        head.push_u16_be(if contour.is_closed { 0 } else { 3 })
+        head.push_u16_be(contour.anchors.len().to_u16())
+        head.push_u16_be(if rule == .EvenOdd { 0 } else if areas[i] * largest < 0.0 { 2 } else { 1 })
+        head.push_u16_be(1)
+        head.resize_u8(RECORD, 0)
+        out.push_bytes(head)
+        for anchor in contour.anchors {
+            out.push_u16_be((if contour.is_closed { 1 } else { 4 }) + if anchor.is_smooth { 0 } else { 1 })
+            for point in [anchor.before, anchor.point, anchor.after] { push_share(mut out, point.y / height); push_share(mut out, point.x / width) }
+        }
+    }
+}
+
+priv fn push_share(mut out: Vec<u8>, x: f64) { push_signed(mut out, std.f64.round(std.num.clamp(x, -127.0, 127.0) * SHARE).to_i64()) }

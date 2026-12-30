@@ -1,0 +1,157 @@
+/// The trees of named values that PSD files keep their newer features in.
+namespace files
+
+@derive(Eq, Show)
+enum Value {
+    Object(Descriptor)
+    List(Vec<Value>)
+    Number(f64)
+    /// With a unit such as `#Pxl`.
+    Measure { unit: str, value: f64 }
+    Text(str)
+    Choice { kind: str, value: str }
+    Whole(i64)
+    Flag(bool)
+    Raw(Vec<u8>)
+    /// Something that only matters to the program that wrote it.
+    Other
+}
+
+/// Names have no spaces at the end here.
+@derive(Eq, Show)
+struct Descriptor { class: str = "null", items: Vec<(str, Value)> = [] }
+
+fn Descriptor.get(d: Descriptor, key: str) -> Option<view Value> {
+    let items = d.items.view_of()
+    for i in 0..items.len() { if items[i].0 == key { return .Some(items[i].1) } }
+    .None
+}
+
+fn Descriptor.number(d: Descriptor, key: str) -> Option<f64> {
+    match d.get(key)? { .Number(x) => .Some(x), .Measure { value, .. } => .Some(value), .Whole(x) => .Some(x.to_f64()), _ => .None }
+}
+
+fn Descriptor.flag(d: Descriptor, key: str) -> Option<bool> { if d.get(key)? is .Flag(is_on) { .Some(is_on) } else { .None } }
+fn Descriptor.text(d: Descriptor, key: str) -> Option<str> { if d.get(key)? is .Text(text) { .Some(text.clone()) } else { .None } }
+fn Descriptor.choice(d: Descriptor, key: str) -> Option<str> { if d.get(key)? is .Choice { value, .. } { .Some(value.clone()) } else { .None } }
+fn Descriptor.object(d: Descriptor, key: str) -> Option<Descriptor> { if d.get(key)? is .Object(inner) { .Some(inner.clone()) } else { .None } }
+fn Descriptor.list(d: Descriptor, key: str) -> Vec<Value> { if d.get(key) is .Some(found) && found is .List(values) { values.clone() } else { [] } }
+
+fn Descriptor.with(move d: Descriptor, key: str, move value: Value) -> Descriptor { d.items.push((key.clone(), move value)); move d }
+
+fn pixels(x: f64) -> Value { .Measure { unit: "#Pxl", value: x } }
+fn percent(x: f64) -> Value { .Measure { unit: "#Prc", value: x } }
+fn degrees(x: f64) -> Value { .Measure { unit: "#Ang", value: x } }
+fn choice(kind: str, value: str) -> Value { .Choice { kind: kind.clone(), value: value.clone() } }
+
+/// A name, which is either four letters or as long as it says.
+priv fn Cursor.key(mut c: Cursor, d: [u8]) -> str fails { Error } {
+    let size = c.word(d)?
+    narrow_to_text(c.bytes(d, if size == 0 { 4 } else { size })?).trim_end()
+}
+
+priv fn push_key(mut out: Vec<u8>, key: str) {
+    out.push_u32_be(if key.len() <= 4 { 0 } else { key.len().to_u32() })
+    push_padded(mut out, key)
+}
+
+priv fn push_padded(mut out: Vec<u8>, key: str) {
+    out.push_bytes(std.bytes.of_str(key))
+    for _ in key.len()..4u64 { out.push(' ') }
+}
+
+priv const MOST_INSIDE: u64 = 64
+
+fn Cursor.descriptor(mut c: Cursor, d: [u8]) -> Descriptor fails { Error } { c.descriptor_in(d, 0)? }
+
+/// One that comes after the version of the format.
+fn Cursor.versioned_descriptor(mut c: Cursor, d: [u8]) -> Descriptor fails { Error } {
+    if c.word(d)? != 16 { fail unsupported("reading this kind of descriptor") }
+    c.descriptor(d)?
+}
+
+priv fn Cursor.descriptor_in(mut c: Cursor, d: [u8], depth: u64) -> Descriptor fails { Error } {
+    if depth > MOST_INSIDE { fail damaged("its values go too deep") }
+    let _ = c.wide_text(d)?
+    let out = Descriptor { class: c.key(d)? }
+    for _ in 0..c.word(d)? {
+        let key = c.key(d)?
+        out.items.push((move key, c.value(d, depth)?))
+    }
+    out
+}
+
+priv fn Cursor.value(mut c: Cursor, d: [u8], depth: u64) -> Value fails { Error } {
+    if depth > MOST_INSIDE { fail damaged("its values go too deep") }
+    match c.mark(d)? {
+        "Objc" | "GlbO" => .Object(c.descriptor_in(d, depth + 1)?)
+        "VlLs" => {
+            let values: Vec<Value> = []
+            for _ in 0..c.word(d)? { values.push(c.value(d, depth + 1)?) }
+            .List(move values)
+        }
+        "doub" => .Number(c.double(d)?)
+        "UntF" => { let unit = c.mark(d)?; .Measure { unit: move unit, value: c.double(d)? } }
+        "TEXT" => .Text(c.wide_text(d)?)
+        "enum" => { let kind = c.key(d)?; .Choice { kind: move kind, value: c.key(d)? } }
+        "long" => .Whole(c.signed_word(d)?)
+        "comp" => .Whole(c.signed_long(d)?)
+        "bool" => .Flag(c.byte(d)? != 0)
+        "tdta" | "alis" | "Pth" => { let size = c.word(d)?; .Raw(c.bytes(d, size)?) }
+        "type" | "GlbC" => { let _ = c.wide_text(d)?; let _ = c.key(d)?; .Other }
+        "UnFl" => {
+            let unit = c.mark(d)?
+            let values: Vec<Value> = []
+            for _ in 0..c.word(d)? { values.push(.Measure { unit: unit.clone(), value: c.double(d)? }) }
+            .List(move values)
+        }
+        // A list of objects with the numbers of each kind together.
+        "ObAr" => { let _ = c.word(d)?; .Object(c.descriptor_in(d, depth + 1)?) }
+        "obj " => {
+            for _ in 0..c.word(d)? {
+                let kind = c.mark(d)?
+                if kind == "Idnt" || kind == "indx" { let _ = c.word(d)?; continue }
+                let _ = c.wide_text(d)?
+                let _ = c.key(d)?
+                match kind {
+                    "prop" => { let _ = c.key(d)? }
+                    "Enmr" => { let _ = c.key(d)?; let _ = c.key(d)? }
+                    "rele" => { let _ = c.word(d)? }
+                    "name" => { let _ = c.wide_text(d)? }
+                    _ => {}
+                }
+            }
+            .Other
+        }
+        other => fail unsupported("reading values of the kind $other")
+    }
+}
+
+fn push_descriptor(mut out: Vec<u8>, d: Descriptor) {
+    out.push_u32_be(1)
+    out.push_u16_be(0)
+    push_key(mut out, d.class)
+    out.push_u32_be(d.items.len().to_u32())
+    for item in d.items { push_key(mut out, item.0); push_value(mut out, item.1) }
+}
+
+fn push_versioned(mut out: Vec<u8>, d: Descriptor) {
+    out.push_u32_be(16)
+    push_descriptor(mut out, d)
+}
+
+priv fn push_value(mut out: Vec<u8>, value: Value) {
+    match value {
+        .Object(inner) => { out.push_bytes(b"Objc"); push_descriptor(mut out, inner) }
+        .List(values) => { out.push_bytes(b"VlLs"); out.push_u32_be(values.len().to_u32()); for one in values { push_value(mut out, one) } }
+        .Number(x) => { out.push_bytes(b"doub"); push_double(mut out, x) }
+        .Measure { unit, value: x } => { out.push_bytes(b"UntF"); push_padded(mut out, unit); push_double(mut out, x) }
+        // Texts end with a zero.
+        .Text(text) => { out.push_bytes(b"TEXT"); out.push_u32_be((wide_length(text) + 1).to_u32()); push_wide(mut out, text); out.push_u16_be(0) }
+        .Choice { kind, value: name } => { out.push_bytes(b"enum"); push_key(mut out, kind); push_key(mut out, name) }
+        .Whole(x) => { out.push_bytes(b"long"); push_signed(mut out, x) }
+        .Flag(is_on) => { out.push_bytes(b"bool"); out.push(if is_on { 1 } else { 0 }) }
+        .Raw(bytes) => { out.push_bytes(b"tdta"); out.push_u32_be(bytes.len().to_u32()); out.push_bytes(bytes) }
+        .Other => { out.push_bytes(b"long"); out.push_u32_be(0) }
+    }
+}

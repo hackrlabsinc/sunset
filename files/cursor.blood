@@ -1,0 +1,72 @@
+/// Goes through files that have the highest byte of each number first.
+namespace files
+
+/// A part of a file, from `at` to `end`.
+@derive(Copy)
+struct Cursor { at: u64 = 0, end: u64 }
+
+fn Cursor.left(c: Cursor) -> u64 { c.end - c.at }
+
+fn Cursor.take(mut c: Cursor, size: u64) -> u64 fails { Error } {
+    if size > c.end - c.at { fail damaged("it ends too early") }
+    c.at += size
+    c.at - size
+}
+
+/// The next `size` bytes as a part of their own.
+fn Cursor.part(mut c: Cursor, size: u64) -> Cursor fails { Error } {
+    let at = c.take(size)?
+    Cursor { at, end: at + size }
+}
+
+fn Cursor.byte(mut c: Cursor, d: [u8]) -> u64 fails { Error } { d[c.take(1)?].to_u64() }
+fn Cursor.short(mut c: Cursor, d: [u8]) -> u64 fails { Error } { std.bytes.load_u16_be(d, c.take(2)?).to_u64() }
+fn Cursor.word(mut c: Cursor, d: [u8]) -> u64 fails { Error } { std.bytes.load_u32_be(d, c.take(4)?).to_u64() }
+fn Cursor.long(mut c: Cursor, d: [u8]) -> u64 fails { Error } { std.bytes.load_u64_be(d, c.take(8)?) }
+fn Cursor.signed_short(mut c: Cursor, d: [u8]) -> i64 fails { Error } { std.bytes.load_i16_be(d, c.take(2)?).to_i64() }
+fn Cursor.signed_word(mut c: Cursor, d: [u8]) -> i64 fails { Error } { std.bytes.load_i32_be(d, c.take(4)?).to_i64() }
+fn Cursor.signed_long(mut c: Cursor, d: [u8]) -> i64 fails { Error } { std.bytes.load_i64_be(d, c.take(8)?) }
+fn Cursor.double(mut c: Cursor, d: [u8]) -> f64 fails { Error } { std.f64.from_bits(c.long(d)?) }
+fn Cursor.single(mut c: Cursor, d: [u8]) -> f64 fails { Error } { std.f32.from_bits(c.word(d)?.to_u32()).to_f64() }
+
+fn Cursor.bytes(mut c: Cursor, d: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let at = c.take(size)?
+    d[at..at + size].to_vec()
+}
+
+/// Four letters, such as the name of a block.
+fn Cursor.mark(mut c: Cursor, d: [u8]) -> str fails { Error } { narrow_to_text(c.bytes(d, 4)?) }
+
+/// Text with 16 bits for each letter, after their number.
+fn Cursor.wide_text(mut c: Cursor, d: [u8]) -> str fails { Error } {
+    let count = c.word(d)?
+    if count > c.left() / 2 { fail damaged("a name is too long") }
+    wide_to_text(d, c.take(count * 2)?, count)
+}
+
+/// Without the zeros that some programs put at the end.
+fn wide_to_text(d: [u8], from: u64, count: u64) -> str {
+    let units: Vec<u16> = []
+    for i in 0..count { let unit = std.bytes.load_u16_be(d, from + i * 2); if unit != 0 { units.push(unit) } }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+fn push_wide(mut out: Vec<u8>, text: str) { for unit in std.utf16.utf8_to_utf16(text) { out.push_u16_be(unit) } }
+
+/// How many numbers of 16 bits a text needs.
+fn wide_length(text: str) -> u64 { std.utf16.utf8_to_utf16(text).len() }
+
+/// Text with one byte for each letter.
+fn narrow_to_text(d: [u8]) -> str {
+    let out = ""
+    for byte in d { if byte != 0 { out.push_scalar(byte.to_u32()) } }
+    out
+}
+
+fn push_wide_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_be(wide_length(text).to_u32())
+    push_wide(mut out, text)
+}
+
+fn push_signed(mut out: Vec<u8>, x: i64) { out.push_u32_be((if x < 0 { x + 4294967296 } else { x }).to_u32()) }
+fn push_double(mut out: Vec<u8>, x: f64) { out.push_u64_be(x.to_bits()) }

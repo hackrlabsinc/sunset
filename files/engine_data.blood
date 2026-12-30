@@ -1,0 +1,124 @@
+/// The styles of text in PSD files, which are written much like the values of a PDF.
+namespace files
+
+@derive(Eq, Show)
+enum Engine { Number(f64), Flag(bool), Text(str), Name(str), List(Vec<Engine>), Table(Vec<(str, Engine)>) }
+
+/// A value inside of tables. The path has the keys with `/` between them.
+fn Engine.find(e: Engine, path: str) -> Option<view Engine> {
+    let end = path.find("/") ?? path.len()
+    let .Table(items) = e else { return .None }
+    for i in 0..items.len() {
+        if items[i].0 != path[0..end] { continue }
+        return if end == path.len() { .Some(items[i].1) } else { items[i].1.find(path[end + 1..path.len()]) }
+    }
+    .None
+}
+
+fn Engine.number(e: Engine, path: str) -> Option<f64> { if e.find(path)? is .Number(x) { .Some(x) } else { .None } }
+fn Engine.flag(e: Engine, path: str) -> Option<bool> { if e.find(path)? is .Flag(is_on) { .Some(is_on) } else { .None } }
+fn Engine.text(e: Engine, path: str) -> Option<str> { if e.find(path)? is .Text(text) { .Some(text.clone()) } else { .None } }
+fn Engine.len(e: Engine, path: str) -> u64 { if e.find(path) is .Some(found) && found is .List(values) { values.len() } else { 0 } }
+fn Engine.at(e: Engine, path: str, index: u64) -> Option<view Engine> {
+    let .List(values) = e.find(path)? else { return .None }
+    if index < values.len() { .Some(values[index]) } else { .None }
+}
+
+fn read_engine(d: [u8]) -> Option<Engine> {
+    let at: u64 = 0
+    engine_value(d, mut at, 0)
+}
+
+priv fn skip_spaces(d: [u8], mut at: u64) { while at < d.len() && (std.text.is_ascii_space(d[at]) || d[at] == 0) { at += 1 } }
+
+priv fn engine_value(d: [u8], mut at: u64, depth: u64) -> Option<Engine> {
+    skip_spaces(d, mut at)
+    if at >= d.len() || depth > 64 { return .None }
+    if d[at] == '<' && at + 1 < d.len() && d[at + 1] == '<' {
+        at += 2
+        let items: Vec<(str, Engine)> = []
+        loop {
+            skip_spaces(d, mut at)
+            if at >= d.len() { return .None }
+            if d[at] == '>' { at += 2; return .Some(.Table(move items)) }
+            if d[at] != '/' { return .None }
+            let key = engine_word(d, mut at)
+            items.push((key[1..key.len()].clone(), engine_value(d, mut at, depth + 1)?))
+        }
+    }
+    if d[at] == '[' {
+        at += 1
+        let values: Vec<Engine> = []
+        loop {
+            skip_spaces(d, mut at)
+            if at >= d.len() { return .None }
+            if d[at] == ']' { at += 1; return .Some(.List(move values)) }
+            values.push(engine_value(d, mut at, depth + 1)?)
+        }
+    }
+    if d[at] == '(' { return .Some(.Text(engine_text(d, mut at)?)) }
+    let word = engine_word(d, mut at)
+    if word == "true" || word == "false" { return .Some(.Flag(word == "true")) }
+    if word.starts_with("/") { return .Some(.Name(word[1..word.len()].clone())) }
+    let numbers = numbers_of(word)
+    if numbers.is_empty() { .None } else { .Some(.Number(numbers[0])) }
+}
+
+/// Up to the next space or bracket.
+priv fn engine_word(d: [u8], mut at: u64) -> str {
+    let start = at
+    at += 1
+    while at < d.len() && !std.text.is_ascii_space(d[at]) && d[at] != '/' && d[at] != '<' && d[at] != '>' && d[at] != '[' && d[at] != ']' && d[at] != '(' { at += 1 }
+    narrow_to_text(d[start..at])
+}
+
+/// Text with 16 bits for each letter, where a backslash comes before brackets and itself.
+priv fn engine_text(d: [u8], mut at: u64) -> Option<str> {
+    let bytes: Vec<u8> = []
+    at += 1
+    while at < d.len() && d[at] != ')' {
+        if d[at] == '\\' { at += 1 }
+        if at < d.len() { bytes.push(d[at]) }
+        at += 1
+    }
+    if at >= d.len() { return .None }
+    at += 1
+    if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { return .Some(wide_to_text(bytes, 2, bytes.len() / 2 - 1)) }
+    .Some(narrow_to_text(bytes))
+}
+
+fn push_engine(mut out: Vec<u8>, e: Engine, depth: u64) {
+    match e {
+        .Number(x) => out.push_bytes(std.bytes.of_str(short_number(x, 5)))
+        .Flag(is_on) => out.push_bytes(std.bytes.of_str("$is_on"))
+        .Name(name) => out.push_bytes(std.bytes.of_str("/$name"))
+        .Text(text) => {
+            let wide: Vec<u8> = [0xfe, 0xff]
+            push_wide(mut wide, text)
+            out.push('(')
+            for byte in wide { if byte == '(' || byte == ')' || byte == '\\' { out.push('\\') }; out.push(byte) }
+            out.push(')')
+        }
+        .List(values) => {
+            out.push('[')
+            for value in values { out.push(' '); push_engine(mut out, value, depth) }
+            out.push_bytes(b" ]")
+        }
+        .Table(items) => {
+            push_line(mut out, depth)
+            out.push_bytes(b"<<")
+            for item in items {
+                push_line(mut out, depth + 1)
+                out.push_bytes(std.bytes.of_str("/${item.0} "))
+                push_engine(mut out, item.1, depth + 1)
+            }
+            push_line(mut out, depth)
+            out.push_bytes(b">>")
+        }
+    }
+}
+
+priv fn push_line(mut out: Vec<u8>, depth: u64) {
+    out.push('\n')
+    for _ in 0..depth { out.push('\t') }
+}

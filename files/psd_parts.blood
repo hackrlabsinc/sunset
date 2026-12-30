@@ -1,0 +1,296 @@
+/// The parts that PSD files are made of, and their packed pixels.
+namespace files
+
+/// PSB is the same with longer sizes.
+@derive(Copy)
+struct PsdHeader { is_large: bool, channels: u64, width: u64, height: u64, bits: u64, mode: u64 }
+
+const PSD_BITMAP: u64 = 0
+const PSD_GRAY: u64 = 1
+const PSD_INDEXED: u64 = 2
+const PSD_RGB: u64 = 3
+const PSD_CMYK: u64 = 4
+const PSD_MULTICHANNEL: u64 = 7
+const PSD_DUOTONE: u64 = 8
+const PSD_LAB: u64 = 9
+
+/// A channel of a layer. Colors count from 0, -1 is the alpha, and -2 and -3 are masks.
+@derive(Copy)
+struct PsdChannel { id: i64, part: Cursor }
+
+struct PsdBlock { key: str, part: Cursor }
+
+struct PsdMask { area: paint.Area, outside: u8, is_on: bool, is_linked: bool, is_rendered: bool, density: f32 = 1.0, feather: f32 = 0.0, path_density: f32 = 1.0, path_feather: f32 = 0.0, real: Option<paint.Area> = .None, real_outside: u8 = 0 }
+
+struct PsdLayer {
+    area: paint.Area
+    channels: Vec<PsdChannel> = []
+    blend: str
+    opacity: u8
+    is_clipped: bool
+    flags: u64
+    mask: Option<PsdMask> = .None
+    name: str = ""
+    blocks: Vec<PsdBlock> = []
+}
+
+struct PsdFile {
+    header: PsdHeader
+    colors: Cursor
+    resources: Vec<(u64, Cursor)> = []
+    layers: Vec<PsdLayer> = []
+    blocks: Vec<PsdBlock> = []
+    /// Whether the first extra channel of the merged picture is its alpha.
+    has_alpha: bool = false
+    merged: Cursor
+}
+
+fn PsdLayer.block(l: PsdLayer, key: str) -> Option<Cursor> { find_block(l.blocks, key) }
+
+fn PsdLayer.either_block(l: PsdLayer, key: str, other: str) -> Option<Cursor> {
+    let found = l.block(key)
+    if found is .Some(_) { found } else { l.block(other) }
+}
+
+fn find_block(blocks: [PsdBlock], key: str) -> Option<Cursor> { for block in blocks { if block.key == key { return .Some(block.part) } }; .None }
+
+fn PsdFile.resource(f: PsdFile, id: u64) -> Option<Cursor> { for (known, part) in f.resources { if known == id { return .Some(part) } }; .None }
+
+fn is_psd(d: [u8]) -> bool { starts_with(d, b"8BPS\0\x01") || starts_with(d, b"8BPS\0\x02") }
+
+fn read_psd_parts(d: [u8]) -> PsdFile fails { Error } {
+    let c = Cursor { at: 4, end: d.len() }
+    let is_large = c.short(d)? == 2
+    let _ = c.take(6)?
+    let channels = c.short(d)?
+    let height = c.word(d)?
+    let width = c.word(d)?
+    let header = PsdHeader { is_large, channels, width, height, bits: c.short(d)?, mode: c.short(d)? }
+    check_size(width, height)?
+    if channels == 0 || channels > 56 { fail damaged("the number of channels makes no sense") }
+    if header.bits != 1 && header.bits != 8 && header.bits != 16 && header.bits != 32 { fail unsupported("opening a PSD with ${header.bits} bits for each color") }
+    let size = c.word(d)?
+    let f = PsdFile { header, colors: c.part(size)?, merged: Cursor { end: 0 } }
+    let resources = c.size_part(d, false)?
+    f.read_resources(d, resources)?
+    let layers = c.size_part(d, is_large)?
+    f.merged = c
+    if layers.left() == 0 { return f }
+    let inside = layers.size_part(d, is_large)?
+    if inside.left() > 0 { f.read_layers(d, inside)? }
+    if layers.left() >= 4 {
+        let skip = layers.word(d)?
+        if skip > layers.left() { return f }
+        layers.at += skip
+        f.blocks = read_blocks(d, layers, is_large, 4)
+        // Documents with more than 8 bits have their layers here.
+        for key in ["Lr16", "Lr32", "Layr"] { if find_block(f.blocks, key) is .Some(part) && f.layers.is_empty() { f.read_layers(d, part)? } }
+    }
+    f
+}
+
+/// A part after its size, which has 8 bytes for some parts of PSB files.
+priv fn Cursor.size_part(mut c: Cursor, d: [u8], is_wide: bool) -> Cursor fails { Error } {
+    let size = if is_wide { c.long(d)? } else { c.word(d)? }
+    c.part(size)?
+}
+
+priv fn PsdFile.read_resources(mut f: PsdFile, d: [u8], from: Cursor) fails { Error } {
+    let c = from
+    while c.left() >= 12 {
+        let _ = c.mark(d)?
+        let id = c.short(d)?
+        let name = c.byte(d)?
+        let _ = c.take(name + (name + 1) % 2)?
+        let size = c.word(d)?
+        f.resources.push((id, c.part(size)?))
+        if size % 2 == 1 && c.left() > 0 { c.at += 1 }
+    }
+}
+
+/// Blocks with names, up to the end or the first one that makes no sense.
+priv fn read_blocks(d: [u8], from: Cursor, is_large: bool, step: u64) -> Vec<PsdBlock> {
+    let out: Vec<PsdBlock> = []
+    let c = from
+    while c.left() >= 12 {
+        let mark = narrow_to_text(d[c.at..c.at + 4])
+        // Some programs leave gaps between blocks.
+        if mark != "8BIM" && mark != "8B64" { c.at += 1; continue }
+        let key = narrow_to_text(d[c.at + 4..c.at + 8])
+        c.at += 8
+        let is_wide = is_large && match key.clone() { "LMsk" | "Lr16" | "Lr32" | "Layr" | "Mt16" | "Mt32" | "Mtrn" | "Alph" | "FMsk" | "lnk2" | "FEid" | "FXid" | "PxSD" => true, _ => false }
+        if c.left() < if is_wide { 8 } else { 4 } { break }
+        let size = if is_wide { std.bytes.load_u64_be(d, c.at) } else { std.bytes.load_u32_be(d, c.at).to_u64() }
+        c.at += if is_wide { 8 } else { 4 }
+        if size > c.left() { break }
+        out.push(PsdBlock { key: move key, part: Cursor { at: c.at, end: c.at + size } })
+        c.at = std.num.min(c.at + (size + step - 1) / step * step, c.end)
+    }
+    out
+}
+
+fn Cursor.area(mut c: Cursor, d: [u8]) -> paint.Area fails { Error } {
+    let (top, left, bottom, right) = (c.signed_word(d)?, c.signed_word(d)?, c.signed_word(d)?, c.signed_word(d)?)
+    let area = paint.Area.between(left, top, right, bottom)
+    if !area.is_empty() { check_size(area.width, area.height)? }
+    area
+}
+
+priv fn PsdFile.read_layers(mut f: PsdFile, d: [u8], from: Cursor) fails { Error } {
+    let c = from
+    if c.left() < 2 { return }
+    let count = c.signed_short(d)?
+    f.has_alpha = count < 0
+    let sizes: Vec<Vec<(i64, u64)>> = []
+    for _ in 0..std.num.max(count, -count) {
+        let area = c.area(d)?
+        let own: Vec<(i64, u64)> = []
+        for _ in 0..c.short(d)? { let id = c.signed_short(d)?; own.push((id, if f.header.is_large { c.long(d)? } else { c.word(d)? })) }
+        let _ = c.mark(d)?
+        let layer = PsdLayer { area, blend: c.mark(d)?, opacity: c.byte(d)?.to_u8(), is_clipped: c.byte(d)? != 0, flags: c.byte(d)? }
+        let _ = c.take(1)?
+        let extra = c.size_part(d, false)?
+        let mask = extra.size_part(d, false)?
+        if mask.left() >= 18 { layer.mask = .Some(read_mask(d, mask)?) }
+        let _ = extra.size_part(d, false)?
+        let length = extra.byte(d)?
+        layer.name = narrow_to_text(extra.bytes(d, length)?)
+        extra.at = std.num.min(extra.at + (3 - length % 4), extra.end)
+        layer.blocks = read_blocks(d, extra, f.header.is_large, 2)
+        if layer.block("luni") is .Some(part) { let name = part; layer.name = name.wide_text(d)? }
+        f.layers.push(move layer)
+        sizes.push(move own)
+    }
+    for i in 0..sizes.len() { for (id, size) in sizes[i] { f.layers[i].channels.push(PsdChannel { id, part: c.part(size)? }) } }
+}
+
+priv fn read_mask(d: [u8], from: Cursor) -> PsdMask fails { Error } {
+    let c = from
+    let area = c.area(d)?
+    let outside = c.byte(d)?.to_u8()
+    let flags = c.byte(d)?
+    let out = PsdMask { area, outside, is_on: flags & 2 == 0, is_linked: flags & 1 == 0, is_rendered: flags & 8 != 0 }
+    if flags & 16 != 0 && c.left() > 0 {
+        let has = c.byte(d)?
+        if has & 1 != 0 { out.density = c.byte(d)?.to_f32() / 255.0 }
+        if has & 2 != 0 { out.feather = c.double(d)?.to_f32() }
+        if has & 4 != 0 { out.path_density = c.byte(d)?.to_f32() / 255.0 }
+        if has & 8 != 0 { out.path_feather = c.double(d)?.to_f32() }
+    }
+    // With a path too, the one that was painted comes second.
+    if c.left() >= 18 {
+        let _ = c.byte(d)?
+        out.real_outside = c.byte(d)?.to_u8()
+        out.real = .Some(c.area(d)?)
+    }
+    out
+}
+
+/// The bytes of a row.
+fn psd_stride(width: u64, bits: u64) -> u64 { (width * bits + 7) / 8 }
+
+/// Some rows of one channel, with the highest byte of each number first. What is missing is 0.
+fn unpack_plane(d: [u8], from: Cursor, width: u64, height: u64, bits: u64, is_large: bool) -> Vec<u8> {
+    let c = from
+    if c.left() < 2 { return Vec.filled(psd_stride(width, bits) * height, 0) }
+    let packing = std.bytes.load_u16_be(d, c.at).to_u64()
+    c.at += 2
+    unpack_rows(d, c, width, height, bits, packing, if is_large { 4 } else { 2 })
+}
+
+/// `wide` is how many bytes the length of a packed row has.
+fn unpack_rows(d: [u8], from: Cursor, width: u64, height: u64, bits: u64, packing: u64, wide: u64) -> Vec<u8> {
+    let stride = psd_stride(width, bits)
+    let size = stride * height
+    let out: Vec<u8> = Vec.with_capacity(size)
+    if packing == 0 { out.push_bytes(d[from.at..std.num.min(from.at + size, from.end)]) }
+    if packing == 1 && from.left() >= height * wide {
+        let at = from.at + height * wide
+        for y in 0..height {
+            let place = from.at + y * wide
+            let length = if wide == 2 { std.bytes.load_u16_be(d, place).to_u64() } else { std.bytes.load_u32_be(d, place).to_u64() }
+            let end = std.num.min(at + length, from.end)
+            out.push_bytes(unpack_bits(d[at..end], stride))
+            out.resize_u8((y + 1) * stride, 0)
+            at = end
+        }
+    }
+    if packing == 2 || packing == 3 {
+        let _ = try std.compress.deflate.inflate_zlib_prefix_into(d[from.at..from.end], std.compress.deflate.Options { max_out: size, size_hint: size, max_blocks: std.u64.MAX }, mut out)
+    }
+    out.resize_u8(size, 0)
+    if packing == 3 {
+        if bits == 32 { undo_float_predictor(mut out, stride, 1, 4); swap_bytes(mut out, 4) } else if bits == 16 { swap_bytes(mut out, 2); undo_predictor(mut out, stride, 1, 2); swap_bytes(mut out, 2) } else { undo_predictor(mut out, stride, 1, 1) }
+    }
+    out
+}
+
+/// Bytes that repeat become shorter.
+fn pack_bits(row: [u8], mut out: Vec<u8>) {
+    // Where bytes start that aren't written yet.
+    let (at, plain): (u64, u64) = (0, 0)
+    while at < row.len() {
+        let end = at + 1
+        while end < row.len() && end - at < 128 && row[end] == row[at] { end += 1 }
+        // Two of a kind are as short without a run.
+        if end - at >= 3 {
+            push_plain(row[plain..at], mut out)
+            out.push((257 - (end - at)).to_u8())
+            out.push(row[at])
+            plain = end
+        }
+        at = end
+    }
+    push_plain(row[plain..row.len()], mut out)
+}
+
+priv fn push_plain(d: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < d.len() {
+        let count = std.num.min(d.len() - at, 128)
+        out.push((count - 1).to_u8())
+        out.push_bytes(d[at..at + count])
+        at += count
+    }
+}
+
+/// The value of one number in a plane, with 16 bits.
+@inline(always)
+priv fn plane_word(plane: [u8], i: u64, bits: u64, is_light: bool) -> u16 {
+    if bits == 8 { return plane[i].to_u16() * 257 }
+    if bits == 16 { return std.bytes.load_u16_be(plane, i * 2) }
+    let value = std.f32.from_bits(std.bytes.load_u32_be(plane, i * 4))
+    paint.to_word(if is_light { encode_light(value) } else { value })
+}
+
+/// Puts planes together. A plane that is missing is empty: full for alpha, and 0 for colors.
+fn join_planes(planes: [Vec<u8>], width: u64, height: u64, bits: u64, colors: u64) -> Samples needs { std.tasks.Tasks } {
+    let count = planes.len()
+    let row = width * count
+    if bits == 8 {
+        let out: Vec<u8> = Vec.filled(row * height, 0)
+        std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), row * 16) { block, mut part =>
+            let from = block * 16 * width
+            for k in 0..count {
+                let plane = planes[k].view_of()
+                if plane.is_empty() { if k >= colors { for i in 0..part.len() / count { part[i * count + k] = 255 } }; continue }
+                for i in 0..part.len() / count { part[i * count + k] = plane[from + i] }
+            }
+        }
+        return .Bytes(move out)
+    }
+    let out: Vec<u16> = Vec.filled(row * height, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), row * 16) { block, mut part =>
+        let from = block * 16 * width
+        for k in 0..count {
+            let plane = planes[k].view_of()
+            if plane.is_empty() { if k >= colors { for i in 0..part.len() / count { part[i * count + k] = 65535 } }; continue }
+            // Pictures with 32 bits have linear light.
+            for i in 0..part.len() / count { part[i * count + k] = plane_word(plane, from + i, bits, k < colors) }
+        }
+    }
+    .Words(move out)
+}
+
+/// The numbers of a mask from 0 to 1.
+fn plane_values(plane: [u8], bits: u64) -> Vec<f32> { [paint.from_word(plane_word(plane, i, bits, false)) for i in 0..plane.len() * 8 / bits] }

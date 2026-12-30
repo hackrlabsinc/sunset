@@ -1,0 +1,342 @@
+/// Blend modes, inks and effects as PSD files have them.
+namespace files
+
+/// The names in layers, and those in descriptors.
+priv const PSD_BLENDS: [(str, str, paint.Blend); 28] = [
+    ("pass", "passThrough", .PassThrough), ("norm", "Nrml", .Normal), ("diss", "Dslv", .Dissolve), ("dark", "Drkn", .Darken), ("mul ", "Mltp", .Multiply), ("idiv", "CBrn", .ColorBurn)
+    ("lbrn", "linearBurn", .LinearBurn), ("dkCl", "darkerColor", .DarkerColor), ("lite", "Lghn", .Lighten), ("scrn", "Scrn", .Screen), ("div ", "CDdg", .ColorDodge), ("lddg", "linearDodge", .LinearDodge)
+    ("lgCl", "lighterColor", .LighterColor), ("over", "Ovrl", .Overlay), ("sLit", "SftL", .SoftLight), ("hLit", "HrdL", .HardLight), ("vLit", "vividLight", .VividLight), ("lLit", "linearLight", .LinearLight)
+    ("pLit", "pinLight", .PinLight), ("hMix", "hardMix", .HardMix), ("diff", "Dfrn", .Difference), ("smud", "Xclu", .Exclusion), ("fsub", "blendSubtraction", .Subtract), ("fdiv", "blendDivide", .Divide)
+    ("hue ", "H", .Hue), ("sat ", "Strt", .Saturation), ("colr", "Clr", .Color), ("lum ", "Lmns", .Luminosity)
+]
+
+fn blend_from_mark(mark: str) -> paint.Blend { for (known, _, blend) in PSD_BLENDS { if known == mark { return blend } }; .Normal }
+fn blend_mark(blend: paint.Blend) -> str { for (mark, _, known) in PSD_BLENDS { if known == blend { return mark.clone() } }; "norm" }
+
+fn Descriptor.blend(d: Descriptor, key: str) -> paint.Blend {
+    let .Some(name) = d.choice(key) else { return .Normal }
+    for (_, known, blend) in PSD_BLENDS { if known == name { return blend } }
+    .Normal
+}
+
+fn blend_value(blend: paint.Blend) -> Value {
+    for (_, name, known) in PSD_BLENDS { if known == blend { return choice("BlnM", name) } }
+    choice("BlnM", "Nrml")
+}
+
+fn Descriptor.share(d: Descriptor, key: str, otherwise: f32) -> f32 { ((d.number(key) ?? otherwise.to_f64() * 100.0) / 100.0).to_f32() }
+
+/// A share from 0 to 1 of a number that goes to `most`.
+priv fn Descriptor.part(d: Descriptor, key: str, most: f64) -> f32 { std.num.clamp((d.number(key) ?? 0.0) / most, 0.0, 1.0).to_f32() }
+
+/// A color in any of the ways that descriptors have.
+fn color_from(d: Descriptor) -> paint.Color {
+    match d.class {
+        "Grsc" => { let gray = 1.0 - d.part("Gry", 100.0); paint.Color { r: gray, g: gray, b: gray } }
+        "CMYC" => { let k = 1.0 - d.part("Blck", 100.0); paint.Color { r: (1.0 - d.part("Cyn", 100.0)) * k, g: (1.0 - d.part("Mgnt", 100.0)) * k, b: (1.0 - d.part("Ylw", 100.0)) * k } }
+        "LbCl" => { let c = lab_to_rgb((d.number("Lmnc") ?? 0.0).to_f32(), (d.number("A") ?? 0.0).to_f32(), (d.number("B") ?? 0.0).to_f32()); paint.Color { r: c[0], g: c[1], b: c[2] } }
+        "HSBC" => {
+            let (hue, saturation, value) = ((d.number("H") ?? 0.0) / 60.0, d.part("Strt", 100.0), d.part("Brgh", 100.0))
+            hsv_color(hue, saturation, value)
+        }
+        _ => {
+            if d.number("redFloat") is .Some(_) { return paint.Color { r: d.part("redFloat", 1.0), g: d.part("greenFloat", 1.0), b: d.part("blueFloat", 1.0) } }
+            paint.Color { r: d.part("Rd", 255.0), g: d.part("Grn", 255.0), b: d.part("Bl", 255.0) }
+        }
+    }
+}
+
+/// The hue goes from 0 to 6.
+fn hsv_color(hue: f64, saturation: f32, value: f32) -> paint.Color {
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let raw = [5.0f64, 3.0, 1.0][k] + hue
+        let turn = raw - std.f64.floor(raw / 6.0) * 6.0
+        out[k] = value - value * saturation * std.num.clamp(std.num.min(turn, 4.0 - turn), 0.0, 1.0).to_f32()
+    }
+    paint.Color { r: out[0], g: out[1], b: out[2] }
+}
+
+fn color_value(color: paint.Color) -> Value {
+    .Object(Descriptor { class: "RGBC", items: [("Rd", .Number(color.r.to_f64() * 255.0)), ("Grn", .Number(color.g.to_f64() * 255.0)), ("Bl", .Number(color.b.to_f64() * 255.0))] })
+}
+
+fn Descriptor.color(d: Descriptor, key: str) -> paint.Color { if d.object(key) is .Some(inner) { color_from(inner) } else { paint.BLACK } }
+
+/// Stops of a gradient, whose colors and opacities are apart in PSD files.
+fn gradient_stops(d: Descriptor) -> Vec<paint.Stop> {
+    let (colors, alphas): (Vec<paint.Stop>, Vec<paint.Stop>) = ([], [])
+    for value in d.list("Clrs") {
+        let .Object(stop) = value else { continue }
+        let color = match stop.choice("Type") ?? "UsrS" { "FrgC" => paint.BLACK, "BckC" => paint.WHITE, _ => stop.color("Clr") }
+        colors.push(paint.Stop { at: stop.part("Lctn", 4096.0), color, middle: stop.share("Mdpn", 0.5) })
+    }
+    for value in d.list("Trns") {
+        let .Object(stop) = value else { continue }
+        alphas.push(paint.Stop { at: stop.part("Lctn", 4096.0), color: paint.Color { a: stop.share("Opct", 1.0) }, middle: stop.share("Mdpn", 0.5) })
+    }
+    join_stops(move colors, move alphas)
+}
+
+/// Stops that have both, at every place where one of them changes.
+fn join_stops(move colors: Vec<paint.Stop>, move alphas: Vec<paint.Stop>) -> Vec<paint.Stop> {
+    if colors.is_empty() { colors = [paint.Stop { at: 0.0, color: paint.BLACK }, paint.Stop { at: 1.0, color: paint.WHITE }] }
+    colors.sort_by { a, b => a.at.cmp(b.at) }
+    alphas.sort_by { a, b => a.at.cmp(b.at) }
+    if (alphas.all { stop => stop.color.a == 1.0 }) { return colors }
+    // One of the lists alone keeps its middles.
+    if (alphas.all { stop => stop.color.a == alphas[0].color.a }) { return [paint.Stop { color: stop.color.with_alpha(alphas[0].color.a), ..stop } for stop in colors] }
+    let both = [paint.Gradient { stops: move colors }, paint.Gradient { stops: move alphas }]
+    let places: Vec<f32> = []
+    for g in both { for i in 0..g.stops.len() { places.push(g.stops[i].at); if i + 1 < g.stops.len() && g.stops[i].middle != 0.5 { places.push(g.stops[i].at + (g.stops[i + 1].at - g.stops[i].at) * g.stops[i].middle) } } }
+    places.sort_by { a, b => a.cmp(b) }
+    let out: Vec<paint.Stop> = []
+    for at in places {
+        if out.len() > 0 && out[out.len() - 1].at == at { continue }
+        out.push(paint.Stop { at, color: both[0].color_at(at).with_alpha(both[1].color_at(at).a) })
+    }
+    out
+}
+
+fn gradient_value(g: paint.Gradient) -> Value {
+    let (colors, alphas): (Vec<Value>, Vec<Value>) = ([], [])
+    for stop in g.stops {
+        let place = Value.Whole(std.f32.round(stop.at * 4096.0).to_i64())
+        let middle = Value.Whole(std.f32.round(stop.middle * 100.0).to_i64())
+        colors.push(.Object(Descriptor { class: "Clrt", items: [("Clr", color_value(stop.color)), ("Type", choice("Clry", "UsrS")), ("Lctn", place.clone()), ("Mdpn", middle.clone())] }))
+        alphas.push(.Object(Descriptor { class: "TrnS", items: [("Opct", percent(stop.color.a.to_f64() * 100.0)), ("Lctn", move place), ("Mdpn", move middle)] }))
+    }
+    .Object(Descriptor { class: "Grdn", items: [("Nm", .Text("Gradient")), ("GrdF", choice("GrdF", "CstS")), ("Intr", .Number(4096.0)), ("Clrs", .List(move colors)), ("Trns", .List(move alphas))] })
+}
+
+priv const GRADIENT_NAMES: [(str, paint.GradientKind); 5] = [("Lnr", .Linear), ("Rdl", .Radial), ("Angl", .Angle), ("Rflc", .Reflected), ("Dmnd", .Diamond)]
+
+/// How far a gradient goes through the middle of a box at an angle, so that it reaches the corners.
+priv fn gradient_way(degrees: f64, bounds: shape.Bounds) -> shape.Point {
+    let turn = degrees * std.f64.PI / 180.0
+    let ahead = shape.at(std.f64.cos(turn), -std.f64.sin(turn))
+    ahead.times(std.f64.abs(ahead.x) * bounds.width() + std.f64.abs(ahead.y) * bounds.height())
+}
+
+/// The gradient of a fill, stroke or effect for something with these bounds.
+fn gradient_from(d: Descriptor, bounds: shape.Bounds) -> Option<paint.Gradient> {
+    let inner = d.object("Grad")?
+    let kind = paint.GradientKind.Linear
+    let name = d.choice("Type") ?? "Lnr"
+    for (known, other) in GRADIENT_NAMES { if known == name { kind = other } }
+    let way = gradient_way(d.number("Angl") ?? 90.0, bounds).times((d.number("Scl") ?? 100.0) / 100.0)
+    let offset = d.object("Ofst") ?? Descriptor {}
+    let center = bounds.center().plus(shape.at((offset.number("Hrzn") ?? 0.0) / 100.0 * bounds.width(), (offset.number("Vrtc") ?? 0.0) / 100.0 * bounds.height()))
+    let from = if kind == .Linear { center.minus(way.times(0.5)) } else { center }
+    let to = center.plus(way.times(0.5))
+    let g = paint.Gradient { kind, stops: gradient_stops(inner), from, to, is_reversed: d.flag("Rvrs") ?? false, has_dither: d.flag("Dthr") ?? true }
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return .Some(paint.Gradient { from: shape.at(0.0, 0.5), to: shape.at(1.0, 0.5), ..g }) }
+    .Some(in_shares(g, bounds))
+}
+
+priv fn percent_of(x: f64, whole: f64) -> f64 { if whole > 0.0 { x / whole * 100.0 } else { 0.0 } }
+
+/// The items that say where a gradient goes.
+fn gradient_items(g: paint.Gradient, bounds: shape.Bounds) -> Vec<(str, Value)> {
+    let whole = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), bounds)
+    let (from, to) = (whole.apply(g.from), whole.apply(g.to))
+    let center = if g.kind == .Linear { from.mix(to, 0.5) } else { from }
+    let way = to.minus(center).times(2.0)
+    let angle = std.f64.atan2(-way.y, way.x) * 180.0 / std.f64.PI
+    let usual = gradient_way(angle, bounds).length()
+    let away = center.minus(bounds.center())
+    let name = "Lnr"
+    for (known, other) in GRADIENT_NAMES { if g.kind == other { name = known.clone() } }
+    [
+        ("Grad", gradient_value(g)), ("Dthr", .Flag(g.has_dither)), ("Rvrs", .Flag(g.is_reversed)), ("Angl", degrees(angle)), ("Type", choice("GrdT", name)), ("Algn", .Flag(true))
+        ("Scl", percent(percent_of(way.length(), usual)))
+        ("Ofst", .Object(Descriptor { class: "Pnt", items: [("Hrzn", percent(percent_of(away.x, bounds.width()))), ("Vrtc", percent(percent_of(away.y, bounds.height())))] }))
+    ]
+}
+
+/// What inks need to know about the file: which pattern has which name.
+struct PsdPatterns { ids: Map<str, u64> = Map.new() }
+
+fn PsdPatterns.ink(p: PsdPatterns, d: Descriptor) -> document.Ink {
+    let inner = d.object("Ptrn") ?? return .None
+    let id = p.ids.get(inner.text("Idnt") ?? "") ?? return .None
+    .Pattern { id, scale: (d.number("Scl") ?? 100.0) / 100.0, angle: -(d.number("Angl") ?? 0.0) }
+}
+
+/// The ink of a fill layer or of the content of a stroke.
+fn PsdPatterns.content(p: PsdPatterns, d: Descriptor, bounds: shape.Bounds) -> document.Ink {
+    if d.object("Clr") is .Some(color) { return .Solid(color_from(color)) }
+    if gradient_from(d, bounds) is .Some(g) { return .Gradient(g) }
+    p.ink(d)
+}
+
+/// The name that a pattern has in a file.
+fn pattern_name(id: u64) -> str { "sunset-pattern-$id" }
+
+/// An ink as the descriptor of a layer or stroke content, and the name of the block for it.
+fn ink_content(ink: document.Ink, bounds: shape.Bounds) -> Option<(str, Descriptor)> {
+    match ink {
+        .None => .None
+        .Solid(color) => .Some(("SoCo", Descriptor { items: [("Clr", color_value(color))] }))
+        .Gradient(g) => .Some(("GdFl", Descriptor { items: gradient_items(g, bounds) }))
+        .Pattern { id, scale, angle } => {
+            let name = Descriptor { class: "Ptrn", items: [("Nm", .Text("Pattern")), ("Idnt", .Text(pattern_name(id)))] }
+            .Some(("PtFl", Descriptor { items: [("Ptrn", .Object(move name)), ("Scl", percent(scale * 100.0)), ("Angl", degrees(-angle)), ("Algn", .Flag(true))] }))
+        }
+    }
+}
+
+/// What effects are read with: the bounds for gradients, and the light that they can share.
+@derive(Copy)
+struct PsdLight { bounds: shape.Bounds, angle: f64, altitude: f64, scale: f32 }
+
+priv fn PsdLight.angle_of(l: PsdLight, d: Descriptor) -> f32 { (if d.flag("uglg") ?? false { l.angle } else { d.number("lagl") ?? l.angle }).to_f32() }
+
+priv fn PsdLight.length(l: PsdLight, d: Descriptor, key: str) -> f32 { (d.number(key) ?? 0.0).to_f32() * l.scale }
+
+priv fn shadow_from(d: Descriptor, l: PsdLight) -> document.Shadow {
+    document.Shadow {
+        is_on: d.flag("enab") ?? true, color: d.color("Clr"), blend: d.blend("Md"), opacity: d.share("Opct", 0.75), angle: l.angle_of(d), distance: l.length(d, "Dstn")
+        spread: d.share("Ckmt", 0.0), size: l.length(d, "blur")
+    }
+}
+
+priv fn glow_from(d: Descriptor, l: PsdLight) -> document.Glow {
+    let ink = document.Ink.Solid(d.color("Clr"))
+    if d.object("Grad") is .Some(gradient) { ink = .Gradient(paint.Gradient { stops: gradient_stops(gradient) }) }
+    document.Glow {
+        is_on: d.flag("enab") ?? true, ink: move ink, blend: d.blend("Md"), opacity: d.share("Opct", 0.75), spread: d.share("Ckmt", 0.0), size: l.length(d, "blur")
+        is_from_center: (d.choice("glwS") ?? "") == "SrcC"
+    }
+}
+
+/// All effects of one kind, which are in a list if there can be several.
+priv fn Descriptor.each(d: Descriptor, key: str, many: str) -> Vec<Descriptor> {
+    let out: Vec<Descriptor> = []
+    for value in d.list(many) { if value is .Object(inner) { out.push(inner.clone()) } }
+    if out.is_empty() && d.object(key) is .Some(only) { out.push(only) }
+    // An effect that was never used only has its numbers.
+    [one for one in move out if one.flag("present") ?? true]
+}
+
+fn effects_from(d: Descriptor, patterns: PsdPatterns, light: PsdLight) -> document.Effects {
+    let l = PsdLight { scale: d.share("Scl", 1.0), ..light }
+    let out = document.Effects { is_on: d.flag("masterFXSwitch") ?? true }
+    out.drop_shadows = [shadow_from(one, l) for one in d.each("DrSh", "dropShadowMulti")]
+    out.inner_shadows = [shadow_from(one, l) for one in d.each("IrSh", "innerShadowMulti")]
+    if d.object("OrGl") is .Some(glow) { out.outer_glow = .Some(glow_from(glow, l)) }
+    if d.object("IrGl") is .Some(glow) { out.inner_glow = .Some(glow_from(glow, l)) }
+    if d.object("ebbl") is .Some(b) {
+        let style: document.BevelStyle = match b.choice("bvlS") ?? "InrB" { "OtrB" => .Outer, "Embs" | "strokeEmboss" => .Emboss, "PlEb" => .Pillow, _ => .Inner }
+        out.bevel = .Some(document.Bevel {
+            is_on: b.flag("enab") ?? true, style, depth: b.share("srgR", 1.0), is_down: (b.choice("bvlD") ?? "In") == "Out", size: l.length(b, "blur"), soften: l.length(b, "Sftn")
+            angle: l.angle_of(b), altitude: (if b.flag("uglg") ?? false { l.altitude } else { b.number("Lald") ?? l.altitude }).to_f32()
+            highlight: b.color("hglC"), highlight_blend: b.blend("hglM"), highlight_opacity: b.share("hglO", 0.75), shade: b.color("sdwC"), shade_blend: b.blend("sdwM"), shade_opacity: b.share("sdwO", 0.75)
+        })
+    }
+    if d.object("ChFX") is .Some(s) {
+        out.satin = .Some(document.Satin {
+            is_on: s.flag("enab") ?? true, color: s.color("Clr"), blend: s.blend("Md"), opacity: s.share("Opct", 0.5), angle: (s.number("lagl") ?? 19.0).to_f32(), distance: l.length(s, "Dstn")
+            size: l.length(s, "blur"), is_inverted: s.flag("Invr") ?? true
+        })
+    }
+    // Colors are above gradients, and those above patterns.
+    for (key, many) in [("SoFi", "solidFillMulti"), ("GrFl", "gradientFillMulti"), ("patternFill", "patternFillMulti")] {
+        for one in d.each(key, many) {
+            let ink = patterns.content(one, l.bounds)
+            if ink != .None { out.overlays.push(document.Overlay { is_on: one.flag("enab") ?? true, ink: move ink, blend: one.blend("Md"), opacity: one.share("Opct", 1.0) }) }
+        }
+    }
+    for one in d.each("FrFX", "frameFXMulti") {
+        let ink: document.Ink = match one.choice("PntT") ?? "SClr" { "SClr" => document.Ink.Solid(one.color("Clr")), "GrFl" => if gradient_from(one, l.bounds) is .Some(g) { .Gradient(g) } else { .None }, _ => patterns.ink(one) }
+        let side: shape.StrokeSide = match one.choice("Styl") ?? "OutF" { "InsF" => .Inside, "CtrF" => .Center, _ => .Outside }
+        if ink != .None { out.outlines.push(document.Outline { is_on: one.flag("enab") ?? true, ink: move ink, size: l.length(one, "Sz"), side, blend: one.blend("Md"), opacity: one.share("Opct", 1.0) }) }
+    }
+    out
+}
+
+priv fn share_value(x: f32) -> Value { percent(x.to_f64() * 100.0) }
+
+/// The items that all effects have.
+priv fn effect_items(is_on: bool, blend: paint.Blend, opacity: f32) -> Vec<(str, Value)> {
+    [("enab", .Flag(is_on)), ("present", .Flag(true)), ("showInDialog", .Flag(true)), ("Md", blend_value(blend)), ("Opct", share_value(opacity))]
+}
+
+priv fn curve_point(x: f64) -> Value { .Object(Descriptor { class: "CrPt", items: [("Hrzn", .Number(x)), ("Vrtc", .Number(x))] }) }
+
+priv fn straight_curve() -> Value {
+    .Object(Descriptor { class: "ShpC", items: [("Nm", .Text("Linear")), ("Crv", .List([curve_point(0.0), curve_point(255.0)]))] })
+}
+
+priv fn shadow_value(class: str, s: document.Shadow) -> Value {
+    let items = effect_items(s.is_on, s.blend, s.opacity)
+    items.append_move([
+        ("Clr", color_value(s.color)), ("uglg", .Flag(false)), ("lagl", degrees(s.angle.to_f64())), ("Dstn", pixels(s.distance.to_f64())), ("Ckmt", percent(s.spread.to_f64() * 100.0)), ("blur", pixels(s.size.to_f64()))
+        ("Nose", percent(0.0)), ("AntA", .Flag(false)), ("TrnS", straight_curve())
+    ])
+    if class == "DrSh" { items.push(("layerConceals", .Flag(true))) }
+    .Object(Descriptor { class: class.clone(), items: move items })
+}
+
+priv fn glow_value(class: str, g: document.Glow) -> Value {
+    let items = effect_items(g.is_on, g.blend, g.opacity)
+    match g.ink { .Solid(color) => items.push(("Clr", color_value(color))), .Gradient(gradient) => items.push(("Grad", gradient_value(gradient))), _ => items.push(("Clr", color_value(paint.WHITE))) }
+    items.append_move([("GlwT", choice("BETE", "SfBL")), ("Ckmt", percent(g.spread.to_f64() * 100.0)), ("blur", pixels(g.size.to_f64())), ("Nose", percent(0.0)), ("ShdN", percent(0.0)), ("AntA", .Flag(false)), ("TrnS", straight_curve()), ("Inpr", percent(50.0))])
+    if class == "IrGl" { items.push(("glwS", choice("IGSr", if g.is_from_center { "SrcC" } else { "SrcE" }))) }
+    .Object(Descriptor { class: class.clone(), items: move items })
+}
+
+/// One effect by itself, or a list if there are more.
+priv fn Descriptor.add_each(mut d: Descriptor, key: str, many: str, move values: Vec<Value>) {
+    if values.is_empty() { return }
+    if values.len() == 1 { d.items.push((key.clone(), values[0].clone())) } else { d.items.push((many.clone(), .List(move values))) }
+}
+
+/// The block for effects and its name. Another one is for several effects of a kind.
+fn effects_value(e: document.Effects, bounds: shape.Bounds) -> (str, Descriptor) {
+    let d = Descriptor { items: [("Scl", percent(100.0)), ("masterFXSwitch", .Flag(e.is_on))] }
+    d.add_each("DrSh", "dropShadowMulti", [shadow_value("DrSh", s) for s in e.drop_shadows])
+    d.add_each("IrSh", "innerShadowMulti", [shadow_value("IrSh", s) for s in e.inner_shadows])
+    if e.outer_glow is .Some(glow) { d.items.push(("OrGl", glow_value("OrGl", glow))) }
+    if e.inner_glow is .Some(glow) { d.items.push(("IrGl", glow_value("IrGl", glow))) }
+    if e.bevel is .Some(b) {
+        let style = match b.style { .Inner => "InrB", .Outer => "OtrB", .Emboss => "Embs", .Pillow => "PlEb" }
+        d.items.push(("ebbl", .Object(Descriptor { class: "ebbl", items: [
+            ("enab", .Flag(b.is_on)), ("present", .Flag(true)), ("showInDialog", .Flag(true)), ("hglM", blend_value(b.highlight_blend)), ("hglC", color_value(b.highlight)), ("hglO", share_value(b.highlight_opacity))
+            ("sdwM", blend_value(b.shade_blend)), ("sdwC", color_value(b.shade)), ("sdwO", share_value(b.shade_opacity)), ("bvlT", choice("bvlT", "SfBL")), ("bvlS", choice("BESl", style)), ("uglg", .Flag(false))
+            ("lagl", degrees(b.angle.to_f64())), ("Lald", degrees(b.altitude.to_f64())), ("srgR", share_value(b.depth)), ("blur", pixels(b.size.to_f64())), ("bvlD", choice("BESs", if b.is_down { "Out" } else { "In" }))
+            ("TrnS", straight_curve()), ("antialiasGloss", .Flag(false)), ("Sftn", pixels(b.soften.to_f64())), ("useShape", .Flag(false)), ("useTexture", .Flag(false))
+        ] })))
+    }
+    if e.satin is .Some(s) {
+        let items = effect_items(s.is_on, s.blend, s.opacity)
+        items.append_move([("Clr", color_value(s.color)), ("AntA", .Flag(false)), ("Invr", .Flag(s.is_inverted)), ("lagl", degrees(s.angle.to_f64())), ("Dstn", pixels(s.distance.to_f64())), ("blur", pixels(s.size.to_f64())), ("MpgS", straight_curve())])
+        d.items.push(("ChFX", .Object(Descriptor { class: "ChFX", items: move items })))
+    }
+    let (solids, gradients, fills): (Vec<Value>, Vec<Value>, Vec<Value>) = ([], [], [])
+    for overlay in e.overlays {
+        let .Some((_, content)) = ink_content(overlay.ink, bounds) else { continue }
+        let items = effect_items(overlay.is_on, overlay.blend, overlay.opacity)
+        items.append_move(content.items)
+        match overlay.ink {
+            .Solid(_) => solids.push(.Object(Descriptor { class: "SoFi", items: move items }))
+            .Gradient(_) => gradients.push(.Object(Descriptor { class: "GrFl", items: move items }))
+            _ => fills.push(.Object(Descriptor { class: "patternFill", items: move items }))
+        }
+    }
+    d.add_each("SoFi", "solidFillMulti", move solids)
+    d.add_each("GrFl", "gradientFillMulti", move gradients)
+    d.add_each("patternFill", "patternFillMulti", move fills)
+    let outlines: Vec<Value> = []
+    for o in e.outlines {
+        let .Some((_, content)) = ink_content(o.ink, bounds) else { continue }
+        let kind = match o.ink { .Gradient(_) => "GrFl", .Pattern { .. } => "Ptrn", _ => "SClr" }
+        let items = effect_items(o.is_on, o.blend, o.opacity)
+        items.append_move([("Styl", choice("FStl", match o.side { .Outside => "OutF", .Inside => "InsF", .Center => "CtrF" })), ("PntT", choice("FrFl", kind)), ("Sz", pixels(o.size.to_f64()))])
+        items.append_move(content.items)
+        outlines.push(.Object(Descriptor { class: "FrFX", items: move items }))
+    }
+    d.add_each("FrFX", "frameFXMulti", move outlines)
+    let has_many = d.items.any { item => item.0.ends_with("Multi") }
+    (if has_many { "lmfx" } else { "lfx2" }, move d)
+}

@@ -1,0 +1,340 @@
+/// Opens PSD and PSB files.
+namespace files
+
+/// A document from a file, with what had to be left out of it.
+pub struct Opened {
+    pub document: document.Document
+    /// Sentences for people.
+    pub notes: Vec<str> = []
+}
+
+priv struct PsdOpener {
+    file: PsdFile
+    made: document.Document
+    patterns: PsdPatterns = PsdPatterns {}
+    sources: Map<str, PsdSource> = Map.new()
+    profile: Vec<u8> = []
+    fonts: Vec<str> = []
+    angle: f64 = 120.0
+    altitude: f64 = 30.0
+    notes: Vec<str> = []
+}
+
+fn read_psd(name: str, d: [u8]) -> Opened needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let file = read_psd_parts(d)?
+    let h = file.header
+    let made = document.Document { name: name.clone(), width: h.width, height: h.height }
+    let o = PsdOpener { file: move file, made: move made, fonts: lettering.families() }
+    if o.file.resource(1039) is .Some(part) { o.profile = d[part.at..part.end].to_vec() }
+    if o.file.resource(1037) is .Some(part) && part.left() >= 4 { o.angle = std.bytes.load_i32_be(d, part.at).to_f64() }
+    if o.file.resource(1049) is .Some(part) && part.left() >= 4 { o.altitude = std.bytes.load_i32_be(d, part.at).to_f64() }
+    if o.file.resource(1005) is .Some(part) && part.left() >= 4 {
+        let resolution = std.bytes.load_u32_be(d, part.at).to_f64() / 65536.0
+        if resolution >= 1.0 { o.made.resolution = resolution }
+    }
+    if o.file.resource(1032) is .Some(part) { let _ = try o.read_guides(d, part) }
+    // Files with a palette have one picture, whatever they say about layers.
+    if o.file.layers.is_empty() || h.mode == PSD_INDEXED || h.mode == PSD_BITMAP {
+        let tiles = o.merged_picture(d)?
+        o.made.nodes.push(document.Node { id: 1, props: document.Props { name: "Background" }, content: .Pixels(document.Pixels { tiles: move tiles }) })
+    } else {
+        o.sources = read_sources(d, o.file.blocks)
+        o.read_patterns(d)
+        o.made.nodes = o.read_nodes(d)?
+    }
+    let PsdOpener { made: out, notes, .. } = move o
+    out.reserve_ids()
+    Opened { document: move out, notes: move notes }
+}
+
+priv fn PsdOpener.read_guides(mut o: PsdOpener, d: [u8], part: Cursor) fails { Error } {
+    let c = part
+    let _ = c.take(12)?
+    for _ in 0..c.word(d)? {
+        let at = c.signed_word(d)?.to_f64() / 32.0
+        o.made.setup.guides.push(document.Guide { is_vertical: c.byte(d)? == 0, at })
+    }
+}
+
+/// How the numbers of a mode are used, and how many there are.
+priv fn PsdOpener.inks(o: PsdOpener) -> Inks {
+    match o.file.header.mode { PSD_RGB | PSD_INDEXED => .Rgb, PSD_CMYK => .Cmyk, PSD_LAB => .Lab, PSD_MULTICHANNEL => if o.file.header.channels >= 3 { .Cmyk } else { .Gray }, _ => .Gray }
+}
+
+priv fn PsdOpener.raster(o: PsdOpener, width: u64, height: u64, move samples: Samples) -> Raster {
+    let inks = o.inks()
+    // A profile for another mode would be wrong.
+    let has_profile = o.profile.len() > 20 && std.bytes.eq(o.profile.view_of()[16..20], match inks { .Gray => b"GRAY", .Cmyk => b"CMYK", .Lab => b"Lab ", .Rgb => b"RGB " })
+    Raster { width, height, inks, is_inverted: inks == .Cmyk, samples: move samples, profile: if has_profile { o.profile.clone() } else { [] } }
+}
+
+/// The picture of all layers together, which is all that files without layers have.
+priv fn PsdOpener.merged_picture(o: PsdOpener, d: [u8]) -> paint.Tiles needs { Native, std.tasks.Tasks } fails { Error } {
+    let (h, c) = (o.file.header, o.file.merged)
+    let packing = c.short(d)?
+    let colors = o.inks().count()
+    if packing == 0 && c.left() < psd_stride(h.width, h.bits) * h.height { fail damaged("the pixels are missing") }
+    let all = unpack_rows(d, c, h.width, h.height * h.channels, h.bits, packing, if h.is_large { 4 } else { 2 })
+    let size = psd_stride(h.width, h.bits) * h.height
+    if h.mode == PSD_BITMAP {
+        let stride = psd_stride(h.width, 1)
+        let bytes: Vec<u8> = []
+        for y in 0..h.height { for x in 0..h.width { bytes.push(if all[y * stride + x / 8] >> (7 - x % 8).to_u8() & 1 == 1 { 0 } else { 255 }); bytes.push(255) } }
+        return o.raster(h.width, h.height, .Bytes(move bytes)).to_tiles()
+    }
+    if h.mode == PSD_INDEXED {
+        if o.file.colors.left() < 768 || h.bits != 8 { fail damaged("the palette is missing") }
+        let clear: u64 = if o.file.resource(1047) is .Some(part) && part.left() >= 2 { std.bytes.load_u16_be(d, part.at).to_u64() } else { 256 }
+        let bytes: Vec<u8> = Vec.with_capacity(size * 4)
+        for i in 0..size {
+            let index = all[i].to_u64()
+            for k in 0..3u64 { bytes.push(d[o.file.colors.at + k * 256 + index]) }
+            bytes.push(if index == clear { 0 } else { 255 })
+        }
+        return o.raster(h.width, h.height, .Bytes(move bytes)).to_tiles()
+    }
+    let planes: Vec<Vec<u8>> = []
+    for k in 0..colors { planes.push(if k < h.channels { all.view_of()[k * size..(k + 1) * size].to_vec() } else if k == 3 { Vec.filled(size, 255) } else { [] }) }
+    planes.push(if o.file.has_alpha && h.channels > colors { all.view_of()[colors * size..(colors + 1) * size].to_vec() } else { [] })
+    o.raster(h.width, h.height, join_planes(planes, h.width, h.height, h.bits, colors)).to_tiles()
+}
+
+/// The pixels of a layer, with its corner at the origin.
+priv fn PsdOpener.layer_tiles(o: PsdOpener, d: [u8], l: PsdLayer) -> paint.Tiles needs { Native, std.tasks.Tasks } {
+    let (h, area) = (o.file.header, l.area)
+    if area.is_empty() { return paint.Tiles.colors() }
+    let colors = o.inks().count()
+    let wanted: Vec<i64> = [if k == colors { -1 } else { k.to_i64() } for k in 0..colors + 1]
+    let planes = std.tasks.par_map_dynamic(wanted, 1) { id =>
+        let out: Vec<u8> = []
+        for channel in l.channels { if channel.id == id { out = unpack_plane(d, channel.part, area.width, area.height, h.bits, h.is_large) } }
+        if out.is_empty() && id == 3 { out = Vec.filled(psd_stride(area.width, h.bits) * area.height, 255) }
+        out
+    }
+    o.raster(area.width, area.height, join_planes(planes, area.width, area.height, h.bits, colors)).to_tiles()
+}
+
+priv fn PsdOpener.pixel_content(o: PsdOpener, d: [u8], l: PsdLayer) -> document.Content needs { Native, std.tasks.Tasks } {
+    .Pixels(document.Pixels { tiles: o.layer_tiles(d, l), x: l.area.x, y: l.area.y })
+}
+
+/// The painted mask of a layer.
+priv fn PsdOpener.layer_mask(o: PsdOpener, d: [u8], l: PsdLayer) -> Option<document.LayerMask> {
+    let .Some(m) = l.mask else { return .None }
+    let has_path = l.either_block("vmsk", "vsms") is .Some(_)
+    let real = l.channels.any { channel => channel.id == -3 }
+    // With only a path, this is just a picture of it.
+    if m.is_rendered && has_path && !real { return .None }
+    let (area, outside) = if real && m.real is .Some(own) { (own, m.real_outside) } else { (m.area, m.outside) }
+    let id: i64 = if real { -3 } else { -2 }
+    let tiles = paint.Tiles.mask(outside.to_f32() / 255.0)
+    for channel in l.channels {
+        if channel.id != id || area.is_empty() { continue }
+        let plane = unpack_plane(d, channel.part, area.width, area.height, o.file.header.bits, o.file.header.is_large)
+        let journal: Vec<paint.TileChange> = []
+        tiles.write_mask(paint.Mask { area, values: plane_values(plane, o.file.header.bits) }, mut journal)
+    }
+    if area.is_empty() && outside == 255 && m.density == 1.0 { return .None }
+    .Some(document.LayerMask { tiles: move tiles, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather })
+}
+
+/// The path of a layer, which can be its shape or a mask.
+priv fn PsdOpener.layer_path(o: PsdOpener, d: [u8], l: PsdLayer) -> Option<(PsdPath, u64)> fails { Error } {
+    let .Some(c) = l.either_block("vmsk", "vsms") else { return .None }
+    let _ = c.word(d)?
+    let flags = c.word(d)?
+    .Some((read_psd_path(d, c, o.made.width.to_f64(), o.made.height.to_f64())?, flags))
+}
+
+priv struct PsdFrame { nodes: Vec<document.Node> = [] }
+
+/// Groups are between a layer that starts them, at the bottom, and one with everything about them.
+priv fn PsdOpener.read_nodes(mut o: PsdOpener, d: [u8]) -> Vec<document.Node> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let frames: Vec<PsdFrame> = [PsdFrame {}]
+    let layers = std.mem.take(mut o.file.layers)
+    for l in layers {
+        let (section, group_blend) = section_of(d, l)
+        if section == 3 { frames.push(PsdFrame {}); continue }
+        let last = frames.len() - 1
+        if section == 1 || section == 2 {
+            if last == 0 { continue }
+            let children = std.mem.take(mut frames[last].nodes)
+            frames.truncate(last)
+            let blend = if group_blend.is_empty() { l.blend.clone() } else { group_blend }
+            if o.group_node(d, l, blend, move children)? is .Some(node) { frames[last - 1].nodes.push(move node) }
+            continue
+        }
+        if o.layer_node(d, l)? is .Some(node) { frames[last].nodes.push(move node) }
+    }
+    // Groups that never end keep what is in them.
+    let out: Vec<document.Node> = []
+    for frame in move frames { out.append_move(move frame.nodes) }
+    out
+}
+
+priv fn section_of(d: [u8], l: PsdLayer) -> (u64, str) {
+    let .Some(c) = l.either_block("lsct", "lsdk") else { return (0, "") }
+    if c.left() < 4 { return (0, "") }
+    (std.bytes.load_u32_be(d, c.at).to_u64(), if c.left() >= 12 { narrow_to_text(d[c.at + 8..c.at + 12]) } else { "" })
+}
+
+/// What all kinds of layers have. `bounds` are for the gradients of effects.
+priv fn PsdOpener.props(o: PsdOpener, d: [u8], l: PsdLayer, blend: str, bounds: shape.Bounds) -> document.Props {
+    let out = document.Props { name: l.name.clone(), is_visible: l.flags & 2 == 0, locks_alpha: l.flags & 1 != 0, opacity: l.opacity.to_f32() / 255.0, blend: blend_from_mark(blend), is_clipped: l.is_clipped }
+    if l.block("iOpa") is .Some(part) && part.left() > 0 { out.fill = d[part.at].to_f32() / 255.0 }
+    if l.block("lclr") is .Some(part) && part.left() >= 2 { out.label = std.bytes.load_u16_be(d, part.at).to_u64() }
+    if l.block("lspf") is .Some(part) && part.left() >= 4 {
+        let bits = std.bytes.load_u32_be(d, part.at)
+        out.is_locked = bits & 7 == 7 || bits >> 31 == 1
+        out.locks_alpha = out.locks_alpha || bits & 1 != 0
+        out.locks_position = bits & 4 != 0
+    }
+    for key in ["lfx2", "lmfx"] {
+        let .Some(part) = l.block(key) else { continue }
+        let c = part
+        let .Ok(found) = try { let _ = c.word(d)?; c.versioned_descriptor(d)? } else { continue }
+        out.effects = effects_from(found, o.patterns, PsdLight { bounds, angle: o.angle, altitude: o.altitude, scale: 1.0 })
+    }
+    out
+}
+
+priv fn path_mask(p: PsdPath, flags: u64, l: PsdLayer) -> document.VectorMask {
+    let feather = if l.mask is .Some(m) { m.path_feather } else { 0.0 }
+    document.VectorMask { path: as_union(p.path, p.rule), is_on: flags & 4 == 0, is_inverted: (flags & 1 != 0) != p.is_inverted, feather }
+}
+
+priv fn PsdOpener.group_node(mut o: PsdOpener, d: [u8], l: PsdLayer, blend: str, move children: Vec<document.Node>) -> Option<document.Node> fails { Error } {
+    let bounds = shape.Bounds.nothing()
+    for child in children { bounds = bounds.with(child.bounds() ?? o.made.bounds()) }
+    let props = o.props(d, l, blend, bounds)
+    if o.layer_path(d, l)? is .Some((path, flags)) { props.vector_mask = .Some(path_mask(path, flags, l)) }
+    for key in ["artb", "artd", "abdd"] {
+        let .Some(part) = l.block(key) else { continue }
+        let c = part
+        let v = c.versioned_descriptor(d)?
+        let .Some(sides) = v.object("artboardRect") else { continue }
+        let board = shape.Bounds { left: sides.number("Left") ?? 0.0, top: sides.number("Top") ?? 0.0, right: sides.number("Rght") ?? 0.0, bottom: sides.number("Btom") ?? 0.0 }
+        o.made.setup.artboards.push(document.Artboard { name: l.name.clone(), bounds: board })
+        let color: Option<paint.Color> = match (v.number("artboardBackgroundType") ?? 1.0).to_u64() { 1 => .Some(paint.WHITE), 2 => .Some(paint.BLACK), 4 => .Some(v.color("Clr")), _ => .None }
+        if children.is_empty() && color is .None { return .None }
+        if color is .Some(back) {
+            let all: Vec<document.Node> = [document.Node { id: o.made.take_id(), props: document.Props { name: "Background" }, content: .Shape(document.Drawing { path: shape.rectangle(board), marks: [document.Mark.fill(back)] }) }]
+            all.append_move(move children)
+            children = move all
+        }
+        if props.vector_mask is .None { props.vector_mask = .Some(document.VectorMask { path: shape.rectangle(board) }) }
+        break
+    }
+    .Some(document.Node { id: o.made.take_id(), props: move props, mask: o.layer_mask(d, l), content: .Group, children: move children })
+}
+
+priv fn PsdOpener.layer_node(mut o: PsdOpener, d: [u8], l: PsdLayer) -> Option<document.Node> needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let mask = o.layer_mask(d, l)
+    let path = o.layer_path(d, l)?
+    if l.is_adjustment() {
+        let .Some(known) = l.adjustment(d) else {
+            o.notes.push("The adjustment \"${l.name}\" can't be read, so it was left out.")
+            return .None
+        }
+        let props = o.props(d, l, l.blend, o.made.bounds())
+        if path is .Some((own, flags)) { props.vector_mask = .Some(path_mask(own, flags, l)) }
+        return .Some(document.Node { id: o.made.take_id(), props: move props, mask: move mask, content: .Adjustment(move known) })
+    }
+    let content: Option<document.Content> = .None
+    if l.block("TySh") is .Some(part) {
+        if read_psd_text(d, part, o.fonts) is .Some(text) { content = .Some(.Text(move text)) } else { o.notes.push("The text \"${l.name}\" can't be read, so it became pixels.") }
+    }
+    for key in ["SoLd", "SoLE"] { if content is .None && l.block(key) is .Some(part) { content = o.placed(d, l, part) } }
+    let is_shape = false
+    if content is .None && path is .Some((own, _)) {
+        let marks = read_marks(d, l, o.patterns, own.path.bounds(), o.made.resolution)?
+        if marks is .Some(found) && !own.is_inverted {
+            let live = read_live(d, l, own.path)?
+            content = .Some(.Shape(document.Drawing { path: own.path.clone(), rule: own.rule, marks: found, live: move live }))
+            is_shape = true
+        }
+    }
+    if content is .None && read_marks(d, l, o.patterns, o.made.bounds(), o.made.resolution)? is .Some(marks) && !marks.is_empty() { content = .Some(.Fill(marks[0].ink.clone())) }
+    let node = document.Node { id: o.made.take_id(), mask: move mask, content: content ?? o.pixel_content(d, l) }
+    node.props = o.props(d, l, l.blend, node.bounds() ?? o.made.bounds())
+    if !is_shape && path is .Some((own, flags)) { node.props.vector_mask = .Some(path_mask(own, flags, l)) }
+    .Some(move node)
+}
+
+/// A smart object, if the file in it can be opened.
+priv fn PsdOpener.placed(mut o: PsdOpener, d: [u8], l: PsdLayer, part: Cursor) -> Option<document.Content> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let .Ok(found) = try { read_placement(d, part)? } else { return .None }
+    let opened: Option<document.Document> = .None
+    if found is .Some((name, _, _)) && o.sources.get_view(name) is .Some(source) {
+        let result = try open(source.name, d[source.part.at..source.part.end])
+        match move result { .Ok(made) => opened = .Some(move made), .Err(_) => {} }
+    }
+    let (.Some((_, size, matrix)), .Some(source)) = (found, move opened) else {
+        o.notes.push("What is in the smart object \"${l.name}\" can't be opened, so it became pixels.")
+        return .None
+    }
+    let fit = shape.Matrix.fitting(source.bounds(), size).then(matrix)
+    .Some(.Placed(document.Placed { source: Box.new(move source), version: o.made.take_id(), matrix: fit }))
+}
+
+priv fn PsdOpener.read_patterns(mut o: PsdOpener, d: [u8]) needs { Native, std.tasks.Tasks } {
+    for block in o.file.blocks {
+        if block.key != "Patt" && block.key != "Pat2" && block.key != "Pat3" { continue }
+        let c = block.part
+        while c.left() > 4 {
+            let .Ok(inside) = try { let size = c.word(d)?; c.part(size)? } else { break }
+            c.at = std.num.min(c.at + (4 - inside.left() % 4) % 4, c.end)
+            let .Ok((id, pattern)) = try read_pattern(d, mut inside, o.made.take_id()) else { continue }
+            o.patterns.ids.insert(move id, pattern.id)
+            o.made.patterns.push(move pattern)
+        }
+    }
+}
+
+/// A pattern after its size, with the name that layers know it by. Also in PAT files.
+fn read_pattern(d: [u8], mut c: Cursor, id: u64) -> (str, document.Pattern) needs { Native, std.tasks.Tasks } fails { Error } {
+    let _ = c.word(d)?
+    let mode = c.word(d)?
+    let height = c.short(d)?
+    let width = c.short(d)?
+    let name = c.wide_text(d)?
+    let length = c.byte(d)?
+    let key = narrow_to_text(c.bytes(d, length)?)
+    let palette = if mode == PSD_INDEXED { c.part(768)? } else { Cursor { end: 0 } }
+    if mode == PSD_INDEXED { let _ = c.take(4)? }
+    check_size(width, height)?
+    let _ = c.word(d)?
+    let size = c.word(d)?
+    let list = c.part(size)?
+    let _ = list.take(16)?
+    let count = list.word(d)?
+    let colors: u64 = match mode { PSD_RGB | PSD_LAB => 3, PSD_CMYK => 4, _ => 1 }
+    let planes: Vec<Vec<u8>> = Vec.filled(colors + 1, [])
+    let bits: u64 = 8
+    let is_alpha_known = false
+    for i in 0..std.num.min(count, 1000) + 2 {
+        if list.left() < 4 || list.word(d)? == 0 { continue }
+        let bytes = list.word(d)?
+        if bytes == 0 { continue }
+        let part = list.part(bytes)?
+        let _ = part.take(4)?
+        let area = part.area(d)?
+        bits = part.short(d)?
+        let packing = part.byte(d)?
+        let k = if i < colors { i } else { colors }
+        if area.width != width || area.height != height || (k == colors && is_alpha_known) { continue }
+        if k == colors { is_alpha_known = true }
+        planes[k] = unpack_rows(d, part, width, height, bits, packing, 2)
+    }
+    if mode == PSD_INDEXED && !planes[0].is_empty() {
+        let indexes = std.mem.take(mut planes[0])
+        let alpha = std.mem.take(mut planes[1])
+        planes = [[d[palette.at + k * 256 + index.to_u64()] for index in indexes] for k in 0..3u64]
+        planes.push(move alpha)
+        colors = 3
+    }
+    if planes[0].is_empty() { fail damaged("a pattern has no pixels") }
+    let inks: Inks = match mode { PSD_RGB | PSD_INDEXED => .Rgb, PSD_LAB => .Lab, PSD_CMYK => .Cmyk, _ => .Gray }
+    let raster = Raster { width, height, inks, is_inverted: inks == .Cmyk, samples: join_planes(planes, width, height, bits, colors) }
+    (move key, document.Pattern { id, name: move name, width, height, tiles: raster.to_tiles() })
+}

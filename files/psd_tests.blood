@@ -1,0 +1,253 @@
+namespace files
+
+/// One of each thing that PSD files can keep.
+fn layered() -> document.Document needs { lettering.Native } {
+    let d = document.Document { name: "Layers", width: 160, height: 120, resolution: 144.0 }
+    d.setup.guides = [document.Guide { is_vertical: true, at: 12.5 }, document.Guide { is_vertical: false, at: 40.0 }]
+    d.setup.artboards = [document.Artboard { name: "Card", bounds: shape.Bounds.of(10.0, 10.0, 100.0, 80.0) }]
+    d.patterns.push(document.Pattern { id: 77, name: "Dots", width: 8, height: 6, tiles: noisy_tiles(paint.Area { width: 8, height: 6 }, 9) })
+    let fade = paint.Gradient { stops: [paint.Stop { at: 0.0, color: paint.Color { r: 1.0 } }, paint.Stop { at: 0.4, color: paint.Color { g: 1.0, a: 0.5 }, middle: 0.5 }, paint.Stop { at: 1.0, color: paint.Color { b: 1.0 } }], from: shape.at(0.1, 0.2), to: shape.at(0.9, 0.7), has_dither: false }
+    let effects = document.Effects {
+        drop_shadows: [document.Shadow { angle: 33.0, distance: 5.0, size: 6.0 }], inner_shadows: [document.Shadow { size: 3.0, opacity: 0.25, blend: .LinearBurn }], outer_glow: .Some(document.Glow { size: 4.0 })
+        inner_glow: .Some(document.Glow { is_from_center: true, spread: 0.5 }), bevel: .Some(document.Bevel { style: .Pillow, is_down: true }), satin: .Some(document.Satin {})
+        overlays: [document.Overlay { ink: .Solid(paint.Color { g: 1.0 }), opacity: 0.5 }, document.Overlay { ink: .Gradient(fade.clone()), blend: .Screen }, document.Overlay { ink: .Pattern { id: 77, scale: 1.5, angle: 0.0 }, is_on: false }]
+        outlines: [document.Outline { side: .Center, size: 2.0 }, document.Outline { side: .Inside, ink: .Solid(paint.WHITE) }]
+    }
+    d.nodes.push(document.Node { id: 1, props: document.Props { name: "Back" }, content: .Fill(.Gradient(fade.clone())) })
+    let mask = document.LayerMask { tiles: paint.Tiles.of_mask(paint.Mask.filled(paint.Area { x: -5, y: 3, width: 90, height: 60 }, 0.2)), density: 0.6, feather: 2.0, is_linked: false }
+    d.nodes.push(document.Node { id: 2, props: document.Props { name: "Pixels ☀", opacity: 0.8, fill: 0.6, blend: .VividLight, label: 3, locks_alpha: true, effects: move effects }, mask: .Some(move mask), content: .Pixels(document.Pixels { tiles: noisy_tiles(paint.Area { width: 70, height: 50 }, 4), x: 20, y: 15 }) })
+    let marks: Vec<document.Mark> = [document.Mark.fill(paint.Color { r: 1.0, b: 1.0 }), document.Mark { kind: .Stroke(shape.Stroke { width: 3.0, side: .Inside, cap: .Round, join: .Bevel, dashes: [6.0, 3.0] }), ink: .Solid(paint.Color { g: 1.0 }), opacity: 0.6, blend: .Multiply }]
+    let children: Vec<document.Node> = [
+        document.Node { id: 4, props: document.Props { name: "Shape" }, content: .Shape(document.Drawing { path: shape.ellipse(shape.Bounds.of(80.0, 20.0, 60.0, 40.0)), marks: move marks }) }
+        document.Node { id: 5, props: document.Props { name: "Clipped", is_clipped: true, is_visible: false }, content: .Fill(.Pattern { id: 77, scale: 2.0, angle: 15.0 }) }
+        document.Node { id: 6, props: document.Props { name: "Bright" }, content: .Adjustment(.BrightnessContrast { brightness: 30.0, contrast: -10.0, is_legacy: false }) }
+    ]
+    let rounded = document.VectorMask { path: shape.rounded_rectangle(shape.Bounds.of(60.0, 10.0, 90.0, 90.0), [10.0; 4]), feather: 1.0 }
+    d.nodes.push(document.Node { id: 3, props: document.Props { name: "Group", blend: .PassThrough, opacity: 0.9, vector_mask: .Some(move rounded) }, content: .Group, children: move children })
+    let runs: Vec<document.TextRun> = [document.TextRun { length: 8, style: document.TextStyle { font: lettering.Type { size: 18.0, tracking: 20.0 }, color: paint.Color { r: 1.0 } } }, document.TextRun { length: 3, style: document.TextStyle { font: lettering.Type { size: 12.0, face: lettering.Face { weight: 700, is_italic: true } }, leading: 1.5, is_underlined: true } }]
+    let words = document.Text { text: "Größe\n(b)", runs: move runs, align: .Center, matrix: shape.Matrix.turning(0.2).then(shape.Matrix.moving(shape.at(80.0, 80.0))) }
+    d.nodes.push(document.Node { id: 7, props: document.Props { name: "Words" }, content: .Text((move words).measured()) })
+    let inner = document.Document.new(20, 10)
+    inner.nodes.push(document.Node { id: 1, content: .Fill(.Solid(paint.Color { b: 1.0 })) })
+    d.nodes.push(document.Node { id: 8, props: document.Props { name: "Smart" }, content: .Placed(document.Placed { source: Box.new(move inner), version: 50, matrix: shape.Matrix { a: 2.0, b: 0.5, c: -0.5, d: 2.0, e: 15.0, f: 85.0 } }) })
+    d.reserve_ids()
+    d
+}
+
+test "a PSD file keeps layers, masks, effects, text and smart objects" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = layered()
+        for options in [PsdOptions {}, PsdOptions { bits: 16 }, PsdOptions { is_large: true }] {
+            let bytes = export_psd(d, options)?
+            let Opened { document: back, notes } = open_with_notes("a.psd", bytes)?
+            assert notes.is_empty() && back.width == 160 && back.height == 120 && back.resolution == 144.0
+            assert back.setup.guides == d.setup.guides && back.setup.artboards == d.setup.artboards && back.patterns.len() == 1
+            assert back.nodes.len() == d.nodes.len()
+            for i in 0..d.nodes.len() {
+                let (a, b) = (d.nodes[i].props.clone(), back.nodes[i].props.clone())
+                assert a.name == b.name && a.blend == b.blend && a.label == b.label && a.locks_alpha == b.locks_alpha && std.f32.abs(a.opacity - b.opacity) < 0.003 && std.f32.abs(a.fill - b.fill) < 0.003
+                assert d.nodes[i].kind_title() == back.nodes[i].kind_title()
+            }
+            let (e, f) = (d.nodes[1].props.effects.clone(), back.nodes[1].props.effects.clone())
+            assert e.outlines == f.outlines && e.satin == f.satin && e.bevel == f.bevel && e.inner_shadows == f.inner_shadows && f.overlays.len() == 3 && f.overlays[1].blend == .Screen
+            let (_, away) = differences(document.render_all(d), document.render_all(back))
+            if away > 0.06 { std.r#test.fail_msg("off by $away") }
+        }
+    }
+}
+
+test "shapes and text can still be changed" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let back = open("a.psd", export_psd(layered(), PsdOptions {})?)?
+        let group = back.nodes[2].clone()
+        assert group.children.len() == 3 && group.children[1].props.is_clipped && !group.children[1].props.is_visible && group.props.vector_mask is .Some(mask) && mask.feather == 1.0
+        let drawing = drawing_of(group.children[0])
+        assert drawing.marks.len() == 2 && drawing.marks[0].ink == .Solid(paint.Color { r: 1.0, b: 1.0 }) && drawing.marks[1].blend == .Multiply
+        let .Stroke(s) = drawing.marks[1].kind else { assert false; return }
+        assert s == shape.Stroke { width: 3.0, side: .Inside, cap: .Round, join: .Bevel, dashes: [6.0, 3.0] }
+        let b = drawing.path.bounds()
+        assert std.f64.abs(b.left - 80.0) < 0.0001 && std.f64.abs(b.bottom - 60.0) < 0.0001
+        let .Text(text) = back.nodes[3].content else { assert false; return }
+        assert text.text == "Größe\n(b)" && text.align == .Center && text.runs.len() == 2 && text.runs[0].length == 8
+        assert text.runs[0].style.font.tracking == 20.0 && text.runs[1].style.font.face == lettering.Face { weight: 700, is_italic: true } && std.f64.abs(text.runs[1].style.leading - 1.5) < 0.0001
+    }
+}
+
+test "pictures in all color modes open" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let want = document.render_all(open("a", std.sys.Fs.read("files/fixtures/psd-colors.png")?)?)
+        for (name, most) in [("rgb8", 0.6f32), ("rgb16", 0.6), ("zip8", 0.6), ("index8", 0.6), ("cmyk8", 2.0), ("lab8", 6.0)] {
+            let (found, _) = differences(want, document.render_all(open("a", std.sys.Fs.read("files/fixtures/$name.psd")?)?))
+            if found > most { std.r#test.fail_msg("$name is off by $found") }
+        }
+        let gray = document.render_all(open("a", std.sys.Fs.read("files/fixtures/gray8.psd")?)?)
+        for i in 0..gray.area.pixels() { assert gray.pixels[i * 4] == gray.pixels[i * 4 + 1] && gray.pixels[i * 4 + 3] == 1.0 }
+        let layers = open("a", std.sys.Fs.read("files/fixtures/layers.psd")?)?
+        assert layers.nodes.len() == 1 && std.f32.abs(document.render_all(layers).at(2, 2)[3] - 0.5) < 0.01
+    }
+}
+
+/// A file with nothing but its merged picture.
+fn merged_psd(mode: u16, bits: u16, channels: u16, width: u32, height: u32, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"8BPS\0\x01\0\0\0\0\0\0".to_vec()
+    out.push_u16_be(channels)
+    out.push_u32_be(height)
+    out.push_u32_be(width)
+    out.push_u16_be(bits)
+    out.push_u16_be(mode)
+    for _ in 0..3 { out.push_u32_be(0) }
+    out.push_u16_be(0)
+    out.push_bytes(data)
+    out
+}
+
+test "bits and light become colors" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let bits = document.render_all(open("a", merged_psd(0, 1, 1, 10, 2, [0b10100000, 0b01000000, 0, 0]))?)
+        assert bits.at(0, 0)[0] == 0.0 && bits.at(1, 0)[0] == 1.0 && bits.at(2, 0)[0] == 0.0 && bits.at(9, 0)[0] == 0.0 && bits.at(9, 1)[0] == 1.0
+        let floats: Vec<u8> = []
+        for value in [0.0f32, 0.2140411, 1.0, 4.0] { floats.push_u32_be(value.to_bits()) }
+        let light = document.render_all(open("a", merged_psd(1, 32, 1, 4, 1, floats))?)
+        assert light.at(0, 0)[0] == 0.0 && std.f32.abs(light.at(1, 0)[0] - 0.5) < 0.001 && light.at(2, 0)[0] == 1.0 && light.at(3, 0)[0] == 1.0
+    }
+}
+
+test "rows survive every way of packing" {
+    let row: Vec<u8> = [if i % 50 < 20 { 7 } else { (i * 37 % 256).to_u8() } for i in 0..1000u64]
+    row.append_move(Vec.filled(300, 9))
+    let packed: Vec<u8> = []
+    pack_bits(row, mut packed)
+    assert packed.len() < 1000 && unpack_bits(packed, row.len()) == row
+    // Differences to the left, with 16 bits.
+    let plain: Vec<u8> = []
+    for x in [1000u16, 1500, 65000, 3] { plain.push_u16_be(x) }
+    let steps: Vec<u8> = []
+    for x in [1000u16, 500, 63500, 539] { steps.push_u16_be(x) }
+    let data: Vec<u8> = [0, 3]
+    data.push_bytes(std.compress.deflate.deflate_zlib(steps))
+    assert unpack_plane(data, Cursor { end: data.len() }, 4, 1, 16, false) == plain
+}
+
+test "paths cut and join" {
+    let ring = shape.rectangle(shape.Bounds.of(0.0, 0.0, 40.0, 40.0))
+    ring.append(shape.rectangle(shape.Bounds.of(10.0, 10.0, 20.0, 20.0)).reversed())
+    ring.append(shape.rectangle(shape.Bounds.of(60.0, 0.0, 10.0, 10.0)))
+    for rule in [shape.FillRule.NonZero, shape.FillRule.EvenOdd] {
+        let bytes: Vec<u8> = []
+        push_psd_path(mut bytes, ring, rule, 100.0, 50.0)
+        assert bytes.len() == (2 + 3 * 5) * 26
+        let back = read_psd_path(bytes, Cursor { end: bytes.len() }, 100.0, 50.0)?
+        assert !back.is_inverted && back.path.contours.len() == 3
+        for (x, y, is_in) in [(5.0f64, 5.0f64, true), (20.0, 20.0, false), (65.0, 5.0, true), (50.0, 5.0, false)] { assert back.path.contains(shape.at(x, y), back.rule) == is_in }
+    }
+}
+
+fn shorts(values: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in values { out.push_u16_be((x & 65535).to_u16()) }
+    out
+}
+
+fn adjust_in(key: str, bytes: [u8]) -> Option<paint.Adjustment> fails { Error } {
+    let layer = PsdLayer { area: paint.Area {}, blend: "norm", opacity: 255, is_clipped: false, flags: 0 }
+    for block in [PsdBlock { key: key.clone(), part: Cursor { end: bytes.len() } }] { return read_adjustment(bytes, block, layer)? }
+    .None
+}
+
+test "adjustments are read as numbers" {
+    assert adjust_in("brit", shorts([30, -20, 127, 0]))? == .Some(.BrightnessContrast { brightness: 30.0, contrast: -20.0, is_legacy: true })
+    let levels: Vec<i64> = [2, 10, 240, 5, 250, 150]
+    for _ in 0..28 { for x in [0i64, 255, 0, 255, 100] { levels.push(x) } }
+    assert adjust_in("levl", shorts(levels))? == .Some(.Levels { all: paint.Levels { black: 10.0, white: 240.0, out_black: 5.0, out_white: 250.0, gamma: 1.5 }, red: paint.Levels {}, green: paint.Levels {}, blue: paint.Levels {} })
+    let curve: Vec<u8> = [0]
+    curve.push_bytes(shorts([1, 0, 5, 2, 0, 0, 255, 255, 3, 0, 0, 90, 128, 255, 255]))
+    // The bits are for all channels and for green.
+    let bent = [paint.curve_point(0.0, 0.0), paint.curve_point(128.0, 90.0), paint.curve_point(255.0, 255.0)]
+    assert adjust_in("curv", curve)? == .Some(.Curves { all: paint.straight_curve(), red: paint.straight_curve(), green: bent.to_vec(), blue: paint.straight_curve() })
+    assert adjust_in("thrs", shorts([77, 0]))? == .Some(.Threshold { level: 77.0 }) && adjust_in("post", shorts([4, 0]))? == .Some(.Posterize { levels: 4.0 })
+    let balance = paint.Adjustment.ColorBalance {
+        shadows: paint.Balance { cyan_red: 1.0, magenta_green: 2.0, yellow_blue: 3.0 }, midtones: paint.Balance { cyan_red: 4.0, magenta_green: 5.0, yellow_blue: 6.0 }
+        highlights: paint.Balance { cyan_red: -7.0, magenta_green: 8.0, yellow_blue: 9.0 }, keeps_luminosity: true
+    }
+    assert adjust_in("blnc", shorts([1, 2, 3, 4, 5, 6, -7, 8, 9, 256]))? == .Some(balance)
+    let .Some(.ChannelMixer { red, is_monochrome, .. }) = adjust_in("mixr", shorts([1, 0, 100, 10, -5, 0, 3, 0, 100, 0, 0, 0, 0, 0, 100, 0, 0]))? else { assert false; return }
+    assert !is_monochrome && red == paint.ChannelMix { red: 100.0, green: 10.0, blue: -5.0, constant: 3.0 }
+    let inks: Vec<i64> = [1, 1, 0, 0, 0, 0]
+    for i in 0..36i64 { inks.push(i - 10) }
+    let .Some(.SelectiveColor { ranges, is_absolute }) = adjust_in("selc", shorts(inks))? else { assert false; return }
+    assert is_absolute && ranges.len() == 9 && ranges[8].black == 25.0
+}
+
+test "every adjustment survives in a PSD file" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let changed: Vec<paint.Adjustment> = []
+        for a in paint.adjustments() {
+            changed.push(a.clone())
+            let other = a.clone()
+            for i in 0..a.controls().len() {
+                let control = a.controls()[i].clone()
+                if control.group.is_empty() && control.title != "Colorize" { continue }
+                other = other.with_control(i, 1.0)
+            }
+            changed.push(move other)
+        }
+        changed.push(.GradientMap { gradient: paint.Gradient { stops: [paint.Stop { at: 0.0, color: paint.Color { r: 1.0 } }, paint.Stop { at: 1.0, color: paint.Color { b: 1.0 }, middle: 0.5 }], is_reversed: true, has_dither: false } })
+        changed.push(.ReplaceColor { color: paint.Color { r: 0.9, g: 0.3, b: 0.2 }, fuzziness: 80.0, change: paint.HueChange { hue: 120.0 } })
+        for a in changed {
+            let d = document.Document.new(64, 64)
+            d.nodes.push(document.Node { id: 1, content: .Pixels(document.Pixels { tiles: noisy_tiles(d.area(), 3) }) })
+            d.nodes.push(document.Node { id: 2, content: .Adjustment(a.clone()) })
+            d.reserve_ids()
+            let back = open_with_notes("a.psd", export_psd(d, PsdOptions { bits: 16 })?)?
+            assert back.notes.is_empty() && back.document.nodes.len() == 2
+            let .Adjustment(found) = back.document.nodes[1].content else { assert false; return }
+            let (most, away) = differences(document.render_all(d), document.render_all(back.document))
+            let limit: f32 = if found is .ColorLookup { .. } { 1.0 } else { 0.01 }
+            if away > limit { std.r#test.fail_msg("${a.title()} is off by $most and $away") }
+        }
+    }
+}
+
+test "tables of colors survive as text" {
+    let warm = paint.Adjustment.PhotoFilter { color: paint.Color { r: 1.0, g: 0.5 }, density: 60.0, keeps_luminosity: false }
+    let table = cube_of(warm)
+    let .Some(back) = paint.parse_cube(export_cube(table)) else { assert false; return }
+    assert back.size == 33 && back.title == "Photo filter" && back.values.len() == table.values.len()
+    for i in 0..table.values.len() { assert std.f32.abs(back.values[i] - table.values[i]) < 0.000002 }
+    let line = paint.ColorTable { size: 2, is_line: true, values: [0.0, 0.1, 0.2, 1.0, 0.9, 0.8], low: paint.Color { r: -1.0 }, high: paint.Color { r: 2.0, g: 2.0, b: 2.0 } }
+    assert paint.parse_cube(export_cube(line)) == .Some(line)
+}
+
+test "descriptors and text styles survive a round trip" {
+    let d = Descriptor { class: "aLongClass", items: [
+        ("Nm", .Text("Ünï 😀")), ("H", .Number(1.5)), ("list", .List([.Whole(-3), .Flag(true), pixels(2.5)])), ("inside", .Object(Descriptor { items: [("Md", blend_value(.LinearDodge)), ("data", .Raw([1, 2, 3]))] }))
+    ] }
+    let bytes: Vec<u8> = []
+    push_versioned(mut bytes, d)
+    let c = Cursor { end: bytes.len() }
+    assert c.versioned_descriptor(bytes)? == d && c.left() == 0
+    let e = Engine.Table([("Text", .Text("a(b)\\ü")), ("Numbers", .List([.Number(-1.5), .Number(0.25)])), ("Inside", .Table([("IsOn", .Flag(true)), ("Name", .Name("Word"))]))])
+    let text: Vec<u8> = []
+    push_engine(mut text, e, 0)
+    assert read_engine(text) == .Some(e)
+}
+
+test "font names lead to families" {
+    let known: Vec<str> = ["Open Sans", "DejaVu Sans Mono", "Arial"]
+    assert face_of("OpenSans-SemiBoldItalic", known) == lettering.Face { family: "Open Sans", weight: 600, is_italic: true }
+    assert face_of("ArialMT", known) == lettering.Face { family: "Arial" } && face_of("NotoSerif-Light", known) == lettering.Face { family: "Noto Serif", weight: 300 }
+    assert face_of("sans-serif", known).family == "sans-serif" && font_name(lettering.Face { family: "Open Sans", weight: 700 }) == "OpenSans-Bold"
+}
+
+test "damaged PSD files fail without a trap" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let bytes = export_psd(layered(), PsdOptions {})?
+        for at in 0..60u64 {
+            let broken = bytes.clone()
+            let place = if at < 30 { at * 40 } else { at * bytes.len() / 60 }
+            broken[place] = broken[place] ^ 255
+            let _ = try open("a.psd", broken)
+            let _ = try open("a.psd", bytes.view_of()[0..at * bytes.len() / 60])
+        }
+    }
+}

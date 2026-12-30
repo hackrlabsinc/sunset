@@ -1,0 +1,303 @@
+/// Adjustment layers of PSD files.
+namespace files
+
+/// The blocks that hold an adjustment.
+priv const PSD_ADJUSTMENTS: [str; 16] = ["nvrt", "brit", "levl", "curv", "hue2", "thrs", "post", "blnc", "expA", "blwh", "phfl", "mixr", "grdm", "selc", "vibA", "clrL"]
+
+fn PsdLayer.is_adjustment(l: PsdLayer) -> bool {
+    for block in l.blocks { for key in PSD_ADJUSTMENTS { if block.key == key { return true } } }
+    false
+}
+
+/// Nothing if it can't be read.
+fn PsdLayer.adjustment(l: PsdLayer, d: [u8]) -> Option<paint.Adjustment> {
+    for block in l.blocks {
+        let .Ok(found) = try read_adjustment(d, block, l) else { continue }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn Cursor.number(mut c: Cursor, d: [u8]) -> f32 fails { Error } { c.signed_short(d)?.to_f32() }
+priv fn Cursor.hue_change(mut c: Cursor, d: [u8]) -> paint.HueChange fails { Error } { paint.HueChange { hue: c.number(d)?, saturation: c.number(d)?, lightness: c.number(d)? } }
+priv fn Cursor.balance(mut c: Cursor, d: [u8]) -> paint.Balance fails { Error } { paint.Balance { cyan_red: c.number(d)?, magenta_green: c.number(d)?, yellow_blue: c.number(d)? } }
+priv fn Cursor.ink_change(mut c: Cursor, d: [u8]) -> paint.InkChange fails { Error } { paint.InkChange { cyan: c.number(d)?, magenta: c.number(d)?, yellow: c.number(d)?, black: c.number(d)? } }
+
+/// The shares of three inks. There is room for a fourth.
+priv fn Cursor.channel_mix(mut c: Cursor, d: [u8]) -> paint.ChannelMix fails { Error } {
+    let out = paint.ChannelMix { red: c.number(d)?, green: c.number(d)?, blue: c.number(d)? }
+    let _ = c.short(d)?
+    out.constant = c.number(d)?
+    out
+}
+
+fn read_adjustment(d: [u8], block: PsdBlock, layer: PsdLayer) -> Option<paint.Adjustment> fails { Error } {
+    let c = block.part
+    match block.key.clone() {
+        "nvrt" => .Some(.Invert)
+        "brit" => {
+            // Newer files have the numbers with their fractions in another block.
+            if layer.block("CgEd") is .Some(part) {
+                let own = part
+                let v = own.versioned_descriptor(d)?
+                return .Some(.BrightnessContrast { brightness: (v.number("Brgh") ?? 0.0).to_f32(), contrast: (v.number("Cntr") ?? 0.0).to_f32(), is_legacy: v.flag("useLegacy") ?? false })
+            }
+            .Some(.BrightnessContrast { brightness: c.number(d)?, contrast: c.number(d)?, is_legacy: true })
+        }
+        "levl" => {
+            let _ = c.short(d)?
+            let bands: [paint.Levels; 4] = [paint.Levels {}; 4]
+            for i in 0..4u64 {
+                if c.left() < 10 { break }
+                bands[i] = paint.Levels { black: c.number(d)?, white: c.number(d)?, out_black: c.number(d)?, out_white: c.number(d)?, gamma: c.number(d)? / 100.0 }
+            }
+            .Some(.Levels { all: bands[0], red: bands[1], green: bands[2], blue: bands[3] })
+        }
+        "curv" => {
+            let _ = c.byte(d)?
+            let version = c.short(d)?
+            let used = c.word(d)?
+            let curves: Vec<Vec<paint.CurvePoint>> = Vec.filled(4, paint.straight_curve())
+            // Which channels have a curve is in the bits, or in their number.
+            for i in 0..32u64 {
+                if (if version == 1 { used >> i & 1 == 0 } else { i >= used }) { continue }
+                let points: Vec<paint.CurvePoint> = []
+                for _ in 0..c.short(d)? { let y = c.number(d)?; points.push(paint.curve_point(c.number(d)?, y)) }
+                if i < 4 && !points.is_empty() { curves[i] = move points }
+            }
+            .Some(.Curves { all: curves[0].clone(), red: curves[1].clone(), green: curves[2].clone(), blue: curves[3].clone() })
+        }
+        "hue2" => {
+            let _ = c.short(d)?
+            let is_colorize = c.byte(d)? != 0
+            let _ = c.byte(d)?
+            let (tint, whole) = (c.hue_change(d)?, c.hue_change(d)?)
+            if tint.hue < 0.0 { tint.hue += 360.0 }
+            let ranges = paint.hue_ranges()
+            for i in 0..ranges.len() {
+                if c.left() < 14 { break }
+                ranges[i] = paint.HueRange { before: c.number(d)?, from: c.number(d)?, to: c.number(d)?, after: c.number(d)?, change: c.hue_change(d)? }
+            }
+            .Some(.HueSaturation { all: if is_colorize { tint } else { whole }, ranges: move ranges, is_colorize })
+        }
+        "thrs" => .Some(.Threshold { level: c.number(d)? })
+        "post" => .Some(.Posterize { levels: c.number(d)? })
+        "blnc" => .Some(.ColorBalance { shadows: c.balance(d)?, midtones: c.balance(d)?, highlights: c.balance(d)?, keeps_luminosity: c.byte(d)? != 0 })
+        "expA" => { let _ = c.short(d)?; .Some(.Exposure { exposure: c.single(d)?.to_f32(), offset: c.single(d)?.to_f32(), gamma: c.single(d)?.to_f32() }) }
+        "blwh" => {
+            let v = c.versioned_descriptor(d)?
+            let shares: [f32; 6] = [0.0; 6]
+            for i in 0..6u64 { shares[i] = (v.number(GRAY_KEYS[i]) ?? 0.0).to_f32() }
+            let mix = paint.GrayMix { reds: shares[0], yellows: shares[1], greens: shares[2], cyans: shares[3], blues: shares[4], magentas: shares[5] }
+            .Some(.BlackWhite { mix, is_tinted: v.flag("useTint") ?? false, tint: v.color("tintColor") })
+        }
+        "phfl" => {
+            let version = c.short(d)?
+            let color = if version == 3 {
+                // As light in the space of the eye, in fixed point.
+                let (x, y, z) = (c.signed_word(d)?.to_f32() / 32768.0, c.signed_word(d)?.to_f32() / 32768.0, c.signed_word(d)?.to_f32() / 32768.0)
+                paint.Color { r: encode_light(3.1338561 * x - 1.6168667 * y - 0.4906146 * z), g: encode_light(-0.9787684 * x + 1.9161415 * y + 0.0334540 * z), b: encode_light(0.0719453 * x - 0.2289914 * y + 1.4052427 * z) }
+            } else { c.swatch_color(d)? }
+            .Some(.PhotoFilter { color, density: c.word(d)?.to_f32(), keeps_luminosity: c.byte(d)? != 0 })
+        }
+        "mixr" => {
+            let _ = c.short(d)?
+            let is_monochrome = c.short(d)? != 0
+            let rows: [paint.ChannelMix; 4] = [paint.ChannelMix { red: 100.0 }, paint.ChannelMix { green: 100.0 }, paint.ChannelMix { blue: 100.0 }, paint.ChannelMix { red: 40.0, green: 40.0, blue: 20.0 }]
+            if is_monochrome { rows[3] = c.channel_mix(d)? } else { for i in 0..3u64 { rows[i] = c.channel_mix(d)? } }
+            .Some(.ChannelMixer { red: rows[0], green: rows[1], blue: rows[2], gray: rows[3], is_monochrome })
+        }
+        "grdm" => {
+            let version = c.short(d)?
+            let is_reversed = c.byte(d)? != 0
+            let has_dither = c.byte(d)? != 0
+            if version == 3 { let _ = c.mark(d)? }
+            let _ = c.wide_text(d)?
+            let (colors, alphas): (Vec<paint.Stop>, Vec<paint.Stop>) = ([], [])
+            for _ in 0..c.short(d)? {
+                let at = c.word(d)?.to_f32() / 4096.0
+                let middle = c.word(d)?.to_f32() / 100.0
+                colors.push(paint.Stop { at, middle, color: c.swatch_color(d)? })
+                let _ = c.short(d)?
+            }
+            for _ in 0..c.short(d)? {
+                let at = c.word(d)?.to_f32() / 4096.0
+                let middle = c.word(d)?.to_f32() / 100.0
+                alphas.push(paint.Stop { at, middle, color: paint.Color { a: c.short(d)?.to_f32() / 100.0 } })
+            }
+            .Some(.GradientMap { gradient: paint.Gradient { stops: join_stops(move colors, move alphas), is_reversed, has_dither } })
+        }
+        "selc" => {
+            let _ = c.short(d)?
+            let is_absolute = c.short(d)? != 0
+            // The first ones aren't used.
+            let _ = c.take(8)?
+            let ranges: Vec<paint.InkChange> = []
+            for _ in 0..9 { ranges.push(c.ink_change(d)?) }
+            .Some(.SelectiveColor { ranges: move ranges, is_absolute })
+        }
+        "vibA" => { let v = c.versioned_descriptor(d)?; .Some(.Vibrance { vibrance: (v.number("vibrance") ?? 0.0).to_f32(), saturation: (v.number("Strt") ?? 0.0).to_f32() }) }
+        "clrL" => {
+            let _ = c.short(d)?
+            let v = c.versioned_descriptor(d)?
+            // Tables of other kinds are only names of files, or profiles.
+            let .Raw(bytes) = v.get("LUT3DFileData") ?? return .None else { return .None }
+            let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+            let table = paint.parse_cube(text) ?? return .None
+            .Some(.ColorLookup { table: move table, strength: 100.0 })
+        }
+        _ => .None
+    }
+}
+
+priv const GRAY_KEYS: [str; 6] = ["Rd", "Yllw", "Grn", "Cyn", "Bl", "Mgnt"]
+
+/// A color as a number for its space and four numbers. Also in ACO files.
+fn Cursor.swatch_color(mut c: Cursor, d: [u8]) -> paint.Color fails { Error } {
+    let space = c.short(d)?
+    let at = c.take(8)?
+    let part: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 { part[i] = std.bytes.load_u16_be(d, at + i * 2).to_f32() }
+    match space {
+        0 => paint.Color { r: part[0] / 65535.0, g: part[1] / 65535.0, b: part[2] / 65535.0 }
+        1 => hsv_color(part[0].to_f64() / 65536.0 * 6.0, part[1] / 65535.0, part[2] / 65535.0)
+        // Here 0 is full ink.
+        2 => { let k = part[3] / 65535.0; paint.Color { r: part[0] / 65535.0 * k, g: part[1] / 65535.0 * k, b: part[2] / 65535.0 * k } }
+        7 => { let lab = lab_to_rgb(part[0] / 100.0, std.bytes.load_i16_be(d, at + 2).to_f32() / 100.0, std.bytes.load_i16_be(d, at + 4).to_f32() / 100.0); paint.Color { r: lab[0], g: lab[1], b: lab[2] } }
+        8 => { let gray = 1.0 - std.num.min(part[0] / 10000.0, 1.0); paint.Color { r: gray, g: gray, b: gray } }
+        9 => { let k = 1.0 - part[3] / 10000.0; paint.Color { r: (1.0 - part[0] / 10000.0) * k, g: (1.0 - part[1] / 10000.0) * k, b: (1.0 - part[2] / 10000.0) * k } }
+        _ => fail unsupported("reading colors of the kind $space")
+    }
+}
+
+priv fn push_short(mut out: Vec<u8>, x: f32) { out.push_u16_be((std.f32.round(std.num.clamp(x, -32768.0, 32767.0)).to_i64() & 65535).to_u16()) }
+priv fn push_shorts(mut out: Vec<u8>, values: [f32]) { for x in values { push_short(mut out, x) } }
+
+/// In the way of `swatch_color`.
+fn push_swatch(mut out: Vec<u8>, color: paint.Color) {
+    out.push_u16_be(0)
+    for x in [color.r, color.g, color.b, 0.0] { out.push_u16_be((std.num.clamp(x, 0.0, 1.0) * 65535.0 + 0.5).to_u16()) }
+}
+
+priv const MOST_CURVE_POINTS: u64 = 19
+
+/// Curves have at least 2 points, and not more than 19.
+priv fn push_curve(mut out: Vec<u8>, points: [paint.CurvePoint]) {
+    let all = if points.is_empty() { paint.straight_curve() } else { points.to_vec() }
+    if all.len() == 1 { all = [paint.curve_point(0.0, points[0].y), paint.curve_point(255.0, points[0].y)] }
+    let count = std.num.min(all.len(), MOST_CURVE_POINTS)
+    out.push_u16_be(count.to_u16())
+    for i in 0..count { let point = all[i * (all.len() - 1) / (count - 1)]; push_shorts(mut out, [point.y, point.x]) }
+}
+
+priv fn push_table(mut out: Vec<u8>, table: paint.ColorTable) {
+    out.push_u16_be(1)
+    push_versioned(mut out, Descriptor { items: [
+        ("lookupType", choice("colorLookupType", "3DLUT")), ("Nm", .Text(table.title.clone())), ("Dthr", .Flag(false)), ("LUTFormat", choice("LUTFormatType", "LUTFormatCUBE"))
+        ("LUT3DFileData", .Raw(std.bytes.of_str(export_cube(table)))), ("LUT3DFileName", .Text("${table.title}.cube"))
+    ] })
+}
+
+/// The blocks for an adjustment. Those that PSD files don't have become color tables.
+fn adjustment_blocks(a: paint.Adjustment) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<u8> = []
+    let key = match a {
+        .Invert => "nvrt"
+        .BrightnessContrast { brightness, contrast, is_legacy } => {
+            push_shorts(mut out, [brightness, contrast, 127.0, 0.0])
+            let exact: Vec<u8> = []
+            push_versioned(mut exact, Descriptor { items: [
+                ("Vrsn", .Whole(1)), ("Brgh", .Number(brightness.to_f64())), ("Cntr", .Number(contrast.to_f64())), ("means", .Whole(127)), ("Lab", .Flag(false)), ("useLegacy", .Flag(is_legacy)), ("Auto", .Flag(false))
+            ] })
+            return [("brit", move out), ("CgEd", move exact)]
+        }
+        .Levels { all, red, green, blue } => {
+            push_short(mut out, 2.0)
+            // There is room for more channels than there are.
+            for i in 0..29u64 { let l = if i < 4 { [all, red, green, blue][i] } else { paint.Levels {} }; push_shorts(mut out, [l.black, l.white, l.out_black, l.out_white, l.gamma * 100.0]) }
+            "levl"
+        }
+        .Curves { all, red, green, blue } => {
+            out.push(0)
+            push_short(mut out, 1.0)
+            out.push_u32_be(15)
+            let curves: Vec<Vec<paint.CurvePoint>> = [all.clone(), red.clone(), green.clone(), blue.clone()]
+            for curve in curves { push_curve(mut out, curve) }
+            // Newer programs read them again from here.
+            out.push_bytes(b"Crv ")
+            push_short(mut out, 4.0)
+            out.push_u32_be(4)
+            for i in 0..4u64 { push_short(mut out, i.to_f32()); push_curve(mut out, curves[i]) }
+            "curv"
+        }
+        .HueSaturation { all, ranges, is_colorize } => {
+            push_short(mut out, 2.0)
+            out.push_bytes([if is_colorize { 1 } else { 0 }, 0])
+            let (tint, whole) = if is_colorize { (all, paint.HueChange {}) } else { (paint.HueChange { saturation: 25.0 }, all) }
+            for change in [tint, whole] { push_shorts(mut out, [change.hue, change.saturation, change.lightness]) }
+            let usual = paint.hue_ranges()
+            for i in 0..6u64 { let r = if i < ranges.len() { ranges[i] } else { usual[i] }; push_shorts(mut out, [r.before, r.from, r.to, r.after, r.change.hue, r.change.saturation, r.change.lightness]) }
+            "hue2"
+        }
+        // The same as no saturation.
+        .Desaturate => return adjustment_blocks(.HueSaturation { all: paint.HueChange { saturation: -100.0 }, ranges: paint.hue_ranges(), is_colorize: false })
+        .Threshold { level } => { push_shorts(mut out, [level, 0.0]); "thrs" }
+        .Posterize { levels } => { push_shorts(mut out, [levels, 0.0]); "post" }
+        .ColorBalance { shadows, midtones, highlights, keeps_luminosity } => {
+            for b in [shadows, midtones, highlights] { push_shorts(mut out, [b.cyan_red, b.magenta_green, b.yellow_blue]) }
+            out.push_bytes([if keeps_luminosity { 1 } else { 0 }, 0])
+            "blnc"
+        }
+        .Exposure { exposure, offset, gamma } => {
+            push_short(mut out, 1.0)
+            for x in [exposure, offset, gamma] { out.push_u32_be(x.to_bits()) }
+            out.push_u16_be(0)
+            "expA"
+        }
+        .Vibrance { vibrance, saturation } => { push_versioned(mut out, Descriptor { items: [("vibrance", .Whole(std.f32.round(vibrance).to_i64())), ("Strt", .Whole(std.f32.round(saturation).to_i64()))] }); "vibA" }
+        .BlackWhite { mix, is_tinted, tint } => {
+            let shares = [mix.reds, mix.yellows, mix.greens, mix.cyans, mix.blues, mix.magentas]
+            let items: Vec<(str, Value)> = [(GRAY_KEYS[i], Value.Whole(std.f32.round(shares[i]).to_i64())) for i in 0..6u64]
+            items.append_move([("useTint", .Flag(is_tinted)), ("tintColor", color_value(tint)), ("bwPresetKind", .Whole(1)), ("blackAndWhitePresetFileName", .Text(""))])
+            push_versioned(mut out, Descriptor { items: move items })
+            "blwh"
+        }
+        .PhotoFilter { color, density, keeps_luminosity } => {
+            push_short(mut out, 2.0)
+            push_swatch(mut out, color)
+            out.push_u32_be(std.f32.round(std.num.clamp(density, 0.0, 100.0)).to_u32())
+            out.push_bytes([if keeps_luminosity { 1 } else { 0 }, 0, 0, 0])
+            "phfl"
+        }
+        .ChannelMixer { red, green, blue, gray, is_monochrome } => {
+            push_shorts(mut out, [1.0, if is_monochrome { 1.0 } else { 0.0 }])
+            let none = paint.ChannelMix {}
+            for m in if is_monochrome { [gray, none, none, none] } else { [red, green, blue, none] } { push_shorts(mut out, [m.red, m.green, m.blue, 0.0, m.constant]) }
+            "mixr"
+        }
+        .GradientMap { gradient: g } => {
+            push_short(mut out, 1.0)
+            out.push_bytes([if g.is_reversed { 1 } else { 0 }, if g.has_dither { 1 } else { 0 }])
+            push_wide_text(mut out, "Gradient")
+            for is_alpha in [false, true] {
+                out.push_u16_be(g.stops.len().to_u16())
+                for stop in g.stops {
+                    out.push_u32_be((std.num.clamp(stop.at, 0.0, 1.0) * 4096.0 + 0.5).to_u32())
+                    out.push_u32_be((std.num.clamp(stop.middle, 0.0, 1.0) * 100.0 + 0.5).to_u32())
+                    if is_alpha { push_short(mut out, stop.color.a * 100.0) } else { push_swatch(mut out, stop.color); out.push_u16_be(0) }
+                }
+            }
+            // How smooth it is, and numbers for gradients made of noise.
+            for x in [2u16, 4096, 32, 0, 0, 0, 0, 0, 0, 2048, 3, 0, 0, 0, 0, 32768, 32768, 32768, 32768, 0] { out.push_u16_be(x) }
+            "grdm"
+        }
+        .SelectiveColor { ranges, is_absolute } => {
+            push_shorts(mut out, [1.0, if is_absolute { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0])
+            for i in 0..9u64 { let r = if i < ranges.len() { ranges[i] } else { paint.InkChange {} }; push_shorts(mut out, [r.cyan, r.magenta, r.yellow, r.black]) }
+            "selc"
+        }
+        .ColorLookup { table, .. } => { push_table(mut out, if table.is_line { cube_of(.ColorLookup { table: table.clone(), strength: 99.9999 }) } else { cube_of(a) }); "clrL" }
+        .MatchColor { .. } | .ReplaceColor { .. } => { push_table(mut out, cube_of(a)); "clrL" }
+    }
+    [(key, move out)]
+}
