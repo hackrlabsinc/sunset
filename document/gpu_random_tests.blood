@@ -271,7 +271,8 @@ priv fn GpuDice.change(mut d: GpuDice, mut doc: Document, mut next: u64) -> str 
 priv fn GpuDice.arrange(mut d: GpuDice, mut doc: Document, ids: [u64]) -> str {
     let some = doc.outermost([id for id in ids if d.is_one_in(3)])
     if some.is_empty() { return "" }
-    match d.roll(6) {
+    match d.roll(8) {
+        6 | 7 => d.adjust_all(mut doc, some)
         0 => { let _ = doc.group(some, "Group"); "Group $some" }
         1 | 2 => { let _ = doc.ungroup([id for id in ids if d.is_one_in(2)]); "Ungroup" }
         3 => { let order = [Order.ToFront, .Forward, .Backward, .ToBack][d.roll(4)]; doc.reorder(some, order); "Reorder $some $order" }
@@ -285,6 +286,24 @@ priv fn GpuDice.arrange(mut d: GpuDice, mut doc: Document, ids: [u64]) -> str {
             "Copy $some"
         }
     }
+}
+
+/// Changes several nodes like a slider for all that are selected.
+priv fn GpuDice.adjust_all(mut d: GpuDice, mut doc: Document, some: Vec<u64>) -> str {
+    let kind = d.roll(3)
+    for _ in 0..1 + d.roll(2) {
+        let (share, blend, effects) = (d.share(0.0), d.blend(), d.effects())
+        let changes: Vec<Change> = []
+        for id in some {
+            let .Some(node) = doc.find(id) else { continue }
+            let props = node.props.clone()
+            match kind { 0 => props.opacity = share, 1 => props.blend = blend, _ => props.effects = effects.clone() }
+            changes.push(.Props { id, props: move props })
+        }
+        doc.adjust_all("Adjust", 2, move changes)
+    }
+    doc.settle()
+    "Adjust $some $kind"
 }
 
 /// Growing a soft edge starts at everything above almost nothing. The last bits tell where that is, so
@@ -321,7 +340,14 @@ priv fn Watch.compare(mut w: Watch, mut view: GpuView, mut d: Document) -> (u64,
     let stale = if w.is_new || damage.is_all { w.area } else if damage.area.is_empty() { paint.Area {} } else { damage.on_screen(w.scale).common(w.area) }
     w.is_new = false
     let paper = Paper { canvas: d.area(), right: 0.0, bottom: 0.0, has_boards: true }
-    if !stale.is_empty() && view.draw(w.cache, d, [GpuTarget { texture: w.texture, area: w.area, stale }], w.scale, paper) != .Done {
+    let result: GpuResult = if stale.is_empty() { .Done } else { .Waiting }
+    // Like the app, it goes on in the next frame when there is much to send.
+    for _ in 0..MOST_WAITS {
+        if result != .Waiting { break }
+        result = view.draw(w.cache, d, [GpuTarget { texture: w.texture, area: w.area, stale }], w.scale, paper)
+        if result == .Waiting { view.follow(w.owner, d, Damage {}, w.scale) }
+    }
+    if result != .Done {
         // The CPU draws what doesn't fit. After that, everything is drawn again.
         w.is_new = true
         w.before = .None
@@ -332,10 +358,13 @@ priv fn Watch.compare(mut w: Watch, mut view: GpuView, mut d: Document) -> (u64,
     let wanted = render_part(d, w.area, w.scale)
     // Pixels that changed outside of the damage stay wrong on the CPU too.
     w.missed = if stale != w.area && w.before is .Some(old) { changes_outside(old, wanted, stale) } else { 0 }
-    let result = distance_of(shown, wanted)
+    let distance = distance_of(shown, wanted)
     w.before = .Some(move wanted)
-    result
+    distance
 }
+
+/// The most frames that one step can take to send everything.
+priv const MOST_WAITS: u64 = 40
 
 priv fn changes_outside(a: paint.Picture, b: paint.Picture, stale: paint.Area) -> u64 {
     let out: u64 = 0
