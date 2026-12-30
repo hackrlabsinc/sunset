@@ -83,7 +83,7 @@ pub fn Gradient.draw(g: Gradient, area: Area, from: shape.Point, to: shape.Point
             let noise = if g.has_dither { (chance(x, y) - 0.5) / 255.0 } else { 0.0 }
             for k in 0..4u64 { out.pixels[i + k] = a[k] + (b[k] - a[k]) * (spot - low.to_f32()) }
             let alpha = out.pixels[i + 3]
-            for k in 0..3u64 { out.pixels[i + k] = std.num.clamp(out.pixels[i + k] + noise * alpha, 0.0, alpha) }
+            for k in 0..3u64 { out.pixels[i + k] = std.num.max(std.num.min(out.pixels[i + k] + noise * alpha, alpha), 0.0) }
             i += 4
         }
     }

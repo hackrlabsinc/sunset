@@ -75,6 +75,14 @@ priv fn resized_values(values: [f32], from: Area, channels: u64, area: Area, sca
     std.tasks.par_for_chunks_mut<f32>(mut wide.view_of_mut(), stride) { row, mut out =>
         let line = values[row * from.width * channels..(row + 1) * from.width * channels]
         for i in 0..area.width {
+            if channels == 4 {
+                let sum = std.simd.f32x4.splat(0.0)
+                for t in i * columns.count..(i + 1) * columns.count {
+                    sum = sum + std.simd.f32x4.load_slice(line, columns.from[t] * 4) * std.simd.f32x4.splat(columns.weights[t])
+                }
+                std.simd.f32x4.store_slice(sum, mut out, i * 4)
+                continue
+            }
             for t in i * columns.count..(i + 1) * columns.count {
                 let (at, weight) = (columns.from[t] * channels, columns.weights[t])
                 for c in 0..channels { out[i * channels + c] += line[at + c] * weight }
@@ -91,8 +99,8 @@ priv fn resized_values(values: [f32], from: Area, channels: u64, area: Area, sca
         for i in 0..area.width {
             let covered = columns.covered[i] * rows.covered[row]
             // Sharp kernels can leave the range.
-            let most = if channels == 4 { std.num.clamp(out[i * 4 + 3], 0.0, 1.0) } else { 1.0 }
-            for c in 0..channels { out[i * channels + c] = empty + (std.num.clamp(out[i * channels + c], 0.0, most) - empty) * covered }
+            let most = if channels == 4 { unit(out[i * 4 + 3]) } else { 1.0 }
+            for c in 0..channels { out[i * channels + c] = empty + (std.num.max(std.num.min(out[i * channels + c], most), 0.0) - empty) * covered }
         }
     }
     all

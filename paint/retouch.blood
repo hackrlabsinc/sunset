@@ -42,7 +42,7 @@ pub fn Touch.apply(t: Touch, move from: Picture, area: Area) -> Picture {
                 let a = out.pixels[i * 4 + 3]
                 for k in 0..3u64 {
                     let value = out.pixels[i * 4 + k]
-                    out.pixels[i * 4 + k] = std.num.clamp(value + (value - soft.pixels[i * 4 + k]) * amount * 3.0, 0.0, a)
+                    out.pixels[i * 4 + k] = std.num.max(std.num.min(value + (value - soft.pixels[i * 4 + k]) * amount * 3.0, a), 0.0)
                 }
             }
             return out
@@ -64,7 +64,7 @@ pub fn Touch.apply(t: Touch, move from: Picture, area: Area) -> Picture {
             .Recolor { color, mode } => blend_colors(mode, c, [color.r, color.g, color.b])
             .Blur { .. } | .Sharpen { .. } => c
         }
-        for k in 0..3u64 { out.pixels[i * 4 + k] = std.num.clamp(changed[k], 0.0, 1.0) * a }
+        for k in 0..3u64 { out.pixels[i * 4 + k] = unit(changed[k]) * a }
     }
     out
 }

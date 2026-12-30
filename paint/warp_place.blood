@@ -103,7 +103,7 @@ priv fn Picture.sample_wide(p: Picture, x: f32, y: f32, how: Sampling) -> simd<f
         let rest = std.simd.f32x4.load_slice(p.pixels, first + 8) * std.simd.f32x4.splat(wx[2]) + std.simd.f32x4.load_slice(p.pixels, first + 12) * std.simd.f32x4.splat(wx[3])
         sum = sum + (line + rest) * std.simd.f32x4.splat(wy[j])
     }
-    let alpha = std.num.clamp(std.simd.f32x4.lane(sum, 3), 0.0, 1.0)
+    let alpha = unit(std.simd.f32x4.lane(sum, 3))
     std.simd.f32x4.max(std.simd.f32x4.min(sum, std.simd.f32x4.splat(alpha)), std.simd.f32x4.splat(0.0))
 }
 
