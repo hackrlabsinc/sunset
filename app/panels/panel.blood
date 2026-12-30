@@ -1,30 +1,43 @@
 /// The numbers, colors and choices of the panels, and what changing each one does.
 namespace sunset
 
-/// A number in a panel.
+/// A number in a panel. Those with a place count the controls of what they belong to.
 @derive(Copy, Eq, Show)
 pub enum Field {
     X, Y, Width, Height
     /// In percent.
     Opacity, Fill
-    /// A control of an adjustment, or of a filter of the node.
     Adjustment(u64)
     Filter { filter: u64, control: u64 }
-    StrokeWidth
-    TextSize
-    BrushSize, BrushHardness, BrushOpacity, BrushFlow
-    Feather
-    Sides, Tips, Corner
+    Effect { place: document.EffectPlace, control: u64 }
+    Stroke(u64)
+    Text(u64)
+    /// A shape that is still made of its numbers.
+    Live(u64)
+    Gradient { slot: InkSlot, control: u64 }
+    Brush(u64)
+    /// The settings of the current tool.
+    Tool(u64)
     Dialog(DialogField)
+}
+
+/// Something with a color, a gradient or nothing.
+@derive(Copy, Eq, Show)
+pub enum InkSlot {
+    Fill, Stroke
+    /// A layer that is nothing but a color or a gradient.
+    Layer
+    /// The gradient of an adjustment.
+    Map
 }
 
 /// A color in a panel.
 @derive(Copy, Eq, Show)
-pub enum ColorSlot { Front, Back, ShapeFill, ShapeStroke, Text, Control(Field) }
+pub enum ColorSlot { Front, Back, Ink(InkSlot), Stop { slot: InkSlot, index: u64 }, Text, Control(Field) }
 
 /// A menu that opens from a panel.
 @derive(Copy, Eq, Show)
-pub enum Popup { None, Blend, Choice(Field), Layer }
+pub enum Popup { None, Blend, Choice(Field), Layer, Family, Effect, Brushes }
 
 pub enum PanelMsg {
     Slide { field: Field, event: bloodyui.SliderRowEvent }
@@ -35,8 +48,21 @@ pub enum PanelMsg {
     OpenMenu { popup: Popup, anchor: ui.Rect }
     Menu(bloodyui.MenuEvent)
     Blend(paint.Blend)
-    /// Takes the fill or the stroke of a shape away.
-    ClearColor(ColorSlot)
+    /// Makes something empty, a color or a gradient, in this order.
+    InkKind { slot: InkSlot, kind: u64 }
+    Gradient { slot: InkSlot, event: bloodyui.GradientEvent }
+    Curve(bloodyui.CurveEvent)
+    /// Shows the curve of all colors, or of red, green or blue.
+    Channel(u64)
+    Family(str)
+    PickBrush(u64)
+    AddEffect(document.EffectKind)
+    ShowEffect { place: document.EffectPlace, is_on: bool }
+    RemoveEffect(document.EffectPlace)
+    /// Shows the history instead of the layers.
+    ShowHistory(bool)
+    /// Goes to where this many steps are done.
+    GoTo(u64)
     Layers { event: bloodyui.LayerEvent, list: ui.Id }
     ShowFilter { filter: u64, is_on: bool }
     RemoveFilter(u64)
@@ -53,8 +79,18 @@ pub struct PanelState {
     pub menu: bloodyui.MenuState = bloodyui.MenuState {}
     pub popup: Popup = .None
     /// The titles of sections that are closed.
-    pub closed: Vec<str> = []
+    pub closed: Vec<str> = closed_at_first()
+    pub gradient: bloodyui.GradientEditorState = bloodyui.GradientEditorState {}
+    /// Whose gradient the state is for.
+    pub gradient_slot: InkSlot = .Fill
+    pub curve: bloodyui.CurveState = bloodyui.CurveState {}
+    pub channel: u64 = 0
+    pub shows_history: bool = false
+    /// The installed font families.
+    pub families: Vec<str> = []
 }
+
+priv fn closed_at_first() -> Vec<str> { ["Brush details", "Stroke details"] }
 
 fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native } {
     match move msg {
@@ -74,7 +110,28 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
         .OpenMenu { popup, anchor } => { app.panels.popup = popup; app.panels.menu.open_under(anchor) }
         .Menu(event) => { let items = app.popup_items(); app.panels.menu.update(event, move items, mut cmds) }
         .Blend(blend) => app.change_props("Blend mode", { mut props => props.blend = blend })
-        .ClearColor(slot) => app.set_ink(slot, .None, true)
+        .InkKind { slot, kind } => {
+            let old = app.ink_in(slot) ?? document.Ink.None
+            let next: document.Ink = match kind {
+                0 => .None
+                1 => if old is .Solid(_) { old.clone() } else { .Solid(if old is .Gradient(_) { old.color() } else { app.colors.front }) }
+                _ => if old is .Gradient(_) { old.clone() } else { .Gradient(paint.Gradient.between(if old is .Solid(color) { color } else { app.colors.front }, app.colors.back)) }
+            }
+            app.set_ink(slot, next, true)
+        }
+        .Gradient { slot, event } => app.update_gradient(slot, event)
+        .Curve(event) => app.update_curve(event)
+        .Channel(channel) => { app.panels.channel = channel; app.panels.curve = bloodyui.CurveState {} }
+        .Family(name) => app.change_text("Font", 20, true) { mut style => style.font.face.family = name.clone() }
+        .PickBrush(index) => {
+            let presets = paint.brush_presets()
+            if index < presets.len() { app.tools.brush = presets[index].brush.clone() }
+        }
+        .AddEffect(kind) => app.change_props(kind.title()) { mut props => props.effects.add(kind) }
+        .ShowEffect { place, is_on } => app.change_props(if is_on { "Show effect" } else { "Hide effect" }) { mut props => props.effects = props.effects.with_control(place, 0, if is_on { 1.0 } else { 0.0 }) }
+        .RemoveEffect(place) => app.change_props("Remove effect") { mut props => props.effects.remove(place) }
+        .ShowHistory(is_on) => app.panels.shows_history = is_on
+        .GoTo(count) => if app.has_tab() { app.finish_typing(); app.cancel_drag(); app.tabs[app.current].document.go_to(count); app.tabs[app.current].tidy() }
         .Layers { event, list } => app.update_layers(move event, list, mut cmds)
         .ShowFilter { filter, is_on } => app.change_props(if is_on { "Show filter" } else { "Hide filter" }, { mut props => if filter < props.filters.len() { props.filters[filter].is_on = is_on } })
         .RemoveFilter(filter) => app.change_props("Remove filter", { mut props => props.filters = [props.filters[i].clone() for i in 0..props.filters.len() if i != filter] })
@@ -107,66 +164,101 @@ fn App.change_props(mut app: App, name: str, change: (mut document.Props) -> ())
 /// What a field shows, or `None` without anything to show.
 fn App.field_value(app: App, field: Field) -> Option<f64> {
     match field {
-        .BrushSize => return .Some(app.tools.brush.size.to_f64())
-        .BrushHardness => return .Some(app.tools.brush.hardness.to_f64() * 100.0)
-        .BrushOpacity => return .Some(app.tools.brush.opacity.to_f64() * 100.0)
-        .BrushFlow => return .Some(app.tools.brush.flow.to_f64() * 100.0)
-        .Feather => return .Some(app.tools.options.feather.to_f64())
-        .Sides => return .Some(app.tools.options.sides.to_f64())
-        .Tips => return .Some(app.tools.options.tips.to_f64())
-        .Corner => return .Some(app.tools.options.radius)
-        .Dialog(number) => return .Some(app.dialogs.value(number))
-        _ => ()
-    }
-    let node = app.active_node()?
-    match field {
         .X | .Y | .Width | .Height => {
+            if !app.has_tab() { return .None }
             let frame = app.tabs[app.current].frame()?
             .Some(match field { .X => frame.left, .Y => frame.top, .Width => frame.width(), _ => frame.height() })
         }
-        .Opacity => .Some(node.props.opacity.to_f64() * 100.0)
-        .Fill => .Some(node.props.fill.to_f64() * 100.0)
-        .StrokeWidth => if node.content is .Shape(drawing) { for mark in drawing.marks { if mark.kind is .Stroke(line) { return .Some(line.width) } }; .None } else { .None }
-        .TextSize => if node.content is .Text(text) && !text.runs.is_empty() { .Some(text.runs[0].style.font.size) } else { .None }
-        _ => .None
+        .Opacity => .Some(app.active_node()?.props.opacity.to_f64() * 100.0)
+        .Fill => .Some(app.active_node()?.props.fill.to_f64() * 100.0)
+        .Dialog(number) => .Some(app.dialogs.value(number))
+        _ => { let control = app.control_at(field)?; .Some(control.value.to_f64()) }
     }
 }
+
+/// The place of a field among its controls.
+fn Field.index(field: Field) -> u64 {
+    match field {
+        .Adjustment(index) | .Stroke(index) | .Text(index) | .Live(index) | .Brush(index) | .Tool(index) => index
+        .Filter { control, .. } | .Effect { control, .. } | .Gradient { control, .. } => control
+        _ => 0
+    }
+}
+
+fn App.control_at(app: App, field: Field) -> Option<paint.Control> {
+    let controls = app.controls_of(field)
+    if field.index() < controls.len() { .Some(controls[field.index()].clone()) } else { .None }
+}
+
+/// All controls that a field is one of.
+fn App.controls_of(app: App, field: Field) -> Vec<paint.Control> {
+    match field {
+        .Brush(_) => return app.tools.brush.controls()
+        .Tool(_) => return app.tools.options.controls(app.tools.tool)
+        .Gradient { slot, .. } => return if app.ink_in(slot) is .Some(.Gradient(gradient)) { gradient_controls(gradient) } else { [] }
+        _ => ()
+    }
+    let .Some(node) = app.active_node() else { return [] }
+    match field {
+        .Adjustment(_) => if node.content is .Adjustment(adjustment) { adjustment.controls() } else { [] }
+        .Filter { filter, .. } => if filter < node.props.filters.len() { node.props.filters[filter].controls() } else { [] }
+        .Effect { place, .. } => node.props.effects.controls(place)
+        .Stroke(_) => if node.content is .Shape(drawing) && stroke_of(drawing) is .Some(line) { document.stroke_controls(line) } else { [] }
+        .Text(_) => if node.content is .Text(text) { let (start, _) = app.text_span(); document.text_controls(text, start) } else { [] }
+        .Live(_) => if node.content is .Shape(drawing) { document.live_controls(drawing.live) } else { [] }
+        _ => []
+    }
+}
+
+/// The stroke at the front of a shape.
+fn stroke_of(drawing: document.Drawing) -> Option<shape.Stroke> {
+    let out: Option<shape.Stroke> = .None
+    for mark in drawing.marks { if mark.kind is .Stroke(line) { out = .Some(line.clone()) } }
+    out
+}
+
+/// The letters that text settings change: those that are selected, or all.
+priv fn App.text_span(app: App) -> (u64, u64) { if app.tools.typing is .Some(typing) && app.tabs[app.current].active() == typing.node { typing.span() } else { (0, 0) } }
 
 /// Changes what a field stands for. The steps of a drag join into one.
 fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs { lettering.Native } {
     let small = value.to_f32()
     match field {
-        .BrushSize => { app.tools.brush.size = std.num.clamp(small, 1.0, 5000.0); return }
-        .BrushHardness => { app.tools.brush.hardness = small / 100.0; return }
-        .BrushOpacity => { app.tools.brush.opacity = small / 100.0; return }
-        .BrushFlow => { app.tools.brush.flow = small / 100.0; return }
-        .Feather => { app.tools.options.feather = small; return }
-        .Sides => { app.tools.options.sides = value.to_u64(); return }
-        .Tips => { app.tools.options.tips = value.to_u64(); return }
-        .Corner => { app.tools.options.radius = value; return }
+        .Brush(index) => { app.tools.brush = app.tools.brush.with_control(index, small); return }
+        .Tool(index) => { app.tools.options.set(app.tools.tool, index, small); return }
         .Dialog(number) => { app.dialogs.set(number, value); return }
+        .Gradient { slot, control } => {
+            if app.ink_in(slot) is .Some(.Gradient(gradient)) { let next = with_gradient_control(gradient, control, small); app.set_ink(slot, .Gradient(move next), is_final) }
+            return
+        }
         _ => ()
     }
     if !app.has_tab() { return }
     let i = app.current
-    let id = app.tabs[i].active()
     if field is .X | .Y | .Width | .Height { return app.tabs[i].set_frame(field, value) }
-    let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(id) is .Some(node) { changed_node(node, field, small) } else { .None }
+    let id = app.tabs[i].active()
+    let (start, end) = app.text_span()
+    let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(id) is .Some(node) { changed_node(node, field, small, start, end) } else { .None }
     let .Some((name, change)) = move changed else { return }
     // Fonts are needed to know how large the text is now.
     let text: Option<document.Text> = if change is .Content { content, .. } && content is .Text(text) { .Some(text.clone()) } else { .None }
     let measured: document.Change = if move text is .Some(some) { .Content { id, content: .Text(some.measured()) } } else { move change }
     app.tabs[i].document.adjust(name, tag_of(id, field), move measured)
     if is_final { app.tabs[i].document.settle() }
+    if field is .Live(0) && app.tools.tool == .Rectangle { app.tools.options.radius = value }
 }
 
 /// Tells the fields of a node apart, for `Document.adjust`.
 fn tag_of(id: u64, field: Field) -> u64 {
-    let part: u64 = match field { .Opacity => 1, .Fill => 2, .StrokeWidth => 3, .TextSize => 4, .Adjustment(index) => 100 + index, .Filter { filter, control } => 1000 + filter * 100 + control, _ => 5 }
+    let part: u64 = match field {
+        .Opacity => 1, .Fill => 2, .Adjustment(index) => 100 + index, .Stroke(index) => 200 + index, .Text(index) => 300 + index, .Live(index) => 400 + index
+        .Effect { place, control } => 1000 + document.EFFECT_KINDS.len() * (place.index * 100 + control) + paint.place_in(document.EFFECT_KINDS, place.kind).to_u64()
+        .Filter { filter, control } => 500_000 + filter * 1000 + control, _ => 9
+    }
     id * 1_000_000 + part
 }
 
-priv fn changed_node(node: document.Node, field: Field, value: f32) -> Option<(str, document.Change)> {
+priv fn changed_node(node: document.Node, field: Field, value: f32, start: u64, end: u64) -> Option<(str, document.Change)> {
     let id = node.id
     let props = node.props.clone()
     match field {
@@ -174,27 +266,43 @@ priv fn changed_node(node: document.Node, field: Field, value: f32) -> Option<(s
         .Fill => { props.fill = value / 100.0; .Some(("Fill opacity", .Props { id, props: move props })) }
         .Filter { filter, control } => {
             if filter >= props.filters.len() { return .None }
-            let next = props.filters[filter].filter.with_control(control, value)
-            let name = next.title()
-            props.filters[filter].filter = move next
+            let next = props.filters[filter].with_control(control, value)
+            let name = next.filter.title()
+            props.filters[filter] = move next
             .Some((move name, .Props { id, props: move props }))
         }
+        .Effect { place, control } => { props.effects = props.effects.with_control(place, control, value); .Some((place.kind.title(), .Props { id, props: move props })) }
         .Adjustment(index) => if node.content is .Adjustment(old) {
             let next = old.with_control(index, value)
             .Some((next.title(), .Content { id, content: .Adjustment(move next) }))
         } else { .None }
-        .StrokeWidth => if node.content is .Shape(drawing) {
+        .Stroke(index) => if node.content is .Shape(drawing) {
             let next = drawing.clone()
-            for mark in mut next.marks { if mark.kind is .Stroke(line) { mark.kind = .Stroke(shape.Stroke { width: value.to_f64(), ..line.clone() }) } }
-            .Some(("Stroke width", .Content { id, content: .Shape(move next) }))
+            for mark in mut next.marks { if mark.kind is .Stroke(line) { mark.kind = .Stroke(document.with_stroke_control(line, index, value)) } }
+            .Some(("Stroke", .Content { id, content: .Shape(move next) }))
         } else { .None }
-        .TextSize => if node.content is .Text(text) {
-            let next = text.clone()
-            for run in mut next.runs { run.style.font.size = std.num.max(value.to_f64(), 1.0) }
-            .Some(("Text size", .Content { id, content: .Text(move next) }))
+        .Live(index) => if node.content is .Shape(drawing) {
+            let next = drawing.clone()
+            next.live = document.with_live_control(drawing.live, index, value)
+            if next.live.path() is .Some(path) { next.path = path.clone() }
+            .Some(("Shape", .Content { id, content: .Shape(move next) }))
         } else { .None }
+        .Text(index) => if node.content is .Text(text) { .Some(("Text style", .Content { id, content: .Text(document.with_text_control(text, start, end, index, value)) })) } else { .None }
         _ => .None
     }
+}
+
+/// Changes the style of the selected letters, and of text that is written next.
+priv fn App.change_text(mut app: App, name: str, part: u64, is_final: bool, change: (mut document.TextStyle) -> ()) needs { lettering.Native } {
+    change(mut app.tools.options.text)
+    if !app.has_tab() { return }
+    let i = app.current
+    let id = app.tabs[i].active()
+    let .Some(text) = app.tabs[i].text_of(id) else { return }
+    let (start, end) = app.text_span()
+    text.style_part(start, end, change)
+    app.tabs[i].document.adjust(name, id * 1_000_000 + part, .Content { id, content: .Text(text.measured()) })
+    if is_final { app.tabs[i].document.settle() }
 }
 
 /// Moves or scales what is selected so that its frame has this number.
@@ -214,34 +322,31 @@ priv fn Tab.set_frame(mut tab: Tab, field: Field, value: f64) {
 
 fn App.color_in(app: App, slot: ColorSlot) -> Option<paint.Color> {
     match slot {
-        .Front => return .Some(app.colors.front)
-        .Back => return .Some(app.colors.back)
-        _ => ()
-    }
-    let node = app.active_node()?
-    match slot {
-        .Text => if node.content is .Text(text) && !text.runs.is_empty() { .Some(text.runs[0].style.color) } else { .None }
-        .ShapeFill | .ShapeStroke => {
-            if node.content is .Shape(drawing) {
-                for mark in drawing.marks { if (mark.kind is .Fill) == (slot == .ShapeFill) && mark.ink is .Solid(color) { return .Some(color) } }
-            }
-            .None
+        .Front => .Some(app.colors.front)
+        .Back => .Some(app.colors.back)
+        .Ink(ink) => if app.ink_in(ink) is .Some(.Solid(color)) { .Some(color) } else { .None }
+        .Stop { slot: ink, index } => if app.ink_in(ink) is .Some(.Gradient(gradient)) && index < gradient.stops.len() { .Some(gradient.stops[index].color) } else { .None }
+        .Text => {
+            let node = app.active_node()?
+            let (start, _) = app.text_span()
+            if node.content is .Text(text) && !text.runs.is_empty() { .Some(text.runs[text.run_at(start)].style.color) } else { .None }
         }
-        .Control(field) => {
-            let controls = node_controls(node, field)
-            let index = match field { .Adjustment(index) => index, .Filter { control, .. } => control, _ => 0 }
-            if index < controls.len() { .Some(controls[index].color()) } else { .None }
-        }
-        _ => .None
+        .Control(field) => { let control = app.control_at(field)?; .Some(control.color()) }
     }
 }
 
-/// The controls of the adjustment or the filter that a field belongs to.
-fn node_controls(node: document.Node, field: Field) -> Vec<paint.Control> {
-    match field {
-        .Adjustment(_) => if node.content is .Adjustment(adjustment) { adjustment.controls() } else { [] }
-        .Filter { filter, .. } => if filter < node.props.filters.len() { node.props.filters[filter].filter.controls() } else { [] }
-        _ => []
+/// What fills a part of the active node.
+fn App.ink_in(app: App, slot: InkSlot) -> Option<document.Ink> {
+    let node = app.active_node()?
+    match slot {
+        .Fill | .Stroke => {
+            let .Shape(drawing) = node.content else { return .None }
+            let out: document.Ink = .None
+            for mark in drawing.marks { if (mark.kind is .Fill) == (slot == .Fill) { out = mark.ink.clone() } }
+            .Some(move out)
+        }
+        .Layer => if node.content is .Fill(ink) { .Some(ink.clone()) } else { .None }
+        .Map => if node.content is .Adjustment(adjustment) && adjustment is .GradientMap { gradient } { .Some(.Gradient(gradient.clone())) } else { .None }
     }
 }
 
@@ -250,44 +355,55 @@ fn App.set_color(mut app: App, slot: ColorSlot, color: paint.Color, is_final: bo
         .Front => app.colors.front = color
         .Back => app.colors.back = color
         .Control(field) => app.set_field(field, color.rgb().to_f64(), is_final)
-        .ShapeFill | .ShapeStroke => app.set_ink(slot, .Solid(color), is_final)
-        .Text => {
-            if !app.has_tab() { return }
-            let i = app.current
-            let id = app.tabs[i].active()
-            let .Some(text) = app.tabs[i].text_of(id) else { return }
-            for run in mut text.runs { run.style.color = color }
-            app.tabs[i].document.adjust("Text color", id * 1_000_000 + 6, .Content { id, content: .Text(move text) })
-            if is_final { app.tabs[i].document.settle() }
+        .Ink(ink) => app.set_ink(ink, .Solid(color), is_final)
+        .Stop { slot: ink, index } => if app.ink_in(ink) is .Some(.Gradient(old)) && index < old.stops.len() {
+            let next = old.clone()
+            next.stops[index].color = paint.Color { a: old.stops[index].color.a, ..color }
+            app.set_ink(ink, .Gradient(move next), is_final)
         }
+        .Text => app.change_text("Text color", 21, is_final) { mut style => style.color = color }
     }
 }
 
-/// Gives the selected shapes another fill or stroke, and shapes that are drawn from now on.
-fn App.set_ink(mut app: App, slot: ColorSlot, ink: document.Ink, is_final: bool) {
-    let is_fill = slot == .ShapeFill
-    if is_fill { app.colors.fill = ink.clone() } else { app.colors.stroke = ink.clone() }
+/// Fills a part of the active node, and shapes that are drawn from now on.
+fn App.set_ink(mut app: App, slot: InkSlot, ink: document.Ink, is_final: bool) {
+    if slot == .Fill { app.colors.fill = ink.clone() }
+    if slot == .Stroke { app.colors.stroke = ink.clone() }
     if !app.has_tab() { return }
     let i = app.current
     let id = app.tabs[i].active()
-    let next: Option<document.Drawing> = if app.tabs[i].document.find(id) is .Some(node) && node.content is .Shape(drawing) { .Some(drawing.clone()) } else { .None }
-    let .Some(drawing) = move next else { return }
-    let marks = [mark.clone() for mark in drawing.marks if (mark.kind is .Fill) != is_fill]
-    let before: Option<document.Mark> = .None
-    for mark in drawing.marks { if (mark.kind is .Fill) == is_fill { before = .Some(mark.clone()) } }
-    if ink != .None {
-        let mark = move before ?? document.Mark { kind: if is_fill { .Fill } else { .Stroke(app.colors.line.clone()) } }
-        mark.ink = ink.clone()
-        // The fill is below the strokes.
-        if is_fill {
-            let above = std.mem.take(mut marks)
-            marks.push(move mark)
-            for other in move above { marks.push(move other) }
-        } else { marks.push(move mark) }
-    }
-    drawing.marks = move marks
-    app.tabs[i].document.adjust(if is_fill { "Fill color" } else { "Stroke color" }, id * 1_000_000 + (if is_fill { 7 } else { 8 }), .Content { id, content: .Shape(move drawing) })
+    let line = app.colors.line.clone()
+    let next: Option<document.Content> = if app.tabs[i].document.find(id) is .Some(node) { with_ink(node.content, slot, ink, line) } else { .None }
+    let .Some(content) = move next else { return }
+    let (name, part): (str, u64) = match slot { .Fill => ("Fill", 7), .Stroke => ("Stroke color", 8), .Layer => ("Fill layer", 5), .Map => ("Gradient map", 6) }
+    app.tabs[i].document.adjust(name, id * 1_000_000 + part, .Content { id, content: move content })
     if is_final { app.tabs[i].document.settle() }
+}
+
+priv fn with_ink(content: document.Content, slot: InkSlot, ink: document.Ink, line: shape.Stroke) -> Option<document.Content> {
+    match slot {
+        .Layer => if content is .Fill(_) { .Some(.Fill(ink.clone())) } else { .None }
+        .Map => if content is .Adjustment(old) && old is .GradientMap { .. } && ink is .Gradient(gradient) { .Some(.Adjustment(.GradientMap { gradient: gradient.clone() })) } else { .None }
+        .Fill | .Stroke => {
+            let .Shape(old) = content else { return .None }
+            let is_fill = slot == .Fill
+            let drawing = old.clone()
+            let others = [mark.clone() for mark in drawing.marks if (mark.kind is .Fill) != is_fill]
+            let before: Option<document.Mark> = .None
+            for mark in drawing.marks { if (mark.kind is .Fill) == is_fill { before = .Some(mark.clone()) } }
+            let marks: Vec<document.Mark> = []
+            // The fill is below the strokes.
+            if !is_fill { for other in others { marks.push(other.clone()) } }
+            if ink != .None {
+                let mark = move before ?? document.Mark { kind: if is_fill { .Fill } else { .Stroke(line.clone()) } }
+                mark.ink = ink.clone()
+                marks.push(move mark)
+            }
+            if is_fill { for other in others { marks.push(other.clone()) } }
+            drawing.marks = move marks
+            .Some(.Shape(move drawing))
+        }
+    }
 }
 
 /// The items of the menu that is open.
@@ -309,11 +425,22 @@ fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
             }
         }
         .Choice(field) => {
-            let .Some(node) = app.active_node() else { return move items }
-            let controls = node_controls(node, field)
-            let index = match field { .Adjustment(index) => index, .Filter { control, .. } => control, _ => 0 }
-            if index < controls.len() && controls[index].kind is .Choice(titles) {
-                for k in 0..titles.len() { items.push(bloodyui.MenuItem { label: titles[k].clone(), msg: .Some(.Panel(.Set { field, value: k.to_f32() })), is_checked: controls[index].value == k.to_f32() }) }
+            if app.control_at(field) is .Some(control) && control.kind is .Choice(titles) {
+                for k in 0..titles.len() { items.push(bloodyui.MenuItem { label: titles[k].clone(), msg: .Some(.Panel(.Set { field, value: k.to_f32() })), is_checked: control.value == k.to_f32() }) }
+            }
+        }
+        .Family => {
+            let now = app.family_now()
+            for name in ["sans-serif", "serif", "monospace"] { items.push(bloodyui.MenuItem { label: name.clone(), msg: .Some(.Panel(.Family(name.clone()))), is_checked: now == name }) }
+            items.push(bloodyui.MenuItem { is_separator: true })
+            for name in app.panels.families { items.push(bloodyui.MenuItem { label: name.clone(), msg: .Some(.Panel(.Family(name.clone()))), is_checked: now == name }) }
+        }
+        .Effect => for kind in document.EFFECT_KINDS { items.push(bloodyui.MenuItem { label: kind.title(), msg: .Some(.Panel(.AddEffect(kind))) }) }
+        .Brushes => {
+            let presets = paint.brush_presets()
+            for k in 0..presets.len() {
+                if k > 0 && presets[k].group != presets[k - 1].group { items.push(bloodyui.MenuItem { is_separator: true }) }
+                items.push(bloodyui.MenuItem { label: presets[k].name.clone(), msg: .Some(.Panel(.PickBrush(k))) })
             }
         }
         .Layer => {
@@ -330,4 +457,13 @@ fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         }
     }
     items
+}
+
+/// The font family of the active text, or of the next one.
+fn App.family_now(app: App) -> str {
+    if app.active_node() is .Some(node) && node.content is .Text(text) {
+        let (start, _) = app.text_span()
+        return text.runs[text.run_at(start)].style.font.face.family.clone()
+    }
+    app.tools.options.text.font.face.family.clone()
 }

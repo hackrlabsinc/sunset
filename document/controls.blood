@@ -1,0 +1,285 @@
+/// What panels show for the numbers of strokes, text, live shapes and effects.
+namespace document
+
+priv fn share(title: str, value: f32) -> paint.Control { paint.percent(title, value * 100.0, 0.0, 100.0) }
+priv fn long(title: str, value: f64, min: f32, max: f32, step: f32) -> paint.Control { paint.slider(title, value.to_f32(), min, max, step, "px") }
+
+/// The color of an ink, or that of the first stop of a gradient.
+pub fn Ink.color(ink: Ink) -> paint.Color {
+    match ink { .Solid(color) => color, .Gradient(gradient) => if gradient.stops.is_empty() { paint.BLACK } else { gradient.stops[0].color }, _ => paint.BLACK }
+}
+
+priv fn ink_from(old: Ink, value: f32) -> Ink { if old.color().rgb().to_f32() == value { old.clone() } else { .Solid(paint.Color.from_rgb(value.to_u32())) } }
+
+priv const CAPS: [shape.Cap; 3] = [.Butt, .Round, .Square]
+priv const JOINS: [shape.Join; 3] = [.Miter, .Round, .Bevel]
+priv const SIDES: [shape.StrokeSide; 3] = [.Center, .Inside, .Outside]
+priv const ARROWS: [shape.Arrow; 8] = [.None, .Triangle, .Open, .Stealth, .Circle, .Square, .Diamond, .Bar]
+priv const PROFILES: [shape.WidthPreset; 8] = [.Uniform, .Lens, .Taper, .TaperStart, .Waist, .Drop, .Wave, .Blade]
+
+priv fn arrow_titles() -> Vec<str> { ["None", "Triangle", "Open", "Stealth", "Circle", "Square", "Diamond", "Bar"] }
+
+priv fn profile_number(points: [shape.WidthPoint]) -> f32 {
+    for i in 0..PROFILES.len() { if PROFILES[i].points().view_of() == points { return i.to_f32() } }
+    PROFILES.len().to_f32()
+}
+
+pub fn stroke_controls(s: shape.Stroke) -> Vec<paint.Control> {
+    let (dash, gap): (f64, f64) = if s.dashes.is_empty() { (0.0, 0.0) } else { (s.dashes[0], if s.dashes.len() > 1 { s.dashes[1] } else { s.dashes[0] }) }
+    let profile = profile_number(s.profile)
+    let profiles: Vec<str> = ["Uniform", "Lens", "Taper", "Taper from start", "Waist", "Drop", "Wave", "Blade"]
+    // Widths that were changed by hand.
+    if profile.to_u64() == PROFILES.len() { profiles.push("Custom") }
+    [
+        long("Width", s.width, 0.0, 1000.0, 0.1), paint.choice("Position", paint.place_in(SIDES, s.side), ["Center", "Inside", "Outside"])
+        paint.choice("Ends", paint.place_in(CAPS, s.cap), ["Flat", "Round", "Square"]), paint.choice("Corners", paint.place_in(JOINS, s.join), ["Pointed", "Round", "Cut"])
+        paint.slider("Pointed up to", s.miter_limit.to_f32(), 1.0, 100.0, 0.1, "×"), long("Dash", dash, 0.0, 1000.0, 0.1), long("Gap", gap, 0.0, 1000.0, 0.1), long("Dash offset", s.dash_offset, -1000.0, 1000.0, 0.1)
+        paint.choice("Start", paint.place_in(ARROWS, s.start), arrow_titles()), paint.choice("End", paint.place_in(ARROWS, s.end), arrow_titles())
+        paint.percent("Arrow size", s.arrow_scale.to_f32() * 100.0, 10.0, 1000.0), paint.choice("Width profile", profile, move profiles)
+    ]
+}
+
+pub fn with_stroke_control(s: shape.Stroke, index: u64, value: f32) -> shape.Stroke {
+    let v = paint.values_with(stroke_controls(s), index, value)
+    let dashes = s.dashes.clone()
+    if index == 5 || index == 6 {
+        let gap = if index == 5 && v[6] == 0.0 { v[5] } else { v[6] }
+        dashes = if v[5] <= 0.0 && v[6] <= 0.0 { [] } else { [v[5].to_f64(), gap.to_f64()] }
+    }
+    shape.Stroke {
+        width: v[0].to_f64(), side: paint.pick(SIDES, v[1]), cap: paint.pick(CAPS, v[2]), join: paint.pick(JOINS, v[3]), miter_limit: v[4].to_f64(), dashes: move dashes, dash_offset: v[7].to_f64()
+        start: paint.pick(ARROWS, v[8]), end: paint.pick(ARROWS, v[9]), arrow_scale: v[10].to_f64() / 100.0
+        profile: if index == 11 && v[11].to_u64() < PROFILES.len() { paint.pick(PROFILES, v[11]).points() } else { s.profile.clone() }
+    }
+}
+
+priv const ALIGNS: [TextAlign; 4] = [.Left, .Center, .Right, .Justify]
+priv const WEIGHTS: [u32; 9] = [100, 200, 300, 400, 500, 600, 700, 800, 900]
+
+/// The numbers of the style at a byte, and of the whole text.
+pub fn text_controls(t: Text, at: u64) -> Vec<paint.Control> {
+    let s = if t.runs.is_empty() { TextStyle {} } else { t.runs[t.run_at(at)].style.clone() }
+    [
+        long("Size", s.font.size, 1.0, 2000.0, 0.5), paint.choice("Weight", paint.place_in(WEIGHTS, s.font.face.weight), ["Thin", "Extra light", "Light", "Regular", "Medium", "Semibold", "Bold", "Extra bold", "Black"])
+        paint.toggle("Italic", s.font.face.is_italic), paint.toggle("Underlined", s.is_underlined), paint.toggle("Struck through", s.is_struck)
+        paint.slider("Letter spacing", s.font.tracking.to_f32(), -500.0, 2000.0, 1.0, ""), paint.percent("Line height", s.leading.to_f32() * 100.0, 0.0, 500.0), long("Raised by", s.shift, -500.0, 500.0, 0.5)
+        paint.choice("Align", paint.place_in(ALIGNS, t.align), ["Left", "Center", "Right", "Justify"]).in_group("Paragraph")
+        long("Indent", t.indent, -500.0, 1000.0, 1.0).in_group("Paragraph"), long("Space after", t.space_after, 0.0, 1000.0, 1.0).in_group("Paragraph")
+    ]
+}
+
+/// Changes the letters from `start` to `end`, or everything if they are the same.
+pub fn with_text_control(t: Text, start: u64, end: u64, index: u64, value: f32) -> Text {
+    let v = paint.values_with(text_controls(t, start), index, value)
+    let out = t.clone()
+    out.align = paint.pick(ALIGNS, v[8])
+    out.indent = v[9].to_f64()
+    out.space_after = v[10].to_f64()
+    if index >= 8 { return out }
+    out.style_part(start, end) { mut s =>
+        match index {
+            0 => s.font.size = v[0].to_f64()
+            1 => s.font.face.weight = paint.pick(WEIGHTS, v[1])
+            2 => s.font.face.is_italic = v[2] == 1.0
+            3 => s.is_underlined = v[3] == 1.0
+            4 => s.is_struck = v[4] == 1.0
+            5 => s.font.tracking = v[5].to_f64()
+            6 => s.leading = v[6].to_f64() / 100.0
+            _ => s.shift = v[7].to_f64()
+        }
+    }
+    out
+}
+
+/// Changes the style of a part, or of everything if it is empty.
+pub fn Text.style_part(mut t: Text, start: u64, end: u64, change: (mut TextStyle) -> ()) {
+    if start < end { return t.restyle(start, end, change) }
+    for run in mut t.runs { change(mut run.style) }
+}
+
+pub fn live_controls(live: Live) -> Vec<paint.Control> {
+    match live {
+        .Rectangle { radii, .. } => {
+            let r = [if i < radii.len() { radii[i] } else { 0.0 } for i in 0..4u64]
+            [long("Corners", r[0], 0.0, 1000.0, 0.5), long("Top right", r[1], 0.0, 1000.0, 0.5), long("Bottom right", r[2], 0.0, 1000.0, 0.5), long("Bottom left", r[3], 0.0, 1000.0, 0.5)]
+        }
+        .Polygon { sides, .. } => [paint.number("Sides", sides.to_f32(), 3.0, 100.0)]
+        .Star { tips, inner, .. } => [paint.number("Points", tips.to_f32(), 3.0, 100.0), paint.percent("Inner size", inner.to_f32() * 100.0, 1.0, 100.0)]
+        .None | .Ellipse { .. } => []
+    }
+}
+
+pub fn with_live_control(live: Live, index: u64, value: f32) -> Live {
+    let v = paint.values_with(live_controls(live), index, value)
+    match live {
+        // The first corner changes all of them.
+        .Rectangle { bounds, matrix, .. } => .Rectangle { bounds, matrix, radii: [(if index == 0 { v[0] } else { v[i] }).to_f64() for i in 0..4u64] }
+        .Polygon { center, radius, angle, matrix, .. } => .Polygon { center, radius, angle, matrix, sides: v[0].to_u64() }
+        .Star { center, radius, angle, matrix, .. } => .Star { center, radius, angle, matrix, tips: v[0].to_u64(), inner: v[1].to_f64() / 100.0 }
+        .None | .Ellipse { .. } => live.clone()
+    }
+}
+
+/// The filter's own, and then how it mixes with what was there before.
+pub fn LiveFilter.controls(f: LiveFilter) -> Vec<paint.Control> {
+    let out = f.filter.controls()
+    out.push(share("Strength", f.opacity).in_group("Mix"))
+    out.push(paint.blend_of("Blend mode", f.blend).in_group("Mix"))
+    out
+}
+
+pub fn LiveFilter.with_control(f: LiveFilter, index: u64, value: f32) -> LiveFilter {
+    let count = f.filter.controls().len()
+    if index < count { return LiveFilter { filter: f.filter.with_control(index, value), ..f.clone() } }
+    if index == count { LiveFilter { opacity: std.num.clamp(value / 100.0, 0.0, 1.0), ..f.clone() } } else { LiveFilter { blend: paint.pick(paint.blend_list(), value), ..f.clone() } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EffectKind { DropShadow, InnerShadow, OuterGlow, InnerGlow, Bevel, Satin, Overlay, Outline }
+
+pub const EFFECT_KINDS: [EffectKind; 8] = [.DropShadow, .InnerShadow, .OuterGlow, .InnerGlow, .Bevel, .Satin, .Overlay, .Outline]
+
+pub fn EffectKind.title(kind: EffectKind) -> str {
+    match kind {
+        .DropShadow => "Drop shadow", .InnerShadow => "Inner shadow", .OuterGlow => "Outer glow", .InnerGlow => "Inner glow", .Bevel => "Bevel and emboss", .Satin => "Satin", .Overlay => "Color overlay", .Outline => "Outline"
+    }
+}
+
+/// One of the effects. `index` counts those of the same kind.
+@derive(Copy, Eq, Show)
+pub struct EffectPlace { pub kind: EffectKind, pub index: u64 = 0 }
+
+pub fn Effects.places(e: Effects) -> Vec<EffectPlace> {
+    let out: Vec<EffectPlace> = []
+    for kind in EFFECT_KINDS {
+        let count = match kind {
+            .DropShadow => e.drop_shadows.len(), .InnerShadow => e.inner_shadows.len(), .Overlay => e.overlays.len(), .Outline => e.outlines.len()
+            .OuterGlow => if e.outer_glow is .Some(_) { 1 } else { 0 }
+            .InnerGlow => if e.inner_glow is .Some(_) { 1 } else { 0 }
+            .Bevel => if e.bevel is .Some(_) { 1 } else { 0 }
+            .Satin => if e.satin is .Some(_) { 1 } else { 0 }
+        }
+        for index in 0..count { out.push(EffectPlace { kind, index }) }
+    }
+    out
+}
+
+/// Adds one more. There is only one of some kinds, which stays as it is.
+pub fn Effects.add(mut e: Effects, kind: EffectKind) {
+    match kind {
+        .DropShadow => e.drop_shadows.push(Shadow {})
+        .InnerShadow => e.inner_shadows.push(Shadow {})
+        .Overlay => e.overlays.push(Overlay {})
+        .Outline => e.outlines.push(Outline {})
+        .OuterGlow => if e.outer_glow is .None { e.outer_glow = .Some(Glow {}) }
+        .InnerGlow => if e.inner_glow is .None { e.inner_glow = .Some(Glow {}) }
+        .Bevel => if e.bevel is .None { e.bevel = .Some(Bevel {}) }
+        .Satin => if e.satin is .None { e.satin = .Some(Satin {}) }
+    }
+}
+
+pub fn Effects.remove(mut e: Effects, place: EffectPlace) {
+    match place.kind {
+        .DropShadow => { let _ = e.drop_shadows.try_remove(place.index) }
+        .InnerShadow => { let _ = e.inner_shadows.try_remove(place.index) }
+        .Overlay => { let _ = e.overlays.try_remove(place.index) }
+        .Outline => { let _ = e.outlines.try_remove(place.index) }
+        .OuterGlow => e.outer_glow = .None
+        .InnerGlow => e.inner_glow = .None
+        .Bevel => e.bevel = .None
+        .Satin => e.satin = .None
+    }
+}
+
+/// Whether it shows. This is the first of its controls.
+pub fn Effects.is_shown(e: Effects, place: EffectPlace) -> bool {
+    let controls = e.controls(place)
+    !controls.is_empty() && controls[0].value > 0.5
+}
+
+/// The numbers of an effect, or none if it isn't there.
+pub fn Effects.controls(e: Effects, place: EffectPlace) -> Vec<paint.Control> {
+    let i = place.index
+    match place.kind {
+        .DropShadow => if i < e.drop_shadows.len() { shadow_controls(e.drop_shadows[i]) } else { [] }
+        .InnerShadow => if i < e.inner_shadows.len() { shadow_controls(e.inner_shadows[i]) } else { [] }
+        .OuterGlow => if e.outer_glow is .Some(glow) { glow_controls(glow) } else { [] }
+        .InnerGlow => if e.inner_glow is .Some(glow) { let out = glow_controls(glow); out.push(paint.toggle("From the center", glow.is_from_center)); out } else { [] }
+        .Bevel => if e.bevel is .Some(b) {
+            [
+                paint.toggle("Shown", b.is_on), paint.choice("Style", paint.place_in(BEVELS, b.style), ["Inner bevel", "Outer bevel", "Emboss", "Pillow emboss"])
+                paint.percent("Depth", b.depth * 100.0, 1.0, 1000.0), paint.toggle("Pressed in", b.is_down), paint.pixels("Size", b.size, 0.0, 250.0), paint.pixels("Soften", b.soften, 0.0, 50.0)
+                paint.degrees("Light angle", b.angle, -180.0, 180.0), paint.degrees("Light height", b.altitude, 0.0, 90.0)
+                paint.color_of("Color", b.highlight).in_group("Highlights"), paint.blend_of("Blend mode", b.highlight_blend).in_group("Highlights"), share("Opacity", b.highlight_opacity).in_group("Highlights")
+                paint.color_of("Color", b.shade).in_group("Shadows"), paint.blend_of("Blend mode", b.shade_blend).in_group("Shadows"), share("Opacity", b.shade_opacity).in_group("Shadows")
+            ]
+        } else { [] }
+        .Satin => if e.satin is .Some(s) {
+            [
+                paint.toggle("Shown", s.is_on), paint.color_of("Color", s.color), paint.blend_of("Blend mode", s.blend), share("Opacity", s.opacity)
+                paint.degrees("Angle", s.angle, -180.0, 180.0), paint.pixels("Distance", s.distance, 0.0, 250.0), paint.pixels("Size", s.size, 0.0, 250.0), paint.toggle("Inverted", s.is_inverted)
+            ]
+        } else { [] }
+        .Overlay => if i < e.overlays.len() {
+            let o = e.overlays[i].clone()
+            [paint.toggle("Shown", o.is_on), paint.color_of("Color", o.ink.color()), paint.blend_of("Blend mode", o.blend), share("Opacity", o.opacity)]
+        } else { [] }
+        .Outline => if i < e.outlines.len() {
+            let o = e.outlines[i].clone()
+            [
+                paint.toggle("Shown", o.is_on), paint.color_of("Color", o.ink.color()), paint.pixels("Size", o.size, 0.0, 250.0), paint.choice("Position", paint.place_in(SIDES, o.side), ["Center", "Inside", "Outside"])
+                paint.blend_of("Blend mode", o.blend), share("Opacity", o.opacity)
+            ]
+        } else { [] }
+    }
+}
+
+priv const BEVELS: [BevelStyle; 4] = [.Inner, .Outer, .Emboss, .Pillow]
+
+priv fn shadow_controls(s: Shadow) -> Vec<paint.Control> {
+    [
+        paint.toggle("Shown", s.is_on), paint.color_of("Color", s.color), paint.blend_of("Blend mode", s.blend), share("Opacity", s.opacity), paint.degrees("Angle", s.angle, -180.0, 180.0)
+        paint.pixels("Distance", s.distance, 0.0, 1000.0), share("Spread", s.spread), paint.pixels("Size", s.size, 0.0, 250.0)
+    ]
+}
+
+priv fn glow_controls(g: Glow) -> Vec<paint.Control> {
+    [paint.toggle("Shown", g.is_on), paint.color_of("Color", g.ink.color()), paint.blend_of("Blend mode", g.blend), share("Opacity", g.opacity), share("Spread", g.spread), paint.pixels("Size", g.size, 0.0, 250.0)]
+}
+
+priv fn shadow_from(old: Shadow, v: [f32]) -> Shadow {
+    Shadow { is_on: v[0] == 1.0, color: paint.color_from(old.color, v[1]), blend: blend_from(v[2]), opacity: v[3] / 100.0, angle: v[4], distance: v[5], spread: v[6] / 100.0, size: v[7] }
+}
+
+priv fn glow_from(old: Glow, v: [f32]) -> Glow {
+    Glow { is_on: v[0] == 1.0, ink: ink_from(old.ink, v[1]), blend: blend_from(v[2]), opacity: v[3] / 100.0, spread: v[4] / 100.0, size: v[5], is_from_center: v.len() > 6 && v[6] == 1.0 }
+}
+
+priv fn blend_from(value: f32) -> paint.Blend { paint.pick(paint.blend_list(), value) }
+
+/// Changes the control with this number.
+pub fn Effects.with_control(e: Effects, place: EffectPlace, index: u64, value: f32) -> Effects {
+    let v = paint.values_with(e.controls(place), index, value)
+    let out = e.clone()
+    if v.is_empty() { return out }
+    let i = place.index
+    match place.kind {
+        .DropShadow => out.drop_shadows[i] = shadow_from(e.drop_shadows[i], v)
+        .InnerShadow => out.inner_shadows[i] = shadow_from(e.inner_shadows[i], v)
+        .OuterGlow => if e.outer_glow is .Some(old) { out.outer_glow = .Some(glow_from(old, v)) }
+        .InnerGlow => if e.inner_glow is .Some(old) { out.inner_glow = .Some(glow_from(old, v)) }
+        .Bevel => if e.bevel is .Some(old) {
+            out.bevel = .Some(Bevel {
+                is_on: v[0] == 1.0, style: paint.pick(BEVELS, v[1]), depth: v[2] / 100.0, is_down: v[3] == 1.0, size: v[4], soften: v[5], angle: v[6], altitude: v[7]
+                highlight: paint.color_from(old.highlight, v[8]), highlight_blend: blend_from(v[9]), highlight_opacity: v[10] / 100.0
+                shade: paint.color_from(old.shade, v[11]), shade_blend: blend_from(v[12]), shade_opacity: v[13] / 100.0
+            })
+        }
+        .Satin => if e.satin is .Some(old) {
+            out.satin = .Some(Satin { is_on: v[0] == 1.0, color: paint.color_from(old.color, v[1]), blend: blend_from(v[2]), opacity: v[3] / 100.0, angle: v[4], distance: v[5], size: v[6], is_inverted: v[7] == 1.0 })
+        }
+        .Overlay => out.overlays[i] = Overlay { is_on: v[0] == 1.0, ink: ink_from(e.overlays[i].ink, v[1]), blend: blend_from(v[2]), opacity: v[3] / 100.0 }
+        .Outline => out.outlines[i] = Outline { is_on: v[0] == 1.0, ink: ink_from(e.outlines[i].ink, v[1]), size: v[2], side: paint.pick(SIDES, v[3]), blend: blend_from(v[4]), opacity: v[5] / 100.0 }
+    }
+    out
+}

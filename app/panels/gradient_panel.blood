@@ -1,0 +1,84 @@
+/// Editing gradients and curves in the panel.
+namespace sunset
+
+fn gradient_controls(g: paint.Gradient) -> Vec<paint.Control> {
+    let way = g.to.minus(g.from)
+    [
+        paint.choice("Shape", paint.place_in(paint.GRADIENT_KINDS, g.kind), gradient_titles())
+        paint.degrees("Angle", std.f64.round(std.f64.atan2(way.y, way.x) * 180.0 / std.f64.PI).to_f32(), -180.0, 180.0)
+        paint.percent("Length", way.length().to_f32() * 100.0, 1.0, 400.0), paint.toggle("Reversed", g.is_reversed), paint.toggle("Dither", g.has_dither)
+    ]
+}
+
+fn with_gradient_control(g: paint.Gradient, index: u64, value: f32) -> paint.Gradient {
+    let v = paint.values_with(gradient_controls(g), index, value)
+    let next = paint.Gradient { kind: paint.pick(paint.GRADIENT_KINDS, v[0]), is_reversed: v[3] == 1.0, has_dither: v[4] == 1.0, ..g.clone() }
+    if index == 1 || index == 2 {
+        // Some kinds start in their middle, and the others turn around it.
+        let is_centered = g.kind is .Linear
+        let pivot = if is_centered { g.from.plus(g.to).times(0.5) } else { g.from }
+        let angle = v[1].to_f64() * std.f64.PI / 180.0
+        let way = shape.at(std.f64.cos(angle), std.f64.sin(angle)).times(v[2].to_f64() / 100.0)
+        next.from = if is_centered { pivot.minus(way.times(0.5)) } else { pivot }
+        next.to = next.from.plus(way)
+    }
+    next
+}
+
+/// The stops for the editor.
+fn ui_stops(g: paint.Gradient) -> Vec<bloodyui.GradientStop> { [bloodyui.GradientStop { at: stop.at, color: ui_color(stop.color), middle: stop.middle } for stop in g.stops] }
+
+fn ui_color(c: paint.Color) -> ui.Color { ui.Color.from_rgb(c.rgb(), c.a) }
+
+/// Colors of the window have linear light.
+priv fn to_gamma(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// The stops from the editor. Colors that stayed keep parts that the editor rounds.
+priv fn paint_stops(stops: [bloodyui.GradientStop], old: paint.Gradient) -> Vec<paint.Stop> {
+    let out: Vec<paint.Stop> = []
+    for stop in stops {
+        let color = paint.Color { r: to_gamma(stop.color.r), g: to_gamma(stop.color.g), b: to_gamma(stop.color.b), a: stop.color.a }
+        for one in old.stops { if ui_color(one.color) == stop.color { color = one.color } }
+        out.push(paint.Stop { at: stop.at, color, middle: stop.middle })
+    }
+    out
+}
+
+fn App.update_gradient(mut app: App, slot: InkSlot, event: bloodyui.GradientEvent) {
+    let .Some(.Gradient(old)) = app.ink_in(slot) else { return }
+    if app.panels.gradient_slot != slot { app.panels.gradient_slot = slot; app.panels.gradient = bloodyui.GradientEditorState {} }
+    let (stops, is_final): (Vec<bloodyui.GradientStop>, bool) = match app.panels.gradient.update(event, ui_stops(old)) {
+        .Some(.Change(stops)) => (stops.clone(), false)
+        .Some(.Commit(stops)) => (stops.clone(), true)
+        .None => return
+    }
+    app.set_ink(slot, .Gradient(paint.Gradient { stops: paint_stops(stops, old), ..old.clone() }), is_final)
+}
+
+/// The points of the curve that the panel shows.
+fn App.curve_points(app: App) -> Option<Vec<bloodyui.CurvePoint>> {
+    let node = app.active_node()?
+    if node.content is .Adjustment(adjustment) && adjustment is .Curves { all, red, green, blue } {
+        let points = match app.panels.channel { 0 => all.clone(), 1 => red.clone(), 2 => green.clone(), _ => blue.clone() }
+        return .Some([bloodyui.CurvePoint { x: p.x, y: p.y } for p in points])
+    }
+    .None
+}
+
+fn App.update_curve(mut app: App, event: bloodyui.CurveEvent) {
+    let .Some(points) = app.curve_points() else { return }
+    let .Some(change) = app.panels.curve.update(event, points, bloodyui.CurveOptions {}) else { return }
+    let i = app.current
+    let id = app.tabs[i].active()
+    let next = [paint.curve_point(p.x, p.y) for p in change.points]
+    let made: Option<document.Content> = if app.active_node() is .Some(node) && node.content is .Adjustment(old) && old is .Curves { all, red, green, blue } {
+        .Some(.Adjustment(match app.panels.channel {
+            0 => .Curves { all: move next, red: red.clone(), green: green.clone(), blue: blue.clone() }
+            1 => .Curves { all: all.clone(), red: move next, green: green.clone(), blue: blue.clone() }
+            2 => .Curves { all: all.clone(), red: red.clone(), green: move next, blue: blue.clone() }
+            _ => .Curves { all: all.clone(), red: red.clone(), green: green.clone(), blue: move next }
+        }))
+    } else { .None }
+    if move made is .Some(content) { app.tabs[i].document.adjust("Curves", id * 1_000_000 + 90 + app.panels.channel, .Content { id, content: move content }) }
+    if change.is_final { app.tabs[i].document.settle() }
+}

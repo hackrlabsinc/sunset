@@ -1,0 +1,18 @@
+namespace paint
+
+test "every control of a brush changes only itself" {
+    for preset in brush_presets() {
+        let before = preset.brush.controls()
+        for i in 0..before.len() {
+            // One kind of smoothing turns the other off, and a texture brings its own numbers.
+            if i is 7 | 8 | 17 | 18 | 19 { continue }
+            let wanted: f32 = match before[i].kind { .Slider { min, max, .. } => std.f32.round((min + max) * 0.5), .Toggle => 1.0 - before[i].value, .Choice(_) => 1.0, .Color => 0.0 }
+            let after = preset.brush.with_control(i, wanted).controls()
+            assert std.f32.abs(after[i].value - wanted) < 0.01
+            for k in 0..after.len() { assert k == i || std.f32.abs(after[k].value - before[k].value) < 0.51 }
+        }
+    }
+    let b = Brush {}.with_control(8, 40.0)
+    assert b.smoothing == .String { length: 40.0 } && b.with_control(7, 50.0).smoothing == .Average { amount: 0.5 }
+    assert b.with_control(17, 2.0).texture is .Some(some) && some.grain == .Paper
+}

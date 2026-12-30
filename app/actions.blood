@@ -118,7 +118,6 @@ priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
 }
 
 priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
-    let _ = has
     [
         command("Group", .Group, letter('g', CTRL), has_nodes)
         command("Ungroup", .Ungroup, letter('g', CTRL_SHIFT), has_nodes)
@@ -138,6 +137,9 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
             command("Across", .Distribute { is_across: true }, .None, has_nodes)
             command("Down", .Distribute { is_across: false }, .None, has_nodes)
         ] }
+        grouped(Action { label: "Add effect", actions: [Action { label: kind.title(), msg: .Some(.Panel(.AddEffect(kind))), is_disabled: !has_nodes } for kind in document.EFFECT_KINDS] })
+        Action { label: "Color layer", msg: .Some(.AddFill { is_gradient: false }), is_disabled: !has }
+        Action { label: "Gradient layer", msg: .Some(.AddFill { is_gradient: true }), is_disabled: !has }
         grouped(command("Merge layers", .Merge, letter('e', CTRL), has_nodes))
         command("Convert to smart object", .MakeSmart, .None, has_nodes)
     ]

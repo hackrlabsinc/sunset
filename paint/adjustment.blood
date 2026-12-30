@@ -115,14 +115,22 @@ pub fn Adjustment.apply(a: Adjustment, mut p: Picture) {
     }
 }
 
-/// What a dialog shows. Levels, curves and gradients need an editor of their own.
+/// What a dialog shows. Curves and gradients need an editor of their own.
 pub fn Adjustment.controls(a: Adjustment) -> Vec<Control> {
     match a {
         .BrightnessContrast { brightness, contrast, is_legacy } => {
             let (most, least): (f32, f32) = if is_legacy { (100.0, -100.0) } else { (150.0, -50.0) }
             [number("Brightness", brightness, -most, most), number("Contrast", contrast, least, 100.0), toggle("Move all tones the same", is_legacy)]
         }
-        .Levels { .. } | .Curves { .. } | .GradientMap { .. } | .Invert | .Desaturate => []
+        .Levels { all, red, green, blue } => {
+            let out: Vec<Control> = []
+            for (name, l) in [("All colors", all), ("Red", red), ("Green", green), ("Blue", blue)] {
+                for control in move levels_controls(l) { out.push(control.in_group(name)) }
+            }
+            out
+        }
+        .Curves { .. } | .Invert | .Desaturate => []
+        .GradientMap { gradient } => [toggle("Reversed", gradient.is_reversed), toggle("Dither", gradient.has_dither)]
         .Exposure { exposure, offset, gamma } => {
             [slider("Exposure", exposure, -20.0, 20.0, 0.01, "stops"), slider("Offset", offset, -0.5, 0.5, 0.001, ""), slider("Gamma", gamma, 0.01, 9.99, 0.01, "")]
         }
@@ -188,6 +196,12 @@ pub fn Adjustment.controls(a: Adjustment) -> Vec<Control> {
     }
 }
 
+priv fn levels_controls(l: Levels) -> Vec<Control> {
+    [tone("Shadows", l.black), slider("Midtones", l.gamma, 0.1, 9.99, 0.01, ""), tone("Highlights", l.white), tone("Output black", l.out_black), tone("Output white", l.out_white)]
+}
+
+priv fn levels_of(v: [f32]) -> Levels { Levels { black: v[0], gamma: v[1], white: v[2], out_black: v[3], out_white: v[4] } }
+
 priv fn hue_controls(c: HueChange) -> Vec<Control> {
     [degrees("Hue", c.hue, -180.0, 180.0), percent("Saturation", c.saturation, -100.0, 100.0), percent("Lightness", c.lightness, -100.0, 100.0)]
 }
@@ -201,7 +215,9 @@ pub fn Adjustment.with_control(a: Adjustment, index: u64, value: f32) -> Adjustm
     let v = values_with(a.controls(), index, value)
     match a {
         .BrightnessContrast { .. } => .BrightnessContrast { brightness: v[0], contrast: v[1], is_legacy: v[2] == 1.0 }
-        .Levels { .. } | .Curves { .. } | .GradientMap { .. } | .Invert | .Desaturate => a.clone()
+        .Levels { .. } => .Levels { all: levels_of(v[0..5]), red: levels_of(v[5..10]), green: levels_of(v[10..15]), blue: levels_of(v[15..20]) }
+        .Curves { .. } | .Invert | .Desaturate => a.clone()
+        .GradientMap { gradient } => .GradientMap { gradient: Gradient { is_reversed: v[0] == 1.0, has_dither: v[1] == 1.0, ..gradient.clone() } }
         .Exposure { .. } => .Exposure { exposure: v[0], offset: v[1], gamma: v[2] }
         .Vibrance { .. } => .Vibrance { vibrance: v[0], saturation: v[1] }
         .HueSaturation { ranges, .. } => {

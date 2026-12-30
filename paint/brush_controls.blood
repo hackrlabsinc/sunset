@@ -1,0 +1,70 @@
+/// What the panel for a brush shows.
+namespace paint
+
+priv fn pen_titles() -> Vec<str> { ["Off", "Pen pressure", "Pen tilt", "Fade", "Direction", "Pen direction"] }
+
+priv fn PenControl.number(c: PenControl) -> f32 { match c { .Off => 0.0, .Pressure => 1.0, .Tilt => 2.0, .Fade { .. } => 3.0, .Direction => 4.0, .Lean => 5.0 } }
+
+priv fn pen_control(value: f32, old: PenControl) -> PenControl {
+    if value == old.number() { return old }
+    match value.to_u64() { 0 => .Off, 1 => .Pressure, 2 => .Tilt, 3 => .Fade { steps: 25 }, 4 => .Direction, _ => .Lean }
+}
+
+/// A share from 0 to 1, in percent.
+priv fn share(title: str, value: f32) -> Control { percent(title, value * 100.0, 0.0, 100.0) }
+
+priv fn grain_titles() -> Vec<str> { ["None", "Noise", "Paper", "Canvas", "Lines", "Picture"] }
+
+priv fn grain_number(texture: Option<BrushTexture>) -> f32 {
+    let .Some(some) = texture else { return 0.0 }
+    match some.grain { .Noise => 1.0, .Paper => 2.0, .Canvas => 3.0, .Lines => 4.0, .Picture(_) => 5.0 }
+}
+
+priv const VARIATIONS: [str; 5] = ["Size changes", "Angle changes", "Roundness changes", "Opacity changes", "Flow changes"]
+
+priv fn Brush.variations(b: Brush) -> [Variation; 5] { [b.size_variation, b.angle_variation, b.roundness_variation, b.opacity_variation, b.flow_variation] }
+
+pub fn Brush.controls(b: Brush) -> Vec<Control> {
+    let (string, average): (f32, f32) = match b.smoothing { .Off => (0.0, 0.0), .String { length } => (length, 0.0), .Average { amount } => (0.0, amount) }
+    let texture = if b.texture is .Some(some) { (some.scale, some.depth) } else { (1.0f32, 0.5f32) }
+    let out: Vec<Control> = [
+        slider("Size", b.size, 1.0, 5000.0, 1.0, PIXELS), share("Hardness", b.hardness), share("Opacity", b.opacity), share("Flow", b.flow)
+        percent("Spacing", b.spacing * 100.0, 1.0, 1000.0), degrees("Angle", std.f32.round(b.angle * 180.0 / std.f32.PI), -180.0, 180.0), percent("Roundness", b.roundness * 100.0, 1.0, 100.0)
+        share("Smoothing", average), slider("Pulled string", string, 0.0, 500.0, 1.0, PIXELS)
+        toggle("Airbrush", b.is_airbrush), toggle("Hard pixels", b.is_pencil), toggle("Wet edges", b.has_wet_edges), toggle("Noise", b.has_noise)
+        percent("Scatter", b.scatter.distance * 100.0, 0.0, 1000.0).in_group("Scatter"), number("Count", b.scatter.count.to_f32(), 1.0, 16.0).in_group("Scatter")
+        share("Count jitter", b.scatter.count_jitter).in_group("Scatter"), toggle("Along the stroke too", b.scatter.is_everywhere).in_group("Scatter")
+        choice("Texture", grain_number(b.texture), grain_titles()).in_group("Texture"), percent("Scale", texture.0 * 100.0, 10.0, 1000.0).in_group("Texture"), share("Depth", texture.1).in_group("Texture")
+        share("Hue", b.color.hue).in_group("Color changes"), share("Saturation", b.color.saturation).in_group("Color changes"), share("Brightness", b.color.brightness).in_group("Color changes")
+        share("Background color", b.color.background.jitter).in_group("Color changes"), toggle("For each dab", b.color.is_per_dab).in_group("Color changes")
+    ]
+    let variations = b.variations()
+    for i in 0..variations.len() {
+        out.push(choice("Control", variations[i].control.number(), pen_titles()).in_group(VARIATIONS[i]))
+        out.push(share("Jitter", variations[i].jitter).in_group(VARIATIONS[i]))
+        out.push(share("Least", variations[i].least).in_group(VARIATIONS[i]))
+    }
+    out
+}
+
+pub fn Brush.with_control(b: Brush, index: u64, value: f32) -> Brush {
+    let v = values_with(b.controls(), index, value)
+    let old = b.variations()
+    let vary = [Variation { control: pen_control(v[25 + i * 3], old[i].control), jitter: v[26 + i * 3] / 100.0, least: v[27 + i * 3] / 100.0 } for i in 0..5u64]
+    let grain: Option<Grain> = match v[17].to_u64() {
+        0 => .None, 1 => .Some(.Noise), 2 => .Some(.Paper), 3 => .Some(.Canvas), 4 => .Some(.Lines)
+        _ => if b.texture is .Some(some) { .Some(some.grain.clone()) } else { .None }
+    }
+    let mode = if b.texture is .Some(some) { some.mode } else { GrainMode.Multiply }
+    Brush {
+        size: v[0], hardness: v[1] / 100.0, opacity: v[2] / 100.0, flow: v[3] / 100.0, spacing: v[4] / 100.0, angle: v[5] * std.f32.PI / 180.0, roundness: v[6] / 100.0
+        // Only one of them can be on: the one that changed last.
+        smoothing: if v[7] > 0.0 && index != 8 { .Average { amount: v[7] / 100.0 } } else if v[8] > 0.0 && index != 7 { .String { length: v[8] } } else { .Off }
+        is_airbrush: v[9] == 1.0, is_pencil: v[10] == 1.0, has_wet_edges: v[11] == 1.0, has_noise: v[12] == 1.0
+        scatter: Scatter { distance: v[13] / 100.0, count: v[14].to_u64(), count_jitter: v[15] / 100.0, is_everywhere: v[16] == 1.0 }
+        texture: if move grain is .Some(some) { .Some(BrushTexture { grain: move some, scale: v[18] / 100.0, depth: v[19] / 100.0, mode }) } else { .None }
+        color: ColorVariation { hue: v[20] / 100.0, saturation: v[21] / 100.0, brightness: v[22] / 100.0, background: Variation { jitter: v[23] / 100.0, ..b.color.background }, is_per_dab: v[24] == 1.0 }
+        size_variation: vary[0], angle_variation: vary[1], roundness_variation: vary[2], opacity_variation: vary[3], flow_variation: vary[4]
+        ..b.clone()
+    }
+}

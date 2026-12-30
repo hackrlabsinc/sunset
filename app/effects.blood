@@ -24,15 +24,25 @@ fn App.add_filter(mut app: App, move filter: paint.Filter, mut cmds: ui.Cmds<Msg
 
 /// Adds an adjustment above the active node. It only changes what is selected.
 fn App.add_adjustment(mut app: App, move adjustment: paint.Adjustment) {
+    let title = adjustment.title()
+    app.add_cover(title, .Adjustment(move adjustment))
+}
+
+/// Adds a layer that is nothing but a color or a gradient.
+fn App.add_fill(mut app: App, is_gradient: bool) {
+    if is_gradient { app.add_cover("Gradient", .Fill(.Gradient(paint.Gradient.between(app.colors.front, app.colors.back)))) } else { app.add_cover("Color", .Fill(.Solid(app.colors.front))) }
+}
+
+/// Adds something that covers everything, or only what is selected.
+priv fn App.add_cover(mut app: App, title: str, move content: document.Content) {
     if !app.has_tab() { return }
     app.finish_typing()
     app.cancel_drag()
     let i = app.current
-    let title = adjustment.title()
     let mask: Option<document.LayerMask> = if app.tabs[i].document.selection is .Some(tiles) { .Some(document.LayerMask { tiles: tiles.clone() }) } else { .None }
     let id = app.tabs[i].document.take_id()
     let above = app.tabs[i].active()
-    let node = document.Node { id, props: document.Props { name: title.clone() }, mask: move mask, content: .Adjustment(move adjustment) }
+    let node = document.Node { id, props: document.Props { name: title.clone() }, mask: move mask, content: move content }
     let _ = app.tabs[i].document.add(title, move node, .Some(above))
     app.tabs[i].pick([id])
 }

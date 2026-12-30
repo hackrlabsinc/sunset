@@ -38,6 +38,7 @@ pub fn main() -> u8 {
         let home = std.sys.Env.var("HOME") ?? "/"
         app.dialogs.places = find_places(home, std.sys.Env.var("USER") ?? "")
         app.dialogs.folder = home
+        app.panels.families = lettering.families()
         let cmds = ui.Cmds.new<Msg>()
         app.open_paths(options.paths, mut cmds)
         if is_scripted { run_script(mut window, mut scene, mut app, options.script); return 0 }

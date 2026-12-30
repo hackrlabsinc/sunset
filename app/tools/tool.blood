@@ -155,19 +155,6 @@ pub struct ToolState {
     pub options: ToolOptions = ToolOptions {}
 }
 
-/// What the bar at the top sets for the tools.
-@derive(Eq, Show, std.Json)
-pub struct ToolOptions {
-    pub feather: f32 = 0.0
-    pub sides: u64 = 6
-    pub tips: u64 = 5
-    pub inner: f32 = 0.5
-    pub radius: f64 = 0.0
-    pub snaps: bool = true
-    pub scales_strokes: bool = true
-    pub text: document.TextStyle = document.TextStyle {}
-}
-
 /// How far a press can be from something small, in points of the screen.
 const GRAB: f64 = 7.0
 
@@ -231,7 +218,7 @@ priv fn App.press(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag ne
         .Rectangle | .Ellipse | .Polygon | .Star | .Line | .Spiral => { app.tabs[i].document.begin("Add ${std.text.lower(tool.title())}"); .Shape }
         .Object => .Select(how_of(touch.mods))
         .QuickSelect | .SpotHeal => .Freehand { points: [touch.at], how: how_of(touch.mods) }
-        .Wand => { let mask = app.tabs[i].wand(touch.at); app.tabs[i].select_mask("Magic wand", mask, how_of(touch.mods)); .None }
+        .Wand => { let mask = app.tabs[i].wand(app.tools.options.wand, touch.at); app.tabs[i].select_mask("Magic wand", mask, how_of(touch.mods)); .None }
         .Bucket => { app.press_bucket(touch); .None }
         .Gradient => .Gradient
         .Brush | .Mixer | .Eraser | .Clone | .Heal | .Blur | .Sharpen | .Smudge | .Lighten | .Darken | .Sponge => app.press_brush(touch, mut cmds)

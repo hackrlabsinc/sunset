@@ -1,0 +1,75 @@
+/// What the panel sets for each tool.
+namespace sunset
+
+/// The settings of all tools, which stay between documents.
+@derive(Eq, Show, std.Json)
+pub struct ToolOptions {
+    pub feather: f32 = 0.0
+    pub sides: u64 = 6
+    pub tips: u64 = 5
+    pub inner: f32 = 0.5
+    pub radius: f64 = 0.0
+    pub snaps: bool = true
+    pub scales_strokes: bool = true
+    pub text: document.TextStyle = document.TextStyle {}
+    pub wand: paint.Wand = paint.Wand {}
+    /// From 0 to 1, for smudging, sharpening, dodging, burning and the sponge.
+    pub strength: f32 = 0.5
+    pub blur: f32 = 3.0
+    pub tones: paint.ToneRange = .Midtones
+    pub adds_saturation: bool = false
+    pub mixer: paint.MixerBrush = paint.MixerBrush { color: paint.BLACK }
+    pub gradient: paint.GradientKind = .Linear
+    pub is_reversed: bool = false
+}
+
+priv const TONES: [paint.ToneRange; 3] = [.Shadows, .Midtones, .Highlights]
+
+fn gradient_titles() -> Vec<str> { ["Linear", "Radial", "Angle", "Reflected", "Diamond"] }
+
+fn ToolOptions.controls(o: ToolOptions, tool: Tool) -> Vec<paint.Control> {
+    let strength = paint.percent("Strength", o.strength * 100.0, 1.0, 100.0)
+    let tones = paint.choice("Tones", paint.place_in(TONES, o.tones), ["Shadows", "Midtones", "Highlights"])
+    match tool {
+        .Move => [paint.toggle("Snap", o.snaps), paint.toggle("Scale strokes", o.scales_strokes)]
+        .RectSelect | .EllipseSelect | .Lasso | .PolygonLasso => [paint.pixels("Feather", o.feather, 0.0, 250.0)]
+        .Wand | .Bucket => [
+            paint.number("Tolerance", std.f32.round(o.wand.tolerance * 255.0), 0.0, 255.0), paint.toggle("Connected only", o.wand.is_contiguous)
+            paint.toggle("Smooth edges", o.wand.is_smooth), paint.pixels("Sample size", o.wand.sample.to_f32(), 0.0, 50.0)
+        ]
+        .Rectangle => [paint.slider("Corners", o.radius.to_f32(), 0.0, 1000.0, 1.0, "px")]
+        .Polygon => [paint.number("Sides", o.sides.to_f32(), 3.0, 100.0)]
+        .Star => [paint.number("Points", o.tips.to_f32(), 3.0, 100.0), paint.percent("Inner size", o.inner * 100.0, 1.0, 100.0)]
+        .Smudge | .Sharpen => [strength]
+        .Blur => [paint.pixels("Blur radius", o.blur, 0.5, 50.0)]
+        .Lighten | .Darken => [strength, tones]
+        .Sponge => [strength, paint.toggle("Add saturation", o.adds_saturation)]
+        .Mixer => [paint.percent("Wet", o.mixer.wet * 100.0, 0.0, 100.0), paint.percent("Load", o.mixer.load * 100.0, 1.0, 100.0), paint.percent("Mix", o.mixer.mix * 100.0, 0.0, 100.0)]
+        .Gradient => [paint.choice("Shape", paint.place_in(paint.GRADIENT_KINDS, o.gradient), gradient_titles()), paint.toggle("Reversed", o.is_reversed)]
+        .Text => document.text_controls(document.Text { runs: [document.TextRun { length: 0, style: o.text.clone() }] }, 0).slice(0, 8)
+        _ => []
+    }
+}
+
+fn ToolOptions.set(mut o: ToolOptions, tool: Tool, index: u64, value: f32) {
+    let v = paint.values_with(o.controls(tool), index, value)
+    match tool {
+        .Move => { o.snaps = v[0] == 1.0; o.scales_strokes = v[1] == 1.0 }
+        .RectSelect | .EllipseSelect | .Lasso | .PolygonLasso => o.feather = v[0]
+        .Wand | .Bucket => o.wand = paint.Wand { tolerance: v[0] / 255.0, is_contiguous: v[1] == 1.0, is_smooth: v[2] == 1.0, sample: v[3].to_u64() }
+        .Rectangle => o.radius = v[0].to_f64()
+        .Polygon => o.sides = v[0].to_u64()
+        .Star => { o.tips = v[0].to_u64(); o.inner = v[1] / 100.0 }
+        .Smudge | .Sharpen => o.strength = v[0] / 100.0
+        .Blur => o.blur = v[0]
+        .Lighten | .Darken => { o.strength = v[0] / 100.0; o.tones = paint.pick(TONES, v[1]) }
+        .Sponge => { o.strength = v[0] / 100.0; o.adds_saturation = v[1] == 1.0 }
+        .Mixer => o.mixer = paint.MixerBrush { wet: v[0] / 100.0, load: v[1] / 100.0, mix: v[2] / 100.0, ..o.mixer }
+        .Gradient => { o.gradient = paint.pick(paint.GRADIENT_KINDS, v[0]); o.is_reversed = v[1] == 1.0 }
+        .Text => {
+            let sample = document.with_text_control(document.Text { runs: [document.TextRun { length: 0, style: o.text.clone() }] }, 0, 0, index, value)
+            o.text = sample.runs[0].style.clone()
+        }
+        _ => ()
+    }
+}

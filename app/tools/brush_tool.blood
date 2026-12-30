@@ -55,17 +55,17 @@ fn App.press_brush(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag {
     app.tools.turn += 1
     let seed = app.tools.turn
     let kind: StrokeKind = match tool {
-        .Smudge => .Smear(paint.SmearStroke.start(brush, .Smudge { strength: 0.7, paint: .None }, pen, x, y, seed))
-        .Mixer => .Smear(paint.SmearStroke.start(brush, .Mixer(paint.MixerBrush { color: app.colors.front }), pen, x, y, seed))
+        .Smudge => .Smear(paint.SmearStroke.start(brush, .Smudge { strength: app.tools.options.strength, paint: .None }, pen, x, y, seed))
+        .Mixer => .Smear(paint.SmearStroke.start(brush, .Mixer(paint.MixerBrush { color: app.colors.front, ..app.tools.options.mixer }), pen, x, y, seed))
         _ => {
             let keeps_alpha = if app.tabs[i].document.find(node) is .Some(target) { target.props.locks_alpha } else { false }
             let ink: paint.Ink = match tool {
                 .Eraser => .Erase
-                .Blur => .Touch(.Blur { radius: 3.0 })
-                .Sharpen => .Touch(.Sharpen { amount: 0.5 })
-                .Lighten => .Touch(.Lighten { tones: .Midtones, exposure: 0.3 })
-                .Darken => .Touch(.Darken { tones: .Midtones, exposure: 0.3 })
-                .Sponge => .Touch(.Saturate { amount: if touch.mods.cmd { 0.5 } else { -0.5 } })
+                .Blur => .Touch(.Blur { radius: app.tools.options.blur })
+                .Sharpen => .Touch(.Sharpen { amount: app.tools.options.strength })
+                .Lighten => .Touch(.Lighten { tones: app.tools.options.tones, exposure: app.tools.options.strength })
+                .Darken => .Touch(.Darken { tones: app.tools.options.tones, exposure: app.tools.options.strength })
+                .Sponge => .Touch(.Saturate { amount: if touch.mods.cmd != app.tools.options.adds_saturation { app.tools.options.strength } else { -app.tools.options.strength } })
                 .Clone | .Heal => app.clone_ink(start)
                 _ => .Paint { color: app.colors.front, background: app.colors.back, mode: .Normal, keeps_alpha }
             }
@@ -256,20 +256,20 @@ fn Tab.clear_selected(mut tab: Tab) -> bool {
 /// Fills what looks like the place that was pressed.
 fn App.press_bucket(mut app: App, touch: Touch) needs { lettering.Native, std.tasks.Tasks } {
     let i = app.current
-    let mask = app.tabs[i].wand(touch.at)
+    let mask = app.tabs[i].wand(app.tools.options.wand, touch.at)
     if app.tabs[i].document.selection is .Some(tiles) { mask.combine(tiles.read_mask(mask.area), .Intersect) }
     app.tabs[i].fill_mask("Fill", mask, app.colors.front)
 }
 
 /// Selects what looks like a place in the whole picture.
-fn Tab.wand(tab: Tab, at: shape.Point) -> paint.Mask needs { lettering.Native, std.tasks.Tasks } {
-    paint.Wand {}.select(document.render_all(tab.document), std.f64.floor(at.x).to_i64(), std.f64.floor(at.y).to_i64())
+fn Tab.wand(tab: Tab, wand: paint.Wand, at: shape.Point) -> paint.Mask needs { lettering.Native, std.tasks.Tasks } {
+    wand.select(document.render_all(tab.document), std.f64.floor(at.x).to_i64(), std.f64.floor(at.y).to_i64())
 }
 
 fn App.release_gradient(mut app: App, touch: Touch) {
     let i = app.current
     let to = if touch.mods.shift { constrained(touch.from, touch.at) } else { touch.at }
-    let gradient = paint.Gradient.between(app.colors.front, app.colors.back)
+    let gradient = paint.Gradient { kind: app.tools.options.gradient, is_reversed: app.tools.options.is_reversed, ..paint.Gradient.between(app.colors.front, app.colors.back) }
     app.tabs[i].document.begin("Gradient")
     let (id, layer, _, _) = if app.tabs[i].pixel_target() is .Some(target) { target } else { app.tabs[i].add_pixels() }
     let chosen = std.mem.take(mut app.tabs[i].document.selection)

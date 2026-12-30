@@ -11,6 +11,7 @@ pub enum Msg {
     Tabs(bloodyui.DocumentTabsEvent)
     AddFilter(paint.Filter)
     AddAdjustment(paint.Adjustment)
+    AddFill { is_gradient: bool }
     Zoom(bloodyui.ViewerZoom)
     ZoomBy(f32)
     /// Shows another open document.

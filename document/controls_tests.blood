@@ -1,0 +1,41 @@
+namespace document
+
+test "every control of an effect changes only itself" {
+    let e = Effects {}
+    for kind in EFFECT_KINDS { e.add(kind) }
+    e.add(.DropShadow)
+    let places = e.places()
+    assert places.len() == 9
+    for place in places {
+        let before = e.controls(place)
+        for i in 0..before.len() {
+            let wanted: f32 = match before[i].kind { .Slider { min, max, .. } => std.f32.round((min + max) * 0.5), .Toggle => 1.0 - before[i].value, .Choice(_) => 1.0, .Color => 1193046.0 }
+            let after = e.with_control(place, i, wanted).controls(place)
+            assert std.f32.abs(after[i].value - wanted) < 0.01
+            for k in 0..after.len() { assert k == i || std.f32.abs(after[k].value - before[k].value) < 0.01 }
+        }
+    }
+    e.remove(EffectPlace { kind: .DropShadow, index: 1 })
+    assert e.places().len() == 8 && e.is_shown(EffectPlace { kind: .Satin })
+}
+
+test "a dash without a gap has one as long" {
+    let s = with_stroke_control(shape.Stroke { width: 2.0 }, 5, 6.0)
+    assert s.dashes.len() == 2 && s.dashes[1] == 6.0
+    assert with_stroke_control(with_stroke_control(s, 5, 0.0), 6, 0.0).dashes.is_empty()
+    assert stroke_controls(with_stroke_control(s, 11, 2.0))[11].value == 2.0
+}
+
+test "text changes in a part of it" {
+    let t = Text { text: "one two", runs: [TextRun { length: 7, style: TextStyle {} }] }
+    let bold = with_text_control(t, 4, 7, 1, 6.0)
+    assert bold.runs.len() == 2 && bold.runs[0].style.font.face.weight == 400 && bold.runs[1].style.font.face.weight == 700
+    assert with_text_control(t, 0, 0, 8, 1.0).align == .Center
+}
+
+test "the first corner changes all of them" {
+    let live = Live.Rectangle { bounds: shape.Bounds.of(0.0, 0.0, 10.0, 10.0), radii: [], matrix: shape.Matrix {} }
+    let round = with_live_control(live, 0, 3.0)
+    assert round is .Rectangle { radii, .. } && radii == [3.0, 3.0, 3.0, 3.0]
+    assert with_live_control(round, 2, 1.0) is .Rectangle { radii, .. } && radii == [3.0, 3.0, 1.0, 3.0]
+}

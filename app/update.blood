@@ -58,6 +58,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Tools(event) => { app.strip.update(event); if event is .Pick(id) { app.set_tool(TOOLS[id - 1]) } }
         .Tabs(event) => app.update_tabs(event)
         .AddFilter(filter) => app.add_filter(move filter, mut cmds)
+        .AddFill { is_gradient } => app.add_fill(is_gradient)
         .AddAdjustment(adjustment) => app.add_adjustment(move adjustment)
         .Zoom(zoom) => if app.has_tab() { app.tabs[app.current].viewer.set_zoom(zoom) }
         .ZoomBy(factor) => if app.has_tab() { let options = app.viewer_options(); app.tabs[app.current].viewer.zoom_by(factor, options) }
