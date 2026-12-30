@@ -120,19 +120,23 @@ priv fn color_fit(kinds: [ColorKind], color: [f32; 3]) -> f32 {
     best
 }
 
+/// How many pixels a thread works on at once.
+priv const COLORS_AT_ONCE: u64 = 1024
+
 /// What it costs to separate neighbors: little across edges.
-priv fn Scene.links(s: Scene) -> Vec<f32> {
+priv fn Scene.links(s: Scene) -> Vec<f32> needs { std.tasks.Tasks } {
     let (width, height) = (s.width.to_i64(), s.height.to_i64())
     let sum: f32 = 0.0
     for i in 1..s.colors.len() { if i % s.width != 0 { sum += square_gap(s.colors[i], s.colors[i - 1]) } }
     let sharpness = 0.5 / std.num.max(sum / s.colors.len().to_f32(), 0.00001)
     let out: Vec<f32> = Vec.filled(s.colors.len() * 8, 0.0)
-    for i in 0..s.colors.len() {
-        for d in 0..8u64 {
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), COLORS_AT_ONCE * 8) { part, mut made =>
+        for k in 0..made.len() {
+            let (i, d) = (part * COLORS_AT_ONCE + k / 8, k % 8)
             let (x, y) = (i.to_i64() % width + CUT_X[d], i.to_i64() / width + CUT_Y[d])
             if x < 0 || y < 0 || x >= width || y >= height { continue }
             let nearness: f32 = if d < 4 { 1.0 } else { 0.7071 }
-            out[i * 8 + d] = COHESION * nearness * (0.04 + std.f32.exp(-sharpness * square_gap(s.colors[i], s.colors[(y * width + x).to_u64()])))
+            made[k] = COHESION * nearness * (0.04 + std.f32.exp(-sharpness * square_gap(s.colors[i], s.colors[(y * width + x).to_u64()])))
         }
     }
     out
@@ -151,11 +155,15 @@ priv fn Scene.split(s: Scene, trust: f32, rounds: u64) -> Vec<bool> needs { std.
         let kinds = std.tasks.par_map_dynamic([move inner, move outer], 1) { weights => color_kinds(s.colors, weights) }
         let (inner_kinds, outer_kinds) = (kinds[0].view_of(), kinds[1].view_of())
         if inner_kinds.is_empty() || outer_kinds.is_empty() { return inside }
-        let pull = Vec.from_fn(count) { i =>
-            if s.fixed[i] != 0 { return s.fixed[i].to_f32() * 1000.0 }
-            let evidence = std.num.clamp(color_fit(inner_kinds, s.colors[i]) - color_fit(outer_kinds, s.colors[i]), -6.0, 6.0)
-            let likely = std.num.clamp(s.likely[i], 0.02, 0.98)
-            evidence + trust * std.f32.ln(likely / (1.0 - likely))
+        let pull: Vec<f32> = Vec.filled(count, 0.0)
+        std.tasks.par_for_chunks_mut<f32>(mut pull.view_of_mut(), COLORS_AT_ONCE) { part, mut out =>
+            for k in 0..out.len() {
+                let i = part * COLORS_AT_ONCE + k
+                if s.fixed[i] != 0 { out[k] = s.fixed[i].to_f32() * 1000.0; continue }
+                let evidence = std.num.clamp(color_fit(inner_kinds, s.colors[i]) - color_fit(outer_kinds, s.colors[i]), -6.0, 6.0)
+                let likely = std.num.clamp(s.likely[i], 0.02, 0.98)
+                out[k] = evidence + trust * std.f32.ln(likely / (1.0 - likely))
+            }
         }
         let next = grid.cut(pull)
         let changed: u64 = 0
@@ -202,17 +210,29 @@ priv fn tidy_split(mut inside: Vec<bool>, width: u64, likely: [f32], hole: u64) 
     for i in 0..inside.len() { if !inside[i] && sizes[gaps[i]] < hole { inside[i] = true } }
 }
 
+/// The pixel of the smaller size before the middle of pixel `x`, and how far it is to the next one.
+priv fn between(x: u64, step: u64, count: u64) -> (u64, f32) {
+    let place = std.num.clamp((x.to_f32() + 0.5) / step.to_f32() - 0.5, 0.0, (count - 1).to_f32())
+    (place.to_u64(), place - std.f32.floor(place))
+}
+
 /// Brings a split to the full size of `area`, with its edges on those of the picture.
 priv fn Scene.enlarge(s: Scene, inside: [bool], p: Picture, area: Area) -> Mask needs { std.tasks.Tasks } {
     let step = cut_step(area)
     let small = Mask { area: Area { width: s.width, height: s.height }, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in inside] }
     if step > 1 { soften(mut small.values, s.width, 1, 0.6) }
     let out = Mask.filled(area, 0.0)
+    // Between which two small pixels each one is. The sides go on with the last pixel.
+    let across = [between(x, step, s.width) for x in 0..area.width]
     std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), area.width) { y, mut line =>
+        let (row, down) = between(y, step, s.height)
+        let above = small.values.view_of()[row * s.width..(row + 1) * s.width]
+        let next = std.num.min(row + 1, s.height - 1)
+        let below = small.values.view_of()[next * s.width..(next + 1) * s.width]
         for x in 0..line.len() {
-            let (u, v) = ((x.to_f32() + 0.5) / step.to_f32() - 0.5, (y.to_f32() + 0.5) / step.to_f32() - 0.5)
-            // The sides go on with the last pixel.
-            line[x] = tip_value(small, std.num.clamp(u, 0.0, (s.width - 1).to_f32()), std.num.clamp(v, 0.0, (s.height - 1).to_f32()))
+            let (left, t) = across[x]
+            let right = std.num.min(left + 1, s.width - 1)
+            line[x] = (above[left] * (1.0 - t) + above[right] * t) * (1.0 - down) + (below[left] * (1.0 - t) + below[right] * t) * down
         }
     }
     let wide = follow_edges(out, p, step * 2 + 1, 0.0004)
@@ -275,7 +295,7 @@ pub fn quick_area(stroke: Area, size: f32) -> Area { stroke.grown((std.num.max(s
 /// from `quick_area`.
 pub fn quick_select(p: Picture, selection: Mask, stroke: Mask, is_adding: bool) -> Mask needs { std.tasks.Tasks } {
     let out = selection.part(p.area)
-    if stroke.used_area().is_empty() { return out }
+    if !stroke.has_any(stroke.area) { return out }
     let s = Scene.of(p, p.area)
     let step = cut_step(p.area)
     let far = stroke.distance_all()
@@ -298,6 +318,6 @@ pub fn quick_select(p: Picture, selection: Mask, stroke: Mask, is_adding: bool) 
     for i in 0..inside.len() { if inside[i] && s.likely[i] >= 1.0 { is_touched[numbers[i]] = true } }
     for i in 0..inside.len() { if inside[i] && !is_touched[numbers[i]] { inside[i] = false } }
     let found = s.enlarge(inside, p, p.area)
-    out.combine(found, if is_adding { .Add } else { .Subtract })
+    out.combine_all(found, if is_adding { .Add } else { .Subtract })
     out
 }

@@ -2,7 +2,7 @@
 namespace sunset
 
 /// Selects what a path covers.
-pub fn Tab.select_path(mut tab: Tab, name: str, path: shape.Path, how: SelectHow, feather: f32) {
+pub fn Tab.select_path(mut tab: Tab, name: str, path: shape.Path, how: SelectHow, feather: f32) needs { std.tasks.Tasks } {
     let area = paint.Area.of_bounds(path.bounds()).grown(paint.blur_reach(feather)).common(tab.document.area())
     let mask = paint.Mask.filled(area, 0.0)
     shape.Edges.of(path.flatten(shape.Matrix {}, 0.05)).cover(.NonZero, area.x, area.y, area.width, mut mask.values.view_of_mut())
@@ -11,30 +11,30 @@ pub fn Tab.select_path(mut tab: Tab, name: str, path: shape.Path, how: SelectHow
 }
 
 /// Combines a mask with the selection. Nothing outside of its area is covered.
-pub fn Tab.select_mask(mut tab: Tab, name: str, mask: paint.Mask, how: SelectHow) {
+pub fn Tab.select_mask(mut tab: Tab, name: str, mask: paint.Mask, how: SelectHow) needs { std.tasks.Tasks } {
     let all = tab.document.area()
+    // Nothing if `mask` is all there is.
     let next: Option<paint.Mask> = match how {
-        .New => .Some(mask.part(mask.area))
+        .New => .None
         .Add => if tab.document.selection is .Some(tiles) {
             let out = tiles.read_mask(tiles.used_area().with(mask.area))
-            out.combine(mask, .Add)
+            out.combine_all(mask, .Add)
             .Some(move out)
-        } else { .Some(mask.part(mask.area)) }
+        } else { .None }
         .Subtract | .Intersect => {
             // Without a selection, everything is selected.
             let out = if tab.document.selection is .Some(tiles) { tiles.read_mask(tiles.used_area()) } else { paint.Mask.filled(all, 1.0) }
-            out.combine(mask, if how == .Subtract { .Subtract } else { .Intersect })
+            out.combine_all(mask, if how == .Subtract { .Subtract } else { .Intersect })
             .Some(move out)
         }
     }
-    let .Some(result) = next else { return }
-    let tiles = paint.Tiles.of_mask(result)
+    let tiles = if next is .Some(changed) { paint.Tiles.of_mask_wide(changed) } else { paint.Tiles.of_mask_wide(mask) }
     let journal: Vec<paint.TileChange> = []
     tiles.drop_empty(mut journal)
     tab.document.make(name, [.Selection(if tiles.is_empty() { .None } else { .Some(move tiles) })])
 }
 
-fn App.release_select(mut app: App, how: SelectHow, touch: Touch) {
+fn App.release_select(mut app: App, how: SelectHow, touch: Touch) needs { std.tasks.Tasks } {
     let i = app.current
     if !app.tools.has_moved {
         // A click outside of a selection drops it.
@@ -52,7 +52,7 @@ fn App.select_box(app: App, touch: Touch, how: SelectHow) -> shape.Bounds {
     dragged_box(Touch { mods, ..touch })
 }
 
-fn App.release_freehand(mut app: App, points: [shape.Point], how: SelectHow, touch: Touch) {
+fn App.release_freehand(mut app: App, points: [shape.Point], how: SelectHow, touch: Touch) needs { std.tasks.Tasks } {
     let i = app.current
     if points.len() < 3 { return }
     if app.tools.tool is .Lasso | .MagneticLasso | .Patch { return app.tabs[i].select_path(app.tools.tool.title(), shape.polygon(points), how, app.tools.options.feather) }
@@ -87,13 +87,13 @@ fn through(points: [shape.Point], is_closed: bool, tolerance: f64) -> shape.Cont
     shape.Contour { anchors: move anchors, is_closed }
 }
 
-fn App.add_corner(mut app: App, touch: Touch) {
+fn App.add_corner(mut app: App, touch: Touch) needs { std.tasks.Tasks } {
     let count = app.tools.corners.len()
     if count > 2 && (touch.clicks == 2 || app.tools.corners[0].distance(touch.at) <= GRAB * touch.reach) { return app.close_polygon() }
     app.tools.corners.push(if touch.mods.shift && count > 0 { constrained(app.tools.corners[count - 1], touch.at) } else { touch.at })
 }
 
-fn App.close_polygon(mut app: App) {
+fn App.close_polygon(mut app: App) needs { std.tasks.Tasks } {
     let corners = std.mem.take(mut app.tools.corners)
     if corners.len() > 2 && app.has_tab() { app.tabs[app.current].select_path("Polygon lasso", shape.polygon(corners), .New, app.tools.options.feather) }
 }

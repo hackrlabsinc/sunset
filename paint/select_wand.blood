@@ -28,8 +28,13 @@ priv const INSIDE: u8 = 1
 
 /// The mean of a part, not multiplied by its alpha.
 fn Picture.mean_color(p: Picture, area: Area) -> [f32; 4] {
-    let sum: [f32; 4] = [0.0; 4]
-    for y in area.y..area.bottom() { for x in area.x..area.right() { let c = p.at(x, y); for k in 0..4u64 { sum[k] += c[k] } } }
+    let total = std.simd.f32x4.splat(0.0)
+    let shared = area.common(p.area)
+    for y in shared.y..shared.bottom() {
+        let start = p.area.index(shared.x, y)
+        for i in start..start + shared.width { total = total + std.simd.f32x4.load_slice(p.pixels, i * 4) }
+    }
+    let sum = std.simd.f32x4.to_array(total)
     let count = std.num.max(area.pixels(), 1).to_f32()
     if sum[3] <= 0.0 { return [0.0; 4] }
     [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], sum[3] / count]

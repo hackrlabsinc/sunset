@@ -297,14 +297,7 @@ pub fn Tiles.write(mut t: Tiles, p: Picture, mut journal: Vec<TileChange>) {
 pub fn Tiles.write_mask(mut t: Tiles, m: Mask, mut journal: Vec<TileChange>) {
     for key in keys_in(m.area) {
         t.prepare(key, mut journal)
-        let shared = key.area().common(m.area)
-        let _ = t.by_key.modify(key) { mut tile =>
-            let words = tile.view_of_mut()
-            for y in shared.y..shared.bottom() {
-                let (to, from) = (key.area().index(shared.x, y), m.area.index(shared.x, y))
-                for i in 0..shared.width { words[to + i] = to_word(m.values[from + i]) }
-            }
-        }
+        let _ = t.by_key.modify(key) { mut tile => write_mask_part(m, key.area(), mut tile.view_of_mut()) }
         t.measure(key)
     }
 }
@@ -327,6 +320,43 @@ pub fn Tiles.of(p: Picture) -> Tiles {
     let journal: Vec<TileChange> = []
     out.write(p, mut journal)
     out
+}
+
+/// The same with all threads, and without tiles for parts where nothing is.
+pub fn Tiles.of_mask_wide(m: Mask) -> Tiles needs { std.tasks.Tasks } {
+    let out = Tiles.mask(0.0)
+    let keys = keys_in(m.area)
+    let is_used = std.tasks.par_map_dynamic(keys, 1) { key => m.has_any(key.area().common(m.area)) }
+    let used = [keys[i] for i in 0..keys.len() if is_used[i]]
+    let journal: Vec<TileChange> = []
+    for key in used { out.prepare(key, mut journal) }
+    out.change_wide(used, READ_ROWS, MaskToWrite { mask: m })
+    out
+}
+
+@derive(Copy)
+priv struct MaskToWrite { mask: view Mask }
+
+impl TileWork for MaskToWrite {
+    fn change(w: MaskToWrite, tiles: Tiles, key: TileKey, part: Area, mut words: [u16]) { write_mask_part(w.mask, part, mut words) }
+}
+
+/// Whether anything in an area of the mask is above 0.
+fn Mask.has_any(m: Mask, area: Area) -> bool {
+    for y in area.y..area.bottom() {
+        let start = m.area.index(area.x, y)
+        for value in m.values.view_of()[start..start + area.width] { if value > 0.0 { return true } }
+    }
+    false
+}
+
+/// Puts the values of a mask into some rows of a tile.
+priv fn write_mask_part(m: Mask, part: Area, mut words: [u16]) {
+    let shared = part.common(m.area)
+    for y in shared.y..shared.bottom() {
+        let (to, from) = (part.index(shared.x, y), m.area.index(shared.x, y))
+        for i in 0..shared.width { words[to + i] = to_word(m.values[from + i]) }
+    }
 }
 
 pub fn Tiles.of_mask(m: Mask) -> Tiles {

@@ -27,20 +27,33 @@ pub fn mask_of_path(path: shape.Path, area: Area, feather: f32, is_smooth: bool)
 
 /// Changes a mask by another one. What is outside of `other` isn't in it.
 pub fn Mask.combine(mut m: Mask, other: Mask, how: Combine) {
-    let shared = m.area.common(other.area)
     for y in m.area.y..m.area.bottom() {
         let start = m.area.index(m.area.x, y)
-        let line = m.values.slice_mut(start, start + m.area.width)
-        let has_row = !shared.is_empty() && y >= shared.y && y < shared.bottom()
-        let left = if has_row { (shared.x - m.area.x).to_u64() } else { line.len() }
-        let right = if has_row { left + shared.width } else { left }
-        for i in 0..left { line[i] = combined_value(line[i], 0.0, how) }
-        for i in right..line.len() { line[i] = combined_value(line[i], 0.0, how) }
-        if !has_row { continue }
-        let from = other.area.index(shared.x, y)
-        let new = other.values.view_of()[from..from + shared.width]
-        for i in 0..shared.width { line[left + i] = combined_value(line[left + i], new[i], how) }
+        combine_row(mut m.values.slice_mut(start, start + m.area.width), m.area, y, other, how)
     }
+}
+
+/// The same with all threads.
+pub fn Mask.combine_all(mut m: Mask, other: Mask, how: Combine) needs { std.tasks.Tasks } {
+    if m.area.is_empty() { return }
+    let area = m.area
+    std.tasks.par_for_chunks_mut<f32>(mut m.values.view_of_mut(), area.width * ROWS) { part, mut rows =>
+        for row in 0..rows.len() / area.width { combine_row(mut rows[row * area.width..(row + 1) * area.width], area, area.y + (part * ROWS + row).to_i64(), other, how) }
+    }
+}
+
+/// Changes row `y` of a mask with this area.
+priv fn combine_row(mut line: [f32], area: Area, y: i64, other: Mask, how: Combine) {
+    let shared = area.common(other.area)
+    let has_row = !shared.is_empty() && y >= shared.y && y < shared.bottom()
+    let left = if has_row { (shared.x - area.x).to_u64() } else { line.len() }
+    let right = if has_row { left + shared.width } else { left }
+    for i in 0..left { line[i] = combined_value(line[i], 0.0, how) }
+    for i in right..line.len() { line[i] = combined_value(line[i], 0.0, how) }
+    if !has_row { return }
+    let from = other.area.index(shared.x, y)
+    let new = other.values.view_of()[from..from + shared.width]
+    for i in 0..shared.width { line[left + i] = combined_value(line[left + i], new[i], how) }
 }
 
 @inline(always)

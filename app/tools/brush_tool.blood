@@ -170,12 +170,17 @@ fn bounds_around(points: [shape.Point]) -> shape.Bounds {
     out
 }
 
+/// How many rows of a mask a thread draws at once.
+priv const MASK_ROWS: u64 = 64
+
 /// The mask that a freehand line covers with the size of the brush.
-priv fn App.line_mask(app: App, points: [shape.Point], area: paint.Area) -> paint.Mask {
+priv fn App.line_mask(app: App, points: [shape.Point], area: paint.Area) -> paint.Mask needs { std.tasks.Tasks } {
     let line = shape.Polyline { points: if points.len() == 1 { [points[0], points[0].plus(shape.at(0.01, 0.0))] } else { points.to_vec() }, is_closed: false }
     let stroke = shape.Stroke { width: app.tools.brush.size.to_f64(), cap: .Round, join: .Round }
     let out = paint.Mask.filled(area, 0.0)
-    shape.Edges.of(stroke.outline([line], 0.1)).cover(.NonZero, area.x, area.y, area.width, mut out.values.view_of_mut())
+    if area.is_empty() { return out }
+    let edges = shape.Edges.of(stroke.outline([line], 0.1))
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), area.width * MASK_ROWS) { part, mut rows => edges.cover(.NonZero, area.x, area.y + (part * MASK_ROWS).to_i64(), area.width, mut rows) }
     out
 }
 

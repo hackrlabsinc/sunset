@@ -88,3 +88,33 @@ test "cleaning an edge takes out the color of the old background" {
         assert clean.at(30, 5)[1] == 1.0
     }
 }
+
+test "edges are followed the same where only the parts near them are worked on" {
+    provide { std.tasks.PoolTasks } {
+        let area = Area { x: 3, y: -4, width: 700, height: 300 }
+        let p = Picture.filled(area, WHITE)
+        for i in 0..area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = ((i * 7919 + k * 31 + i / 700 * 17) % 101).to_f32() / 200.0 + (if i % 700 > 340 { 0.4 } else { 0.0 }) } }
+        let m = Mask { area, values: Vec.from_fn(area.pixels()) { i => if i % 700 + i / 1400 > 330 { 1.0f32 } else { 0.0f32 } } }
+        let (parts, whole) = (follow_edges(m, p, 9, 0.0004), follow_part(m, p, area, 9, 0.0004))
+        for i in 0..area.pixels() { assert is_almost(parts.values[i], whole.values[i], 0.002) }
+        assert m.uneven_part(Area { x: 3, y: -4, width: 256, height: 64 }, 18).is_empty()
+    }
+}
+
+test "masks are combined and kept in tiles the same with all threads" {
+    provide { std.tasks.PoolTasks } {
+        let area = Area { x: -20, y: 30, width: 700, height: 90 }
+        let m = Mask { area, values: Vec.from_fn(area.pixels()) { i => if i % 700 < 100 { 0.0f32 } else { (i % 11).to_f32() / 10.0 } } }
+        let other = Mask { area: Area { x: 50, y: 10, width: 300, height: 60 }, values: Vec.from_fn(300 * 60) { i => (i % 7).to_f32() / 6.0 } }
+        for how in [Combine.Add, .Subtract, .Intersect, .Replace] {
+            let (one, all) = (m.part(area), m.part(area))
+            one.combine(other, how)
+            all.combine_all(other, how)
+            assert one.values == all.values
+            let journal: Vec<TileChange> = []
+            let (slow, wide) = (Tiles.of_mask(one), Tiles.of_mask_wide(all))
+            slow.drop_empty(mut journal)
+            assert slow.used_area() == wide.used_area() && slow.keys().len() == wide.keys().len() && slow.read_mask(area).values == wide.read_mask(area).values
+        }
+    }
+}

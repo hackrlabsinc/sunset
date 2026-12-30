@@ -385,7 +385,7 @@ pub fn App.escape(mut app: App) {
 }
 
 /// What Enter does: finishes what the tool made.
-pub fn App.finish(mut app: App) {
+pub fn App.finish(mut app: App) needs { std.tasks.Tasks } {
     app.tools.pen = .None
     if !app.tools.corners.is_empty() { app.close_polygon() }
     if app.tools.crop is .Some(_) { app.apply_crop() }

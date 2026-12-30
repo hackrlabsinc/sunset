@@ -119,7 +119,18 @@ fn RollingMean.read(mut r: RollingMean, y: i64, mut out: Vec<f32>, fill: (i64, m
         add_row(mut r.sums.view_of_mut(), r.rows.view_of()[slot..slot + stride], -1.0)
     }
     let share = 1.0 / count_around((y - r.wide.y).to_u64(), r.wide.height, r.reach)
-    for i in 0..stride { out[i] = r.sums[i] * share }
+    write_scaled(r.sums, share, mut out.view_of_mut())
+}
+
+/// Writes a row times a number.
+priv fn write_scaled(row: [f32], by: f32, mut out: [f32]) {
+    let whole = std.num.min(row.len(), out.len()) / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, i) * std.simd.f32x8.splat(by), mut out, i)
+        i += 8
+    }
+    for k in whole..row.len() { out[k] = row[k] * by }
 }
 
 /// How many pixels around `x` exist.

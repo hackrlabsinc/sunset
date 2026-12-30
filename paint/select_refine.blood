@@ -62,8 +62,18 @@ fn follow_edges(m: Mask, p: Picture, reach: u64, calm: f32) -> Mask needs { std.
         }
     }
     let parts = std.tasks.par_map_dynamic(blocks, 1) { block =>
-        // Most parts have no edge.
-        if m.is_even(block.grown(reach * 2).common(m.area)) { m.part(block) } else { follow_part(m, p, block, reach, calm) }
+        // Most parts have no edge, and stay as they are.
+        let part = m.uneven_part(block, reach * 2)
+        if part.is_empty() { m.part(block) } else if part == block { follow_part(m, p, block, reach, calm) } else {
+            let out = m.part(block)
+            let found = follow_part(m, p, part, reach, calm)
+            for y in part.y..part.bottom() {
+                let (from, to) = (part.index(part.x, y), block.index(part.x, y))
+                let values = out.values.view_of_mut()
+                copy_values(found.values.view_of()[from..from + part.width], mut values[to..to + part.width])
+            }
+            out
+        }
     }
     let out = Mask.filled(m.area, 0.0)
     std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), std.num.max(m.area.width, 1) * EDGE_BLOCK) { row, mut made =>
@@ -78,22 +88,38 @@ fn follow_edges(m: Mask, p: Picture, reach: u64, calm: f32) -> Mask needs { std.
     out
 }
 
-priv fn Mask.is_even(m: Mask, area: Area) -> bool {
-    let first = m.at(area.x, area.y)
-    for y in area.y..area.bottom() {
-        let start = m.area.index(area.x, y)
-        for value in m.values.view_of()[start..start + area.width] { if value != first { return false } }
+/// The part of a block that has different values within `reach`, or a bit more.
+fn Mask.uneven_part(m: Mask, block: Area, reach: u64) -> Area {
+    let around = block.grown(reach).common(m.area)
+    let (left, top, right, bottom) = (around.right(), around.bottom(), around.x, around.y)
+    for y in around.y..around.bottom() {
+        let start = m.area.index(around.x, y)
+        let line = m.values.view_of()[start..start + around.width]
+        // Where a value changes along the row, or from the row above.
+        let above = if y > around.y { m.values.view_of()[start - m.area.width..start - m.area.width + around.width] } else { line }
+        let (first, last) = (around.width, 0u64)
+        for i in 0..around.width {
+            if line[i] == line[i.saturating_sub(1)] && line[i] == above[i] { continue }
+            first = std.num.min(first, i)
+            last = i
+        }
+        if first > last { continue }
+        left = std.num.min(left, around.x + first.to_i64() - 1)
+        right = std.num.max(right, around.x + last.to_i64() + 1)
+        top = std.num.min(top, y - 1)
+        bottom = y + 1
     }
-    true
+    if left >= right { return Area {} }
+    Area.between(left, top, right, bottom).grown(reach).common(block)
 }
 
 /// Around each pixel, finds the sum of the three colors that comes closest to the mask. The picture has
 /// at least the area of the mask.
-priv fn follow_part(m: Mask, p: Picture, block: Area, reach: u64, calm: f32) -> Mask {
+fn follow_part(m: Mask, p: Picture, block: Area, reach: u64, calm: f32) -> Mask {
     // The result needs sums from around the block, and those need pixels from as far around them.
     let near = block.grown(reach).common(m.area)
     let wide = block.grown(reach * 2).common(m.area)
-    let fits: Vec<f32> = Vec.with_capacity(near.pixels() * 4)
+    let fits: Vec<f32> = Vec.filled(near.pixels() * 4, 0.0)
     let means = RollingMean.new(wide, near, 13, reach)
     let line: Vec<f32> = Vec.filled(near.width * 13, 0.0)
     for y in near.y..near.bottom() {
@@ -101,11 +127,13 @@ priv fn follow_part(m: Mask, p: Picture, block: Area, reach: u64, calm: f32) -> 
             let (at, start) = (m.area.index(wide.x, row), p.area.index(wide.x, row) * 4)
             for i in 0..wide.width {
                 let (r, g, b, v) = (p.pixels[start + i * 4], p.pixels[start + i * 4 + 1], p.pixels[start + i * 4 + 2], m.values[at + i])
-                let products = [r, g, b, v, r * v, g * v, b * v, r * r, r * g, r * b, g * g, g * b, b * b]
-                for k in 0..13u64 { to[i * 13 + k] = products[k] }
+                std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r, g, b, v, r * v, g * v, b * v, r * r]), mut to, i * 13)
+                std.simd.f32x4.store_slice(std.simd.f32x4.from_array([r * g, r * b, g * g, g * b]), mut to, i * 13 + 8)
+                to[i * 13 + 12] = b * b
             }
         }
-        for i in 0..near.width { for value in color_fit_for(line.view_of()[i * 13..i * 13 + 13], calm) { fits.push(value) } }
+        let made = near.index(near.x, y) * 4
+        for i in 0..near.width { std.simd.f32x4.store_slice(std.simd.f32x4.from_array(color_fit_for(line.view_of()[i * 13..i * 13 + 13], calm)), mut fits, made + i * 4) }
     }
     let out = Mask.filled(block, 0.0)
     let smooth = RollingMean.new(near, block, 4, reach)
