@@ -264,6 +264,50 @@ test "changes reach the graphics card" {
     }
 }
 
+priv fn check_kept() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(g) = open_view() else { return }
+    let shadow = Effects { drop_shadows: [Shadow {}] }
+    let marked = square(2, shape.Bounds.of(50.0, 40.0, 180.0, 150.0), [Mark.fill(BLUE)])
+    marked.props = Props { effects: shadow.clone(), opacity: 0.9 }
+    let soft = colorful(3, 60, 80, 2)
+    soft.mask = .Some(LayerMask { tiles: soft_mask_tiles(3), x: 70, y: 90, feather: 5.0 })
+    let plain = square(4, shape.Bounds.of(20.0, 200.0, 90.0, 80.0), [Mark.fill(RED), Mark.stroke(BLUE, 5.0)])
+    let d = stack_of([colorful(1, 0, 0, 1), move marked, move soft, move plain])
+    let cache = Cache {}
+    let area = paint.Area { width: 200, height: 180 }
+    for step in 0..12u64 {
+        let before = g.drawn
+        let is_kept = match step {
+            1 => { let _ = d.apply(.Props { id: 2, props: Props { effects: shadow.clone(), opacity: 0.4, blend: .Screen } }); true }
+            2 => { let _ = d.apply(.Props { id: 4, props: Props { opacity: 0.6 } }); true }
+            3 => { d.transform([2], shape.Matrix.moving(shape.at(6.0, -4.0)), false, true); true }
+            4 => { d.transform([2], shape.Matrix.moving(shape.at(20.0, 30.0)), false, true); true }
+            // Between two pixels of the screen.
+            5 => { d.transform([2], shape.Matrix.moving(shape.at(3.0, 0.0)), false, true); false }
+            6 => { let _ = d.apply(.Shift { id: 3, x: -8, y: 12 }); true }
+            7 => { let _ = d.apply(.Props { id: 2, props: Props { effects: Effects { drop_shadows: [Shadow { size: 20.0 }] } } }); false }
+            8 => {
+                // Both at once: a move after pixels of the mask changed.
+                d.edit_tiles(3, .Mask, paint.Area { x: 90, y: 110, width: 50, height: 60 }) { mut tiles, x, y, mut journal =>
+                    tiles.write_mask(paint.Mask.filled((paint.Area { x: 90, y: 110, width: 50, height: 60 }).moved(-x, -y), 1.0), mut journal)
+                }
+                false
+            }
+            9 => { let _ = d.apply(.Shift { id: 3, x: 2, y: 2 }); true }
+            10 => { let _ = d.apply(.Props { id: 4, props: Props { opacity: 1.0, vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(20.0, 200.0, 90.0, 80.0)) }) } }); false }
+            11 => { let _ = d.apply(.Content { id: 4, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(20.0, 200.0, 95.0, 80.0)), marks: [Mark.fill(RED)] }) }); false }
+            _ => false
+        }
+        let (most, count) = gpu_difference(mut g, mut d, mut cache, area, 0.5)
+        assert problem(most <= 1, "step $step: $most, $count") == ""
+        assert problem((g.drawn == before) == is_kept, "step $step drew ${g.drawn - before}") == ""
+    }
+}
+
+test "the graphics card keeps pictures of what only moved or faded" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_kept() }
+}
+
 /// A graphics card with little memory.
 priv fn check_room() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
     if graphics.Gpu.open_own() is .Some(gpu) {

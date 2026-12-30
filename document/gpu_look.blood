@@ -1,0 +1,150 @@
+/// Whether pictures of a node are still right after a change. Opacity, blend modes and names are for
+/// the graphics card, and a move only puts the same picture somewhere else.
+namespace document
+
+/// What a picture of a node depends on, besides what comes as a touch: its pixels, its text and its
+/// masks.
+struct PictureLook {
+    place: Option<PlaceLook> = .None
+    mask: Option<MaskLook> = .None
+    /// Shapes move point by point.
+    drawing: Option<Drawing> = .None
+    vector_mask: Option<VectorMask> = .None
+    effects: Effects = Effects {}
+    /// Only effects are drawn differently with it.
+    fill: f32 = 1.0
+    filters: Vec<LiveFilter> = []
+    /// Where the masks of the filters are, which can move alone.
+    filter_masks: Vec<PlaceLook> = []
+    /// Of the nodes in a group.
+    children: u64 = 0
+    /// Whether it looks the same everywhere.
+    can_move: bool = true
+}
+
+@derive(Copy, Eq)
+priv struct PlaceLook { is_lifted: bool, matrix: shape.Matrix }
+
+@derive(Copy)
+priv struct MaskLook { is_on: bool, density: f32, feather: f32, place: PlaceLook }
+
+priv fn place_look(x: i64, y: i64, lift: Option<shape.Matrix>) -> PlaceLook {
+    let start = shape.Matrix.moving(shape.at(x.to_f64(), y.to_f64()))
+    match lift {
+        .Some(m) => PlaceLook { is_lifted: true, matrix: start.then(m) }
+        .None => PlaceLook { is_lifted: false, matrix: start }
+    }
+}
+
+fn Node.picture_look(n: Node) -> PictureLook {
+    let props = n.props
+    let has_effects = !props.effects.is_empty()
+    let out = PictureLook { vector_mask: props.vector_mask.clone(), filters: props.filters.clone() }
+    if has_effects { out.effects = props.effects.clone(); out.fill = props.fill }
+    if n.mask is .Some(mask) { out.mask = .Some(MaskLook { is_on: mask.is_on, density: mask.density, feather: mask.feather, place: place_look(mask.x, mask.y, mask.lift) }) }
+    out.can_move = n.filter_masks.is_empty() && props.effects.can_move()
+    for live in props.filters { if !live.filter.is_same_everywhere() || live.blend == .Dissolve { out.can_move = false } }
+    // The noise in a gradient stays where it is on the screen. It only shows when a filter makes it strong.
+    let is_strong = for live in props.filters { if live.is_on && live.blend != .Normal { break true } } else { false }
+    match n.content {
+        .Pixels(pixels) => out.place = .Some(place_look(pixels.x, pixels.y, pixels.lift))
+        .Text(text) => {
+            out.place = .Some(PlaceLook { is_lifted: true, matrix: text.matrix })
+            for mark in text.marks { if !mark.ink.can_move(is_strong) { out.can_move = false } }
+        }
+        .Placed(placed) => out.place = .Some(PlaceLook { is_lifted: true, matrix: placed.matrix })
+        .Shape(drawing) => {
+            out.drawing = .Some(drawing.clone())
+            for mark in drawing.marks { if !mark.ink.can_move(is_strong) { out.can_move = false } }
+        }
+        _ => out.can_move = false
+    }
+    for child in n.children { out.children = out.children.wrapping_mul(1_000_003).wrapping_add(child.stamp()) }
+    out
+}
+
+/// Patterns and meshes stay where they are in the document.
+priv fn Ink.can_move(ink: Ink, is_strong: bool) -> bool { match ink { .Pattern { .. } | .Mesh(_) => false, .Gradient(gradient) => !(is_strong && gradient.has_dither), _ => true } }
+
+priv fn Effects.can_move(e: Effects) -> bool {
+    if e.is_empty() { return true }
+    for shadow in e.drop_shadows { if shadow.blend == .Dissolve { return false } }
+    for shadow in e.inner_shadows { if shadow.blend == .Dissolve { return false } }
+    for glow in [e.outer_glow.clone(), e.inner_glow.clone()] { if glow is .Some(on) && (on.blend == .Dissolve || !on.ink.can_move(false)) { return false } }
+    if e.satin is .Some(satin) && satin.blend == .Dissolve { return false }
+    if e.bevel is .Some(bevel) && (bevel.highlight_blend == .Dissolve || bevel.shade_blend == .Dissolve) { return false }
+    for overlay in e.overlays { if overlay.blend == .Dissolve || !overlay.ink.can_move(false) { return false } }
+    for outline in e.outlines { if outline.blend == .Dissolve || !outline.ink.can_move(false) { return false } }
+    true
+}
+
+/// Whether the filter only looks at the pixels around each one, and not at where they are.
+priv fn paint.Filter.is_same_everywhere(f: paint.Filter) -> bool { match f { .GaussianBlur { .. } | .BoxBlur { .. } | .MotionBlur { .. } => true, _ => false } }
+
+/// How far a node moved in the document, if that is all that changed.
+fn PictureLook.moved_to(old: PictureLook, new: PictureLook) -> Option<shape.Point> {
+    let by = match (old.place, new.place) {
+        (.Some(a), .Some(b)) => shape.at(b.matrix.e - a.matrix.e, b.matrix.f - a.matrix.f)
+        _ => shape.at(0.0, 0.0)
+    }
+    if old.drawing is .Some(a) && new.drawing is .Some(b) { by = a.path.way_to(b.path) }
+    if (by.x != 0.0 || by.y != 0.0) && !(old.can_move && new.can_move) { return .None }
+    if old.fill != new.fill || old.children != new.children || old.effects != new.effects || old.filters != new.filters || old.filter_masks != new.filter_masks { return .None }
+    let is_same = match (old.place, new.place) { (.Some(a), .Some(b)) => a.is_moved(b, by), (.None, .None) => true, _ => false }
+    let has_same_mask = match (old.mask, new.mask) {
+        (.Some(a), .Some(b)) => a.is_on == b.is_on && a.density == b.density && a.feather == b.feather && a.place.is_moved(b.place, by)
+        (.None, .None) => true
+        _ => false
+    }
+    let has_same_path = match (old.vector_mask, new.vector_mask) {
+        (.Some(a), .Some(b)) => a.is_on == b.is_on && a.is_inverted == b.is_inverted && a.feather == b.feather && a.path.is_moved(b.path, by)
+        (.None, .None) => true
+        _ => false
+    }
+    let has_same_drawing = match (old.drawing, new.drawing) {
+        (.Some(a), .Some(b)) => a.rule == b.rule && a.marks == b.marks && a.path.is_moved(b.path, by)
+        (.None, .None) => true
+        _ => false
+    }
+    if is_same && has_same_mask && has_same_path && has_same_drawing { .Some(by) } else { .None }
+}
+
+/// Adding to a number and taking it off again changes the last digits.
+priv const NEAR: f64 = 0.00001
+
+priv fn is_near_to(a: shape.Point, b: shape.Point, by: shape.Point) -> bool { std.f64.abs(b.x - a.x - by.x) < NEAR && std.f64.abs(b.y - a.y - by.y) < NEAR }
+
+priv fn PlaceLook.is_moved(a: PlaceLook, b: PlaceLook, by: shape.Point) -> bool {
+    let (m, n) = (a.matrix, b.matrix)
+    a.is_lifted == b.is_lifted && m.a == n.a && m.b == n.b && m.c == n.c && m.d == n.d && is_near_to(shape.at(m.e, m.f), shape.at(n.e, n.f), by)
+}
+
+priv fn shape.Path.way_to(a: shape.Path, b: shape.Path) -> shape.Point {
+    for i in 0..std.num.min(a.contours.len(), b.contours.len()) {
+        if a.contours[i].anchors.is_empty() || b.contours[i].anchors.is_empty() { continue }
+        let (p, q) = (a.contours[i].anchors[0].point, b.contours[i].anchors[0].point)
+        return shape.at(q.x - p.x, q.y - p.y)
+    }
+    shape.at(0.0, 0.0)
+}
+
+priv fn shape.Path.is_moved(a: shape.Path, b: shape.Path, by: shape.Point) -> bool {
+    if a.contours.len() != b.contours.len() { return false }
+    for i in 0..a.contours.len() {
+        if a.contours[i].is_closed != b.contours[i].is_closed || a.contours[i].anchors.len() != b.contours[i].anchors.len() { return false }
+        for k in 0..a.contours[i].anchors.len() {
+            let (p, q) = (a.contours[i].anchors[k], b.contours[i].anchors[k])
+            if !is_near_to(p.point, q.point, by) || !is_near_to(p.before, q.before, by) || !is_near_to(p.after, q.after, by) { return false }
+        }
+    }
+    true
+}
+
+/// The same way in whole pixels of the screen, or none if it ends between them. Then every pixel
+/// is another mix of those of the node.
+fn whole_pixels(by: shape.Point, scale: f64) -> Option<(i64, i64)> {
+    let (x, y) = (by.x * scale, by.y * scale)
+    let (column, row) = (std.f64.round(x), std.f64.round(y))
+    if std.f64.abs(x - column) > 0.001 || std.f64.abs(y - row) > 0.001 { return .None }
+    .Some((column.to_i64(), row.to_i64()))
+}

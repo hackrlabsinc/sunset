@@ -6,6 +6,10 @@ namespace document
 struct NodePictures {
     scale: f64
     stamp: u64
+    look: PictureLook
+    /// How far the node moved since they were drawn.
+    x: i64 = 0
+    y: i64 = 0
     /// What goes below the content, such as shadows, and then the content.
     pictures: Vec<paint.Tiles> = []
     blends: Vec<paint.Blend> = []
@@ -36,11 +40,19 @@ fn Node.cpu_part(n: Node) -> CpuPart {
 /// One square of the pictures of a node.
 struct DrawnPart { id: u64, key: paint.TileKey, pictures: Vec<paint.Picture> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Mask> = .None }
 
-/// Draws like `Scene.draw_with`, but keeps what goes below the content apart.
-fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey) -> DrawnPart {
+/// Draws like `Scene.draw_with`, but keeps what goes below the content apart. `x` and `y` are how far
+/// the node moved since its first parts.
+fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey, x: i64, y: i64) -> DrawnPart {
+    let out = s.drawn_part(node, key, part_area(key).moved(x, y))
+    for picture in mut out.pictures { picture.area = picture.area.moved(-x, -y) }
+    if std.mem.take(mut out.mask) is .Some(mask) { mask.area = mask.area.moved(-x, -y); out.mask = .Some(move mask) }
+    out
+}
+
+priv fn Scene.drawn_part(s: Scene, node: Node, key: paint.TileKey, square: paint.Area) -> DrawnPart {
     let out = DrawnPart { id: node.id, key }
     // Text is often much smaller than a square.
-    let area = if node.reach() is .Some(reach) { part_area(key).common(s.on_screen(reach).grown(1)) } else { part_area(key) }
+    let area = if node.reach() is .Some(reach) { square.common(s.on_screen(reach).grown(1)) } else { square }
     if area.is_empty() { return move out }
     let part = node.cpu_part()
     if part.has_mask { out.mask = s.masks(node, area) }
@@ -83,8 +95,10 @@ fn Scene.missing_parts(s: Scene, nodes: [Node], area: paint.Area, known: Map<u64
         let part = node.cpu_part()
         if !part.has_content { s.missing_parts(node.children, area, known, mut out) }
         if !part.has_content && !part.has_mask { continue }
-        if node.reach() is .Some(reach) && (reach.is_nothing() || !s.on_screen(reach).overlaps(area)) { continue }
-        for key in parts_in(area) {
+        let used = if node.reach() is .Some(reach) { if reach.is_nothing() { continue }; s.on_screen(reach).grown(1).common(area) } else { area }
+        if used.is_empty() { continue }
+        let (x, y): (i64, i64) = if known.get_view(node.id) is .Some(old) { (old.x, old.y) } else { (0, 0) }
+        for key in parts_in(used.moved(-x, -y)) {
             if known.get_view(node.id) is .Some(old) && old.done.contains(key) { continue }
             let wanted = (node.id, key)
             if !out.contains(wanted) { out.push(wanted) }
@@ -109,7 +123,7 @@ fn NodePictures.add(mut n: NodePictures, move part: DrawnPart) {
         let journal: Vec<paint.TileChange> = []
         if !pictures[i].is_clear() { n.pictures[i].write(pictures[i], mut journal) }
     }
-    n.blends = move blends
+    if !blends.is_empty() { n.blends = move blends }
     if move mask is .Some(pixels) {
         let tiles = std.mem.take(mut n.mask) ?? paint.Tiles.mask(0.0)
         let journal: Vec<paint.TileChange> = []

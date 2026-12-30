@@ -14,6 +14,8 @@ pub struct GpuView {
     owner: u64 = 0
     /// The size of the page and how many patterns there are, which pictures can depend on.
     page: [u64; 3] = [0; 3]
+    /// How many squares the CPU drew, for tests.
+    drawn: u64 = 0
     words: Vec<u32> = []
     word_memory: graphics.Buffer
     jobs: graphics.Buffer
@@ -81,18 +83,31 @@ pub fn GpuView.follow(mut g: GpuView, owner: u64, d: Document, damage: Damage, s
     let page = [d.width, d.height, d.patterns.len()]
     let is_other_page = page != g.page
     g.page = page
+    // The content of shapes is in their look, as they also change to move.
+    let edited: Set<u64> = Set.new()
+    for touch in d.touched { if touch.layer == .Mask || !(d.find(touch.id) is .Some(node) && node.content is .Shape(_)) { let _ = edited.insert(touch.id) } }
     for id in g.pictures.keys_view().to_vec() {
         let .Some(node) = d.find(id) else { g.forget_pictures(id); continue }
         let .Some(old) = g.pictures.get_view(id) else { continue }
         let stamp = node.stamp()
         if old.scale != scale || is_other_page { g.forget_pictures(id); continue }
         if old.stamp == stamp { continue }
-        if damage.is_all { g.forget_pictures(id); continue }
-        let changed = paint.Area.of_bounds(scaled_bounds(damage.area.bounds(), scale)).grown(1)
+        let look = node.picture_look()
+        let way: Option<(i64, i64)> = if old.look.moved_to(look) is .Some(by) { whole_pixels(by, scale) } else { .None }
+        if way is .Some((x, y)) && !edited.contains(id) {
+            let _ = g.pictures.modify(id) { mut kept => kept.stamp = stamp; kept.x = x; kept.y = y }
+            continue
+        }
+        let is_in_place = if way is .Some(at) { at == (old.x, old.y) } else { old.x == 0 && old.y == 0 }
+        if damage.is_all || !is_in_place { g.forget_pictures(id); continue }
+        let changed = paint.Area.of_bounds(scaled_bounds(damage.area.bounds(), scale)).grown(1).moved(-old.x, -old.y)
         let stale: Vec<paint.TileKey> = []
         for key in old.done.keys_view() { if part_area(key).overlaps(changed) { stale.push(key) } }
+        let has_other_look = way is .None
+        let next: Option<PictureLook> = .Some(move look)
         let _ = g.pictures.modify(id) { mut kept =>
             kept.stamp = stamp
+            if has_other_look && std.mem.take(mut next) is .Some(fresh) { kept.look = move fresh }
             for key in stale { kept.drop_part(key) }
         }
         g.store.forget_all() { key => key.id == id && key.kind is .Picture { .. } && stale.contains(paint.halved_key(key.key)) }
@@ -159,13 +174,17 @@ priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [Gp
     let missing: Vec<(u64, paint.TileKey)> = []
     for target in targets { s.missing_parts(d.nodes, target.area, g.pictures, mut missing) }
     if missing.is_empty() { return }
+    let known = g.pictures
     let drawn = std.tasks.par_map_dynamic(missing, 1) { wanted =>
-        if d.find(wanted.0) is .Some(node) { s.draw_part(node, wanted.1) } else { DrawnPart { id: wanted.0, key: wanted.1 } }
+        let .Some(node) = d.find(wanted.0) else { return DrawnPart { id: wanted.0, key: wanted.1 } }
+        let (x, y): (i64, i64) = if known.get_view(node.id) is .Some(old) { (old.x, old.y) } else { (0, 0) }
+        s.draw_part(node, wanted.1, x, y)
     }
+    g.drawn += drawn.len()
     for part in move drawn {
         let id = part.id
         let .Some(node) = d.find(id) else { continue }
-        let kept = g.pictures.remove(id) ?? NodePictures { scale: s.scale, stamp: node.stamp() }
+        let kept = g.pictures.remove(id) ?? NodePictures { scale: s.scale, stamp: node.stamp(), look: node.picture_look() }
         kept.add(move part)
         g.pictures.insert(id, move kept)
     }
@@ -357,7 +376,7 @@ priv fn GpuView.add_picture(mut g: GpuView, id: u64, place: u64, shown: paint.Ar
     let .Some(known) = g.pictures.remove(id) else { return .Nothing }
     let made: Made = .Nothing
     if place < known.pictures.len() {
-        made = g.add_scaled(GpuKey { id, kind: .Picture { place }, level: 0, key: paint.TileKey { column: 0, row: 0 } }, known.pictures[place], SourcePlace.of(area, 1.0, 0.0, 0.0), shown, area, mut out)
+        made = g.add_scaled(GpuKey { id, kind: .Picture { place }, level: 0, key: paint.TileKey { column: 0, row: 0 } }, known.pictures[place], SourcePlace.of(area, 1.0, known.x.to_f64(), known.y.to_f64()), shown, area, mut out)
     }
     g.pictures.insert(id, move known)
     made
@@ -426,7 +445,7 @@ priv fn GpuView.mask(mut g: GpuView, s: Scene, node: Node, shown: paint.Area, ar
         let .Some(known) = g.pictures.remove(node.id) else { return true }
         let table: Option<PlacedTable> = .None
         if known.mask is .Some(tiles) {
-            let at = SourcePlace.of(area, 1.0, 0.0, 0.0)
+            let at = SourcePlace.of(area, 1.0, known.x.to_f64(), known.y.to_f64())
             table = g.write_table(GpuKey { id: node.id, kind: .Picture { place: MASK_PLACE }, level: 0, key: first }, tiles, at.covered(shown, area), at)
         }
         g.pictures.insert(node.id, move known)
