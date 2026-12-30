@@ -185,6 +185,8 @@ priv fn select_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
         operation(.SelectColor, has)
         operation(.SelectSharp, has)
         grouped(operation(.RefineEdge, has_selection))
+        grouped(command("Grow", .Select(.Grow), .None, has_selection))
+        command("Similar", .Select(.Similar), .None, has_selection)
         by_amount("Expand", { by => .Expand(by) }, has_selection)
         by_amount("Contract", { by => .Contract(by) }, has_selection)
         by_amount("Feather", { by => .Feather(by) }, has_selection)
