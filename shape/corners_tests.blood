@@ -1,0 +1,35 @@
+namespace shape
+
+test "corner styles take the right areas away" {
+    let square = box(0.0, 0.0, 20.0, 20.0)
+    let round = square.rounded(4.0, .Round)
+    assert round.anchor_count() == 8 && is_close(round.area(), 400.0 - (4.0 - std.f64.PI) * 16.0, 0.02)
+    assert is_near(square.rounded(4.0, .Chamfer).area(), 400.0 - 32.0)
+    assert is_close(square.rounded(4.0, .InvertedRound).area(), 400.0 - 16.0 * std.f64.PI, 0.02)
+}
+
+test "each corner has its own radius, and large ones shrink" {
+    let square = box(0.0, 0.0, 20.0, 20.0)
+    assert is_close(round_corners(square, [5.0, 0.0, 0.0, 0.0], .Round).area(), 400.0 - (1.0 - std.f64.PI / 4.0) * 25.0, 0.01)
+    let circle = square.rounded(100.0, .Round)
+    assert circle.anchor_count() == 4 && is_close(circle.area(), std.f64.PI * 100.0, 0.1)
+    assert round_corners(square, [], .Round) == square
+}
+
+test "corners that aren't square are arcs too" {
+    let triangle = regular_polygon(at(50.0, 50.0), 40.0, 3, 0.0)
+    let round = triangle.rounded(6.0, .Round)
+    // Three sides, and two curves for each corner that turns by more than a quarter.
+    assert round.anchor_count() == 9
+    let arcs: u64 = 0
+    for q in round.contours[0].curves() { if !q.is_straight() { arcs += 1; assert is_close(std.f64.abs(q.curvature(0.5)), 1.0 / 6.0, 0.0005) } }
+    assert arcs == 6
+}
+
+test "the ends of open lines and smooth anchors stay" {
+    let corner = Contour { anchors: [Anchor.corner(at(0.0, 0.0)), Anchor.corner(at(10.0, 0.0)), Anchor.corner(at(10.0, 10.0))] }
+    let out = corner.round_corners([3.0, 3.0, 3.0], .Round)
+    assert out.anchors.len() == 4 && out.anchors[0].point == at(0.0, 0.0) && out.anchors[1].point.distance(at(7.0, 0.0)) < 0.00001
+    let circle = disc(50.0, 50.0, 40.0)
+    assert is_near(circle.rounded(5.0, .Round).area(), circle.area())
+}

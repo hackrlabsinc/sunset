@@ -1,0 +1,114 @@
+/// Corners that can be made round and sharp again, as they are only changed in a copy.
+namespace shape
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CornerStyle {
+    Round
+    /// A round notch.
+    InvertedRound
+    /// A straight cut.
+    Chamfer
+}
+
+/// Corners whose sides turn by less than this are left alone. In radians.
+priv const FLAT: f64 = 0.01
+
+/// Cuts each corner with the radius that `radii` has for its anchor. Radii that don't fit get
+/// smaller. Between straight lines, the arcs are round. Next to curves, they are as close as one
+/// curve gets.
+pub fn Contour.round_corners(c: Contour, radii: [f64], style: CornerStyle) -> Contour {
+    let count = c.anchors.len()
+    let sides = c.len()
+    if sides < 2 { return c.clone() }
+    let lengths = [c.curve(i).length() for i in 0..sides]
+    let cuts: Vec<f64> = Vec.filled(count, 0.0)
+    for i in 0..count {
+        if (!c.is_closed && (i == 0 || i + 1 == count)) || i >= radii.len() || radii[i] <= 0.0 { continue }
+        let turn = turn_between(c.curve((i + count - 1) % count), c.curve(i))
+        if turn > FLAT && turn < std.f64.PI - FLAT { cuts[i] = radii[i] * std.f64.tan(turn * 0.5) }
+    }
+    // Both ends of a side share its length.
+    let shares: Vec<f64> = Vec.filled(count, 1.0)
+    for i in 0..sides {
+        let next = (i + 1) % count
+        let both = cuts[i] + cuts[next]
+        if both <= lengths[i] || both <= 0.0 { continue }
+        shares[i] = std.num.min(shares[i], lengths[i] / both)
+        shares[next] = std.num.min(shares[next], lengths[i] / both)
+    }
+    for i in 0..count { cuts[i] = cuts[i] * shares[i] }
+    let out: Vec<Cubic> = []
+    for i in 0..sides {
+        let (next, q) = ((i + 1) % count, c.curve(i))
+        let rest = trimmed(q, lengths[i], cuts[i], cuts[next])
+        if rest is .Some(side) { out.push(side) }
+        if cuts[next] <= 0.0 { continue }
+        let after = c.curve(next)
+        let (from, to) = (q.end_at(lengths[i], cuts[next]), after.start_at(lengths[next], cuts[next]))
+        add_corner_curves(from, to, q.is_straight() && after.is_straight(), style, mut out)
+    }
+    Contour.from_curves(out, c.is_closed)
+}
+
+/// The place and direction this far before the end.
+priv fn Cubic.end_at(q: Cubic, length: f64, cut: f64) -> (Point, Point) {
+    let (place, ahead) = q.reversed().start_at(length, cut)
+    (place, ahead.times(-1.0))
+}
+
+priv fn Cubic.start_at(q: Cubic, length: f64, cut: f64) -> (Point, Point) {
+    if q.is_straight() { return (q.a.mix(q.d, std.num.min(cut / length, 1.0)), q.d.minus(q.a).unit()) }
+    let t = q.go_on(0.0, 1.0, cut, length)
+    (q.at(t), q.slope(t).unit())
+}
+
+/// What is left between the cuts at both ends.
+priv fn trimmed(q: Cubic, length: f64, start: f64, end: f64) -> Option<Cubic> {
+    if length - start - end <= 0.0000001 * (1.0 + length) { return .None }
+    if q.is_straight() { return .Some(Cubic.line(q.a.mix(q.d, start / length), q.d.mix(q.a, end / length))) }
+    let from = if start > 0.0 { q.go_on(0.0, 1.0, start, length) } else { 0.0 }
+    let to = if end > 0.0 { 1.0 - q.reversed().go_on(0.0, 1.0, end, length) } else { 1.0 }
+    .Some(q.between(from, to))
+}
+
+/// Adds the curves between two places with their directions.
+priv fn add_corner_curves(from: (Point, Point), to: (Point, Point), is_even: bool, style: CornerStyle, mut out: Vec<Cubic>) {
+    let (a, d) = (from.0, to.0)
+    if style == .Chamfer { out.push(Cubic.line(a, d)); return }
+    let angle = std.f64.atan2(from.1.cross(to.1), from.1.dot(to.1))
+    // An arc with this chord that turns by this much.
+    let radius = a.distance(d) * 0.5 / std.f64.sin(std.f64.abs(angle) * 0.5)
+    let arcs: Vec<Cubic> = [Cubic.line(a, a)]
+    if is_even { add_turn(a.plus(from.1.turned().times(if angle > 0.0 { radius } else { -radius })), angle, mut arcs) } else {
+        let handle = radius * 4.0 / 3.0 * std.f64.tan(std.f64.abs(angle) * 0.25)
+        arcs.push(Cubic { a, b: a.plus(from.1.times(handle)), c: d.minus(to.1.times(handle)), d })
+    }
+    let last = arcs.len() - 1
+    arcs[last] = arcs[last].with_ends(arcs[last].a, d)
+    for i in 1..=last {
+        let q = arcs[i]
+        // A notch is the same arc on the other side of its chord.
+        out.push(if style == .Round { q } else { Cubic { a: mirrored(q.a, a, d), b: mirrored(q.b, a, d), c: mirrored(q.c, a, d), d: mirrored(q.d, a, d) } })
+    }
+}
+
+/// The place on the other side of the line from `a` to `b`, just as far away.
+fn mirrored(p: Point, a: Point, b: Point) -> Point {
+    let across = b.minus(a).unit().turned()
+    p.minus(across.times(2.0 * p.minus(a).dot(across)))
+}
+
+/// Like the one for contours. `radii` has a number for each anchor, one contour after the other.
+pub fn round_corners(p: Path, radii: [f64], style: CornerStyle) -> Path {
+    let out = Path {}
+    let from: u64 = 0
+    for contour in p.contours {
+        let to = from + contour.anchors.len()
+        out.contours.push(contour.round_corners(radii[std.num.min(from, radii.len())..std.num.min(to, radii.len())], style))
+        from = to
+    }
+    out
+}
+
+/// The same radius for all corners.
+pub fn Path.rounded(p: Path, radius: f64, style: CornerStyle) -> Path { round_corners(p, Vec.filled(p.anchor_count(), radius), style) }
