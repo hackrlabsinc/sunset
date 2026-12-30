@@ -239,3 +239,14 @@ test "shapes that are almost on top of each other" {
         }
     }
 }
+
+test "a lattice of many bars has all of its holes" {
+    // Each bar crosses all bars of the other direction.
+    let bars: Vec<Path> = []
+    for i in 0..40u64 {
+        bars.push(box(0.0, i.to_f64() * 10.0, 392.0, 2.0))
+        bars.push(box(i.to_f64() * 10.0, 0.0, 2.0, 392.0))
+    }
+    let lattice = combine(bars, [], .Unite)
+    assert lattice.contours.len() == 1 + 39 * 39 && is_close(lattice.area(), 392.0 * 392.0 - 39.0 * 39.0 * 64.0, 0.001)
+}

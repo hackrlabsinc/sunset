@@ -308,6 +308,50 @@ priv fn Arrangement.angle_of(a: Arrangement, side: u64, radius: f64) -> f64 {
     std.f64.atan2(p.y - q.a.y, p.x - q.a.x)
 }
 
+/// Links by where they are along one axis, to find those that a ray across it can meet.
+priv struct Lanes {
+    start: f64
+    /// Lanes for each unit of length.
+    share: f64
+    /// Where the links of each lane start in `links`, with the end of the last one.
+    first: Vec<u64>
+    links: Vec<u32>
+}
+
+priv const MOST_LANES: u64 = 1024
+
+/// Lanes along x, or along y. Every link is in all lanes that it touches.
+priv fn Lanes.of(links: [Link], is_x: bool) -> Lanes {
+    let (start, end): (f64, f64) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for link in links {
+        let (low, high) = if is_x { (link.bounds.left, link.bounds.right) } else { (link.bounds.top, link.bounds.bottom) }
+        start = std.num.min(start, low)
+        end = std.num.max(end, high)
+    }
+    let count = std.num.clamp(links.len() / 8, 1, MOST_LANES)
+    let out = Lanes { start, share: if end > start { count.to_f64() / (end - start) } else { 0.0 }, first: Vec.filled(count + 1, 0), links: [] }
+    let spans = [if is_x { (out.lane(link.bounds.left), out.lane(link.bounds.right)) } else { (out.lane(link.bounds.top), out.lane(link.bounds.bottom)) } for link in links]
+    for (low, high) in spans { for lane in low..=high { out.first[lane + 1] += 1 } }
+    for lane in 0..count { out.first[lane + 1] += out.first[lane] }
+    let filled = out.first.clone()
+    out.links = Vec.filled(out.first[count], 0)
+    for i in 0..links.len() {
+        for lane in spans[i].0..=spans[i].1 {
+            out.links[filled[lane]] = i.to_u32()
+            filled[lane] += 1
+        }
+    }
+    out
+}
+
+/// The lane of a place. Places outside are in the first or the last one.
+priv fn Lanes.lane(l: Lanes, at: f64) -> u64 { std.num.clamp((at - l.start) * l.share, 0.0, (l.first.len() - 2).to_f64()).to_u64() }
+
+priv fn Lanes.around(l: Lanes, at: f64) -> [u32] {
+    let lane = l.lane(at)
+    l.links.view_of()[l.first[lane]..l.first[lane + 1]]
+}
+
 /// Counts how many times each path goes around each loop, seen from the longest link of the loop.
 priv fn Arrangement.count_windings(mut a: Arrangement) {
     let longest: Vec<u64> = Vec.filled(a.loop_count, NO_NODE)
@@ -318,18 +362,20 @@ priv fn Arrangement.count_windings(mut a: Arrangement) {
         if length > lengths[a.loops[side]] { lengths[a.loops[side]] = length; longest[a.loops[side]] = side }
     }
     a.windings = Vec.filled(a.loop_count * a.paths, 0)
-    for i in 0..a.loop_count { a.count_around(longest[i], i * a.paths) }
+    let (columns, rows) = (Lanes.of(a.links, true), Lanes.of(a.links, false))
+    for i in 0..a.loop_count { a.count_around(longest[i], i * a.paths, columns, rows) }
 }
 
 /// Follows a straight ray from the middle of a side, and adds up what it crosses.
-priv fn Arrangement.count_around(mut a: Arrangement, side: u64, out: u64) {
+priv fn Arrangement.count_around(mut a: Arrangement, side: u64, out: u64, columns: Lanes, rows: Lanes) {
     let own = side / 2
     let link = a.links[own]
     let width = link.bounds.right - link.bounds.left
     let is_down = width >= link.bounds.bottom - link.bounds.top
     let from = if link.is_line { link.curve.a.mix(link.curve.d, 0.5) } else { link.curve.at(0.5) }
     let (here, ahead) = if is_down { (from.x, from.y) } else { (from.y, from.x) }
-    for i in 0..a.links.len() {
+    for near in if is_down { columns.around(here) } else { rows.around(here) } {
+        let i = near.to_u64()
         let other = a.links[i].bounds
         let (low, high, end, start) = if is_down { (other.left, other.right, other.bottom, other.top) } else { (other.top, other.bottom, other.right, other.left) }
         if here < low || here >= high || end < ahead || i == own { continue }
