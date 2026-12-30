@@ -1,0 +1,86 @@
+/// Brushes that change the pixels that are there.
+namespace paint
+
+/// Which pixels a brush changes most, by how bright they are.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Tones { Shadows, Midtones, Highlights }
+
+/// A change that a stroke makes where it covers. Strengths go from 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Touch {
+    /// The radius is in pixels.
+    Blur { radius: f32 }
+    Sharpen { amount: f32 }
+    Lighten { tones: Tones, exposure: f32 }
+    Darken { tones: Tones, exposure: f32 }
+    /// Makes colors stronger, or weaker below 0. It goes from -1 to 1.
+    Saturate { amount: f32 }
+    /// Gives pixels another color, with `Hue`, `Saturation`, `Color` or `Luminosity`.
+    Recolor { color: Color, mode: Blend }
+}
+
+priv const SHARPEN_RADIUS: f32 = 1.2
+
+/// How many pixels around a pixel can change it.
+pub fn Touch.reach(t: Touch) -> u64 {
+    match t {
+        .Blur { radius } => blur_reach(radius)
+        .Sharpen { .. } => blur_reach(SHARPEN_RADIUS)
+        _ => 0
+    }
+}
+
+/// Changes a picture that has `reach` more pixels on each side than `area`, which it returns.
+pub fn Touch.apply(t: Touch, move from: Picture, area: Area) -> Picture {
+    match t {
+        .Blur { radius } => { from.blur(radius); return from.part(area) }
+        .Sharpen { amount } => {
+            let out = from.part(area)
+            from.blur(SHARPEN_RADIUS)
+            let soft = from.part(area)
+            for i in 0..area.pixels() {
+                let a = out.pixels[i * 4 + 3]
+                for k in 0..3u64 {
+                    let value = out.pixels[i * 4 + k]
+                    out.pixels[i * 4 + k] = std.num.clamp(value + (value - soft.pixels[i * 4 + k]) * amount * 3.0, 0.0, a)
+                }
+            }
+            return out
+        }
+        _ => {}
+    }
+    let out = if from.area == area { move from } else { from.part(area) }
+    for i in 0..area.pixels() {
+        let a = out.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        let c = [out.pixels[i * 4] / a, out.pixels[i * 4 + 1] / a, out.pixels[i * 4 + 2] / a]
+        let changed = match t {
+            .Lighten { tones, exposure } => [lighten(c[0], tones, exposure), lighten(c[1], tones, exposure), lighten(c[2], tones, exposure)]
+            .Darken { tones, exposure } => [darken(c[0], tones, exposure), darken(c[1], tones, exposure), darken(c[2], tones, exposure)]
+            .Saturate { amount } => {
+                let gray = luminance(c)
+                [gray + (c[0] - gray) * (1.0 + amount), gray + (c[1] - gray) * (1.0 + amount), gray + (c[2] - gray) * (1.0 + amount)]
+            }
+            .Recolor { color, mode } => blend_colors(mode, c, [color.r, color.g, color.b])
+            .Blur { .. } | .Sharpen { .. } => c
+        }
+        for k in 0..3u64 { out.pixels[i * 4 + k] = std.num.clamp(changed[k], 0.0, 1.0) * a }
+    }
+    out
+}
+
+priv fn lighten(x: f32, tones: Tones, exposure: f32) -> f32 {
+    match tones {
+        .Shadows => x + exposure / 3.0 * (1.0 - x)
+        .Midtones => std.f32.pow(x, 1.0 / (1.0 + exposure))
+        .Highlights => x * (1.0 + exposure / 3.0)
+    }
+}
+
+priv fn darken(x: f32, tones: Tones, exposure: f32) -> f32 {
+    match tones {
+        .Shadows => (x - exposure / 3.0) / (1.0 - exposure / 3.0)
+        .Midtones => std.f32.pow(x, 1.0 + exposure)
+        .Highlights => x * (1.0 - exposure / 3.0)
+    }
+}

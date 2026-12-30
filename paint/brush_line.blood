@@ -1,0 +1,264 @@
+/// Where a stroke puts the dabs of a brush.
+namespace paint
+
+/// What a pen or mouse tells at one moment.
+@derive(Copy, Eq, Show)
+pub struct Pen {
+    pub point: shape.Point
+    pub pressure: f32 = 1.0
+    /// From 0 for an upright pen to 1 for one that lies flat.
+    pub tilt: f32 = 0.0
+    /// The direction that the pen leans to, in radians.
+    pub lean: f32 = 0.0
+}
+
+pub fn pen_at(x: f64, y: f64) -> Pen { Pen { point: shape.at(x, y) } }
+
+pub fn Pen.moved(p: Pen, by: shape.Point) -> Pen { Pen { point: p.point.plus(by), ..p } }
+
+pub fn Pen.mix(a: Pen, b: Pen, t: f64) -> Pen {
+    let s = t.to_f32()
+    Pen {
+        point: a.point.mix(b.point, t), pressure: a.pressure + (b.pressure - a.pressure) * s
+        tilt: a.tilt + (b.tilt - a.tilt) * s, lean: if s < 0.5 { a.lean } else { b.lean }
+    }
+}
+
+/// One mark of the tip.
+@derive(Copy, Eq, Show)
+pub struct Dab {
+    pub point: shape.Point
+    pub size: f32
+    pub angle: f32
+    pub roundness: f32
+    /// How much this dab can cover at most, and how much of that it adds.
+    pub opacity: f32
+    pub flow: f32
+    pub color: Color
+    /// Whether it belongs to the second tip.
+    pub is_dual: bool = false
+}
+
+/// Follows a pen and leaves dabs behind.
+pub struct DabLine {
+    brush: Brush
+    color: Color
+    background: Color
+    dice: Dice
+    /// The pen as it was, and where the brush is after smoothing.
+    pen: Pen
+    at: Pen
+    /// The way that the brush last went, to bend the line around corners.
+    way: shape.Point = shape.Point {}
+    /// How much further the next dabs of both tips are.
+    left: f64 = 0.0
+    dual_left: f64 = 0.0
+    count: u64 = 0
+    /// The first dab waits for a direction if the angle needs one.
+    is_waiting: bool = false
+    rest: f32 = 0.0
+}
+
+/// Dabs in a second while an airbrush rests.
+priv const REST_RATE: f32 = 30.0
+
+/// Starts a stroke, and gives its first dabs.
+pub fn DabLine.start(brush: Brush, color: Color, background: Color, pen: Pen, seed: u64, mut out: Vec<Dab>) -> DabLine {
+    let line = DabLine { brush: brush.clone(), color, background, dice: Dice.new(seed), pen, at: pen }
+    if !brush.color.is_per_dab { line.color = line.varied_color(pen) }
+    if brush.angle_variation.control == .Direction { line.is_waiting = true } else { line.put(pen, mut out) }
+    if brush.dual is .Some(_) { line.put_dual(pen, mut out) }
+    line.left = line.step(pen)
+    line.dual_left = line.dual_step(pen)
+    line
+}
+
+/// Follows the pen to its next place.
+pub fn DabLine.extend(mut line: DabLine, pen: Pen, mut out: Vec<Dab>) {
+    line.pen = pen
+    let to = match line.brush.smoothing {
+        .Off => pen
+        .String { length } => {
+            let gap = line.at.point.distance(pen.point)
+            if gap <= length.to_f64() { return }
+            line.at.mix(pen, (gap - length.to_f64()) / gap)
+        }
+        .Average { amount } => line.at.mix(pen, 1.0 - std.num.clamp(amount, 0.0, 0.99).to_f64())
+    }
+    line.go(to, mut out)
+}
+
+/// Ends the stroke. A slow brush catches up with the pen, and one on a string stays where it is.
+pub fn DabLine.finish(mut line: DabLine, mut out: Vec<Dab>) {
+    if line.brush.smoothing is .Average { .. } { line.go(line.pen, mut out) }
+    if line.is_waiting { line.is_waiting = false; line.put(line.at, mut out) }
+}
+
+/// Lets paint come out of an airbrush that rests for some seconds.
+pub fn DabLine.wait(mut line: DabLine, seconds: f32, mut out: Vec<Dab>) {
+    if !line.brush.is_airbrush { return }
+    line.rest += seconds * REST_RATE
+    while line.rest >= 1.0 { line.rest -= 1.0; line.put(line.at, mut out) }
+}
+
+/// Where the brush is, which can be behind the pen.
+pub fn DabLine.place(line: DabLine) -> shape.Point { line.at.point }
+
+priv fn DabLine.go(mut line: DabLine, to: Pen, mut out: Vec<Dab>) {
+    let from = line.at
+    let chord = to.point.minus(from.point)
+    let length = chord.length()
+    if length < 0.000001 { line.at = to; return }
+    // A fast pen gives few points, so go around soft corners in a curve.
+    let is_bent = length > 4.0 && line.way.dot(chord.unit()) > 0.5
+    let curve = if is_bent {
+        let enter = line.way.plus(chord.unit()).unit()
+        shape.Cubic { a: from.point, b: from.point.plus(enter.times(length / 3.0)), c: to.point.minus(chord.times(1.0 / 3.0)), d: to.point }
+    } else { shape.Cubic.line(from.point, to.point) }
+    let steps = if is_bent { std.num.clamp(std.f64.ceil(length / 4.0), 2.0, 64.0).to_u64() } else { 1 }
+    let last = from
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let next = Pen { point: if i == steps { to.point } else { curve.at(t) }, ..from.mix(to, t) }
+        line.walk(last, next, mut out)
+        last = next
+    }
+    line.way = chord.unit()
+    line.at = to
+}
+
+/// Goes straight, and puts a dab after every step.
+priv fn DabLine.walk(mut line: DabLine, from: Pen, to: Pen, mut out: Vec<Dab>) {
+    let length = from.point.distance(to.point)
+    if length <= 0.0 { return }
+    line.way = to.point.minus(from.point).unit()
+    if line.is_waiting { line.is_waiting = false; line.put(from, mut out) }
+    let done: f64 = 0.0
+    while line.left <= length - done {
+        done += line.left
+        let pen = from.mix(to, done / length)
+        line.put(pen, mut out)
+        line.left = line.step(pen)
+    }
+    line.left -= length - done
+    if !(line.brush.dual is .Some(_)) { return }
+    done = 0.0
+    while line.dual_left <= length - done {
+        done += line.dual_left
+        let pen = from.mix(to, done / length)
+        line.put_dual(pen, mut out)
+        line.dual_left = line.dual_step(pen)
+    }
+    line.dual_left -= length - done
+}
+
+/// How far the next dab is. Chance doesn't change it, so that lines stay even.
+priv fn DabLine.step(line: DabLine, pen: Pen) -> f64 {
+    let size = line.brush.size * controlled(line.brush.size_variation, pen, line.count)
+    std.num.max(size * line.brush.spacing, if line.brush.is_pencil { 1.0 } else { 0.5 }).to_f64()
+}
+
+priv fn DabLine.dual_step(line: DabLine, pen: Pen) -> f64 {
+    let .Some(dual) = line.brush.dual else { return 1.0 }
+    let size = line.brush.size * controlled(line.brush.size_variation, pen, line.count) * dual.size
+    std.num.max(size * dual.spacing, 0.5).to_f64()
+}
+
+/// The share that a pen leaves of something.
+priv fn controlled(v: Variation, pen: Pen, count: u64) -> f32 {
+    let share = match v.control {
+        .Pressure => std.num.clamp(pen.pressure, 0.0, 1.0)
+        .Tilt => std.num.clamp(pen.tilt, 0.0, 1.0)
+        .Fade { steps } => if steps == 0 { 1.0 } else { std.num.max(1.0 - count.to_f32() / steps.to_f32(), 0.0) }
+        .Off | .Direction | .Lean => 1.0
+    }
+    v.least + (1.0 - v.least) * share
+}
+
+/// The same with chance.
+priv fn DabLine.vary(mut line: DabLine, v: Variation, pen: Pen) -> f32 {
+    let share = controlled(v, pen, line.count)
+    if v.jitter <= 0.0 { return share }
+    share * (1.0 - v.jitter * line.dice.roll())
+}
+
+priv fn DabLine.put(mut line: DabLine, pen: Pen, mut out: Vec<Dab>) {
+    let scatter = line.brush.scatter
+    let count = varied_count(scatter, mut line.dice)
+    for _ in 0..count {
+        let size = std.num.max(line.brush.size * line.vary(line.brush.size_variation, pen), 0.1)
+        let color = if line.brush.color.is_per_dab && !line.brush.color.is_plain() { line.varied_color(pen) } else { line.color }
+        out.push(Dab {
+            point: pen.point.plus(scattered(scatter, line.way, size, mut line.dice)), size, angle: line.varied_angle(pen)
+            roundness: std.num.clamp(line.brush.roundness * line.vary(line.brush.roundness_variation, pen), 0.01, 1.0)
+            opacity: line.vary(line.brush.opacity_variation, pen), flow: line.brush.flow * line.vary(line.brush.flow_variation, pen), color
+        })
+    }
+    line.count += 1
+}
+
+priv fn DabLine.put_dual(mut line: DabLine, pen: Pen, mut out: Vec<Dab>) {
+    let .Some(dual) = line.brush.dual else { return }
+    let (scatter, share, roundness) = (dual.scatter, dual.size, dual.roundness)
+    let size = std.num.max(line.brush.size * controlled(line.brush.size_variation, pen, line.count) * share, 0.1)
+    for _ in 0..varied_count(scatter, mut line.dice) {
+        let point = pen.point.plus(scattered(scatter, line.way, size, mut line.dice))
+        out.push(Dab { point, size, angle: line.dice.roll() * std.f32.TAU, roundness, opacity: 1.0, flow: 1.0, color: BLACK, is_dual: true })
+    }
+}
+
+priv fn varied_count(s: Scatter, mut dice: Dice) -> u64 {
+    if s.count_jitter <= 0.0 { return std.num.max(s.count, 1) }
+    std.num.max(std.f32.round(s.count.to_f32() * (1.0 - s.count_jitter * dice.roll())), 1.0).to_u64()
+}
+
+priv fn scattered(s: Scatter, way: shape.Point, size: f32, mut dice: Dice) -> shape.Point {
+    if s.distance <= 0.0 { return shape.Point {} }
+    let along = if way == (shape.Point {}) { shape.at(1.0, 0.0) } else { way }
+    let reach = (s.distance * size).to_f64()
+    let side = along.turned().times(dice.swing().to_f64() * reach)
+    if s.is_everywhere { side.plus(along.times(dice.swing().to_f64() * reach)) } else { side }
+}
+
+priv fn DabLine.varied_angle(mut line: DabLine, pen: Pen) -> f32 {
+    let v = line.brush.angle_variation
+    let added = match v.control {
+        .Off => 0.0
+        .Direction => std.f64.atan2(line.way.y, line.way.x).to_f32()
+        .Lean => pen.lean
+        .Pressure | .Tilt | .Fade { .. } => controlled(v, pen, line.count) * std.f32.TAU
+    }
+    line.brush.angle + added + if v.jitter > 0.0 { line.dice.swing() * v.jitter * std.f32.PI } else { 0.0 }
+}
+
+priv fn DabLine.varied_color(mut line: DabLine, pen: Pen) -> Color {
+    let v = line.brush.color
+    let back = 1.0 - controlled(v.background, pen, line.count)
+    if v.background.jitter > 0.0 { back = std.num.max(back, v.background.jitter * line.dice.roll()) }
+    let hsv = HueColor.of(line.color.mix(line.background, back))
+    if v.hue > 0.0 { hsv.hue = std.f32.rem_euclid(hsv.hue + line.dice.swing() * v.hue * 0.5, 1.0) }
+    if v.saturation > 0.0 { hsv.saturation = std.num.clamp(hsv.saturation + line.dice.swing() * v.saturation, 0.0, 1.0) }
+    if v.brightness > 0.0 { hsv.value = std.num.clamp(hsv.value + line.dice.swing() * v.brightness, 0.0, 1.0) }
+    hsv.color()
+}
+
+/// A color by its place on the color wheel, with all parts from 0 to 1.
+@derive(Copy, Show)
+pub struct HueColor { pub hue: f32, pub saturation: f32, pub value: f32 }
+
+pub fn HueColor.of(c: Color) -> HueColor {
+    let (high, low) = (std.num.max(c.r, std.num.max(c.g, c.b)), std.num.min(c.r, std.num.min(c.g, c.b)))
+    let range = high - low
+    if range <= 0.0 { return HueColor { hue: 0.0, saturation: 0.0, value: high } }
+    let sixth = if high == c.r { (c.g - c.b) / range } else if high == c.g { (c.b - c.r) / range + 2.0 } else { (c.r - c.g) / range + 4.0 }
+    HueColor { hue: std.f32.rem_euclid(sixth / 6.0, 1.0), saturation: range / high, value: high }
+}
+
+pub fn HueColor.color(h: HueColor) -> Color {
+    let parts: [f32; 3] = [5.0, 3.0, 1.0]
+    for part in mut parts {
+        let k = std.f32.rem_euclid(part + h.hue * 6.0, 6.0)
+        part = h.value * (1.0 - h.saturation * std.num.clamp(std.num.min(k, 4.0 - k), 0.0, 1.0))
+    }
+    Color { r: parts[0], g: parts[1], b: parts[2] }
+}

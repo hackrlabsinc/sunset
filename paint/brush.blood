@@ -1,0 +1,161 @@
+/// Brushes: the shape of their tip, and how a pen and chance change it along a stroke.
+namespace paint
+
+/// What changes a part of a brush along a stroke.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Control {
+    Off
+    Pressure
+    /// How far the pen leans.
+    Tilt
+    /// Goes down to the least value over this many dabs.
+    Fade { steps: u64 }
+    /// The way that the stroke goes. Only for angles.
+    Direction
+    /// The way that the pen leans. Only for angles.
+    Lean
+}
+
+/// How one part of a brush changes. All numbers go from 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Variation { pub jitter: f32 = 0.0, pub control: Control = .Off, pub least: f32 = 0.0 }
+
+/// A picture of a tip. 255 paints everything, and 0 nothing.
+@derive(Eq, Show, std.Json)
+pub struct TipPicture { pub width: u64, pub height: u64, pub values: Vec<u8> }
+
+@derive(Eq, Show, std.Json)
+pub enum Tip { Round, Picture(TipPicture) }
+
+/// Spreads dabs to the sides of the stroke.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Scatter {
+    /// How far dabs can go, as a share of the size.
+    pub distance: f32 = 0.0
+    /// Whether they also move along the stroke.
+    pub is_everywhere: bool = false
+    /// How many dabs there are at each step.
+    pub count: u64 = 1
+    pub count_jitter: f32 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Grain { Noise, Paper, Canvas, Lines, Picture(TipPicture) }
+
+/// How a texture takes paint away.
+@derive(Copy, Eq, Show, std.Json)
+pub enum GrainMode {
+    /// Lets less paint through where the texture is dark.
+    Multiply
+    /// Only leaves paint where the brush presses harder than the texture is deep.
+    Subtract
+}
+
+/// A surface below the paint, which stays in place when the brush moves.
+@derive(Eq, Show, std.Json)
+pub struct Texture { pub grain: Grain = .Paper, pub scale: f32 = 1.0, pub depth: f32 = 0.5, pub mode: GrainMode = .Multiply }
+
+/// A second tip. Only what both paint shows.
+@derive(Eq, Show, std.Json)
+pub struct DualTip {
+    pub tip: Tip = .Round
+    /// As a share of the size of the first tip.
+    pub size: f32 = 0.5
+    pub hardness: f32 = 1.0
+    pub spacing: f32 = 0.25
+    pub roundness: f32 = 1.0
+    pub scatter: Scatter = Scatter {}
+}
+
+/// How the color changes. All numbers go from 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColorVariation {
+    pub hue: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub brightness: f32 = 0.0
+    /// How much of the background color can mix in.
+    pub background: Variation = Variation {}
+    /// Whether every dab has its own color, or the whole stroke has one.
+    pub is_per_dab: bool = true
+}
+
+pub fn ColorVariation.is_plain(c: ColorVariation) -> bool {
+    c.hue <= 0.0 && c.saturation <= 0.0 && c.brightness <= 0.0 && c.background.jitter <= 0.0 && c.background.control == .Off
+}
+
+/// Steadies a hand.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Smoothing {
+    Off
+    /// Pulls the brush on a string with this length in pixels.
+    String { length: f32 }
+    /// Follows slowly. 0 doesn't change anything, and close to 1 is very slow.
+    Average { amount: f32 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Brush {
+    pub tip: Tip = .Round
+    /// The width in pixels.
+    pub size: f32 = 20.0
+    /// The share of the radius that is solid. Pictures don't have it.
+    pub hardness: f32 = 1.0
+    /// How far dabs are apart, as a share of the size.
+    pub spacing: f32 = 0.1
+    /// In radians, from x towards y.
+    pub angle: f32 = 0.0
+    /// The height as a share of the width.
+    pub roundness: f32 = 1.0
+    /// The most that a stroke covers, however often it crosses itself.
+    pub opacity: f32 = 1.0
+    /// How much every dab adds.
+    pub flow: f32 = 1.0
+    pub size_variation: Variation = Variation {}
+    pub angle_variation: Variation = Variation {}
+    pub roundness_variation: Variation = Variation {}
+    pub opacity_variation: Variation = Variation {}
+    pub flow_variation: Variation = Variation {}
+    pub scatter: Scatter = Scatter {}
+    pub texture: Option<Texture> = .None
+    pub dual: Option<DualTip> = .None
+    pub color: ColorVariation = ColorVariation {}
+    pub smoothing: Smoothing = .Off
+    /// Paint gathers at the edges of the stroke.
+    pub has_wet_edges: bool = false
+    /// Makes soft edges grainy.
+    pub has_noise: bool = false
+    /// Paint keeps coming while the pen rests.
+    pub is_airbrush: bool = false
+    /// Paints whole pixels or none, without soft edges.
+    pub is_pencil: bool = false
+}
+
+/// The tip from a mask, such as a part of a picture.
+pub fn TipPicture.of(m: Mask) -> TipPicture {
+    TipPicture { width: m.area.width, height: m.area.height, values: [(std.num.clamp(value, 0.0, 1.0) * 255.0 + 0.5).to_u8() for value in m.values] }
+}
+
+/// How far from its place a dab can paint, in pixels.
+pub fn Brush.reach(b: Brush) -> u64 {
+    // The corners of a picture stick out furthest.
+    let radius = b.size * if b.tip is .Round { 0.5 } else { 0.7072 }
+    std.f32.ceil(radius + b.scatter.distance * b.size).to_u64() + 2
+}
+
+/// Numbers that look random, and are the same for the same seed.
+@derive(Copy)
+pub struct Dice { state: u64 }
+
+pub fn Dice.new(seed: u64) -> Dice { Dice { state: seed } }
+
+/// The next number, from 0 to just below 1.
+@overflow(wrap)
+pub fn Dice.roll(mut d: Dice) -> f32 {
+    d.state += 0x9E3779B97F4A7C15
+    let z = (d.state ^ (d.state >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    ((z ^ (z >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+/// From -1 to 1.
+pub fn Dice.swing(mut d: Dice) -> f32 { d.roll() * 2.0 - 1.0 }

@@ -1,0 +1,227 @@
+/// Draws the tip of a brush, and keeps what it drew for the next dabs.
+namespace paint
+
+/// How much each pixel of a dab gets. `area` is relative to the pixel that the dab is at.
+priv struct Stamp { area: Area, values: Vec<f32> }
+
+/// What a stamp depends on. Places between pixels are in steps.
+@derive(Copy, Eq)
+priv struct StampKey { size: f32, angle: f32, roundness: f32, x: u64, y: u64 }
+
+priv struct KeptStamp { key: StampKey, stamp: Stamp, used: u64 }
+
+/// The stamps of one tip.
+priv struct Stamps {
+    hardness: f32
+    is_pencil: bool
+    /// A picture at its full size, then halves of halves. A round tip has none.
+    levels: Vec<Mask> = []
+    kept: Vec<KeptStamp> = []
+    turn: u64 = 0
+}
+
+priv const KEPT_STAMPS: u64 = 24
+
+fn Stamps.of(tip: Tip, hardness: f32, is_pencil: bool) -> Stamps {
+    let out = Stamps { hardness: std.num.clamp(hardness, 0.0, 1.0), is_pencil }
+    let .Picture(picture) = tip else { return out }
+    if picture.values.is_empty() { return out }
+    let area = Area { width: picture.width, height: picture.height }
+    out.levels.push(Mask { area, values: [value.to_f32() / 255.0 for value in picture.values] })
+    while std.num.max(area.width, area.height) > 4 {
+        let next = halved_tip(out.levels[out.levels.len() - 1])
+        area = next.area
+        out.levels.push(move next)
+    }
+    out
+}
+
+priv fn halved_tip(m: Mask) -> Mask {
+    let out = Mask.filled(Area { width: (m.area.width + 1) / 2, height: (m.area.height + 1) / 2 }, 0.0)
+    for y in 0..out.area.height.to_i64() {
+        for x in 0..out.area.width.to_i64() {
+            out.values[out.area.index(x, y)] = (m.at(x * 2, y * 2) + m.at(x * 2 + 1, y * 2) + m.at(x * 2, y * 2 + 1) + m.at(x * 2 + 1, y * 2 + 1)) * 0.25
+        }
+    }
+    out
+}
+
+/// Draws the stamp for a dab if it isn't there yet. Returns its place in `kept`, and the pixel to
+/// put it at.
+fn Stamps.prepare(mut s: Stamps, dab: Dab) -> (u64, i64, i64) {
+    s.turn += 1
+    // Small tips show the slightest move, and large ones don't.
+    let steps: f64 = if s.is_pencil { 1.0 } else if dab.size < 8.0 { 8.0 } else if dab.size < 100.0 { 4.0 } else { 2.0 }
+    let is_turned = !s.levels.is_empty() || dab.roundness < 0.999
+    let size_step = std.num.max(dab.size / 512.0, 0.0625)
+    let size = std.num.max(std.f32.round(dab.size / size_step) * size_step, 0.0625)
+    if s.is_pencil { size = std.num.max(std.f32.round(dab.size), 1.0) }
+    // A pencil with an even size lies between pixels.
+    let shift = if s.is_pencil && size % 2.0 != 1.0 { 0.5 } else { 0.0 }
+    let (x, y) = (std.f64.floor((dab.point.x + shift) * steps + if s.is_pencil { 0.0 } else { 0.5 }), std.f64.floor((dab.point.y + shift) * steps + if s.is_pencil { 0.0 } else { 0.5 }))
+    let (column, row) = (std.f64.floor(x / steps), std.f64.floor(y / steps))
+    let key = StampKey {
+        size, angle: if is_turned { std.f32.round(std.f32.rem_euclid(dab.angle, std.f32.TAU) * 128.0) / 128.0 } else { 0.0 }
+        roundness: std.f32.round(dab.roundness * 256.0) / 256.0, x: (x - column * steps).to_u64(), y: (y - row * steps).to_u64()
+    }
+    let oldest: u64 = 0
+    for i in 0..s.kept.len() {
+        if s.kept[i].key == key { s.kept[i].used = s.turn; return (i, column.to_i64(), row.to_i64()) }
+        if s.kept[i].used < s.kept[oldest].used { oldest = i }
+    }
+    let middle = if s.is_pencil { shape.at(0.5 - shift, 0.5 - shift) } else { shape.at(key.x.to_f64() / steps, key.y.to_f64() / steps) }
+    let kept = KeptStamp { key, stamp: s.draw(size, key.angle, std.num.max(key.roundness, 0.01), middle.x.to_f32(), middle.y.to_f32()), used: s.turn }
+    if s.kept.len() < KEPT_STAMPS { s.kept.push(move kept); return (s.kept.len() - 1, column.to_i64(), row.to_i64()) }
+    s.kept[oldest] = move kept
+    (oldest, column.to_i64(), row.to_i64())
+}
+
+priv fn Stamps.draw(s: Stamps, size: f32, angle: f32, roundness: f32, x: f32, y: f32) -> Stamp {
+    if s.levels.is_empty() { draw_round(size, s.hardness, angle, roundness, x, y, s.is_pencil) } else { s.draw_picture(size, angle, roundness, x, y) }
+}
+
+/// The pixels around a box that is turned around `(x, y)`.
+priv fn turned_area(half_width: f32, half_height: f32, angle: f32, x: f32, y: f32) -> Area {
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let across = std.f32.abs(cos) * half_width + std.f32.abs(sin) * half_height + 0.5
+    let down = std.f32.abs(sin) * half_width + std.f32.abs(cos) * half_height + 0.5
+    Area.around((x - across).to_f64(), (y - down).to_f64(), (x + across).to_f64(), (y + down).to_f64())
+}
+
+priv fn draw_round(wanted: f32, hardness: f32, angle: f32, roundness: f32, x: f32, y: f32, is_pencil: bool) -> Stamp {
+    // Below one pixel, a dab gets lighter instead of smaller.
+    let size = std.num.max(wanted, 1.0)
+    let light = std.num.min(wanted * wanted, 1.0)
+    let (rx, ry) = (size * 0.5, std.num.max(size * 0.5 * roundness, 0.5))
+    let area = turned_area(rx, ry, angle, x, y)
+    let out: Vec<f32> = Vec.filled(area.pixels(), 0.0)
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let (ax, bx, ay, by) = (cos / rx, sin / rx, -sin / ry, cos / ry)
+    let is_circle = rx == ry
+    let i: u64 = 0
+    for row in area.y..area.bottom() {
+        let dy = row.to_f32() + 0.5 - y
+        for column in area.x..area.right() {
+            let dx = column.to_f32() + 0.5 - x
+            // The place in a circle with a radius of 1.
+            let (u, v) = (dx * ax + dy * bx, dx * ay + dy * by)
+            let away = std.f32.sqrt(u * u + v * v)
+            if is_pencil {
+                out[i] = if away <= 1.0 { 1.0 } else { 0.0 }
+            } else {
+                // How much `away` grows in one pixel here.
+                let step = if is_circle || away < 0.0001 { 1.0 / ry } else { std.f32.sqrt(u * u / (rx * rx) + v * v / (ry * ry)) / away }
+                let outer = 1.0 + 0.5 * step
+                let inner = std.num.min(hardness, 1.0 - 0.5 * step)
+                let t = std.num.clamp((outer - away) / (outer - inner), 0.0, 1.0)
+                out[i] = t * t * (3.0 - 2.0 * t) * light
+            }
+            i += 1
+        }
+    }
+    // A thin pencil can miss the middle of every pixel.
+    if is_pencil && area.contains(std.f32.floor(x).to_i64(), std.f32.floor(y).to_i64()) { out[area.index(std.f32.floor(x).to_i64(), std.f32.floor(y).to_i64())] = 1.0 }
+    Stamp { area, values: move out }
+}
+
+priv fn Stamps.draw_picture(s: Stamps, size: f32, angle: f32, roundness: f32, x: f32, y: f32) -> Stamp {
+    let full = s.levels[0].area
+    let scale = size / std.num.max(full.width, full.height).to_f32()
+    let (half_width, half_height) = (full.width.to_f32() * scale * 0.5, std.num.max(full.height.to_f32() * scale * 0.5 * roundness, 0.5))
+    let level: u64 = 0
+    while level + 1 < s.levels.len() && std.num.max(s.levels[level + 1].area.width, s.levels[level + 1].area.height).to_f32() >= size { level += 1 }
+    let from: view Mask = s.levels[level]
+    let area = turned_area(half_width, half_height, angle, x, y)
+    let out: Vec<f32> = Vec.filled(area.pixels(), 0.0)
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let (across, down) = (from.area.width.to_f32() * 0.5, from.area.height.to_f32() * 0.5)
+    let i: u64 = 0
+    for row in area.y..area.bottom() {
+        let dy = row.to_f32() + 0.5 - y
+        for column in area.x..area.right() {
+            let dx = column.to_f32() + 0.5 - x
+            let u = ((dx * cos + dy * sin) / half_width + 1.0) * across - 0.5
+            let v = ((dy * cos - dx * sin) / half_height + 1.0) * down - 0.5
+            let value = tip_value(from, u, v)
+            out[i] = if s.is_pencil { if value >= 0.5 { 1.0 } else { 0.0 } } else { value }
+            i += 1
+        }
+    }
+    Stamp { area, values: move out }
+}
+
+/// Between the four pixels around a place, with nothing outside.
+@inline(always)
+priv fn tip_value(m: Mask, x: f32, y: f32) -> f32 {
+    let (left, top) = (std.f32.floor(x), std.f32.floor(y))
+    let (tx, ty) = (x - left, y - top)
+    let (column, row) = (left.to_i64(), top.to_i64())
+    if column < -1 || row < -1 || column >= m.area.width.to_i64() || row >= m.area.height.to_i64() { return 0.0 }
+    let above = m.at(column, row) * (1.0 - tx) + m.at(column + 1, row) * tx
+    let below = m.at(column, row + 1) * (1.0 - tx) + m.at(column + 1, row + 1) * tx
+    above * (1.0 - ty) + below * ty
+}
+
+/// A square of a texture that repeats without seams. High values let paint through.
+priv struct GrainTile { side: u64, values: Vec<f32>, depth: f32, mode: GrainMode }
+
+/// The side of the square at a scale of 1.
+priv const GRAIN_SIDE: f32 = 256.0
+
+fn GrainTile.of(t: Texture) -> GrainTile {
+    // The weave and the lines need a whole number of threads.
+    let side = std.num.clamp(std.f32.round(GRAIN_SIDE * t.scale), 16.0, 1024.0).to_u64()
+    let values: Vec<f32> = Vec.with_capacity(side * side)
+    let across = 1.0 / side.to_f32()
+    for y in 0..side {
+        let v = (y.to_f32() + 0.5) * across
+        for x in 0..side {
+            let u = (x.to_f32() + 0.5) * across
+            values.push(match t.grain {
+                .Noise => grain_noise(u, v, 128, 1)
+                .Paper => std.num.clamp((grain_noise(u, v, 24, 2) * 0.3 + grain_noise(u, v, 64, 3) * 0.4 + grain_noise(u, v, 128, 4) * 0.3 - 0.5) * 2.2 + 0.5, 0.0, 1.0)
+                .Canvas => {
+                    let (over, under) = (std.f32.sin(u * 32.0 * std.f32.TAU), std.f32.sin(v * 32.0 * std.f32.TAU))
+                    0.5 + 0.5 * if over * under > 0.0 { std.f32.abs(over) } else { std.f32.abs(under) } - 0.25 * grain_noise(u, v, 128, 5)
+                }
+                .Lines => 0.5 + 0.5 * std.f32.sin((u + v) * 32.0 * std.f32.TAU)
+                .Picture(picture) => {
+                    if picture.values.is_empty() { 1.0 } else {
+                        let (column, row) = (std.num.min((u * picture.width.to_f32()).to_u64(), picture.width - 1), std.num.min((v * picture.height.to_f32()).to_u64(), picture.height - 1))
+                        picture.values[row * picture.width + column].to_f32() / 255.0
+                    }
+                }
+            })
+        }
+    }
+    GrainTile { side, values: move values, depth: std.num.clamp(t.depth, 0.0, 1.0), mode: t.mode }
+}
+
+/// Smooth noise with `cells` hills across a square that repeats.
+priv fn grain_noise(u: f32, v: f32, cells: i64, seed: i64) -> f32 {
+    let (x, y) = (u * cells.to_f32(), v * cells.to_f32())
+    let (left, top) = (std.f32.floor(x), std.f32.floor(y))
+    let (tx, ty) = (std.f32.smoothstep(0.0, 1.0, x - left), std.f32.smoothstep(0.0, 1.0, y - top))
+    let (column, row) = (left.to_i64(), top.to_i64())
+    let (next, below) = ((column + 1) % cells, (row + 1) % cells + seed * 1000)
+    let above = std.f32.lerp(chance(column, row + seed * 1000), chance(next, row + seed * 1000), tx)
+    std.f32.lerp(above, std.f32.lerp(chance(column, below), chance(next, below), tx), ty)
+}
+
+/// Takes from a stamp what the texture doesn't let through at this place.
+fn GrainTile.cut(g: GrainTile, mut row: [f32], x: i64, y: i64) {
+    let side = g.side.to_i64()
+    let line = g.values.view_of()[wrapped(y, side) * g.side..(wrapped(y, side) + 1) * g.side]
+    let at = wrapped(x, side)
+    for value in mut row {
+        let hidden = (1.0 - line[at]) * g.depth
+        value = if g.mode == .Multiply { value * (1.0 - hidden) } else { std.num.max(value - hidden, 0.0) }
+        at += 1
+        if at == g.side { at = 0 }
+    }
+}
+
+priv fn wrapped(x: i64, side: i64) -> u64 {
+    let rest = x % side
+    (if rest < 0 { rest + side } else { rest }).to_u64()
+}

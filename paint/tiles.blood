@@ -157,7 +157,7 @@ pub fn Tiles.read_mask(t: Tiles, area: Area) -> Mask {
 }
 
 /// The tile to write to, after a copy of it went to `journal` if there wasn't one there yet.
-priv fn Tiles.prepare(mut t: Tiles, key: TileKey, mut journal: Vec<TileChange>) {
+pub fn Tiles.prepare(mut t: Tiles, key: TileKey, mut journal: Vec<TileChange>) {
     for change in journal { if change.key == key { return } }
     journal.push(TileChange { key, tile: t.by_key.get_cloned(key) })
     if !t.by_key.contains(key) { t.by_key.insert(key, Vec.filled(SIDE * SIDE * t.channels, t.empty)) }

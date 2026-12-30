@@ -1,0 +1,411 @@
+/// Strokes of a brush: what they cover, and how that changes the tiles below.
+namespace paint
+
+/// What a stroke does to the pixels that it covers.
+@derive(Copy, Eq, Show)
+pub enum Ink {
+    /// Paints with a mode. `keeps_alpha` leaves transparent parts as they are. A mask gets the
+    /// luminance of the color.
+    Paint { color: Color, background: Color, mode: Blend, keeps_alpha: bool }
+    Erase
+    /// Paints with other pixels, which are this far to the right and below. The app gives them to
+    /// `draw`. Without any, they are those of the layer before the stroke.
+    Copy { x: i64, y: i64, mode: Blend }
+    /// Goes back to the pixels that the app gives to `draw`, with their alpha.
+    Restore
+    /// Changes the pixels that are there.
+    Touch(Touch)
+}
+
+pub fn Ink.color(color: Color) -> Ink { .Paint { color, background: WHITE, mode: .Normal, keeps_alpha: false } }
+
+/// Only lets a stroke change pixels with a color that is close to another one.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColorGate {
+    pub from: GateColor = .Continuous
+    /// From 0 for the same color only to 1 for all.
+    pub tolerance: f32 = 0.3
+    /// Whether the pixels must hang together with the middle of the dab.
+    pub is_contiguous: bool = false
+    /// A color that never changes.
+    pub protected: Option<Color> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GateColor {
+    /// The color below the middle of each dab, or of the first one.
+    Continuous, Once
+    Always(Color)
+}
+
+/// What a stroke covers in one tile.
+priv struct Cover {
+    amounts: Vec<f32>
+    /// The same for the second tip.
+    dual: Vec<f32>
+    /// Red, green and blue, if they aren't the same everywhere.
+    colors: Vec<f32>
+    /// What changed since the last time that it was drawn.
+    dirty: Area = Area {}
+}
+
+pub struct BrushStroke {
+    line: DabLine
+    ink: Ink
+    gate: Option<ColorGate>
+    gate_color: Option<Color> = .None
+    opacity: f32
+    has_wet_edges: bool
+    has_noise: bool
+    has_colors: bool
+    has_dual: bool
+    /// Where the pixels of the layer are in the document.
+    x: i64
+    y: i64
+    stamps: Stamps
+    dual_stamps: Stamps
+    grain: Option<GrainTile>
+    covers: Map<TileKey, Cover> = Map.new()
+    /// Dabs that aren't drawn yet.
+    queue: Vec<Dab> = []
+    /// Everything that the stroke touched so far, in pixels of the document.
+    pub touched: Area = Area {}
+}
+
+/// Starts a stroke at a place in the document. `x` and `y` are where the layer's pixels are in it.
+/// Dabs only wait at first: call `area` for what will change, then `draw`.
+pub fn BrushStroke.start(brush: Brush, ink: Ink, pen: Pen, x: i64, y: i64, seed: u64) -> BrushStroke {
+    let (color, background) = if ink is .Paint { color, background, .. } { (color, background) } else { (BLACK, WHITE) }
+    let queue: Vec<Dab> = []
+    let line = DabLine.start(brush, color, background, pen.moved(shape.at(-x.to_f64(), -y.to_f64())), seed, mut queue)
+    BrushStroke {
+        line: move line, ink, gate: .None, opacity: std.num.clamp(brush.opacity, 0.0, 1.0), has_wet_edges: brush.has_wet_edges, has_noise: brush.has_noise
+        has_colors: ink is .Paint { .. } && !brush.color.is_plain(), has_dual: brush.dual is .Some(_), x, y
+        stamps: Stamps.of(brush.tip, brush.hardness, brush.is_pencil)
+        dual_stamps: if brush.dual is .Some(dual) { Stamps.of(dual.tip, dual.hardness, false) } else { Stamps.of(.Round, 1.0, false) }
+        grain: if brush.texture is .Some(texture) { .Some(GrainTile.of(texture)) } else { .None }
+        queue: move queue
+    }
+}
+
+/// Only changes pixels with some colors. Call it before the first `draw`.
+pub fn BrushStroke.with_gate(move s: BrushStroke, gate: ColorGate) -> BrushStroke {
+    s.gate = .Some(gate)
+    move s
+}
+
+pub fn BrushStroke.extend(mut s: BrushStroke, pen: Pen) { s.line.extend(pen.moved(s.shift()), mut s.queue) }
+
+/// Lets an airbrush paint while it rests.
+pub fn BrushStroke.wait(mut s: BrushStroke, seconds: f32) { s.line.wait(seconds, mut s.queue) }
+
+/// Lets a slow brush catch up. Call `draw` once more after it.
+pub fn BrushStroke.finish(mut s: BrushStroke) { s.line.finish(mut s.queue) }
+
+priv fn BrushStroke.shift(s: BrushStroke) -> shape.Point { shape.at(-s.x.to_f64(), -s.y.to_f64()) }
+
+/// Where the brush is in the document, which can be behind the pen.
+pub fn BrushStroke.place(s: BrushStroke) -> shape.Point { s.line.place().minus(s.shift()) }
+
+/// What the next `draw` changes, in pixels of the document.
+pub fn BrushStroke.area(s: BrushStroke) -> Area {
+    let out = Area {}
+    for dab in s.queue { out = out.with(dab.area()) }
+    out.moved(s.x, s.y)
+}
+
+/// Everything that a dab can touch.
+pub fn Dab.area(d: Dab) -> Area {
+    let reach = (d.size * 0.7072 + 2.0).to_f64()
+    Area.around(d.point.x - reach, d.point.y - reach, d.point.x + reach, d.point.y + reach)
+}
+
+/// Draws the dabs that wait. `selection` is in pixels of the document, and `source` in those of
+/// the layer. Every stroke needs its own `journal`, because it always starts again from the tiles
+/// that are kept there: this is why it never gets denser than the opacity of the brush.
+pub fn BrushStroke.draw(mut s: BrushStroke, mut tiles: Tiles, selection: Option<view Tiles>, source: Option<view Tiles>, mut journal: Vec<TileChange>) {
+    s.touched = s.touched.with(s.area())
+    for dab in std.mem.take(mut s.queue) { s.add(dab, tiles, journal) }
+    for key in s.covers.keys_view().to_vec() {
+        let dirty = if s.covers.get_view(key) is .Some(cover) { cover.dirty } else { Area {} }
+        if dirty.is_empty() { continue }
+        tiles.prepare(key, mut journal)
+        s.compose(mut tiles, key, dirty, selection, source, journal)
+        let _ = s.covers.modify(key) { mut cover => cover.dirty = Area {} }
+    }
+}
+
+/// Adds a dab to what the stroke covers.
+priv fn BrushStroke.add(mut s: BrushStroke, dab: Dab, tiles: Tiles, journal: [TileChange]) {
+    let (index, x, y) = if dab.is_dual { Stamps.prepare(mut s.dual_stamps, dab) } else { Stamps.prepare(mut s.stamps, dab) }
+    let limits = if s.gate is .Some(gate) && !dab.is_dual { s.gate_limits(gate, dab, tiles, journal) } else { Mask {} }
+    let stamp: view Stamp = if dab.is_dual { s.dual_stamps.kept[index].stamp } else { s.stamps.kept[index].stamp }
+    let area = stamp.area.moved(x, y)
+    let line: Vec<f32> = Vec.filled(area.width, 0.0)
+    let texture: view Option<GrainTile> = s.grain
+    let color = [dab.color.r, dab.color.g, dab.color.b]
+    for key in keys_in(area) {
+        if !s.covers.contains(key) {
+            s.covers.insert(key, Cover {
+                amounts: Vec.filled(SIDE * SIDE, 0.0), dual: if s.has_dual { Vec.filled(SIDE * SIDE, 0.0) } else { [] }
+                colors: if s.has_colors { Vec.filled(SIDE * SIDE * 3, 0.0) } else { [] }
+            })
+        }
+        let shared = key.area().common(area)
+        let _ = s.covers.modify(key) { mut cover =>
+            cover.dirty = cover.dirty.with(shared)
+            for row in shared.y..shared.bottom() {
+                let (from, to) = (area.index(shared.x, row), key.area().index(shared.x, row))
+                let amounts = line.slice_mut(0, shared.width)
+                for i in 0..shared.width { amounts[i] = stamp.values[from + i] }
+                if texture is .Some(grain) && !dab.is_dual { GrainTile.cut(grain, mut amounts, shared.x, row) }
+                if !limits.values.is_empty() { for i in 0..shared.width { amounts[i] *= limits.at(shared.x + i.to_i64(), row) } }
+                if !cover.colors.is_empty() && !dab.is_dual { mix_colors(mut cover.colors.slice_mut(to * 3, (to + shared.width) * 3), cover.amounts.view_of()[to..to + shared.width], amounts, dab.flow, color) }
+                let covered = if dab.is_dual { cover.dual.slice_mut(to, to + shared.width) } else { cover.amounts.slice_mut(to, to + shared.width) }
+                build_up(mut covered, amounts, dab.flow, dab.opacity)
+            }
+        }
+    }
+}
+
+/// Goes closer to the opacity of a dab by what it adds. What is already denser stays.
+@inline(always)
+priv fn build_up(mut covered: [f32], added: [f32], flow: f32, opacity: f32) {
+    let count = covered.len()
+    let (all_flow, most, none) = (std.simd.f32x8.splat(flow), std.simd.f32x8.splat(opacity), std.simd.f32x8.splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= count {
+        let old = std.simd.f32x8.load_slice(covered, i)
+        std.simd.f32x8.store_slice(old + std.simd.f32x8.max(most - old, none) * std.simd.f32x8.load_slice(added, i) * all_flow, mut covered, i)
+        i += 8
+    }
+    while i < count { covered[i] += std.num.max(opacity - covered[i], 0.0) * added[i] * flow; i += 1 }
+}
+
+/// Puts the color of a dab over those before it, by how much each of them covers.
+priv fn mix_colors(mut colors: [f32], covered: [f32], added: [f32], flow: f32, color: [f32; 3]) {
+    for i in 0..covered.len() {
+        let above = added[i] * flow
+        if above <= 0.0 { continue }
+        let share = above / (above + covered[i] * (1.0 - above))
+        for k in 0..3u64 { colors[i * 3 + k] += (color[k] - colors[i * 3 + k]) * share }
+    }
+}
+
+/// How much of each pixel around a dab has a color that may change.
+priv fn BrushStroke.gate_limits(mut s: BrushStroke, gate: ColorGate, dab: Dab, tiles: Tiles, journal: [TileChange]) -> Mask {
+    let area = dab.area()
+    let p = tiles.read_before(journal, area)
+    let (x, y) = (std.f64.floor(dab.point.x).to_i64(), std.f64.floor(dab.point.y).to_i64())
+    let middle = Color.from_pixel(p.at(x, y))
+    if s.gate_color is .None { s.gate_color = .Some(middle) }
+    let wanted = match gate.from { .Continuous => middle, .Once => s.gate_color ?? middle, .Always(color) => color }
+    let out = near_color(p, wanted, gate.tolerance)
+    if gate.protected is .Some(color) {
+        let kept = near_color(p, color, gate.tolerance)
+        for i in 0..out.values.len() { out.values[i] *= 1.0 - kept.values[i] }
+    }
+    if gate.is_contiguous { out.keep_connected(x, y) }
+    out
+}
+
+/// How close every color is to another one: 1 up to half of the tolerance, and 0 from there on.
+priv fn near_color(p: Picture, color: Color, tolerance: f32) -> Mask {
+    let limit = std.num.max(tolerance, 0.002)
+    let out = Mask.filled(p.area, 0.0)
+    for i in 0..p.area.pixels() {
+        let a = p.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        let (r, g, b) = (p.pixels[i * 4] / a - color.r, p.pixels[i * 4 + 1] / a - color.g, p.pixels[i * 4 + 2] / a - color.b)
+        let away = std.f32.sqrt((r * r + g * g + b * b) * (1.0 / 3.0))
+        out.values[i] = std.num.clamp(2.0 - 2.0 * away / limit, 0.0, 1.0)
+    }
+    out
+}
+
+/// Takes out what doesn't hang together with a pixel.
+priv fn Mask.keep_connected(mut m: Mask, x: i64, y: i64) {
+    let kept: Vec<bool> = Vec.filled(m.values.len(), false)
+    let open: Vec<u64> = []
+    if m.at(x, y) > 0.0 { open.push(m.area.index(x, y)); kept[m.area.index(x, y)] = true }
+    let width = m.area.width
+    while open.try_pop() is .Some(i) {
+        for (exists, next) in [(i % width > 0, i.wrapping_sub(1)), (i % width + 1 < width, i + 1), (i >= width, i.wrapping_sub(width)), (i + width < kept.len(), i + width)] {
+            if exists && !kept[next] && m.values[next] > 0.0 { kept[next] = true; open.push(next) }
+        }
+    }
+    for i in 0..kept.len() { if !kept[i] { m.values[i] = 0.0 } }
+}
+
+/// Copies the colors in `area` as they were before the changes in `journal`.
+pub fn Tiles.read_before(t: Tiles, journal: [TileChange], area: Area) -> Picture {
+    let out = Picture.clear(area)
+    for key in keys_in(area) {
+        if place_in_journal(journal, key) is .Some(i) {
+            if journal[i].tile is .Some(tile) { copy_tile(tile.view_of(), key, mut out) }
+        } else if t.by_key.get_view(key) is .Some(tile) { copy_tile(tile.view_of(), key, mut out) }
+    }
+    out
+}
+
+/// Which change has a tile as it was.
+fn place_in_journal(journal: [TileChange], key: TileKey) -> Option<u64> {
+    for i in 0..journal.len() { if journal[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn copy_tile(words: [u16], key: TileKey, mut out: Picture) {
+    let shared = key.area().common(out.area)
+    for y in shared.y..shared.bottom() {
+        let (from, to) = (key.area().index(shared.x, y) * 4, out.area.index(shared.x, y) * 4)
+        for i in 0..shared.width {
+            let a = from_word(words[from + i * 4 + 3])
+            if a == 0.0 { continue }
+            for k in 0..3u64 { out.pixels[to + i * 4 + k] = from_word(words[from + i * 4 + k]) * a }
+            out.pixels[to + i * 4 + 3] = a
+        }
+    }
+}
+
+/// Draws a part of a tile again from the pixels before the stroke.
+priv fn BrushStroke.compose(s: BrushStroke, mut tiles: Tiles, key: TileKey, dirty: Area, selection: Option<view Tiles>, source: Option<view Tiles>, journal: [TileChange]) {
+    let .Some(cover) = s.covers.get_view(key) else { return }
+    let shares = s.shares(cover, key, dirty)
+    if selection is .Some(chosen) {
+        let limits = chosen.read_mask(dirty.moved(s.x, s.y))
+        for i in 0..shares.len() { shares[i] *= limits.values[i] }
+    }
+    let channels = tiles.channels
+    // Other pixels to go to, for inks that have some.
+    let other = if channels == 4 { s.other_pixels(tiles, dirty, source, journal) } else { Picture {} }
+    let .Some(place) = place_in_journal(journal, key) else { return }
+    let old: view Option<Vec<u16>> = journal[place].tile
+    let blank: Vec<u16> = if old is .Some(_) { [] } else { Vec.filled(dirty.width * channels, tiles.empty) }
+    let plain: [f32; 3] = if s.ink is .Paint { color, .. } { [color.r, color.g, color.b] } else { [0.0; 3] }
+    let _ = tiles.by_key.modify(key) { mut tile =>
+        for y in dirty.y..dirty.bottom() {
+            let at = key.area().index(dirty.x, y)
+            let start = (y - dirty.y).to_u64() * dirty.width
+            let line = shares.view_of()[start..start + dirty.width]
+            let from: [u16] = if old is .Some(words) { words.view_of()[at * channels..(at + dirty.width) * channels] } else { blank }
+            let to = tile.slice_mut(at * channels, (at + dirty.width) * channels)
+            let colors: [f32] = if cover.colors.is_empty() { cover.colors } else { cover.colors.view_of()[at * 3..(at + dirty.width) * 3] }
+            if channels == 1 {
+                let value = if s.ink is .Paint { color, .. } { color.luminance() } else { 0.0 }
+                for i in 0..dirty.width { to[i] = to_word(from_word(from[i]) + (value - from_word(from[i])) * line[i]) }
+                continue
+            }
+            match s.ink {
+                .Paint { mode, keeps_alpha, .. } => paint_row(mut to, from, line, plain, colors, mode, keeps_alpha, dirty.x + s.x, y + s.y)
+                .Erase => for i in 0..dirty.width {
+                    for k in 0..3u64 { to[i * 4 + k] = from[i * 4 + k] }
+                    to[i * 4 + 3] = to_word(from_word(from[i * 4 + 3]) * (1.0 - line[i]))
+                }
+                .Copy { mode, .. } => copy_row(mut to, from, line, other.pixels.view_of()[start * 4..(start + dirty.width) * 4], mode)
+                .Restore | .Touch(_) => go_to_row(mut to, from, line, other.pixels.view_of()[start * 4..(start + dirty.width) * 4])
+            }
+        }
+    }
+}
+
+/// How much of the ink each pixel of an area gets.
+priv fn BrushStroke.shares(s: BrushStroke, cover: Cover, key: TileKey, area: Area) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(area.pixels())
+    for y in area.y..area.bottom() {
+        let at = key.area().index(area.x, y)
+        for i in at..at + area.width { out.push(cover.amounts[i]) }
+    }
+    if s.has_dual {
+        let i: u64 = 0
+        for y in area.y..area.bottom() {
+            let at = key.area().index(area.x, y)
+            for j in at..at + area.width { out[i] *= cover.dual[j]; i += 1 }
+        }
+    }
+    // Most paint is where the stroke is half covered, and the middle is lighter.
+    if s.has_wet_edges { for share in mut out { share = share * (2.2 - 1.6 * share) } }
+    if s.has_noise {
+        let i: u64 = 0
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let share = out[i]
+                out[i] = std.num.clamp(share + (chance(x, y) - 0.5) * 4.0 * share * (1.0 - share), 0.0, 1.0)
+                i += 1
+            }
+        }
+    }
+    if s.opacity < 1.0 { for share in mut out { share *= s.opacity } }
+    out
+}
+
+/// The pixels that an ink takes, for the pixels in `area` of the layer.
+priv fn BrushStroke.other_pixels(s: BrushStroke, tiles: Tiles, area: Area, source: Option<view Tiles>, journal: [TileChange]) -> Picture {
+    match s.ink {
+        .Paint { .. } | .Erase => Picture {}
+        .Copy { x, y, .. } => {
+            let from = area.moved(x, y)
+            if source is .Some(given) { given.read(from) } else { tiles.read_before(journal, from) }
+        }
+        .Restore => if source is .Some(given) { given.read(area) } else { tiles.read_before(journal, area) }
+        .Touch(touch) => touch.apply(tiles.read_before(journal, area.grown(touch.reach())), area)
+    }
+}
+
+/// Paints a row with one color, or with those in `colors` if there are any.
+priv fn paint_row(mut to: [u16], from: [u16], shares: [f32], plain: [f32; 3], colors: [f32], mode: Blend, keeps_alpha: bool, x: i64, y: i64) {
+    let is_plain_mode = mode == .Normal || mode == .PassThrough || mode == .Dissolve
+    for i in 0..shares.len() {
+        let p = i * 4
+        let share = shares[i]
+        if mode == .Dissolve { share = if share > chance(x + i.to_i64(), y) { 1.0 } else { 0.0 } }
+        let under = from[p + 3]
+        if share <= 0.0 || (keeps_alpha && under == 0) {
+            for k in 0..4u64 { to[p + k] = from[p + k] }
+            continue
+        }
+        let color = if colors.is_empty() { plain } else { [colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]] }
+        let below = [from_word(from[p]), from_word(from[p + 1]), from_word(from[p + 2])]
+        if under == 65535 || keeps_alpha {
+            let mixed = if is_plain_mode { color } else { blend_colors(mode, below, color) }
+            for k in 0..3u64 { to[p + k] = to_word(below[k] + (mixed[k] - below[k]) * share) }
+            to[p + 3] = under
+            continue
+        }
+        let a = from_word(under)
+        let all = share + a - share * a
+        let mixed = if is_plain_mode || under == 0 { color } else { blend_colors(mode, below, color) }
+        for k in 0..3u64 { to[p + k] = to_word(((1.0 - share) * a * below[k] + share * ((1.0 - a) * color[k] + a * mixed[k])) / all) }
+        to[p + 3] = to_word(all)
+    }
+}
+
+/// Puts pixels with their own alpha over a row.
+priv fn copy_row(mut to: [u16], from: [u16], shares: [f32], above: [f32], mode: Blend) {
+    for i in 0..shares.len() {
+        let p = i * 4
+        let share = above[p + 3] * shares[i]
+        if share <= 0.0 { for k in 0..4u64 { to[p + k] = from[p + k] }; continue }
+        let color = [above[p] / above[p + 3], above[p + 1] / above[p + 3], above[p + 2] / above[p + 3]]
+        let below = [from_word(from[p]), from_word(from[p + 1]), from_word(from[p + 2])]
+        let a = from_word(from[p + 3])
+        let all = share + a - share * a
+        let mixed = if a <= 0.0 { color } else { blend_colors(mode, below, color) }
+        for k in 0..3u64 { to[p + k] = to_word(((1.0 - share) * a * below[k] + share * ((1.0 - a) * color[k] + a * mixed[k])) / all) }
+        to[p + 3] = to_word(all)
+    }
+}
+
+/// Goes from a row to other pixels, with their alpha.
+priv fn go_to_row(mut to: [u16], from: [u16], shares: [f32], other: [f32]) {
+    for i in 0..shares.len() {
+        let (p, share) = (i * 4, shares[i])
+        if share <= 0.0 { for k in 0..4u64 { to[p + k] = from[p + k] }; continue }
+        let a = from_word(from[p + 3])
+        let all = a + (other[p + 3] - a) * share
+        to[p + 3] = to_word(all)
+        for k in 0..3u64 {
+            let below = from_word(from[p + k]) * a
+            to[p + k] = if all <= 0.0 { from[p + k] } else { to_word((below + (other[p + k] - below) * share) / all) }
+        }
+    }
+}
