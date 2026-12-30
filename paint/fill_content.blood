@@ -182,41 +182,52 @@ fn start_places(wanted: [bool], width: u64, usable: [bool], choices: [u32], coar
     out
 }
 
-/// How different the patches around two pixels are. Stops early once it is more than `limit`.
-@inline(always)
-priv fn FillLevel.difference(level: FillLevel, target: u64, from: u64, limit: f32) -> f32 {
+/// How much the pixels of the patch around a pixel count together, or 0 where a part of it is outside of
+/// the picture.
+fn FillLevel.trust_around(level: FillLevel, target: u64) -> f32 {
     let (x, y) = (target % level.width, target / level.width)
     let reach = PATCH_REACH.to_u64()
-    if x < reach || y < reach || x + reach >= level.width || y + reach >= level.height { return level.difference_at_side(target, from) }
-    let stride = level.width * 4
-    let (sum, weight) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
-    let (last_sum, last_weight) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0))
-    let (a, b) = ((target - reach * level.width - reach) * 4, (from - reach * level.width - reach) * 4)
-    // All weights together are at most those of a patch that is known.
-    let enough = limit * (PATCH_SIDE * PATCH_SIDE * 4).to_f32()
-    let total: f32 = 0.0
+    if x < reach || y < reach || x + reach >= level.width || y + reach >= level.height { return 0.0 }
+    let (sum, last) = (std.simd.f32x8.splat(0.0), std.simd.f32x4.splat(0.0))
+    let at = (target - reach * level.width - reach) * 4
     for _ in 0..PATCH_SIDE {
+        for part in [0u64, 8, 16] { sum = sum + std.simd.f32x8.load_slice(level.trust, at + part) }
+        last = last + std.simd.f32x4.load_slice(level.trust, at + 24)
+        at += level.width * 4
+    }
+    std.simd.f32x8.reduce_add(sum) + std.simd.f32x4.reduce_add(last)
+}
+
+/// How different the patches around two pixels are. Stops early once it is more than `limit`. `weight`
+/// is the trust around the target.
+@inline(always)
+fn FillLevel.difference(level: FillLevel, target: u64, weight: f32, from: u64, limit: f32) -> f32 {
+    if weight == 0.0 { return level.difference_at_side(target, from) }
+    let (reach, stride) = (PATCH_REACH.to_u64(), level.width * 4)
+    let (sum, last_sum) = (std.simd.f32x8.splat(0.0), std.simd.f32x4.splat(0.0))
+    let (a, b) = ((target - reach * level.width - reach) * 4, (from - reach * level.width - reach) * 4)
+    // A bit more, so that rounding never stops at one that is as good.
+    let enough = limit * weight * 1.00001
+    let (pixels, trust) = (level.pixels.view_of(), level.trust.view_of())
+    for row in 0..PATCH_SIDE {
+        let (ours, theirs, trusted) = (pixels[a..a + 28], pixels[b..b + 28], trust[a..a + 28])
         for part in [0u64, 8, 16] {
-            let gap = std.simd.f32x8.load_slice(level.pixels, a + part) - std.simd.f32x8.load_slice(level.pixels, b + part)
-            let trust = std.simd.f32x8.load_slice(level.trust, a + part)
-            sum = sum + gap * gap * trust
-            weight = weight + trust
+            let gap = std.simd.f32x8.load_slice(ours, part) - std.simd.f32x8.load_slice(theirs, part)
+            sum = sum + gap * gap * std.simd.f32x8.load_slice(trusted, part)
         }
-        let gap = std.simd.f32x4.load_slice(level.pixels, a + 24) - std.simd.f32x4.load_slice(level.pixels, b + 24)
-        let trust = std.simd.f32x4.load_slice(level.trust, a + 24)
-        last_sum = last_sum + gap * gap * trust
-        last_weight = last_weight + trust
-        total = std.simd.f32x8.reduce_add(sum) + std.simd.f32x4.reduce_add(last_sum)
-        if total > enough { return std.f32.MAX }
+        let gap = std.simd.f32x4.load_slice(ours, 24) - std.simd.f32x4.load_slice(theirs, 24)
+        last_sum = last_sum + gap * gap * std.simd.f32x4.load_slice(trusted, 24)
+        // Adding numbers up across takes about as long as another row.
+        if row % 2 == 0 && std.simd.f32x8.reduce_add(sum) + std.simd.f32x4.reduce_add(last_sum) > enough { return std.f32.MAX }
         a += stride
         b += stride
     }
-    total / (std.simd.f32x8.reduce_add(weight) + std.simd.f32x4.reduce_add(last_weight))
+    (std.simd.f32x8.reduce_add(sum) + std.simd.f32x4.reduce_add(last_sum)) / weight
 }
 
 /// The same where a part of the patch is outside of the picture.
 @inline(never)
-priv fn FillLevel.difference_at_side(level: FillLevel, target: u64, from: u64) -> f32 {
+fn FillLevel.difference_at_side(level: FillLevel, target: u64, from: u64) -> f32 {
     let (width, height) = (level.width.to_i64(), level.height.to_i64())
     let (x, y) = (target.to_i64() % width, target.to_i64() / width)
     let (sum, weight): (f32, f32) = (0.0, 0.0)
@@ -244,7 +255,8 @@ fn FillLevel.improve(level: FillLevel, places: FillPlaces, has_new_pixels: bool,
             let target = row * level.width + column
             let best = places.from[target]
             if best == NO_PLACE { line.push((best, 0.0)); continue }
-            let cost = if has_new_pixels { level.difference(target, best.to_u64(), std.f32.MAX) } else { places.cost[target] }
+            let weight = level.trust_around(target)
+            let cost = if has_new_pixels { level.difference(target, weight, best.to_u64(), std.f32.MAX) } else { places.cost[target] }
             for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-4, 0), (4, 0), (0, -4), (0, 4)] {
                 let (x, y) = (column.to_i64() + dx, row.to_i64() + dy)
                 if x < 0 || y < 0 || x >= width || y >= height { continue }
@@ -253,7 +265,7 @@ fn FillLevel.improve(level: FillLevel, places: FillPlaces, has_new_pixels: bool,
                 if other == NO_PLACE || (!has_new_pixels && !places.is_new[beside]) { continue }
                 let place = other.to_i64() - dy * width - dx
                 if place < 0 || place >= width * height || place == best.to_i64() || !usable[place.to_u64()] { continue }
-                let found = level.difference(target, place.to_u64(), cost)
+                let found = level.difference(target, weight, place.to_u64(), cost)
                 if found < cost { cost = found; best = place.to_u32() }
             }
             let dice = stirred(seed + target)
@@ -264,11 +276,11 @@ fn FillLevel.improve(level: FillLevel, places: FillPlaces, has_new_pixels: bool,
                 let (x, y) = (best.to_i64() % width + (dice % span).to_i64() - reach, best.to_i64() / width + (dice / span % span).to_i64() - reach)
                 reach /= 2
                 if x < 0 || y < 0 || x >= width || y >= height || !usable[(y * width + x).to_u64()] { continue }
-                let found = level.difference(target, (y * width + x).to_u64(), cost)
+                let found = level.difference(target, weight, (y * width + x).to_u64(), cost)
                 if found < cost { cost = found; best = (y * width + x).to_u32() }
             }
             let anywhere = choices[stirred(dice + 1) % choices.len()]
-            let found = level.difference(target, anywhere.to_u64(), cost)
+            let found = level.difference(target, weight, anywhere.to_u64(), cost)
             if found < cost { cost = found; best = anywhere }
             line.push((best, cost))
         }
