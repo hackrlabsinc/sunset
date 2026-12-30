@@ -357,6 +357,9 @@ priv fn data_bytes(address: str) -> Option<Vec<u8>> {
     let plain = ""
     std.enc.push_percent_decode_lossy(mut plain, body)
     if !address[0..comma].contains("base64") { return .Some(std.bytes.of_str(plain)) }
+    // Most are fine as they are. Others have spaces, or no signs at the end that fill it up.
+    let simple: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(plain), .Standard)
+    if simple is .Some(_) { return move simple }
     let clean: Vec<u8> = []
     for c in std.bytes.of_str(plain) { if !std.text.is_ascii_space(c) && c != '=' { clean.push(c) } }
     while clean.len() % 4 != 0 { clean.push('=') }
