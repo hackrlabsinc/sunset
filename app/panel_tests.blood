@@ -1,0 +1,93 @@
+/// What the panels change when several shapes are selected.
+namespace sunset
+
+priv fn add_shape(mut tab: Tab, left: f64, has_stroke: bool) -> u64 {
+    let id = tab.document.take_id()
+    let marks: Vec<document.Mark> = [document.Mark { ink: .Solid(paint.BLACK) }]
+    if has_stroke { marks.push(document.Mark { kind: .Stroke(shape.Stroke { width: left }), ink: .Solid(paint.BLACK) }) }
+    let _ = tab.document.add("Shape", document.Node { id, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(left, 10.0, 20.0, 20.0)), marks: move marks }) }, .None)
+    id
+}
+
+/// Four shapes: the first two and the last are selected, and the second has no stroke.
+priv fn app_with_shapes() -> (App, Vec<u64>) {
+    let app = App {}
+    app.tabs.push(Tab { key: 1, document: document.Document.new(200, 200) })
+    let ids: Vec<u64> = [add_shape(mut app.tabs[0], 10.0, true), add_shape(mut app.tabs[0], 40.0, false), add_shape(mut app.tabs[0], 70.0, true), add_shape(mut app.tabs[0], 100.0, true)]
+    app.tabs[0].pick([ids[0], ids[1], ids[3]])
+    (app, ids)
+}
+
+priv fn strokes(app: App, id: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if app.tabs[0].document.find(id) is .Some(node) && node.content is .Shape(drawing) { for mark in drawing.marks { if mark.kind is .Stroke(line) { out.push(line.width) } } }
+    out
+}
+
+priv fn inks(app: App, id: u64, is_fill: bool) -> Vec<document.Ink> {
+    let out: Vec<document.Ink> = []
+    if app.tabs[0].document.find(id) is .Some(node) && node.content is .Shape(drawing) { for mark in drawing.marks { if (mark.kind is .Fill) == is_fill { out.push(mark.ink.clone()) } } }
+    out
+}
+
+priv fn opacities(app: App, ids: [u64]) -> Vec<f32> { [if app.tabs[0].document.find(id) is .Some(node) { node.props.opacity } else { -1.0 } for id in ids] }
+
+test "opacity changes all selected nodes, and a drag is one step" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (app, ids) = app_with_shapes()
+        let steps = app.tabs[0].document.history.done.len()
+        app.set_field(.Opacity, 80.0, false)
+        app.set_field(.Opacity, 50.0, true)
+        assert opacities(app, ids) == [0.5f32, 0.5, 1.0, 0.5]
+        assert app.tabs[0].document.history.done.len() == steps + 1
+        assert app.tabs[0].document.undo() && opacities(app, ids) == [1.0f32, 1.0, 1.0, 1.0]
+        assert app.tabs[0].document.redo() && opacities(app, ids) == [0.5f32, 0.5, 1.0, 0.5]
+    }
+}
+
+test "a drag for other nodes makes its own step" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (app, ids) = app_with_shapes()
+        app.set_field(.Opacity, 80.0, false)
+        // The active node stays the same.
+        app.tabs[0].pick([ids[2], ids[3]])
+        app.set_field(.Opacity, 50.0, false)
+        assert app.tabs[0].document.undo() && opacities(app, ids) == [0.8f32, 0.8, 1.0, 0.8]
+    }
+}
+
+test "fill and stroke change all selected shapes, also in groups" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (app, ids) = app_with_shapes()
+        let red: document.Ink = .Solid(paint.Color { r: 1.0 })
+        let black: document.Ink = .Solid(paint.BLACK)
+        app.set_ink(.Fill, red, true)
+        assert [inks(app, id, true) for id in ids] == [[red.clone()], [red.clone()], [black.clone()], [red.clone()]]
+        // Only those with a stroke have a width.
+        app.set_field(.Stroke(0), 6.0, true)
+        assert [strokes(app, id) for id in ids] == [[6.0f64], [], [70.0], [6.0]]
+        assert app.tabs[0].document.undo() && [strokes(app, id) for id in ids] == [[10.0f64], [], [70.0], [100.0]]
+        app.set_ink(.Stroke, red, true)
+        assert [inks(app, id, false).len() for id in ids] == [1u64, 1, 1, 1] && inks(app, ids[1], false) == [red.clone()] && inks(app, ids[2], false) == [black.clone()]
+        app.set_ink(.Fill, .None, true)
+        assert [inks(app, id, true).len() for id in ids] == [0u64, 0, 1, 0]
+
+        let group = app.tabs[0].document.group([ids[1], ids[2]], "Group") ?? 0
+        app.tabs[0].pick([group, ids[3]])
+        app.set_ink(.Fill, black, true)
+        assert [inks(app, id, true).len() for id in ids] == [0u64, 1, 1, 1]
+    }
+}
+
+test "a locked shape only changes by itself" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (app, ids) = app_with_shapes()
+        let red: document.Ink = .Solid(paint.Color { r: 1.0 })
+        app.tabs[0].document.make("Lock", [.Props { id: ids[0], props: document.Props { is_locked: true } }])
+        app.set_ink(.Fill, red, true)
+        assert inks(app, ids[0], true) != [red.clone()] && inks(app, ids[1], true) == [red.clone()]
+        app.tabs[0].pick([ids[0]])
+        app.set_ink(.Fill, red, true)
+        assert inks(app, ids[0], true) == [red.clone()]
+    }
+}

@@ -740,14 +740,19 @@ pub fn Document.make(mut d: Document, name: str, move changes: Vec<Change>) {
 
 /// Like `make`, but joins the step before if that had the same `tag`, such as for a slider that
 /// moves. `tag` isn't 0.
-pub fn Document.adjust(mut d: Document, name: str, tag: u64, move change: Change) {
+pub fn Document.adjust(mut d: Document, name: str, tag: u64, move change: Change) { d.adjust_all(name, tag, [move change]) }
+
+/// `adjust` with changes of several nodes. Those with the same `tag` have to change the same nodes.
+pub fn Document.adjust_all(mut d: Document, name: str, tag: u64, move changes: Vec<Change>) {
     d.commit()
     let count = d.history.done.len()
     let joins = count > 0 && d.history.done[count - 1].tag == tag && d.history.undone.is_empty()
-    let .Some(back) = d.apply(move change) else { return }
+    let backs: Vec<Change> = []
+    for change in move changes { if d.apply(move change) is .Some(back) { backs.push(move back) } }
+    if backs.is_empty() { return }
     // The step already knows how to get back to before the first change.
     if joins { d.history.done[count - 1].number = d.history.next_position(); return }
-    d.history.push(Step { name: name.clone(), changes: [move back], tag })
+    d.history.push(Step { name: name.clone(), changes: move backs, tag })
 }
 
 /// The next `adjust` with the same tag makes its own step.

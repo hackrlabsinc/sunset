@@ -290,14 +290,46 @@ fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs {
     if field is .X | .Y | .Width | .Height { return app.tabs[i].set_frame(field, value) }
     let id = app.tabs[i].active()
     let (start, end) = app.text_span()
-    let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(id) is .Some(node) { changed_node(node, field, small, start, end) } else { .None }
-    let .Some((name, change)) = move changed else { return }
-    // Fonts are needed to know how large the text is now.
-    let text: Option<document.Text> = if change is .Content { content, .. } && content is .Text(text) { .Some(text.clone()) } else { .None }
-    let measured: document.Change = if move text is .Some(some) { .Content { id, content: .Text(some.measured()) } } else { move change }
-    app.tabs[i].document.adjust(name, tag_of(id, field), move measured)
+    let ids = app.tabs[i].changed_by(field)
+    let changes: Vec<document.Change> = []
+    let title: Option<str> = .None
+    for one in ids {
+        let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(one) is .Some(node) { changed_node(node, field, small, start, end) } else { .None }
+        let .Some((name, change)) = move changed else { continue }
+        // Fonts are needed to know how large the text is now.
+        let text: Option<document.Text> = if change is .Content { content, .. } && content is .Text(text) { .Some(text.clone()) } else { .None }
+        changes.push(if move text is .Some(some) { .Content { id: one, content: .Text(some.measured()) } } else { move change })
+        title = .Some(move name)
+    }
+    let .Some(name) = move title else { return }
+    app.tabs[i].document.adjust_all(name, tag_of_all(tag_of(id, field), ids), move changes)
     if is_final { app.tabs[i].document.settle() }
     if field is .Live(0) && app.tools.tool == .Rectangle { app.tools.options.radius = value }
+}
+
+/// The nodes that a field changes. Most only change the active one, whose settings the panel shows, but
+/// what every node or shape has changes for all that are selected.
+priv fn Tab.changed_by(tab: Tab, field: Field) -> Vec<u64> {
+    match field {
+        .Opacity | .Fill => if tab.picked.is_empty() { [tab.active()] } else { tab.picked.clone() }
+        .Stroke(_) => tab.shapes_to_paint()
+        _ => [tab.active()]
+    }
+}
+
+/// The shapes that are selected, also in groups. A locked one only changes by itself.
+priv fn Tab.shapes_to_paint(tab: Tab) -> Vec<u64> {
+    let out = [id for (id, _) in tab.picked_shapes()]
+    if out.is_empty() { out.push(tab.active()) }
+    out
+}
+
+/// A tag for `Document.adjust_all` that is only the same for the same nodes.
+priv fn tag_of_all(tag: u64, ids: [u64]) -> u64 {
+    if ids.len() < 2 { return tag }
+    let out = tag
+    for id in ids { out = std.hash.mix64(out ^ id) }
+    std.num.max(out, 1)
 }
 
 /// Tells the fields of a node apart, for `Document.adjust`.
@@ -417,7 +449,7 @@ fn App.set_color(mut app: App, slot: ColorSlot, color: paint.Color, is_final: bo
     }
 }
 
-/// Fills a part of the active node, and shapes that are drawn from now on.
+/// Fills a part of all selected shapes or of the active node, and shapes that are drawn from now on.
 fn App.set_ink(mut app: App, slot: InkSlot, ink: document.Ink, is_final: bool) {
     if slot == .Fill { app.colors.fill = ink.clone() }
     if slot == .Stroke { app.colors.stroke = ink.clone() }
@@ -425,10 +457,15 @@ fn App.set_ink(mut app: App, slot: InkSlot, ink: document.Ink, is_final: bool) {
     let i = app.current
     let id = app.tabs[i].active()
     let line = app.colors.line.clone()
-    let next: Option<document.Content> = if app.tabs[i].document.find(id) is .Some(node) { with_ink(node.content, slot, ink, line) } else { .None }
-    let .Some(content) = move next else { return }
+    let ids: Vec<u64> = if slot == .Fill || slot == .Stroke { app.tabs[i].shapes_to_paint() } else { [id] }
+    let changes: Vec<document.Change> = []
+    for one in ids {
+        let next: Option<document.Content> = if app.tabs[i].document.find(one) is .Some(node) { with_ink(node.content, slot, ink, line) } else { .None }
+        if move next is .Some(content) { changes.push(.Content { id: one, content: move content }) }
+    }
+    if changes.is_empty() { return }
     let (name, part): (str, u64) = match slot { .Fill => ("Fill", 7), .Stroke => ("Stroke color", 8), .Layer => ("Fill layer", 5), .Map => ("Gradient map", 6) }
-    app.tabs[i].document.adjust(name, id * 1_000_000 + part, .Content { id, content: move content })
+    app.tabs[i].document.adjust_all(name, tag_of_all(id * 1_000_000 + part, ids), move changes)
     if is_final { app.tabs[i].document.settle() }
 }
 
