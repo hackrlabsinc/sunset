@@ -34,8 +34,10 @@ pub struct Setup {
     pub artboards: Vec<Artboard> = []
     pub guides: Vec<Guide> = []
     pub swatches: Vec<paint.Color> = []
-    /// Selections that were kept, by name.
+    /// How far the lines of the grid are apart.
     pub grid: f64 = 64.0
+    /// Lines to draw along in perspective.
+    pub perspective: Option<shape.PerspectiveGrid> = .None
 }
 
 /// A picture that repeats.

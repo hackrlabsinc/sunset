@@ -6,6 +6,7 @@ pub enum OperationKind {
     Offset, Simplify, Corners, Zigzag, Roughen, Bloat, Twist, Blend, ColorMesh
     Calligraphy, ScatterAlong, StretchAlong, RepeatAlong
     Transform
+    PerspectiveGrid, OnPlane
     RepeatAround, RepeatGrid, Mirror, Steps
     Bend, Distort, Mesh, Puppet, Liquify
     CarveResize, PerspectiveCrop
@@ -15,7 +16,7 @@ pub enum OperationKind {
 pub fn OperationKind.title(kind: OperationKind) -> str {
     match kind {
         .Offset => "Offset path", .Simplify => "Simplify", .Corners => "Round corners", .Zigzag => "Zigzag", .Roughen => "Roughen", .Bloat => "Pucker and bloat", .Twist => "Twist", .Blend => "Blend shapes", .ColorMesh => "Gradient mesh"
-        .Calligraphy => "Calligraphic stroke", .ScatterAlong => "Scatter front shape along path", .StretchAlong => "Stretch front shape along path", .RepeatAlong => "Repeat front shape along path", .Transform => "Transform"
+        .Calligraphy => "Calligraphic stroke", .ScatterAlong => "Scatter front shape along path", .StretchAlong => "Stretch front shape along path", .RepeatAlong => "Repeat front shape along path", .Transform => "Transform", .PerspectiveGrid => "Perspective grid", .OnPlane => "Put on perspective grid"
         .RepeatAround => "Repeat around a point", .RepeatGrid => "Repeat in a grid", .Mirror => "Mirror", .Steps => "Repeat in steps"
         .Bend => "Warp", .Distort => "Distort", .Mesh => "Mesh warp", .Puppet => "Puppet warp", .Liquify => "Liquify"
         .CarveResize => "Content-aware resize", .PerspectiveCrop => "Perspective crop"
@@ -72,7 +73,7 @@ priv fn OperationKind.least_shapes(kind: OperationKind) -> u64 { if kind is .Ble
 /// Whether it only changes the pixels of one layer.
 fn OperationKind.is_for_pixels(kind: OperationKind) -> bool { kind is .Puppet | .Liquify | .CarveResize }
 
-fn OperationKind.is_for_document(kind: OperationKind) -> bool { kind is .PerspectiveCrop | .SelectColor | .SelectSharp | .RefineEdge }
+fn OperationKind.is_for_document(kind: OperationKind) -> bool { kind is .PerspectiveCrop | .PerspectiveGrid | .SelectColor | .SelectSharp | .RefineEdge }
 
 priv fn pixels(title: str, value: f64, min: f32, max: f32) -> paint.Control { paint.slider(title, std.f64.round(value * 10.0).to_f32() / 10.0, min, max, 0.1, "px") }
 
@@ -125,6 +126,8 @@ priv fn OperationKind.controls(kind: OperationKind, b: shape.Bounds) -> Vec<pain
             paint.percent("Amount", 100.0, 0.0, 100.0), paint.toggle("Protect selection", true)
         ]
         .Mirror | .PerspectiveCrop => []
+        .PerspectiveGrid => [paint.choice("Vanishing points", 1.0, ["One", "Two", "Three"]), pixels("Cell size", std.num.max(size * 0.04, 4.0), 2.0, 1000.0)]
+        .OnPlane => [paint.choice("Plane", 1.0, ["Left wall", "Right wall", "Ground"]), paint.percent("Size", 100.0, 1.0, 1000.0), paint.slider("Away", 0.0, -50.0, 50.0, 0.1, ""), paint.slider("Up", 0.0, -50.0, 50.0, 0.1, "")]
         .ColorMesh => [paint.number("Columns", 2.0, 1.0, 20.0), paint.number("Rows", 2.0, 1.0, 20.0), paint.color_of("Point color", paint.BLACK), paint.percent("Point opacity", 100.0, 0.0, 100.0)]
         .SelectColor => [paint.choice("Colors", 0.0, COLOR_NAMES.to_vec()), paint.percent("Fuzziness", 20.0, 1.0, 100.0), paint.toggle("Invert", false)]
         .SelectSharp => [pixels("Range", 10.0, 1.0, 100.0), paint.toggle("Invert", false)]
@@ -145,6 +148,7 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
     let ids = app.tabs[i].document.outermost(picked)
     if !kind.is_for_document() && ids.is_empty() { return app.tell(.Neutral, "Select something first", mut cmds) }
     if kind == .RefineEdge && app.tabs[i].document.selection is .None { return app.tell(.Neutral, "Select a part of the picture first", mut cmds) }
+    if kind == .OnPlane && app.tabs[i].document.setup.perspective is .None { return app.tell(.Neutral, "Set up the perspective grid in the View menu first", mut cmds) }
     app.tabs[i].document.begin(kind.title())
     if kind.is_for_path() { app.tabs[i].document.outline_text(ids) }
     if kind.is_for_path() && app.tabs[i].picked_shapes().len() < kind.least_shapes() {
@@ -169,6 +173,22 @@ fn App.start_operation(mut app: App, kind: OperationKind, mut cmds: ui.Cmds<Msg>
     if kind is .SelectColor | .SelectSharp | .RefineEdge { op.source = .Some(document.render_all(app.tabs[i].document)) }
     if app.tabs[i].document.selection is .Some(tiles) { op.mask = .Some(tiles.read_mask(app.tabs[i].document.area())) }
     match kind {
+        .PerspectiveGrid => {
+            let old = app.tabs[i].document.setup.perspective
+            let far = bounds.width() * 0.5
+            let middle = shape.at(bounds.center().x, bounds.top + bounds.height() * 0.7)
+            let points = [middle, shape.at(middle.x - far, bounds.top + bounds.height() * 0.35), shape.at(middle.x + far, bounds.top + bounds.height() * 0.35), shape.at(middle.x, bounds.top - bounds.height() * 2.0)]
+            if old is .Some(grid) {
+                op.controls[1].value = grid.cell.to_f32()
+                points[0] = grid.origin
+                let count: f32 = 0.0
+                if grid.left is .Point { at } { points[1] = at; count += 1.0 }
+                if grid.right is .Point { at } { points[2] = at; count += 1.0 }
+                if grid.up is .Point { at } { points[3] = at; count += 1.0 }
+                op.controls[0].value = std.num.max(count - 1.0, 0.0)
+            }
+            op.points = points.to_vec()
+        }
         .Distort | .PerspectiveCrop => op.points = bounds.corners().to_vec()
         .RepeatAround => op.points = [shape.at(bounds.center().x, bounds.bottom + bounds.height() * 0.5)]
         .Mirror => { let x = bounds.right + bounds.width() * 0.1; op.points = [shape.at(x, bounds.top), shape.at(x, bounds.bottom)] }
@@ -229,6 +249,15 @@ pub fn App.close_operation(mut app: App, applies: bool) needs { lettering.Native
 
 priv fn Operation.value(op: Operation, index: u64) -> f64 { op.controls[index].value.to_f64() }
 priv fn Operation.is_on(op: Operation, index: u64) -> bool { op.controls[index].value > 0.5 }
+
+fn Operation.perspective_grid(op: Operation) -> shape.PerspectiveGrid {
+    let (origin, cell) = (op.points[0], op.value(1))
+    match op.value(0).to_u64() {
+        0 => shape.PerspectiveGrid.one_point(origin, op.points[1], cell)
+        1 => shape.PerspectiveGrid.two_point(origin, op.points[1], op.points[2], cell)
+        _ => shape.PerspectiveGrid.three_point(origin, op.points[1], op.points[2], op.points[3], cell)
+    }
+}
 
 priv fn Operation.divide_mesh(mut op: Operation) {
     let (columns, rows) = (op.value(0).to_u64(), op.value(1).to_u64())
@@ -366,6 +395,21 @@ priv fn Operation.apply(mut op: Operation, mut tab: Tab, is_final: bool) needs {
             let amount = op.value(2).to_f32() / 100.0
             let made = if op.is_on(3) && op.mask is .Some(mask) { picture.carved(width, height, .Some(mask), amount) } else { picture.carved(width, height, .None, amount) }
             tab.document.change(.Content { id: op.ids[0], content: .Pixels(document.Pixels.of(made)) })
+        }
+        .PerspectiveGrid => {
+            let setup = tab.document.setup.clone()
+            setup.perspective = .Some(op.perspective_grid())
+            tab.document.change(.Setup(move setup))
+        }
+        .OnPlane => if tab.document.setup.perspective is .Some(grid) {
+            let m = grid.plane(paint.pick([shape.GridPlane.Left, shape.GridPlane.Right, shape.GridPlane.Ground], op.controls[0].value))
+            let b = op.bounds
+            let (share, away, up) = (op.value(1) / 100.0 / grid.cell, op.value(2), op.value(3))
+            // Nothing can go behind the eye, where places turn around.
+            tab.document.bend(op.ids) { p =>
+                let q = shape.at((p.x - b.left) * share + away, (b.bottom - p.y) * share + up)
+                if m.depth(q) > 0.01 { m.apply(q) } else { p }
+            }
         }
         .PerspectiveCrop => if is_final {
             let corners = [op.points[0], op.points[1], op.points[2], op.points[3]]

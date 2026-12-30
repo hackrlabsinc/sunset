@@ -72,6 +72,7 @@ pub fn Operation.places(op: Operation) -> Vec<shape.Point> {
             out
         } else { [] }
         .Puppet => if op.puppet is .Some(net) { [pin.to for pin in net.pins] } else { [] }
+        .PerspectiveGrid => op.points[0..op.controls[0].value.to_u64() + 2].to_vec()
         _ => op.points.clone()
     }
 }

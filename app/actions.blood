@@ -156,7 +156,7 @@ priv fn object_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
             grouped(command("Flip horizontally", .TurnNodes(.Across), .None, has_nodes))
             command("Flip vertically", .TurnNodes(.Down), .None, has_nodes)
         ] }
-        Action { label: "Warp", actions: [operation(kind, has_nodes) for kind in [OperationKind.Bend, OperationKind.Distort, OperationKind.Mesh, OperationKind.Puppet, OperationKind.Liquify, OperationKind.CarveResize]] }
+        Action { label: "Warp", actions: [operation(kind, has_nodes) for kind in [OperationKind.Bend, OperationKind.Distort, OperationKind.Mesh, OperationKind.Puppet, OperationKind.Liquify, OperationKind.CarveResize, OperationKind.OnPlane]] }
         Action { label: "Repeat", actions: [operation(kind, has_nodes) for kind in [OperationKind.RepeatAround, OperationKind.RepeatGrid, OperationKind.Steps, OperationKind.Mirror]] }
         grouped(Action { label: "Add effect", actions: [Action { label: kind.title(), msg: .Some(.Panel(.AddEffect(kind))), is_disabled: !has_nodes } for kind in document.EFFECT_KINDS] })
         Action { label: "Color layer", msg: .Some(.AddFill { is_gradient: false }), is_disabled: !has }
@@ -222,6 +222,8 @@ priv fn view_actions(app: App, has: bool) -> Vec<Action> {
         grouped(Action { label: "Panels", msg: .Some(.Shell(.TogglePanels)), keys: special(.Tab, PLAIN), is_checked: !app.shell.right.is_collapsed })
         Action { label: "Rulers", msg: .Some(.Do(.ToggleRulers)), keys: letter('r', CTRL), is_checked: app.shell.has_rulers }
         Action { label: "Grid", msg: .Some(.Do(.ToggleGrid)), keys: letter('\'', CTRL), is_checked: app.shell.has_grid }
+        operation(.PerspectiveGrid, has)
+        command("Remove perspective grid", .RemovePerspective, .None, has && app.tabs[app.current].document.setup.perspective is .Some(_))
         command("Clear guides", .ClearGuides, .None, has && !app.tabs[app.current].document.setup.guides.is_empty())
         command(if app.is_dark { "Light theme" } else { "Dark theme" }, .ToggleTheme, .None, true)
     ]

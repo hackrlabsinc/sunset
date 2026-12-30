@@ -20,7 +20,7 @@ pub enum Command {
     Select(SelectCommand)
     Path(PathCommand)
     Convert(ConvertCommand)
-    ClearGuides, ToggleRulers, ToggleGrid
+    ClearGuides, RemovePerspective, ToggleRulers, ToggleGrid
     Align(document.Edge)
     Distribute { is_across: bool }
     FillFront, FillBack, FillAround
@@ -209,6 +209,7 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .Nudge { x, y } => app.tabs[i].nudge(shape.at(x, y))
         .Path(what) => app.run_path(what, mut cmds)
         .Convert(what) => app.run_convert(what, mut cmds)
+        .RemovePerspective => { let setup = app.tabs[i].document.setup.clone(); setup.perspective = .None; app.tabs[i].document.make("Remove perspective grid", [.Setup(move setup)]) }
         .ClearGuides => { let setup = app.tabs[i].document.setup.clone(); setup.guides.clear(); app.tabs[i].document.make("Clear guides", [.Setup(move setup)]) }
         .Align(edge) => {
             // One thing lines up with the canvas, and several with each other.
