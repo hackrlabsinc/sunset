@@ -142,3 +142,20 @@ test "parts can be drawn from one picture" {
     }
     assert std.text.join(wrong, ", ") == ""
 }
+
+test "filters give numbers where a layer is almost transparent" {
+    let layer = Picture.clear(Area { width: 60, height: 60 })
+    for y in 20..40i64 {
+        for x in 20..40i64 {
+            let i = layer.area.index(x, y) * 4
+            for k in 0..4u64 { layer.pixels[i + k] = 0.000001 * (x - 19).to_f32() }
+        }
+    }
+    for group in filter_groups() {
+        for filter in group.filters {
+            let p = layer.clone()
+            filter.apply(mut p, shape.Bounds.of(20.0, 20.0, 20.0, 20.0))
+            for value in p.pixels { assert(value >= -0.001 && value <= 1.001) }
+        }
+    }
+}

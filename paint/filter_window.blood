@@ -415,6 +415,11 @@ fn Picture.flatten(mut p: Picture, inner: Area, half: u64) {
             total = total + std.simd.f32x4.load_slice(means, at * 4) * std.simd.f32x4.splat(weight)
         }
         let sum = std.simd.f32x4.to_array(total)
+        if sum[3] <= 0.0 {
+            // Almost nothing is around, so there is no calmest square.
+            let a = std.num.max(means[i * 4 + 3], 0.0000001)
+            return [means[i * 4] / a, means[i * 4 + 1] / a, means[i * 4 + 2] / a]
+        }
         [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]]
     }
 }
