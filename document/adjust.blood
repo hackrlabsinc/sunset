@@ -1,0 +1,83 @@
+/// Sliders and colors that change many nodes at once. A change with `Change` moves large values around
+/// for each node, but only the first step of a drag has to keep what was there before.
+namespace document
+
+/// So many nodes are looked at by one task.
+priv const NODES: u64 = 64
+
+/// `adjust` for the props of several nodes. `change` can't touch what decides where they draw, which
+/// are the effects, the filters and the clipping.
+pub fn Document.adjust_props(mut d: Document, name: str, tag: u64, ids: [u64], change: (mut Props) -> ()) needs { std.tasks.Tasks } {
+    let joins = d.ready_to_adjust(tag)
+    let there = [id for id in ids if d.find(id) is .Some(_)]
+    if there.is_empty() { return }
+    d.damage_all(there)
+    let backs = if joins { Vec<Change>.new() } else { d.props_of(there) }
+    let turn = d.still_turn()
+    for id in there { let _ = d.change_node(id) { mut node => change(mut node.props); node.revision = turn } }
+    d.join_step(name, tag, joins, move backs)
+}
+
+/// Changes that give some nodes their props of now again.
+priv fn Document.props_of(d: Document, ids: [u64]) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for id in ids { if d.find(id) is .Some(node) { out.push(.Props { id, props: node.props.clone() }) } }
+    out
+}
+
+/// `adjust` for the fills and strokes of several shapes. Nodes that aren't shapes stay as they are.
+pub fn Document.adjust_marks(mut d: Document, name: str, tag: u64, ids: [u64], change: (mut Vec<Mark>) -> ()) needs { std.tasks.Tasks } {
+    let joins = d.ready_to_adjust(tag)
+    let shapes = [id for id in ids if d.find(id) is .Some(node) && node.content is .Shape(_)]
+    if shapes.is_empty() { return }
+    d.damage_all(shapes)
+    let backs: Vec<Change> = []
+    if !joins { for id in shapes { if d.find(id) is .Some(node) && node.content is .Shape(drawing) { backs.push(.Marks { id, marks: drawing.marks.clone() }) } } }
+    let turn = d.still_turn()
+    for id in shapes {
+        d.touched.push(Touch { id, layer: .Content, key: .None })
+        d.change_marks(id, turn, change)
+    }
+    // Strokes can be wider now.
+    d.damage_all(shapes)
+    d.join_step(name, tag, joins, move backs)
+}
+
+/// Marks everything that some nodes draw on.
+priv fn Document.damage_all(mut d: Document, ids: [u64]) needs { std.tasks.Tasks } {
+    let doc = d
+    let reaches = std.tasks.par_map_dynamic(ids, NODES) { id => doc.reach(id) }
+    for reach in reaches { d.damage.add(reach) }
+}
+
+/// Whether the next change with `tag` joins the last step.
+priv fn Document.ready_to_adjust(mut d: Document, tag: u64) -> bool {
+    d.commit()
+    if d.places.is_empty() { d.note_places() }
+    d.joins(tag)
+}
+
+/// The turn for a change that leaves all nodes where they are.
+priv fn Document.still_turn(mut d: Document) -> u64 {
+    d.turn += 1
+    d.still_turns += 1
+    d.turn
+}
+
+/// Changes whenever `Node.bounds` of any node could. The opacity or the color of nodes doesn't change
+/// it, so what was measured can be kept while a slider moves.
+pub fn Document.place_turn(d: Document) -> u64 { d.turn - d.still_turns }
+
+/// Calls `change` with the fills and strokes of a node, if it is a shape.
+fn Document.change_marks(mut d: Document, id: u64, turn: u64, change: (mut Vec<Mark>) -> ()) {
+    let _ = d.change_node(id) { mut node =>
+        match move std.mem.replace(mut node.content, .Group) {
+            .Shape(drawing) => {
+                change(mut drawing.marks)
+                node.content = .Shape(move drawing)
+                node.revision = turn
+            }
+            other => node.content = move other
+        }
+    }
+}

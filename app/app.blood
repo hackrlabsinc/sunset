@@ -59,6 +59,7 @@ pub struct Tab {
     /// The tab and the smart object that it is the inside of. Saving puts it back there.
     pub inside: Option<(u64, u64)> = .None
     pub drawn_frame: std.cell.Cell<DrawnFrame> = new_drawn_frame()
+    pub kept_frame: std.cell.Cell<Option<KeptFrame>> = new_kept_frame()
 }
 
 /// A point of a path of a node.

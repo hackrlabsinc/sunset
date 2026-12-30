@@ -291,20 +291,29 @@ fn App.set_field(mut app: App, field: Field, value: f64, is_final: bool) needs {
     let id = app.tabs[i].active()
     let (start, end) = app.text_span()
     let ids = app.tabs[i].changed_by(field)
-    let changes: Vec<document.Change> = []
-    let title: Option<str> = .None
-    for one in ids {
-        let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(one) is .Some(node) { changed_node(node, field, small, start, end) } else { .None }
-        let .Some((name, change)) = move changed else { continue }
-        // Fonts are needed to know how large the text is now.
-        let text: Option<document.Text> = if change is .Content { content, .. } && content is .Text(text) { .Some(text.clone()) } else { .None }
-        changes.push(if move text is .Some(some) { .Content { id: one, content: .Text(some.measured()) } } else { move change })
-        title = .Some(move name)
+    let tag = tag_of_all(tag_of(id, field), ids)
+    match field {
+        .Opacity => app.tabs[i].document.adjust_props("Opacity", tag, ids) { mut props => props.opacity = small / 100.0 }
+        .Fill => app.tabs[i].document.adjust_props("Fill opacity", tag, ids) { mut props => props.fill = small / 100.0 }
+        .Stroke(index) => app.tabs[i].document.adjust_marks("Stroke", tag, ids) { mut marks =>
+            for mark in mut marks { if mark.kind is .Stroke(line) { mark.kind = .Stroke(document.with_stroke_control(line, index, small)) } }
+        }
+        _ => app.set_own_field(field, small, tag)
     }
-    let .Some(name) = move title else { return }
-    app.tabs[i].document.adjust_all(name, tag_of_all(tag_of(id, field), ids), move changes)
     if is_final { app.tabs[i].document.settle() }
     if field is .Live(0) && app.tools.tool == .Rectangle { app.tools.options.radius = value }
+}
+
+/// Changes a field of the active node only.
+priv fn App.set_own_field(mut app: App, field: Field, value: f32, tag: u64) needs { lettering.Native } {
+    let i = app.current
+    let id = app.tabs[i].active()
+    let (start, end) = app.text_span()
+    let changed: Option<(str, document.Change)> = if app.tabs[i].document.find(id) is .Some(node) { changed_node(node, field, value, start, end) } else { .None }
+    let .Some((name, change)) = move changed else { return }
+    // Fonts are needed to know how large the text is now.
+    let text: Option<document.Text> = if change is .Content { content, .. } && content is .Text(text) { .Some(text.clone()) } else { .None }
+    app.tabs[i].document.adjust(name, tag, if move text is .Some(some) { .Content { id, content: .Text(some.measured()) } } else { move change })
 }
 
 /// The nodes that a field changes. Most only change the active one, whose settings the panel shows, but
@@ -319,7 +328,7 @@ priv fn Tab.changed_by(tab: Tab, field: Field) -> Vec<u64> {
 
 /// The shapes that are selected, also in groups. A locked one only changes by itself.
 priv fn Tab.shapes_to_paint(tab: Tab) -> Vec<u64> {
-    let out = [id for (id, _) in tab.picked_shapes()]
+    let out = tab.picked_shape_ids()
     if out.is_empty() { out.push(tab.active()) }
     out
 }
@@ -346,8 +355,6 @@ priv fn changed_node(node: document.Node, field: Field, value: f32, start: u64, 
     let id = node.id
     let props = node.props.clone()
     match field {
-        .Opacity => { props.opacity = value / 100.0; .Some(("Opacity", .Props { id, props: move props })) }
-        .Fill => { props.fill = value / 100.0; .Some(("Fill opacity", .Props { id, props: move props })) }
         .Filter { filter, control } => {
             if filter >= props.filters.len() { return .None }
             let next = props.filters[filter].with_control(control, value)
@@ -359,11 +366,6 @@ priv fn changed_node(node: document.Node, field: Field, value: f32, start: u64, 
         .Adjustment(index) => if node.content is .Adjustment(old) {
             let next = old.with_control(index, value)
             .Some((next.title(), .Content { id, content: .Adjustment(move next) }))
-        } else { .None }
-        .Stroke(index) => if node.content is .Shape(drawing) {
-            let next = drawing.clone()
-            for mark in mut next.marks { if mark.kind is .Stroke(line) { mark.kind = .Stroke(document.with_stroke_control(line, index, value)) } }
-            .Some(("Stroke", .Content { id, content: .Shape(move next) }))
         } else { .None }
         .Live(index) => if node.content is .Shape(drawing) {
             let next = drawing.clone()
@@ -450,49 +452,50 @@ fn App.set_color(mut app: App, slot: ColorSlot, color: paint.Color, is_final: bo
 }
 
 /// Fills a part of all selected shapes or of the active node, and shapes that are drawn from now on.
-fn App.set_ink(mut app: App, slot: InkSlot, ink: document.Ink, is_final: bool) {
+fn App.set_ink(mut app: App, slot: InkSlot, ink: document.Ink, is_final: bool) needs { std.tasks.Tasks } {
     if slot == .Fill { app.colors.fill = ink.clone() }
     if slot == .Stroke { app.colors.stroke = ink.clone() }
     if !app.has_tab() { return }
     let i = app.current
     let id = app.tabs[i].active()
     let line = app.colors.line.clone()
-    let ids: Vec<u64> = if slot == .Fill || slot == .Stroke { app.tabs[i].shapes_to_paint() } else { [id] }
-    let changes: Vec<document.Change> = []
-    for one in ids {
-        let next: Option<document.Content> = if app.tabs[i].document.find(one) is .Some(node) { with_ink(node.content, slot, ink, line) } else { .None }
-        if move next is .Some(content) { changes.push(.Content { id: one, content: move content }) }
-    }
-    if changes.is_empty() { return }
     let (name, part): (str, u64) = match slot { .Fill => ("Fill", 7), .Stroke => ("Stroke color", 8), .Layer => ("Fill layer", 5), .Map => ("Gradient map", 6) }
-    app.tabs[i].document.adjust_all(name, tag_of_all(id * 1_000_000 + part, ids), move changes)
+    let tag = id * 1_000_000 + part
+    if slot == .Fill || slot == .Stroke {
+        let ids = app.tabs[i].shapes_to_paint()
+        app.tabs[i].document.adjust_marks(name, tag_of_all(tag, ids), ids) { mut marks => put_ink(mut marks, slot == .Fill, ink, line) }
+    } else {
+        let next: Option<document.Content> = if app.tabs[i].document.find(id) is .Some(node) { with_own_ink(node.content, slot, ink) } else { .None }
+        let .Some(content) = move next else { return }
+        app.tabs[i].document.adjust(name, tag, .Content { id, content: move content })
+    }
     if is_final { app.tabs[i].document.settle() }
 }
 
-priv fn with_ink(content: document.Content, slot: InkSlot, ink: document.Ink, line: shape.Stroke) -> Option<document.Content> {
-    match slot {
-        .Layer => if content is .Fill(_) { .Some(.Fill(ink.clone())) } else { .None }
-        .Map => if content is .Adjustment(old) && old is .GradientMap { .. } && ink is .Gradient(gradient) { .Some(.Adjustment(.GradientMap { gradient: gradient.clone() })) } else { .None }
-        .Fill | .Stroke => {
-            let .Shape(old) = content else { return .None }
-            let is_fill = slot == .Fill
-            let drawing = old.clone()
-            let others = [mark.clone() for mark in drawing.marks if (mark.kind is .Fill) != is_fill]
-            let before: Option<document.Mark> = .None
-            for mark in drawing.marks { if (mark.kind is .Fill) == is_fill { before = .Some(mark.clone()) } }
-            let marks: Vec<document.Mark> = []
-            // The fill is below the strokes.
-            if !is_fill { for other in others { marks.push(other.clone()) } }
-            if ink != .None {
-                let mark = move before ?? document.Mark { kind: if is_fill { .Fill } else { .Stroke(line.clone()) } }
-                mark.ink = ink.clone()
-                marks.push(move mark)
-            }
-            if is_fill { for other in others { marks.push(other.clone()) } }
-            drawing.marks = move marks
-            .Some(.Shape(move drawing))
-        }
+/// A fill layer or a gradient map with another ink.
+priv fn with_own_ink(content: document.Content, slot: InkSlot, ink: document.Ink) -> Option<document.Content> {
+    match content {
+        .Fill(_) => if slot == .Layer { .Some(.Fill(ink.clone())) } else { .None }
+        .Adjustment(old) => if slot == .Map && old is .GradientMap { .. } && ink is .Gradient(gradient) { .Some(.Adjustment(.GradientMap { gradient: gradient.clone() })) } else { .None }
+        _ => .None
     }
+}
+
+/// Gives the fill or the stroke of a shape this ink. A new stroke looks like `line`.
+priv fn put_ink(mut marks: Vec<document.Mark>, is_fill: bool, ink: document.Ink, line: shape.Stroke) {
+    let own: u64 = 0
+    for mark in marks { if (mark.kind is .Fill) == is_fill { own += 1 } }
+    let place = if is_fill || marks.is_empty() { 0 } else { marks.len() - 1 }
+    // Mostly it is there already, and in its place.
+    if own == 1 && ink != .None && (marks[place].kind is .Fill) == is_fill { marks[place].ink = ink.clone(); return }
+    let next = document.Mark { kind: if is_fill { .Fill } else { .Stroke(line.clone()) } }
+    let others: Vec<document.Mark> = []
+    for mark in move std.mem.take(mut marks) { if (mark.kind is .Fill) == is_fill { next = move mark } else { others.push(move mark) } }
+    if ink != .None { next.ink = ink.clone() }
+    // The fill is below the strokes.
+    if is_fill && ink != .None { marks.push(move next); marks.append_move(move others); return }
+    marks = move others
+    if ink != .None { marks.push(move next) }
 }
 
 /// The items of the menu that is open.

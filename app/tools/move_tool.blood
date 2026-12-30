@@ -40,8 +40,15 @@ priv fn document.Node.touches(node: document.Node, p: shape.Point, reach: f64) -
 /// The frame around the selected nodes, unless there is nothing to transform.
 pub fn Tab.frame(tab: Tab) -> Option<shape.Bounds> {
     if tab.drawn_frame.get() is .Known(frame) { return frame }
-    let bounds = tab.bounds_of(tab.picked)
-    let frame: Option<shape.Bounds> = if bounds.is_nothing() { .None } else { .Some(bounds) }
+    let picked: u64 = 0
+    for id in tab.picked { picked = std.hash.mix64(picked ^ id) }
+    let turn = tab.document.place_turn()
+    let old = tab.kept_frame.get()
+    let frame: Option<shape.Bounds> = if old is .Some(kept) && kept.turn == turn && kept.picked == picked { kept.frame } else {
+        let bounds = tab.bounds_of(tab.picked)
+        if bounds.is_nothing() { .None } else { .Some(bounds) }
+    }
+    tab.kept_frame.set(.Some(KeptFrame { turn, picked, frame }))
     if tab.drawn_frame.get() is .Wanted { tab.drawn_frame.set(.Known(frame)) }
     frame
 }
@@ -62,6 +69,12 @@ pub enum DrawnFrame {
     Wanted
     Known(Option<shape.Bounds>)
 }
+
+/// The last frame that was measured, for as long as the same nodes are selected and none can move.
+@derive(Copy)
+pub struct KeptFrame { turn: u64, picked: u64, frame: Option<shape.Bounds> }
+
+pub fn new_kept_frame() -> std.cell.Cell<Option<KeptFrame>> { std.cell.Cell.new<Option<KeptFrame>>(.None) }
 
 pub fn new_drawn_frame() -> std.cell.Cell<DrawnFrame> { std.cell.Cell.new(DrawnFrame.Unused) }
 

@@ -21,6 +21,8 @@ pub struct Document {
     touched: Vec<Touch> = []
     next_id: u64 = 1
     turn: u64 = 0
+    /// How many of the turns left all nodes where they were.
+    still_turns: u64 = 0
     /// Where each node was when it was last looked at, by its id. It can be somewhere else by now.
     places: Map<u64, Place> = Map.new()
 }
@@ -69,6 +71,8 @@ struct Touch { id: u64, layer: Layer, key: Option<paint.TileKey> }
 pub enum Change {
     Props { id: u64, props: Props }
     Content { id: u64, content: Content }
+    /// The fills and strokes of a shape, without its path.
+    Marks { id: u64, marks: Vec<Mark> }
     Mask { id: u64, mask: Option<LayerMask> }
     /// Adds, changes or removes where a filter shows.
     FilterMask { id: u64, mask_id: u64, mask: Option<LayerMask> }
@@ -170,7 +174,7 @@ priv fn highest_id(nodes: [Node]) -> u64 {
 pub fn Document.without_history(d: Document) -> Document {
     Document {
         name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: d.nodes.clone(), setup: d.setup.clone()
-        patterns: d.patterns.clone(), selection: d.selection.clone(), kept: d.kept.clone(), next_id: d.next_id, turn: d.turn
+        patterns: d.patterns.clone(), selection: d.selection.clone(), kept: d.kept.clone(), next_id: d.next_id, turn: d.turn, still_turns: d.still_turns
     }
 }
 
@@ -251,6 +255,7 @@ pub fn Document.is_inside(d: Document, id: u64, outer: u64) -> bool {
 
 /// Calls `change` with a node, if there is one with that id.
 fn Document.change_node(mut d: Document, id: u64, change: (mut Node) -> ()) -> bool {
+    if d.known_place(id) is .Some(place) && place.parent == 0 { change(mut d.nodes[place.index]); return true }
     // From the node to the top level.
     let way: Vec<u64> = []
     let at = id
@@ -369,12 +374,15 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             let (parent, index) = if changes_base { d.place_of(id)? } else { (0u64, 0u64) }
             if changes_base { d.damage_base(parent, index) }
             d.damage.add(d.reach(id))
+            // Only these decide where it draws.
+            let is_same = if d.find(id) is .Some(node) { node.props.effects == props.effects && node.props.filters == props.filters } else { true }
+            let next: Option<Props> = .Some(move props)
             let old: Option<Props> = .None
             let _ = d.change_node(id) { mut node =>
-                old = .Some(std.mem.replace(mut node.props, props.clone()))
+                if std.mem.take(mut next) is .Some(fresh) { old = .Some(std.mem.replace(mut node.props, move fresh)) }
                 node.revision = turn
             }
-            d.damage.add(d.reach(id))
+            if !is_same { d.damage.add(d.reach(id)) }
             if changes_base { d.damage_base(parent, index) }
             .Some(.Props { id, props: move old? })
         }
@@ -389,6 +397,21 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             }
             d.damage.add(d.reach(id))
             .Some(.Content { id, content: move old? })
+        }
+        .Marks { id, marks } => {
+            d.touched.push(Touch { id, layer: .Content, key: .None })
+            d.damage.add(d.reach(id))
+            let next: Option<Vec<Mark>> = .Some(move marks)
+            let old: Option<Vec<Mark>> = .None
+            let is_same = true
+            d.change_marks(id, turn) { mut now =>
+                if std.mem.take(mut next) is .Some(fresh) {
+                    is_same = stroke_reach(now) == stroke_reach(fresh)
+                    old = .Some(std.mem.replace(mut now, move fresh))
+                }
+            }
+            if !is_same { d.damage.add(d.reach(id)) }
+            .Some(.Marks { id, marks: move old? })
         }
         .Mask { id, mask } => {
             d.touched.push(Touch { id, layer: .Mask, key: .None })
@@ -748,13 +771,22 @@ pub fn Document.adjust(mut d: Document, name: str, tag: u64, move change: Change
 /// `adjust` with changes of several nodes. Those with the same `tag` have to change the same nodes.
 pub fn Document.adjust_all(mut d: Document, name: str, tag: u64, move changes: Vec<Change>) {
     d.commit()
-    let count = d.history.done.len()
-    let joins = count > 0 && d.history.done[count - 1].tag == tag && d.history.undone.is_empty()
+    let joins = d.joins(tag)
     let backs: Vec<Change> = []
     for change in move changes { if d.apply(move change) is .Some(back) { backs.push(move back) } }
-    if backs.is_empty() { return }
+    if !backs.is_empty() { d.join_step(name, tag, joins, move backs) }
+}
+
+/// Whether a change with `tag` belongs to the last step.
+fn Document.joins(d: Document, tag: u64) -> bool {
+    let count = d.history.done.len()
+    count > 0 && d.history.done[count - 1].tag == tag && d.history.undone.is_empty()
+}
+
+/// Makes a step of changes that were applied, or lets the last one have them.
+fn Document.join_step(mut d: Document, name: str, tag: u64, joins: bool, move backs: Vec<Change>) {
     // The step already knows how to get back to before the first change.
-    if joins { d.history.done[count - 1].number = d.history.next_position(); return }
+    if joins { d.history.done[d.history.done.len() - 1].number = d.history.next_position(); return }
     d.history.push(Step { name: name.clone(), changes: move backs, tag })
 }
 

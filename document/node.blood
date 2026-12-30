@@ -186,7 +186,7 @@ pub fn Drawing.bounds(d: Drawing) -> shape.Bounds {
 }
 
 /// How far strokes go past the path that they are on.
-priv fn stroke_reach(marks: [Mark]) -> f64 {
+fn stroke_reach(marks: [Mark]) -> f64 {
     let reach: f64 = 0.0
     for mark in marks { if mark.is_visible && mark.kind is .Stroke(stroke) { reach = std.num.max(reach, stroke.reach()) } }
     reach

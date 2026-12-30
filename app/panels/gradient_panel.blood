@@ -44,7 +44,7 @@ priv fn paint_stops(stops: [bloodyui.GradientStop], old: paint.Gradient) -> Vec<
     out
 }
 
-fn App.update_gradient(mut app: App, slot: InkSlot, event: bloodyui.GradientEvent) {
+fn App.update_gradient(mut app: App, slot: InkSlot, event: bloodyui.GradientEvent) needs { std.tasks.Tasks } {
     let .Some(.Gradient(old)) = app.ink_in(slot) else { return }
     if app.panels.gradient_slot != slot { app.panels.gradient_slot = slot; app.panels.gradient = bloodyui.GradientEditorState {} }
     let (stops, is_final): (Vec<bloodyui.GradientStop>, bool) = match app.panels.gradient.update(event, ui_stops(old)) {

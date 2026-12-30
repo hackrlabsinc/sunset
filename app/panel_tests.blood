@@ -91,3 +91,41 @@ test "a locked shape only changes by itself" {
         assert inks(app, ids[0], true) == [red.clone()]
     }
 }
+
+test "the frame is kept while colors change, but not when something moves" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (app, ids) = app_with_shapes()
+        let first = app.tabs[0].frame()
+        app.set_ink(.Fill, .Solid(paint.WHITE), true)
+        app.set_field(.Opacity, 50.0, true)
+        assert app.tabs[0].frame() == first
+        app.tabs[0].document.begin("Move")
+        app.tabs[0].document.transform([ids[3]], shape.Matrix.moving(shape.at(30.0, 0.0)), true, true)
+        app.tabs[0].document.commit()
+        assert app.tabs[0].frame() == .Some(shape.Bounds.of(10.0, 10.0, 140.0, 20.0))
+        assert app.tabs[0].document.undo() && app.tabs[0].frame() == first
+        app.tabs[0].pick([ids[1]])
+        assert app.tabs[0].frame() == .Some(shape.Bounds.of(40.0, 10.0, 20.0, 20.0))
+    }
+}
+
+test "a drag of a color or a stroke is one step, and undo gives back each shape its own" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let (app, ids) = app_with_shapes()
+        let steps = app.tabs[0].document.history.done.len()
+        app.set_field(.Stroke(0), 3.0, false)
+        app.set_field(.Stroke(0), 5.0, true)
+        assert app.tabs[0].document.history.done.len() == steps + 1
+        assert strokes(app, ids[0]) == [5.0f64] && strokes(app, ids[1]).is_empty() && strokes(app, ids[2]) == [70.0f64] && strokes(app, ids[3]) == [5.0f64]
+        app.set_ink(.Fill, .Solid(paint.WHITE), false)
+        app.set_ink(.Fill, .None, false)
+        app.set_ink(.Fill, .Solid(paint.WHITE), true)
+        assert app.tabs[0].document.history.done.len() == steps + 2
+        assert inks(app, ids[0], true) == [document.Ink.Solid(paint.WHITE)]
+        // The fill is below the stroke again.
+        assert app.tabs[0].document.find(ids[0]) is .Some(node) && node.content is .Shape(drawing) && drawing.marks[0].kind is .Fill
+        assert app.tabs[0].document.undo() && inks(app, ids[0], true) == [document.Ink.Solid(paint.BLACK)]
+        assert app.tabs[0].document.undo() && strokes(app, ids[0]) == [10.0f64] && strokes(app, ids[3]) == [100.0f64]
+        assert app.tabs[0].document.redo() && strokes(app, ids[3]) == [5.0f64]
+    }
+}

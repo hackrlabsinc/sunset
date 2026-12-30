@@ -153,7 +153,7 @@ priv fn Dice.paint(mut d: Dice, mut on: Document, id: u64) {
 /// Makes one or more changes, and returns what they are called.
 priv fn Dice.change(mut d: Dice, mut on: Document) -> str needs { lettering.Native, std.tasks.Tasks } {
     let id = d.node(on)
-    let kind = d.below(26)
+    let kind = d.below(28)
     // Some changes are parts of a step that stays open, and may be taken back.
     let is_whole = !on.is_open() || d.hits(30)
     if is_whole { on.begin("Step") }
@@ -189,6 +189,18 @@ priv fn Dice.change(mut d: Dice, mut on: Document) -> str needs { lettering.Nati
         22 => { let _ = if d.hits(50) { on.group([id, d.node(on)], "Group") } else { on.make_smart([id]) }; "group" }
         23 => if d.hits(50) { let _ = on.ungroup([id, d.node(on)]); "ungroup" } else { on.reorder([id, d.node(on)], [Order.ToFront, .Forward, .Backward, .ToBack][d.below(4)]); "reorder" }
         24 => { on.change(.Size { width: WIDTH + d.below(60), height: HEIGHT - d.below(40) }); "size" }
+        25 => {
+            let opacity = d.share().to_f32()
+            on.adjust_props("Opacity", 1 + d.below(2), [id, d.node(on)]) { mut props => props.opacity = opacity }
+            "adjust opacity"
+        }
+        26 => {
+            let marks = d.marks()
+            // Mostly there are few shapes, so all of them change.
+            let ids = [id for (id, _) in on.flat()]
+            on.adjust_marks("Marks", 3, ids) { mut now => now = marks.clone() }
+            "adjust marks"
+        }
         _ => { let m = d.matrix(); on.change(.Matrix { id, matrix: m }); "matrix" }
     }
     if on.is_open() && d.hits(60) { on.commit() }
