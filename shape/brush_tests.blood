@@ -1,0 +1,65 @@
+namespace shape
+
+test "a flat pen is thin along its angle" {
+    let pen = Calligraphy { size: 10.0, angle: 0.0, roundness: 0.2 }
+    let down = pen.expand(line(at(50.0, 0.0), at(50.0, 100.0)))
+    let across = pen.expand(line(at(0.0, 50.0), at(100.0, 50.0)))
+    let tip = std.f64.PI * 5.0 * 1.0
+    assert is_close(down.area(), 1000.0 + tip, 0.05) && is_close(across.area(), 200.0 + tip, 0.05)
+    assert is_close(down.bounds().width(), 10.0, 0.001) && is_close(across.bounds().height(), 2.0, 0.001)
+}
+
+test "scattered copies keep their distance" {
+    let places = Scatter { spacing: Spread { least: 10.0, most: 10.0 } }.places(line(at(0.0, 0.0), at(0.0, 50.0)), at(5.0, 5.0))
+    assert places.len() == 6 && places[2].apply(at(5.0, 5.0)).distance(at(0.0, 20.0)) < 0.0001
+    // They turn with the line.
+    assert places[2].apply(at(6.0, 5.0)).distance(at(0.0, 21.0)) < 0.0001
+    let loose = Scatter { spacing: Spread { least: 5.0, most: 15.0 }, size: Spread { least: 0.5, most: 2.0 }, offset: Spread { least: -3.0, most: 3.0 }, is_turned: false, seed: 4 }
+    let path = line(at(0.0, 0.0), at(1000.0, 0.0))
+    let found = loose.places(path, at(0.0, 0.0))
+    assert found == loose.places(path, at(0.0, 0.0)) && found.len() > 80 && found.len() < 125
+    for m in found { assert std.f64.abs(m.f) <= 3.0 && m.a >= 0.5 && m.a <= 2.0 && m.b == 0.0 }
+}
+
+test "a drawing follows a line" {
+    let art = box(0.0, 0.0, 10.0, 4.0)
+    let brush = ArtBrush { bounds: art.bounds() }
+    let straight = brush.expand(art, line(at(10.0, 10.0), at(110.0, 10.0)).contours[0], 0.01)
+    assert is_close(straight.area(), 400.0, 0.01) && straight.anchor_count() == 4
+    assert is_close(ArtBrush { fit: .Scale, ..brush }.expand(art, line(at(10.0, 10.0), at(110.0, 10.0)).contours[0], 0.01).area(), 4000.0, 0.01)
+    let bow = arc(Bounds.of(0.0, 0.0, 200.0, 200.0), 0.0, std.f64.PI, .Open).contours[0].clone()
+    let bent = brush.expand(art, bow, 0.005)
+    assert is_close(bent.area(), std.f64.PI * 0.5 * (102.0 * 102.0 - 98.0 * 98.0), 0.5)
+    // Around a corner, it stays in one piece without crossing itself.
+    let corner = Contour { anchors: [Anchor.corner(at(0.0, 0.0)), Anchor.corner(at(50.0, 0.0)), Anchor.corner(at(50.0, 50.0))] }
+    let turned = brush.expand(art, corner, 0.01)
+    assert turned.cleaned(.NonZero).contours.len() == 1 && is_close(turned.area(), 400.0, 10.0)
+}
+
+test "guides keep the ends of a drawing" {
+    let art = box(0.0, 0.0, 10.0, 4.0)
+    // A mark at the end of the head.
+    art.append(line(at(2.0, 0.0), at(2.0, 4.0)))
+    let out = ArtBrush { bounds: Bounds.of(0.0, 0.0, 10.0, 4.0), fit: .Guides { start: 0.2, end: 0.8 } }.expand(art, line(at(0.0, 0.0), at(100.0, 0.0)).contours[0], 0.01)
+    assert is_close(out.contours[1].anchors[0].point.x, 2.0, 0.0001) && is_close(out.contours[0].bounds().width(), 100.0, 0.0001)
+}
+
+test "patterns fill lines with whole tiles" {
+    let tile = box(1.0, 0.0, 8.0, 4.0)
+    let brush = PatternBrush { side: tile.clone(), bounds: Bounds.of(0.0, 0.0, 10.0, 4.0) }
+    let out = brush.expand(line(at(0.0, 0.0), at(96.0, 0.0)).contours[0], 0.01)
+    assert out.contours.len() == 10 && is_close(out.area(), 0.8 * 96.0 * 4.0, 0.01)
+    let round = brush.expand(disc(50.0, 50.0, 40.0).contours[0], 0.01)
+    assert round.contours.len() == 25
+    // With corner tiles, the sides stop before the corners.
+    let framed = PatternBrush { side: tile.clone(), bounds: Bounds.of(0.0, 0.0, 10.0, 4.0), corner: .Some(box(0.0, 0.0, 4.0, 4.0)) }
+    let frame = framed.expand(box(0.0, 0.0, 44.0, 44.0).contours[0], 0.01)
+    assert frame.contours.len() == 20 && is_close(frame.area(), 4.0 * (4.0 * 32.0 + 16.0), 0.01)
+}
+
+test "profiles flip" {
+    let points = WidthPreset.Drop.points()
+    let back = flip_profile(points, true)
+    assert is_near(back[1].at, 0.2) && back[1].left == 1.0 && flip_profile(back, true).len() == 3
+    assert flip_profile(WidthPreset.Blade.points(), false)[1].right == 1.0
+}

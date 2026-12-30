@@ -125,7 +125,7 @@ pub struct Ruler {
     pub is_closed: bool
 }
 
-priv const MARKS: u64 = 16
+const MARKS: u64 = 16
 
 pub fn Ruler.of(c: Contour) -> Ruler {
     let curves = c.curves()

@@ -1,0 +1,240 @@
+/// Lines that are drawn with more than a round pen.
+namespace shape
+
+/// A pen with an oval tip.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Calligraphy {
+    pub size: f64 = 10.0
+    /// The turn of the tip in radians.
+    pub angle: f64 = 0.0
+    /// The height of the tip as a share of its width. 1 is a circle.
+    pub roundness: f64 = 0.3
+}
+
+/// The area that the tip passes over.
+pub fn Calligraphy.expand(c: Calligraphy, path: Path) -> Path {
+    // Where the tip is a circle, this is a round stroke.
+    let tip = Matrix.scaling(1.0, std.num.clamp(c.roundness, 0.01, 1.0)).then(Matrix.turning(c.angle))
+    let .Some(back) = tip.inverse() else { return Path {} }
+    Stroke { width: c.size, cap: .Round, join: .Round }.expand(path.transformed(back)).transformed(tip)
+}
+
+/// The least and the most of a random choice.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spread { pub least: f64, pub most: f64 }
+
+priv fn Spread.pick(s: Spread, mut r: std.rand.Rng) -> f64 { s.least + (s.most - s.least) * r.unit() }
+
+/// Copies of something along a path.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Scatter {
+    /// From one copy to the next, in pixels.
+    pub spacing: Spread = Spread { least: 20.0, most: 20.0 }
+    /// 1 is the original size.
+    pub size: Spread = Spread { least: 1.0, most: 1.0 }
+    /// How far to the side, in pixels.
+    pub offset: Spread = Spread { least: 0.0, most: 0.0 }
+    /// In radians.
+    pub angle: Spread = Spread { least: 0.0, most: 0.0 }
+    /// Whether copies turn with the path.
+    pub is_turned: bool = true
+    pub seed: u64 = 0
+}
+
+/// The transforms of all copies of something whose middle is at `middle`.
+pub fn Scatter.places(s: Scatter, path: Path, middle: Point) -> Vec<Matrix> {
+    let r = std.rand.seeded(s.seed)
+    let out: Vec<Matrix> = []
+    for contour in path.contours {
+        let ruler = Ruler.of(contour)
+        let along: f64 = 0.0
+        // The end of a closed line is its start.
+        let last = if contour.is_closed { ruler.length - 0.001 } else { ruler.length + 0.000001 }
+        while along <= last && out.len() < 100000 {
+            let .Some(place) = ruler.place_at(along) else { break }
+            let size = s.size.pick(mut r)
+            let turn = s.angle.pick(mut r) + if s.is_turned { std.f64.atan2(place.ahead.y, place.ahead.x) } else { 0.0 }
+            let to = place.point.plus(place.ahead.turned().times(s.offset.pick(mut r)))
+            out.push(Matrix.moving(middle.times(-1.0)).then(Matrix.scaling(size, size)).then(Matrix.turning(turn)).then(Matrix.moving(to)))
+            along += std.num.max(s.spacing.pick(mut r), 0.1)
+        }
+    }
+    out
+}
+
+/// How a drawing is made as long as the line it follows.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrushFit {
+    /// Only its length changes.
+    Stretch
+    /// Its width changes as much as its length.
+    Scale
+    /// Its ends keep their shape. `start` and `end` are shares of its length, and only what is
+    /// between them stretches.
+    Guides { start: f64, end: f64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ArtBrush {
+    /// The part of the drawing that goes from the start to the end of the line, and up to its sides.
+    pub bounds: Bounds
+    pub fit: BrushFit = .Stretch
+    /// The width as a share of the original.
+    pub scale: f64 = 1.0
+    /// Goes from the end to the start.
+    pub is_reversed: bool = false
+    /// Swaps both sides.
+    pub is_flipped: bool = false
+}
+
+/// Bends a drawing along a line. Its left side is at the start.
+pub fn ArtBrush.expand(b: ArtBrush, art: Path, along: Contour, tolerance: f64) -> Path {
+    let ruler = Ruler.of(along)
+    let (width, height) = (b.bounds.width(), b.bounds.height())
+    if ruler.length <= 0.0 || width <= 0.0 { return Path {} }
+    let across = b.scale * (if b.fit == .Scale { ruler.length / width } else { 1.0 }) * if b.is_flipped { -1.0 } else { 1.0 }
+    let middle = b.bounds.center().y
+    let calm = std.f64.abs(across) * height * 0.5
+    art.mapped(tolerance) { p =>
+        let share = (p.x - b.bounds.left) / width
+        let place = b.fit.place(share, width * std.f64.abs(across), ruler.length)
+        ruler.beside(if b.is_reversed { ruler.length - place } else { place }, (p.y - middle) * across, calm)
+    }
+}
+
+/// How far along a line of this length a share of the drawing goes. `width` is how long the
+/// drawing would be without stretching.
+priv fn BrushFit.place(f: BrushFit, share: f64, width: f64, length: f64) -> f64 {
+    let .Guides { start, end } = f else { return share * length }
+    // Ends that don't fit get shorter together.
+    let ends = (start + 1.0 - end) * width
+    let by = if ends > length { length / ends } else { 1.0 }
+    let (first, last) = (start * width * by, length - (1.0 - end) * width * by)
+    if share <= start { share * width * by } else if share >= end { length - (1.0 - share) * width * by } else { first + (last - first) * (share - start) / (end - start) }
+}
+
+/// The place `away` to the side of a line. Corners turn over a length of `calm`, so that what
+/// follows them doesn't tear. Past the ends, it goes on straight.
+fn Ruler.beside(r: Ruler, distance: f64, away: f64, calm: f64) -> Point {
+    let .Some(place) = r.place_at(distance) else { return Point {} }
+    let point = place.point
+    let ahead = place.ahead
+    if !r.is_closed && (distance < 0.0 || distance > r.length) { point = point.plus(ahead.times(distance - std.num.clamp(distance, 0.0, r.length))) }
+    if r.has_corner_near(distance, calm) {
+        // Closer to the ends, there is less to turn over.
+        let reach = if r.is_closed { calm } else { std.num.max(std.num.min(calm, std.num.min(distance, r.length - distance)), 0.0) }
+        if reach > 0.0001 && r.place_at(distance - reach) is .Some(before) && r.place_at(distance + reach) is .Some(after) {
+            let along = after.point.minus(before.point)
+            if along.length() > 0.0001 { ahead = along.unit() }
+        }
+    }
+    point.plus(ahead.turned().times(away))
+}
+
+/// Whether the line turns sharply between two curves at most `reach` away.
+priv fn Ruler.has_corner_near(r: Ruler, distance: f64, reach: f64) -> bool {
+    let count = r.curves.len()
+    for i in 0..count {
+        if i == 0 && !r.is_closed { continue }
+        let off = std.f64.abs(distance - r.marks[i * MARKS])
+        if r.is_closed { off = std.num.min(off, r.length - off) }
+        if off <= reach && turn_between(r.curves[(i + count - 1) % count], r.curves[i]) > 0.05 { return true }
+    }
+    false
+}
+
+/// The tiles of a border. Each of them is a drawing with its bounds, and goes from left to right.
+pub struct PatternBrush {
+    pub side: Path
+    pub bounds: Bounds
+    /// Drawn at the first end of an open line, instead of a side tile.
+    pub start: Option<Path> = .None
+    pub end: Option<Path> = .None
+    /// Drawn at sharp corners. It is as wide and as high as the side is high, and turned to the
+    /// middle of the corner.
+    pub corner: Option<Path> = .None
+    pub scale: f64 = 1.0
+    /// Between tiles, as a share of their width.
+    pub gap: f64 = 0.0
+}
+
+/// Repeats tiles along a line. They stretch a little, so that a whole number of them fits.
+pub fn PatternBrush.expand(b: PatternBrush, along: Contour, tolerance: f64) -> Path {
+    let out = Path {}
+    let curves = along.solid_curves()
+    if curves.is_empty() || b.bounds.width() <= 0.0 { return out }
+    let half = b.bounds.height() * b.scale * 0.5
+    let is_corner: Vec<bool> = [(i > 0 || along.is_closed) && turn_between(curves[(i + curves.len() - 1) % curves.len()], curves[i]) > CORNER for i in 0..curves.len()]
+    let first = is_corner.find_index({ (is_sharp: bool) -> bool => is_sharp })
+    // A closed line without corners is one run that ends where it starts.
+    if first is .None || (!along.is_closed && b.corner is .None) { b.add_run(curves, along.is_closed && first is .None, 0.0, 0.0, true, true, tolerance, mut out); return out }
+    let start = if along.is_closed { first ?? 0 } else { 0 }
+    let run: Vec<Cubic> = []
+    for k in 0..curves.len() {
+        let i = (start + k) % curves.len()
+        run.push(curves[i])
+        let next = (i + 1) % curves.len()
+        let is_last = k + 1 == curves.len()
+        if !is_last && !is_corner[next] { continue }
+        let (has_before, has_after) = (along.is_closed || k + 1 > run.len(), along.is_closed || !is_last)
+        let room = if b.corner is .Some(_) { half } else { 0.0 }
+        b.add_run(run, false, if has_before { room } else { 0.0 }, if has_after { room } else { 0.0 }, !has_before, !has_after, tolerance, mut out)
+        if has_after { b.add_corner_tile(curves[i], curves[next], mut out) }
+        run.clear()
+    }
+    out
+}
+
+priv fn PatternBrush.add_corner_tile(b: PatternBrush, before: Cubic, after: Cubic, mut out: Path) {
+    let .Some(tile) = b.corner else { return }
+    let ahead = before.slope(1.0).unit().plus(after.slope(0.0).unit()).unit()
+    let bounds = tile.bounds()
+    let size = b.bounds.height() * b.scale / std.num.max(bounds.height(), 0.000001)
+    out.append(tile.transformed(Matrix.moving(bounds.center().times(-1.0)).then(Matrix.scaling(size, size)).then(Matrix { a: ahead.x, b: ahead.y, c: -ahead.y, d: ahead.x, e: before.d.x, f: before.d.y })))
+}
+
+/// Fills connected curves with tiles, with some room left at both ends.
+priv fn PatternBrush.add_run(b: PatternBrush, curves: [Cubic], is_closed: bool, before: f64, after: f64, has_start: bool, has_end: bool, tolerance: f64, mut out: Path) {
+    let ruler = Ruler.of(Contour.from_curves(curves, is_closed))
+    let room = ruler.length - before - after
+    let step = b.bounds.width() * b.scale * (1.0 + b.gap)
+    if room <= step * 0.25 || step <= 0.0 { return }
+    let count = std.num.clamp(std.f64.round(room / step), 1.0, 100000.0).to_u64()
+    let long = room / count.to_f64()
+    let middle = b.bounds.center().y
+    for i in 0..count {
+        let tile = if i == 0 && has_start && !is_closed && b.start is .Some(first) { first.clone() } else if i + 1 == count && has_end && !is_closed && b.end is .Some(last) { last.clone() } else { b.side.clone() }
+        let from = before + long * i.to_f64()
+        out.append(tile.mapped(tolerance) { p =>
+            let share = (p.x - b.bounds.left) / b.bounds.width()
+            ruler.beside(from + share * long / (1.0 + b.gap), (p.y - middle) * b.scale, b.bounds.height() * b.scale * 0.5)
+        })
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WidthPreset { Uniform, Lens, Taper, TaperStart, Waist, Drop, Wave, Blade }
+
+/// The same width on both sides.
+priv fn even(at: f64, width: f64) -> WidthPoint { WidthPoint { at, left: width, right: width } }
+
+/// The widths of a preset, to use as the profile of a stroke.
+pub fn WidthPreset.points(p: WidthPreset) -> Vec<WidthPoint> {
+    match p {
+        .Uniform => []
+        .Lens => [even(0.0, 0.0), even(0.5, 1.0), even(1.0, 0.0)]
+        .Taper => [even(0.0, 1.0), even(1.0, 0.0)]
+        .TaperStart => [even(0.0, 0.0), even(1.0, 1.0)]
+        .Waist => [even(0.0, 1.0), even(0.5, 0.2), even(1.0, 1.0)]
+        .Drop => [even(0.0, 0.0), even(0.8, 1.0), even(1.0, 0.0)]
+        .Wave => [even(0.0, 0.3), even(0.25, 1.0), even(0.5, 0.3), even(0.75, 1.0), even(1.0, 0.3)]
+        // Only one side of it swells.
+        .Blade => [WidthPoint { at: 0.0, left: 0.0, right: 0.0 }, WidthPoint { at: 0.4, left: 1.0, right: 0.0 }, WidthPoint { at: 1.0, left: 0.0, right: 0.0 }]
+    }
+}
+
+/// Mirrors a profile along the line, or to its other side.
+pub fn flip_profile(points: [WidthPoint], is_along: bool) -> Vec<WidthPoint> {
+    if !is_along { return [WidthPoint { at: point.at, left: point.right, right: point.left } for point in points] }
+    [WidthPoint { at: 1.0 - points[points.len() - 1 - i].at, left: points[points.len() - 1 - i].left, right: points[points.len() - 1 - i].right } for i in 0..points.len()]
+}
