@@ -68,8 +68,14 @@ test "what is kept opens as the document was at that time" (seed: u64) {
         // How the document was each time that an index could be made of it.
         let past: Map<u64, document.Document> = Map.new()
         let _ = past.put(d.turn, d.copied())
+        let by_position: Map<u64, document.Document> = Map.new()
         for step in 0..60 {
             if dice.below(3) == 0 { dice.change(mut d); let _ = past.put(d.turn, d.copied()) }
+            if dice.below(2) == 0 { let _ = d.pack_history(1 + dice.below(6)) }
+            // The same position always stands for the same content, or closing would lose changes.
+            if !d.is_open() {
+                if by_position.get_view(d.history.position) is .Some(then) { assert is_same_work(then, d) } else { let _ = by_position.put(d.history.position, d.copied()) }
+            }
             let before = f.files.keys_view().to_vec()
             let is_done = f.step(mut kept, d)?
             // A file that couldn't be written.
@@ -85,6 +91,7 @@ test "what is kept opens as the document was at that time" (seed: u64) {
                 d = move opened
                 kept = move again
                 past = Map.new()
+                by_position = Map.new()
                 let _ = past.put(d.turn, d.copied())
                 f.turn = d.turn
             }

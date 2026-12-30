@@ -236,6 +236,9 @@ test "a cache in use shows the same as a new one after any change" (seed: u64) {
             let names: Vec<str> = []
             // Several changes can come between two frames.
             for _ in 0..1 + dice.below(2) * dice.below(3) { names.push(dice.change(mut d)) }
+            // Old steps get packed between frames, sometimes only in part.
+            if dice.hits(40) { let _ = d.pack_history(1 + dice.below(6)) }
+            if dice.hits(10) { d.ready_history() }
             let is_zoomed = dice.hits(10)
             let wrong = ""
             if is_zoomed { scale = scales[dice.below(4)] }

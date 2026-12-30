@@ -70,6 +70,7 @@ test "the window shows the document as it is after any change" (seed: u64) {
         let part = ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 260.0 }
         for step in 0..12 {
             for _ in 0..dice.below(3) { dice.change(mut tab.document) }
+            if dice.below(2) == 0 { let _ = tab.document.pack_history(1 + dice.below(8)) }
             if dice.below(6) == 0 { ratio = RATIOS[dice.below(6)] }
             if dice.below(4) == 0 { part.x = dice.below(400).to_f32(); part.y = dice.below(300).to_f32() }
             // The rest of a frame can wait while the document changes again.
