@@ -103,8 +103,7 @@ priv fn Tab.mask_with_front(mut tab: Tab, title: str, ids: [u64]) -> Option<str>
     tab.document.begin(title)
     let group = tab.document.take_id()
     let (parent, index) = tab.document.place_of(others[0]) ?? (0, 0)
-    tab.document.change(.Insert { parent, index, node: document.Node { id: group, props: document.Props { name: "Masked", vector_mask: .Some(document.VectorMask { path: drawing.path.clone() }) }, content: .Group } })
-    for k in 0..others.len() { tab.document.change(.Move { id: others[k], parent: group, index: k }) }
+    tab.document.put_in_group(parent, index, document.Node { id: group, props: document.Props { name: "Masked", vector_mask: .Some(document.VectorMask { path: drawing.path.clone() }) }, content: .Group }, others)
     tab.document.change(.Remove { id: front })
     tab.document.commit()
     tab.pick([group])
@@ -135,9 +134,10 @@ priv fn Tab.make_compound(mut tab: Tab, title: str) -> Option<str> {
     let path = shape.Path {}
     for (_, drawing) in shapes { path.append(drawing.path.clone()) }
     let (back, first) = shapes[0].clone()
-    let changes: Vec<document.Change> = [.Content { id: back, content: .Shape(document.Drawing { path: move path, rule: .EvenOdd, marks: first.marks.clone() }) }]
-    for k in 1..shapes.len() { changes.push(.Remove { id: shapes[k].0 }) }
-    tab.document.make(title, move changes)
+    tab.document.begin(title)
+    tab.document.change(.Content { id: back, content: .Shape(document.Drawing { path: move path, rule: .EvenOdd, marks: first.marks.clone() }) })
+    tab.document.remove_all([shapes[k].0 for k in 1..shapes.len()])
+    tab.document.commit()
     tab.pick([back])
     .None
 }
@@ -150,12 +150,14 @@ priv fn Tab.release_compound(mut tab: Tab, title: str) -> Option<str> {
         if drawing.path.contours.len() < 2 { ids.push(id); continue }
         let (parent, index) = tab.document.place_of(id) ?? (0, 0)
         tab.document.change(.Remove { id })
-        for k in 0..drawing.path.contours.len() {
+        let parts: Vec<document.Node> = []
+        for contour in drawing.path.contours {
             let next = tab.document.take_id()
-            let content = document.Drawing { path: shape.Path.of(drawing.path.contours[k].clone()), marks: drawing.marks.clone() }
-            tab.document.change(.Insert { parent, index: index + k, node: document.Node { id: next, props: document.Props { name: "Shape" }, content: .Shape(move content) } })
+            let content = document.Drawing { path: shape.Path.of(contour.clone()), marks: drawing.marks.clone() }
+            parts.push(document.Node { id: next, props: document.Props { name: "Shape" }, content: .Shape(move content) })
             ids.push(next)
         }
+        tab.document.insert_all(parent, index, move parts)
     }
     let is_done = tab.document.open_changes() > 0
     tab.document.commit()

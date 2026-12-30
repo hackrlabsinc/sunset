@@ -91,16 +91,18 @@ priv fn Tab.combine_shapes(mut tab: Tab, command: PathCommand, shapes: [(u64, do
     let (front, _) = shapes[shapes.len() - 1]
     let (parent, index) = tab.document.place_above(.Some(front))
     let ids: Vec<u64> = []
+    let made: Vec<document.Node> = []
     for piece in pieces {
         if piece.path.contours.is_empty() { continue }
         let (source, drawing) = shapes[piece.source]
         let props = if tab.document.find(source) is .Some(node) { node.props.clone() } else { document.Props {} }
         let id = tab.document.take_id()
         let next = document.Drawing { path: piece.path.clone(), rule: .NonZero, live: .None, marks: drawing.marks.clone() }
-        tab.document.change(.Insert { parent, index: index + ids.len(), node: document.Node { id, props: move props, content: .Shape(move next) } })
+        made.push(document.Node { id, props: move props, content: .Shape(move next) })
         ids.push(id)
     }
-    for (id, _) in shapes { tab.document.change(.Remove { id }) }
+    tab.document.insert_all(parent, index, move made)
+    tab.document.remove_all([id for (id, _) in shapes])
     tab.document.commit()
     tab.pick(ids)
 }

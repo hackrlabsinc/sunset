@@ -159,7 +159,7 @@ priv fn Dice.change(mut d: Dice, mut on: Document) -> str needs { lettering.Nati
     if is_whole { on.begin("Step") }
     let name = match kind {
         0 | 1 | 2 => { d.insert(mut on, 0); "insert" }
-        3 => { on.change(.Remove { id }); "remove" }
+        3 => { if d.hits(50) { on.remove_all([id, d.node(on), d.node(on)]) } else { on.change(.Remove { id }) }; "remove" }
         4 => { on.change(.Move { id, parent: d.group(on), index: d.below(6) }); "move" }
         5 | 6 => {
             if on.find(id) is .Some(node) { let next = d.props(node.filter_masks); on.change(.Props { id, props: move next }) }
@@ -185,9 +185,9 @@ priv fn Dice.change(mut d: Dice, mut on: Document) -> str needs { lettering.Nati
         18 => { if d.hits(50) { on.rewind() } else { on.cancel() }; "rewind" }
         19 => { for _ in 0..1 + d.below(4) { let _ = on.undo() }; "undo" }
         20 => { for _ in 0..1 + d.below(4) { let _ = on.redo() }; "redo" }
-        21 => { let _ = on.copy_in_place([id]); "copy" }
+        21 => { let _ = if d.hits(50) { on.copy_in_place([id, d.node(on)]) } else { on.copy_moved([id], [d.matrix(), d.matrix()]) }; "copy" }
         22 => { let _ = if d.hits(50) { on.group([id, d.node(on)], "Group") } else { on.make_smart([id]) }; "group" }
-        23 => { let _ = on.ungroup([id]); "ungroup" }
+        23 => if d.hits(50) { let _ = on.ungroup([id, d.node(on)]); "ungroup" } else { on.reorder([id, d.node(on)], [Order.ToFront, .Forward, .Backward, .ToBack][d.below(4)]); "reorder" }
         24 => { on.change(.Size { width: WIDTH + d.below(60), height: HEIGHT - d.below(40) }); "size" }
         _ => { let m = d.matrix(); on.change(.Matrix { id, matrix: m }); "matrix" }
     }

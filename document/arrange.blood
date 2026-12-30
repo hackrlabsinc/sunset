@@ -38,25 +38,13 @@ pub fn Document.transform(mut d: Document, ids: [u64], m: shape.Matrix, scales_s
 pub fn Document.with_children(d: Document, ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
     let known: Set<u64> = Set.new()
-    let inside: Map<u64, Vec<u64>> = Map.new()
-    note_inside(d.nodes, set_of(ids), mut inside)
     for id in ids {
-        for one in inside.get_cloned(id) ?? [] { if known.insert(one) { out.push(one) } }
+        let .Some(node) = d.find(id) else { continue }
+        let inside: Vec<u64> = []
+        add_ids(node, mut inside)
+        for one in inside { if known.insert(one) { out.push(one) } }
     }
     out
-}
-
-/// Lists each of the `wanted` nodes with all in it. A search for each one would go through the whole
-/// document every time.
-priv fn note_inside(nodes: [Node], wanted: Set<u64>, mut out: Map<u64, Vec<u64>>) {
-    for node in nodes {
-        if wanted.contains(node.id) {
-            let list: Vec<u64> = []
-            add_ids(node, mut list)
-            out.insert(node.id, move list)
-        }
-        note_inside(node.children, wanted, mut out)
-    }
 }
 
 priv fn add_ids(node: Node, mut out: Vec<u64>) {
@@ -132,24 +120,97 @@ pub fn Document.group(mut d: Document, ids: [u64], title: str) -> Option<u64> {
     let id = d.take_id()
     let (parent, index) = d.place_above(.Some(list[list.len() - 1]))
     d.begin("Group")
-    d.change(.Insert { parent, index, node: Node { id, props: Props { name: title.clone(), blend: .PassThrough }, content: .Group } })
-    for i in 0..list.len() { d.change(.Move { id: list[i], parent: id, index: i }) }
+    d.put_in_group(parent, index, Node { id, props: Props { name: title.clone(), blend: .PassThrough }, content: .Group }, list)
     d.commit()
     .Some(id)
+}
+
+/// Adds a group in the open step, and moves nodes into it.
+pub fn Document.put_in_group(mut d: Document, parent: u64, index: u64, move group: Node, ids: [u64]) {
+    let lists = Lists {}
+    lists.insert(d, parent, index, [group.id])
+    lists.remove(d, ids)
+    lists.ids.insert(group.id, ids.to_vec())
+    d.change(lists.change([move group]))
+}
+
+/// Adds nodes next to each other in the open step.
+pub fn Document.insert_all(mut d: Document, parent: u64, index: u64, move nodes: Vec<Node>) {
+    if nodes.is_empty() || d.nodes_in(parent) is .None { return }
+    let lists = Lists {}
+    lists.insert(d, parent, index, [node.id for node in nodes])
+    d.change(lists.change(move nodes))
+}
+
+/// Takes nodes out in the open step.
+pub fn Document.remove_all(mut d: Document, ids: [u64]) {
+    let lists = Lists {}
+    lists.remove(d, d.outermost(ids))
+    d.change(lists.change([]))
+}
+
+/// What some groups are about to have in them, by the id of the group.
+priv struct Lists { ids: Map<u64, Vec<u64>> = Map.new() }
+
+priv fn Lists.load(mut l: Lists, d: Document, parent: u64) {
+    if l.ids.contains(parent) { return }
+    let .Some(nodes) = d.nodes_in(parent) else { return }
+    l.ids.insert(parent, [node.id for node in nodes])
+}
+
+priv fn Lists.insert(mut l: Lists, d: Document, parent: u64, index: u64, added: [u64]) {
+    l.load(d, parent)
+    let _ = l.ids.modify(parent) { mut ids =>
+        let at = std.num.min(index, ids.len())
+        let after = ids.slice(at, ids.len())
+        ids.truncate(at)
+        for id in added { ids.push(id) }
+        for id in after { ids.push(id) }
+    }
+}
+
+priv fn Lists.remove(mut l: Lists, d: Document, gone: [u64]) {
+    let parents: Set<u64> = Set.new()
+    for id in gone { if d.place_of(id) is .Some((parent, _)) { let _ = parents.insert(parent) } }
+    let all = set_of(gone)
+    for parent in parents.items_view() {
+        l.load(d, parent)
+        let _ = l.ids.modify(parent) { mut ids => ids.retain { id => !all.contains(id) } }
+    }
+}
+
+priv fn Lists.change(move l: Lists, move added: Vec<Node>) -> Change {
+    .Arrange { lists: [(parent, ids.clone()) for (parent, ids) in l.ids.entries()], added: move added }
 }
 
 /// Takes the children out of groups, and returns them.
 pub fn Document.ungroup(mut d: Document, ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
-    d.begin("Ungroup")
+    let lists = Lists {}
+    // Of children that were in another one of the groups.
+    let parents: Map<u64, u64> = Map.new()
+    let done: Set<u64> = Set.new()
     for id in ids {
         let .Some(node) = d.find(id) else { continue }
-        if !node.is_group() { continue }
-        let children = [child.id for child in node.children]
-        let .Some((parent, index)) = d.place_of(id) else { continue }
-        for i in 0..children.len() { d.change(.Move { id: children[i], parent, index: index + 1 + i }); out.push(children[i]) }
-        d.change(.Remove { id })
+        if !node.is_group() || !done.insert(id) { continue }
+        let .Some((first, _)) = d.place_of(id) else { continue }
+        let parent = parents.get_cloned(id) ?? first
+        lists.load(d, id)
+        let children = lists.ids.get_cloned(id) ?? []
+        lists.load(d, parent)
+        let _ = lists.ids.modify(parent) { mut list =>
+            let index = list.find_index({ (one: u64) -> bool => one == id }) ?? return
+            let after = list.slice(index + 1, list.len())
+            list.truncate(index)
+            for child in children { list.push(child) }
+            for other in after { list.push(other) }
+        }
+        for child in children { let _ = parents.put(child, parent); out.push(child) }
+        lists.ids.insert(id, [])
     }
+    if lists.ids.is_empty() { return out }
+    d.begin("Ungroup")
+    d.change(lists.change([]))
     d.commit()
     out
 }
@@ -176,15 +237,47 @@ pub fn Document.renew_versions(mut d: Document, mut node: Node, mut known: Map<u
 
 /// Copies nodes above themselves, in the open step. Returns the ids of the copies.
 pub fn Document.copy_in_place(mut d: Document, ids: [u64]) -> Vec<u64> {
+    d.copy_moved(ids, [shape.Matrix {}])
+}
+
+/// The same with a copy for each transform. The last one is right above its node, below the others.
+pub fn Document.copy_moved(mut d: Document, ids: [u64], places: [shape.Matrix]) -> Vec<u64> {
+    let list = d.outermost(ids)
     let out: Vec<u64> = []
-    for id in d.outermost(ids) {
-        let .Some(node) = d.find(id) else { continue }
-        let copy = node.to_owned()
-        d.renew(mut copy)
-        let (parent, index) = d.place_above(.Some(id))
-        out.push(copy.id)
-        d.change(.Insert { parent, index, node: move copy })
+    let added: Vec<Node> = []
+    let above: Map<u64, Vec<u64>> = Map.new()
+    for m in places {
+        // By themselves, they change without steps to undo.
+        let copies = Document { width: d.width, height: d.height }
+        for id in list {
+            let .Some(node) = d.find(id) else { continue }
+            let copy = node.to_owned()
+            d.renew(mut copy)
+            let old = above.remove(id) ?? []
+            old.push(copy.id)
+            above.insert(id, move old)
+            out.push(copy.id)
+            copies.nodes.push(move copy)
+        }
+        if m != (shape.Matrix {}) {
+            copies.note_places()
+            copies.transform([node.id for node in copies.nodes], m, true, true)
+        }
+        for node in move copies.nodes { added.push(move node) }
     }
+    if added.is_empty() { return out }
+    let lists = Lists {}
+    for id in list { if d.place_of(id) is .Some((parent, _)) { lists.load(d, parent) } }
+    let next: Vec<(u64, Vec<u64>)> = []
+    for (parent, old) in lists.ids.entries() {
+        let all: Vec<u64> = []
+        for id in old {
+            all.push(id)
+            if above.get_view(id) is .Some(copies) { for k in 0..copies.len() { all.push(copies[copies.len() - 1 - k]) } }
+        }
+        next.push((parent, move all))
+    }
+    d.change(.Arrange { lists: move next, added: move added })
     out
 }
 
@@ -194,22 +287,31 @@ pub enum Order { ToFront, Forward, Backward, ToBack }
 /// Moves nodes up or down among those they are next to.
 pub fn Document.reorder(mut d: Document, ids: [u64], order: Order) {
     let list = d.outermost(ids)
-    let goes_up = order == .ToFront || order == .Forward
-    d.begin(match order { .ToFront => "Bring to front", .Forward => "Bring forward", .Backward => "Send backward", .ToBack => "Send to back" })
-    for i in 0..list.len() {
-        let id = list[if order == .Forward || order == .ToBack { list.len() - 1 - i } else { i }]
-        let .Some((parent, index)) = d.place_of(id) else { continue }
-        let count = if parent == 0 { d.nodes.len() } else if d.find(parent) is .Some(group) { group.children.len() } else { 1 }
-        let to = match order {
-            .ToFront => count - 1
-            .Forward => std.num.min(index + 1, count - 1)
-            .Backward => if index > 0 { index - 1 } else { 0 }
-            .ToBack => 0
+    let all = set_of(list)
+    let lists = Lists {}
+    for id in list { if d.place_of(id) is .Some((parent, _)) { lists.load(d, parent) } }
+    let has_moved = false
+    for parent in [parent for (parent, _) in lists.ids.entries()] {
+        let _ = lists.ids.modify(parent) { mut nodes =>
+            let next = match order {
+                .ToFront => [id for id in nodes if !all.contains(id)]
+                .ToBack => [id for id in nodes if all.contains(id)]
+                _ => nodes.clone()
+            }
+            match order {
+                .ToFront => for id in nodes { if all.contains(id) { next.push(id) } }
+                .ToBack => for id in nodes { if !all.contains(id) { next.push(id) } }
+                // Several that already are at the end keep their order, as each only trades places with
+                // one that stays or that couldn't move.
+                .Forward => for i in 1..next.len() { let at = next.len() - 1 - i; if all.contains(next[at]) { next.swap(at, at + 1) } }
+                .Backward => for at in 1..next.len() { if all.contains(next[at]) { next.swap(at, at - 1) } }
+            }
+            if next != nodes { nodes = move next; has_moved = true }
         }
-        // Several nodes that already are at the end keep their order.
-        if to == index || (goes_up && list.len() > 1 && index == count - 1) { continue }
-        d.change(.Move { id, parent, index: to })
     }
+    if !has_moved { return }
+    d.begin(match order { .ToFront => "Bring to front", .Forward => "Bring forward", .Backward => "Send backward", .ToBack => "Send to back" })
+    d.change(lists.change([]))
     d.commit()
 }
 
@@ -238,10 +340,14 @@ pub fn Document.align(mut d: Document, ids: [u64], edge: Edge, frame: shape.Boun
 
 /// Pixels move by whole pixels, so that they stay sharp.
 pub fn Document.whole_if_pixels(d: Document, id: u64, by: shape.Point) -> shape.Point {
-    for inner in d.with_children([id]) {
-        if d.find(inner) is .Some(node) && (node.content is .Pixels(_) || node.mask is .Some(_) || !node.filter_masks.is_empty()) { return shape.at(std.f64.round(by.x), std.f64.round(by.y)) }
-    }
-    by
+    if d.find(id) is .Some(node) && node.has_pixels() { shape.at(std.f64.round(by.x), std.f64.round(by.y)) } else { by }
+}
+
+/// Whether it or something in it is made of pixels.
+priv fn Node.has_pixels(n: Node) -> bool {
+    if n.content is .Pixels(_) || n.mask is .Some(_) || !n.filter_masks.is_empty() { return true }
+    for child in n.children { if child.has_pixels() { return true } }
+    false
 }
 
 /// Moves the nodes between the outer two so that the gaps are the same.
@@ -278,7 +384,7 @@ pub fn Document.merge(mut d: Document, ids: [u64], name: str) -> Option<u64> nee
     let (parent, index) = d.place_above(.Some(list[list.len() - 1]))
     d.begin(name)
     d.change(.Insert { parent, index, node: Node { id, props: Props { name: title }, content: .Pixels(Pixels.of(picture)) } })
-    for old in list { d.change(.Remove { id: old }) }
+    d.remove_all(list)
     d.commit()
     .Some(id)
 }
@@ -302,7 +408,7 @@ pub fn Document.flatten(mut d: Document) -> u64 needs { lettering.Native, std.ta
     paper.blend(render_all(d), .Normal, 1.0, false)
     let id = d.take_id()
     d.begin("Flatten image")
-    for node in [node.id for node in d.nodes] { d.change(.Remove { id: node }) }
+    d.remove_all([node.id for node in d.nodes])
     d.change(.Insert { parent: 0, index: 0, node: Node { id, props: Props { name: "Background" }, content: .Pixels(Pixels.of(paper)) } })
     d.commit()
     id
@@ -327,7 +433,7 @@ pub fn Document.make_smart(mut d: Document, ids: [u64]) -> Option<u64> {
     d.begin("Convert to smart object")
     let placed = Placed { source: Box.new(move source), version, matrix: shape.Matrix.moving(shape.at(area.x.to_f64(), area.y.to_f64())) }
     d.change(.Insert { parent, index, node: Node { id, props: Props { name }, content: .Placed(move placed) } })
-    for old in list { d.change(.Remove { id: old }) }
+    d.remove_all(list)
     d.commit()
     .Some(id)
 }

@@ -21,10 +21,13 @@ pub struct Document {
     touched: Vec<Touch> = []
     next_id: u64 = 1
     turn: u64 = 0
-    /// Which node at the top level the last change was in. Changes of many nodes mostly go through
-    /// them in order, so a search starts there.
-    last: u64 = 0
+    /// Where each node was when it was last looked at, by its id. It can be somewhere else by now.
+    places: Map<u64, Place> = Map.new()
 }
+
+/// The group that a node is in, or 0, and its place there.
+@derive(Copy)
+priv struct Place { parent: u64, index: u64 }
 
 /// A page of a document. Each can be exported by itself.
 @derive(Eq, Show, std.Json)
@@ -82,6 +85,10 @@ pub enum Change {
     Insert { parent: u64, index: u64, node: Node }
     Remove { id: u64 }
     Move { id: u64, parent: u64, index: u64 }
+    /// Lists everything that some groups have from now on, with `added` for nodes that weren't there
+    /// before. Nodes that are in none of the lists any more go away. One by one, each node would move
+    /// all of those after it.
+    Arrange { lists: Vec<(u64, Vec<u64>)>, added: Vec<Node> }
     Selection(Option<paint.Tiles>)
     /// Adds, changes or removes a selection for later.
     Keep { id: u64, selection: Option<KeptSelection> }
@@ -134,6 +141,7 @@ pub fn Document.reserve_ids(mut d: Document) {
     d.next_id = std.num.max(d.next_id, highest_id(d.nodes) + 1)
     for pattern in d.patterns { d.next_id = std.num.max(d.next_id, pattern.id + 1) }
     for one in d.kept { d.next_id = std.num.max(d.next_id, one.id + 1) }
+    d.note_places()
 }
 
 /// The highest revision of a node and all in it. The next change needs a higher one, or it would look
@@ -165,22 +173,45 @@ pub fn Document.without_history(d: Document) -> Document {
 
 /// The node with an id, wherever it is.
 pub fn Document.find(d: Document, id: u64) -> Option<view Node> {
-    let top = d.top_of(id)?
-    if d.nodes[top].id == id { .Some(d.nodes[top]) } else { find_in(d.nodes[top].children, id) }
+    if d.known_place(id) is .Some(place) { return .Some(d.nodes_in(place.parent)?[place.index]) }
+    if id == 0 { .None } else { find_in(d.nodes, id) }
 }
 
-priv fn Node.has(n: Node, id: u64) -> bool { n.id == id || find_in(n.children, id) is .Some(_) }
+/// What is in a group, or at the top level for 0.
+fn Document.nodes_in(d: Document, parent: u64) -> Option<[Node]> {
+    if parent == 0 { return .Some(d.nodes) }
+    .Some(d.find(parent)?.children)
+}
 
-/// Which node at the top level is this one, or has it somewhere in it. Looks around `last` first.
-priv fn Document.top_of(d: Document, id: u64) -> Option<u64> {
-    let count = d.nodes.len()
-    if count == 0 { return .None }
-    let start = std.num.min(d.last, count - 1)
-    for away in 0..count {
-        if start + away < count && d.nodes[start + away].has(id) { return .Some(start + away) }
-        if away <= start && d.nodes[start - away].has(id) { return .Some(start - away) }
+/// Where a node is, if it is still in the group that it was in the last time. It looks around its old
+/// place, as others can come and go before it.
+priv fn Document.known_place(d: Document, id: u64) -> Option<Place> {
+    let .Some(Place { parent, index }) = d.places.get_cloned(id) else { return .None }
+    let nodes = d.nodes_in(parent)?
+    if index < nodes.len() && nodes[index].id == id { return .Some(Place { parent, index }) }
+    for away in 1..nodes.len() + index + 1 {
+        if index + away < nodes.len() && nodes[index + away].id == id { return .Some(Place { parent, index: index + away }) }
+        if away <= index && index - away < nodes.len() && nodes[index - away].id == id { return .Some(Place { parent, index: index - away }) }
     }
     .None
+}
+
+/// Remembers where all nodes are. Those that are added without a change are found by a longer search.
+fn Document.note_places(mut d: Document) {
+    d.places.clear()
+    note_places(d.nodes, 0, mut d.places)
+}
+
+priv fn note_places(nodes: [Node], parent: u64, mut out: Map<u64, Place>) {
+    for index in 0..nodes.len() {
+        let _ = out.put(nodes[index].id, Place { parent, index })
+        note_places(nodes[index].children, nodes[index].id, mut out)
+    }
+}
+
+priv fn forget_places(node: Node, mut out: Map<u64, Place>) {
+    let _ = out.remove(node.id)
+    for child in node.children { forget_places(child, mut out) }
 }
 
 fn find_in(nodes: [Node], id: u64) -> Option<view Node> {
@@ -193,8 +224,8 @@ fn find_in(nodes: [Node], id: u64) -> Option<view Node> {
 
 /// Where a node is: the group that it is in, or 0, and its place there.
 pub fn Document.place_of(d: Document, id: u64) -> Option<(u64, u64)> {
-    let top = d.top_of(id)?
-    if d.nodes[top].id == id { .Some((0, top)) } else { place_in(d.nodes[top].children, d.nodes[top].id, id) }
+    if d.known_place(id) is .Some(place) { return .Some((place.parent, place.index)) }
+    if id == 0 { .None } else { place_in(d.nodes, 0, id) }
 }
 
 priv fn place_in(nodes: [Node], parent: u64, id: u64) -> Option<(u64, u64)> {
@@ -217,17 +248,25 @@ pub fn Document.is_inside(d: Document, id: u64, outer: u64) -> bool {
 
 /// Calls `change` with a node, if there is one with that id.
 priv fn Document.change_node(mut d: Document, id: u64, change: (mut Node) -> ()) -> bool {
-    let .Some(top) = d.top_of(id) else { return false }
-    d.last = top
-    if d.nodes[top].id == id { change(mut d.nodes[top]); true } else { change_node(mut d.nodes[top].children, id, change) }
+    // From the node to the top level.
+    let way: Vec<u64> = []
+    let at = id
+    while at != 0 {
+        let .Some((parent, index)) = d.place_of(at) else { return false }
+        let _ = d.places.put(at, Place { parent, index })
+        way.push(index)
+        at = parent
+    }
+    if way.is_empty() { return false }
+    change_at(mut d.nodes, way, change)
+    true
 }
 
-priv fn change_node(mut nodes: Vec<Node>, id: u64, change: (mut Node) -> ()) -> bool {
-    for i in 0..nodes.len() {
-        if nodes[i].id == id { change(mut nodes[i]); return true }
-        if change_node(mut nodes[i].children, id, change) { return true }
-    }
-    false
+/// Goes down along `way`, whose last number is for `nodes`.
+priv fn change_at(mut nodes: Vec<Node>, way: [u64], change: (mut Node) -> ()) {
+    let last = way.len() - 1
+    if last == 0 { return change(mut nodes[way[0]]) }
+    change_at(mut nodes[way[last]].children, way[0..last], change)
 }
 
 /// Lets `edit` change the tiles of a node or its mask, with where they are in the document.
@@ -402,6 +441,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             // It can come from another document.
             d.turn = std.num.max(d.turn, node.latest() + 1)
             node.revision = d.turn
+            note_places(node.children, id, mut d.places)
             let next: Option<Node> = .Some(move node)
             d.damage_base(parent, index)
             let is_done = change_children(mut d, parent) { mut nodes =>
@@ -411,8 +451,10 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
                 }
             }
             if !is_done { return .None }
+            let at = std.num.min(index, (d.nodes_in(parent)?).len() - 1)
+            let _ = d.places.put(id, Place { parent, index: at })
             d.damage.add(d.reach(id))
-            if d.place_of(id) is .Some((_, at)) { d.damage_base(parent, at) }
+            d.damage_base(parent, at)
             .Some(.Remove { id })
         }
         .Remove { id } => {
@@ -422,6 +464,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             let node = d.take(id)?
             d.damage_base(parent, index)
             note_gone(node, mut d.touched)
+            forget_places(node, mut d.places)
             .Some(.Insert { parent, index, node: move node })
         }
         .Move { id, parent, index } => {
@@ -434,6 +477,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             let _ = d.apply(.Insert { parent, index, node: move node })
             .Some(.Move { id, parent: old_parent, index: old_index })
         }
+        .Arrange { lists, added } => .Some(d.arrange(move lists, move added))
         .Keep { id, selection } => {
             let old: Option<KeptSelection> = .None
             let others: Vec<KeptSelection> = []
@@ -465,6 +509,87 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             .Some(move old)
         }
     }
+}
+
+priv fn Document.arrange(mut d: Document, move lists: Vec<(u64, Vec<u64>)>, move added: Vec<Node>) -> Change {
+    let moved: Vec<u64> = []
+    let adds_clipped = for node in added { if node.props.is_clipped { break true } } else { false }
+    // Looking for one that isn't there yet takes a search through all nodes.
+    let fresh_ids: Set<u64> = Set.new()
+    for node in added { let _ = fresh_ids.insert(node.id) }
+    for (parent, ids) in lists { d.note_moved(parent, ids, fresh_ids, adds_clipped, mut moved) }
+    for id in moved { if !fresh_ids.contains(id) && d.find(id) is .Some(_) { d.damage.add(d.reach(id)) } }
+    let loose = LooseNodes {}
+    for (parent, _) in lists { let _ = loose.parents.insert(parent) }
+    loose.take_from(mut d.nodes, 0)
+    for node in move added {
+        let fresh = move node
+        // It can come from another document.
+        d.turn = std.num.max(d.turn, fresh.latest() + 1)
+        fresh.revision = d.turn
+        loose.take_from(mut fresh.children, fresh.id)
+        loose.add(move fresh)
+    }
+    let wanted: Map<u64, Vec<u64>> = Map.new()
+    for (parent, ids) in move lists { wanted.insert(parent, move ids) }
+    loose.put_in(mut d.nodes, 0, wanted)
+    d.note_places()
+    for id in moved { if d.places.contains(id) { d.damage.add(d.reach(id)) } }
+    let gone: Vec<Node> = []
+    for slot in move loose.nodes { if move slot is .Some(node) { note_gone(node, mut d.touched); gone.push(move node) } }
+    .Arrange { lists: move loose.before, added: move gone }
+}
+
+/// Adds the nodes that come, go or change their order when a group gets this list.
+priv fn Document.note_moved(d: Document, parent: u64, ids: [u64], fresh_ids: Set<u64>, adds_clipped: bool, mut out: Vec<u64>) {
+    let old: Vec<u64> = if d.nodes_in(parent) is .Some(nodes) { [node.id for node in nodes] } else { [] }
+    let (had, has): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for id in old { let _ = had.insert(id) }
+    for id in ids { let _ = has.insert(id) }
+    let is_clipping = adds_clipped
+    if d.nodes_in(parent) is .Some(nodes) { for node in nodes { if node.props.is_clipped { is_clipping = true } } }
+    for id in ids { if !had.contains(id) && !fresh_ids.contains(id) && d.find(id) is .Some(node) && node.props.is_clipped { is_clipping = true } }
+    // Any of them can get something else to be clipped to.
+    if is_clipping { for id in old { out.push(id) }; for id in ids { out.push(id) }; return }
+    let (stay, next): (Vec<u64>, Vec<u64>) = ([id for id in old if has.contains(id)], [id for id in ids if had.contains(id)])
+    for id in old { if !has.contains(id) { out.push(id) } }
+    for id in ids { if !had.contains(id) { out.push(id) } }
+    let (first, end): (u64, u64) = (0, std.num.min(stay.len(), next.len()))
+    while first < end && stay[first] == next[first] { first += 1 }
+    while end > first && stay[end - 1] == next[end - 1] { end -= 1 }
+    for i in first..end { out.push(stay[i]) }
+}
+
+/// Nodes on their way from one place to another.
+priv struct LooseNodes {
+    /// The groups that get other nodes.
+    parents: Set<u64> = Set.new()
+    nodes: Vec<Option<Node>> = []
+    slots: Map<u64, u64> = Map.new()
+    /// What was in each group.
+    before: Vec<(u64, Vec<u64>)> = []
+}
+
+priv fn LooseNodes.add(mut l: LooseNodes, move node: Node) {
+    let _ = l.slots.put(node.id, l.nodes.len())
+    l.nodes.push(.Some(move node))
+}
+
+priv fn LooseNodes.take_from(mut l: LooseNodes, mut nodes: Vec<Node>, parent: u64) {
+    for node in mut nodes { if !node.children.is_empty() || l.parents.contains(node.id) { l.take_from(mut node.children, node.id) } }
+    if !l.parents.contains(parent) { return }
+    l.before.push((parent, [node.id for node in nodes]))
+    for node in move std.mem.take(mut nodes) { l.add(move node) }
+}
+
+priv fn LooseNodes.put_in(mut l: LooseNodes, mut nodes: Vec<Node>, parent: u64, wanted: Map<u64, Vec<u64>>) {
+    if wanted.get_view(parent) is .Some(ids) {
+        for id in ids {
+            let .Some(slot) = l.slots.get_cloned(id) else { continue }
+            if std.mem.take(mut l.nodes[slot]) is .Some(node) { nodes.push(move node) }
+        }
+    }
+    for node in mut nodes { if !node.children.is_empty() || l.parents.contains(node.id) { l.put_in(mut node.children, node.id, wanted) } }
 }
 
 /// Takes a node out of the tree.
@@ -561,6 +686,7 @@ priv fn History.take_tiles(mut h: History, id: u64, layer: Layer) -> Vec<paint.T
 /// Starts a command that takes several changes, such as a drag. It ends one that was still open.
 pub fn Document.begin(mut d: Document, name: str) {
     d.commit()
+    if d.places.is_empty() { d.note_places() }
     d.history.open = .Some(Step { name: name.clone(), changes: [], tag: 0 })
 }
 

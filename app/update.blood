@@ -201,13 +201,13 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
             app.tabs[i].pick(ids)
         }
         .Delete => if !app.remove_board() && !app.tabs[i].delete_points() && !app.tabs[i].clear_selected() {
-            app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
+            app.tabs[i].remove_nodes("Delete", picked)
         }
-        .DeleteNodes => app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
+        .DeleteNodes => app.tabs[i].remove_nodes("Delete", picked)
         .Save => return app.save(mut cmds)
         .SaveAs => return app.open_dialog(.SaveAs, mut cmds)
         .Turn(how) => app.tabs[i].document.turn_canvas(how.title(), how.matrix())
-        .Cut => { app.copy_picked(); if !app.tabs[i].clear_selected() { app.tabs[i].document.make("Cut", [.Remove { id } for id in app.tabs[i].document.outermost(picked)]) } }
+        .Cut => { app.copy_picked(); if !app.tabs[i].clear_selected() { app.tabs[i].remove_nodes("Cut", picked) } }
         .Copy => app.copy_picked()
         .CopyMerged => app.copy_merged()
         .Paste => app.paste("Paste")
@@ -255,6 +255,13 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
         .New | .Close | .Escape | .Finish | .ToggleTheme | .SwapColors | .ResetColors | .BrushLarger | .BrushSmaller | .ToggleRulers | .ToggleGrid | .Record | .Play => ()
     }
     app.tabs[i].tidy()
+}
+
+priv fn Tab.remove_nodes(mut tab: Tab, name: str, ids: [u64]) {
+    if ids.is_empty() { return }
+    tab.document.begin(name)
+    tab.document.remove_all(ids)
+    tab.document.commit()
 }
 
 /// Merges the selected nodes, or one with what is right below it.

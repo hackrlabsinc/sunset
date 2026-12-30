@@ -12,16 +12,38 @@ priv fn some_groups(count: u64) -> Document {
     d
 }
 
-test "nodes are found wherever the last change was" {
+/// Compares with a search through all nodes, which can't be wrong.
+priv fn finds_all(d: Document) -> bool {
+    for (id, _) in d.flat() {
+        if !(d.find(id) is .Some(node) && node.id == id) || d.place_of(id) != place_in(d.nodes, 0, id) { return false }
+    }
+    d.find(9999) is .None && d.place_of(9999) is .None && d.find(0) is .None
+}
+
+test "nodes are found wherever others come, go and move" (seed: u64) {
     let d = some_groups(20)
-    let ids = [id for (id, _) in d.flat()]
-    for start in 0..30u64 {
-        d.last = start
-        for id in ids {
-            assert d.find(id) is .Some(node) && node.id == id
-            assert d.place_of(id) == place_in(d.nodes, 0, id)
+    assert finds_all(d)
+    d.reserve_ids()
+    let state = seed
+    for _ in 0..40u64 {
+        state = std.hash.mix64(state.wrapping_add(0x9E3779B97F4A7C15))
+        let flat = d.flat()
+        if flat.is_empty() { break }
+        let (id, other) = (flat[(state >> 8) % flat.len()].0, flat[(state >> 20) % flat.len()].0)
+        let index = (state >> 32) % 9
+        match state % 9 {
+            0 => { d.make("Remove", [.Remove { id }]); assert d.find(id) is .None }
+            1 => d.make("Move", [.Move { id, parent: if d.find(other) is .Some(node) && node.is_group() { other } else { 0 }, index }])
+            2 => { let made = d.take_id(); d.make("Add", [.Insert { parent: 0, index, node: Node { id: made, content: .Group } }]) }
+            3 => { let _ = d.group([id, other], "Group") }
+            4 => { let _ = d.ungroup([id, other]) }
+            5 => { let _ = d.undo() }
+            6 => { let _ = d.redo() }
+            7 => d.reorder([id, other], [Order.ToFront, .Forward, .Backward, .ToBack][index % 4])
+            // Nothing tells the document about this one.
+            _ => { let made = d.take_id(); let _ = try d.nodes.insert(0, Node { id: made, content: .Group }) }
         }
-        assert d.find(9999) is .None && d.place_of(9999) is .None
+        assert finds_all(d)
     }
 }
 
@@ -44,4 +66,77 @@ test "many nodes move and come back" {
     for i in 0..ids.len() { assert d.nodes[i].bounds() == .Some(before[i].moved(shape.at(3.0, 4.0))) }
     d.rewind()
     for i in 0..ids.len() { assert d.nodes[i].bounds() == .Some(before[i]) }
+}
+
+/// What a command on many nodes did before it was a single change.
+priv fn one_by_one(mut d: Document, command: u64, ids: [u64], made: u64) {
+    let list = d.outermost(ids)
+    match command {
+        0 => for id in list { d.change(.Remove { id }) }
+        1 => {
+            let (parent, index) = d.place_above(.Some(list[list.len() - 1]))
+            d.change(.Insert { parent, index, node: Node { id: made, content: .Group } })
+            for i in 0..list.len() { d.change(.Move { id: list[i], parent: made, index: i }) }
+        }
+        2 => for id in ids {
+            let .Some(node) = d.find(id) else { continue }
+            if !node.is_group() { continue }
+            let children = [child.id for child in node.children]
+            let .Some((parent, index)) = d.place_of(id) else { continue }
+            for i in 0..children.len() { d.change(.Move { id: children[i], parent, index: index + 1 + i }) }
+            d.change(.Remove { id })
+        }
+        _ => for i in 0..list.len() {
+            let id = list[if command == 4 || command == 6 { list.len() - 1 - i } else { i }]
+            let .Some((parent, index)) = d.place_of(id) else { continue }
+            let count = if parent == 0 { d.nodes.len() } else if d.find(parent) is .Some(group) { group.children.len() } else { 1 }
+            let to = match command { 3 => count - 1, 4 => std.num.min(index + 1, count - 1), 5 => if index > 0 { index - 1 } else { 0 }, _ => 0 }
+            if to == index || (command < 5 && list.len() > 1 && index == count - 1) { continue }
+            d.change(.Move { id, parent, index: to })
+        }
+    }
+}
+
+test "commands on many nodes do the same as one change after the other" (seed: u64) {
+    let state = seed
+    for command in 0..7u64 {
+        let (d, other) = (some_groups(9), some_groups(9))
+        d.reserve_ids()
+        other.reserve_ids()
+        // Groups in groups.
+        let outer = d.nodes[6].id
+        for id in [d.nodes[0].id, d.nodes[3].id] {
+            d.make("Move", [.Move { id, parent: outer, index: 1 }])
+            other.make("Move", [.Move { id, parent: outer, index: 1 }])
+        }
+        let flat = d.flat()
+        let ids: Vec<u64> = []
+        for (id, _) in flat { state = std.hash.mix64(state.wrapping_add(0x9E3779B97F4A7C15)); if state % 3 == 0 { ids.push(id) } }
+        if d.outermost(ids).is_empty() { continue }
+        let made = d.next_id
+        match command {
+            0 => { d.begin("Remove"); d.remove_all(ids); d.commit() }
+            1 => { let _ = d.group(ids, "Group") }
+            2 => { let _ = d.ungroup(ids) }
+            _ => d.reorder(ids, [Order.ToFront, .Forward, .Backward, .ToBack][command - 3])
+        }
+        one_by_one(mut other, command, ids, made)
+        assert d.flat() == other.flat()
+        if d.flat() == flat { continue }
+        assert d.undo() && d.flat() == flat
+        assert d.redo() && d.flat() == other.flat()
+    }
+}
+
+test "copies for several places are above their node, the last one first" {
+    let d = some_groups(4)
+    d.reserve_ids()
+    let (id, before) = (d.nodes[1].id, d.nodes.len())
+    let from = d.bounds_of([id])
+    d.begin("Repeat")
+    let made = d.copy_moved([id], [shape.Matrix.moving(shape.at(10.0, 0.0)), shape.Matrix.moving(shape.at(20.0, 0.0))])
+    d.commit()
+    assert made.len() == 2 && [node.id for node in d.nodes][1..4].to_vec() == [id, made[1], made[0]]
+    assert d.bounds_of([made[0]]) == from.moved(shape.at(10.0, 0.0)) && d.bounds_of([made[1]]) == from.moved(shape.at(20.0, 0.0))
+    assert d.undo() && d.nodes.len() == before
 }

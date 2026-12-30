@@ -497,11 +497,7 @@ priv fn Operation.changed_path(op: Operation, drawing: document.Drawing, seed: u
 }
 
 priv fn Operation.add_copies(mut op: Operation, mut tab: Tab, places: [shape.Matrix]) {
-    for m in places {
-        let ids = tab.document.copy_in_place(op.ids)
-        tab.document.transform(ids, m, true, true)
-        for id in ids { op.made.push(id) }
-    }
+    op.made = tab.document.copy_moved(op.ids, places)
 }
 
 /// Puts the shape in front along the paths of the others, and hides nothing of them.

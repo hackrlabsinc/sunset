@@ -43,14 +43,16 @@ fn App.paste(mut app: App, name: str) {
     let (parent, index) = app.tabs[i].document.place_above(above)
     app.tabs[i].document.begin(name)
     let ids: Vec<u64> = []
+    let copies: Vec<document.Node> = []
     let versions: Map<u64, u64> = Map.new()
     for node in app.clipboard {
         let copy = node.clone()
         app.tabs[i].document.renew(mut copy)
         if app.copied_from != app.tabs[i].key { app.tabs[i].document.renew_versions(mut copy, mut versions) }
         ids.push(copy.id)
-        app.tabs[i].document.change(.Insert { parent, index: index + ids.len() - 1, node: move copy })
+        copies.push(move copy)
     }
+    app.tabs[i].document.insert_all(parent, index, move copies)
     app.tabs[i].document.commit()
     app.tabs[i].pick(ids)
 }
