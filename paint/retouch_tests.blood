@@ -88,7 +88,7 @@ test "a smooth fill goes evenly from one side to the other" {
         let p = slope(120, 90, 0.1, 0.9)
         let hole = Mask.filled(p.area, 0.0)
         for y in 10..80u64 { for x in 20..100u64 { hole.values[y * 120 + x] = 1.0; for k in 0..3u64 { p.pixels[(y * 120 + x) * 4 + k] = 1.0 } } }
-        let out = fill_smoothly(p, hole)
+        let out = fill_smoothly(p.clone(), hole)
         for x in 20..100i64 { assert is_almost(out.at(x, 45)[0], 0.1 + 0.8 * x.to_f32() / 119.0, 0.01) }
     }
 }
@@ -167,8 +167,31 @@ test "a hole that is healed is as smooth as it can be, also where the picture en
             for i in 0..area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.2 + (i / width).to_f32() * 0.005 }; p.pixels[i * 4 + 3] = 1.0 }
             let cover = Mask.filled(area, 0.0)
             for i in 0..area.pixels() { if i % width >= width - 6 && i / width >= 10 && i / width < 22 { cover.values[i] = 1.0 } }
-            let out = heal(p, Picture.clear(area), cover)
+            let out = heal(p.clone(), Picture.clear(area), cover)
             for i in 0..out.pixels.len() { assert is_almost(out.pixels[i], p.pixels[i], 0.002) }
         }
+    }
+}
+
+test "smoothing a hole in blocks is the same as doing all of it at once" {
+    provide { std.tasks.PoolTasks } {
+        let (width, height) = (1100u64, 150u64)
+        let spots = Vec.from_fn(width * height) { i => if i % 97 == 0 { Spot.Known } else if i % 89 == 0 { Spot.Absent } else { Spot.Open } }
+        let m = Membrane { width, height, spots: move spots, values: Vec.from_fn(width * height * 4) { i => ((i * 7919) % 101).to_f32() / 101.0 } }
+        for i in 0..m.spots.len() { if m.spots[i] == .Absent { for k in 0..4u64 { m.values[i * 4 + k] = 0.0 } } }
+        let whole = m.values.clone()
+        for half in 0..8u64 {
+            for i in 0..m.spots.len() {
+                let (x, y) = (i % width, i / width)
+                if m.spots[i] != .Open || (x + y) % 2 != half % 2 { continue }
+                let (sum, count): (f32, f32) = (0.0, 0.0)
+                for (exists, other) in [(y > 0, i.wrapping_sub(width)), (y + 1 < height, i + width), (x > 0, i.wrapping_sub(1)), (x + 1 < width, i + 1)] {
+                    if exists && m.spots[other] != .Absent { sum += whole[other * 4]; count += 1.0 }
+                }
+                if count > 0.0 { whole[i * 4] += (sum / count - whole[i * 4]) * (if half < 4 { 1.5 } else { 1.0 }) }
+            }
+        }
+        m.relax(2, 2)
+        for i in 0..m.spots.len() { assert is_almost(m.values[i * 4], whole[i * 4], 0.00001) }
     }
 }

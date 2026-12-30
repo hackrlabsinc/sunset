@@ -77,7 +77,7 @@ pub fn fill_content(move p: Picture, hole: Mask, usable: Option<view Mask>, seed
         let new = if is_filled { std.simd.f32x4.load_slice(out.pixels, i * 4) } else { old[k] }
         std.simd.f32x4.store_slice(old[k] + (new - old[k]) * std.simd.f32x4.splat(hole.values[i]), mut out.pixels, i * 4)
     }
-    if is_filled { out } else { fill_smoothly(out, hole) }
+    if is_filled { out } else { fill_smoothly(move out, hole) }
 }
 
 /// Some pixels in order, and where each row starts in them.
