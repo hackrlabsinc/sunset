@@ -100,3 +100,22 @@ test "whole files from earlier versions open too" {
         }
     }
 }
+
+test "a copy that doesn't open stays, and the others open once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let base = "/tmp/sunset-recovery-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let old = std.path.join(base, "old")
+        for name in ["5", "6"] { std.sys.Fs.make_dir_all(std.path.join(old, name))? }
+        std.sys.Fs.write(std.path.join(old, "3.sunset"), files.save(document.Document.new(30, 20))?)?
+        std.sys.Fs.write(std.path.join(old, "5/index.json"), std.bytes.of_str("{\"version\":99}"))?
+        for run in ["a", "b"] {
+            let app = App {}
+            let .Some(kept) = app.recover(base, run) else { assert(false); return }
+            assert(app.tabs.len() == 1)
+            kept.finish()
+            assert(std.sys.Fs.exists(std.path.join(old, "5/index.json"))?)
+            assert(!(std.sys.Fs.exists(std.path.join(old, "3.sunset"))?))
+        }
+    }
+}

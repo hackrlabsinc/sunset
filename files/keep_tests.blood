@@ -136,3 +136,21 @@ test "an index that nobody could read doesn't replace the one before" {
         assert is_same_document(d, opened)
     }
 }
+
+test "an index without all tiles doesn't replace the one before" {
+    provide { std.tasks.PoolTasks, lettering.Native } {
+        let d = large_document()
+        let (f, kept) = (Folder {}, KeptDocument {})
+        f.finish(mut kept, d)?
+        let index = f.index.clone()
+        // As if a tile was forgotten.
+        d.make("Fade", [.Props { id: 1, props: document.Props { opacity: 0.5 } }])
+        kept.places = Map.new()
+        let failed = try f.finish(mut kept, d)
+        assert failed is .Err(_)
+        assert f.index == index
+        f.finish(mut kept, d)?
+        let (opened, _) = f.open()?
+        assert is_same_document(d, opened)
+    }
+}

@@ -141,6 +141,14 @@ priv fn KeptDocument.make_index(mut p: KeptDocument, d: document.Document, sheet
 priv fn KeptDocument.finish(mut p: KeptDocument, move index: KeptIndex, turn: u64) -> KeepStep needs { std.tasks.Tasks } fails { Error } {
     let bytes = std.bytes.of_str(std.json.encode(index))
     let needed = index.numbers()
+    let lists: Vec<SavedTiles> = []
+    list_saved(index.document, mut lists)
+    let is_whole = lists.len() == index.places.len()
+    if is_whole { for i in 0..lists.len() { if lists[i].keys.len() * 2 != index.places[i].len() { is_whole = false } } }
+    if !is_whole {
+        p.looked = Map.new()
+        fail damaged("some pixels are missing")
+    }
     if !can_read(move index.document) { fail unsupported("saving a document with a number that isn't finite") }
     let unused = [tiles_name(number) for number in p.numbers if !needed.contains(number)]
     p.keep_files(move needed)

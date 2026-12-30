@@ -10,6 +10,8 @@ pub struct Recovery {
     folder: str
     lock: std.os.Fd
     copies: Vec<TabCopy> = []
+    /// What was opened from the folder of another run, and has to go from there.
+    old: Vec<str> = []
     /// Whether some copies aren't done yet.
     is_busy: bool = false
     /// When to keep copies again, in nanoseconds.
@@ -55,9 +57,14 @@ pub fn App.recover(mut app: App, base: str, run: str) -> Option<Recovery> needs 
         // Another window still works on those that are locked.
         let taken = try take_lock(path)
         let .Ok(lock) = move taken else { continue }
-        app.open_copies(path, mut recovery)
+        let is_empty = app.open_copies(path, mut recovery)
         // The old copies only go once they moved or there are new ones.
-        if app.keep_work(mut recovery) { let _ = try std.sys.Fs.remove_tree(path) }
+        if app.keep_work(mut recovery) {
+            for old in recovery.old { let _ = try std.sys.Fs.remove_tree(old) }
+            // A later version may open what this one can't.
+            if is_empty { let _ = try std.sys.Fs.remove_tree(path) }
+        }
+        recovery.old = []
         let _ = try std.sys.Fs.close(move lock)
     }
     .Some(move recovery)
@@ -81,9 +88,11 @@ priv fn take_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys
 }
 
 /// Opens the copies in a folder as documents with changes, and moves them to the folder of this run.
-priv fn App.open_copies(mut app: App, folder: str, mut r: Recovery) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+/// Returns whether all of them opened.
+priv fn App.open_copies(mut app: App, folder: str, mut r: Recovery) -> bool needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     let listed = try std.sys.Fs.list(folder)
-    let .Ok(entries) = move listed else { return }
+    let .Ok(entries) = move listed else { return false }
+    let is_empty = true
     let names = [entry.name.clone() for entry in entries if entry.kind == .Dir || entry.name.ends_with(".sunset")]
     names.sort()
     for name in names {
@@ -91,19 +100,26 @@ priv fn App.open_copies(mut app: App, folder: str, mut r: Recovery) needs { lett
         // Earlier versions kept a whole file.
         if name.ends_with(".sunset") {
             let read = try std.sys.Fs.read(path)
-            let .Ok(bytes) = move read else { continue }
+            let .Ok(bytes) = move read else { is_empty = false; continue }
             let opened = try files.open(name, bytes)
-            let .Ok(d) = move opened else { continue }
+            let .Ok(d) = move opened else { is_empty = false; continue }
             app.open_copy(move d, "$path.from")
+            r.old.push(path.clone())
+            r.old.push("$path.from")
             continue
         }
         let opened: Option<(document.Document, files.KeptDocument)> = try open_kept(path)
-        let .Some((d, kept)) = move opened else { continue }
+        let .Some((d, kept)) = move opened else {
+            // Without an index, the run stopped before its first copy was done.
+            if std.sys.Fs.exists(std.path.join(path, INDEX)) ?? true { is_empty = false }
+            continue
+        }
         app.open_copy(move d, std.path.join(path, FROM))
         let tab = app.tabs[app.current].key
         let moved = try std.sys.Fs.rename(path, r.folder_of(tab))
-        if moved is .Ok(_) { r.copies.push(TabCopy { key: tab, kept: move kept, turn: .Some(app.tabs[app.current].document.turn) }) }
+        if moved is .Ok(_) { r.copies.push(TabCopy { key: tab, kept: move kept, turn: .Some(app.tabs[app.current].document.turn) }) } else { r.old.push(path.clone()) }
     }
+    is_empty
 }
 
 priv fn App.open_copy(mut app: App, move d: document.Document, from: str) needs { std.sys.Fs } {
@@ -184,8 +200,9 @@ priv fn Recovery.write_some(mut r: Recovery, at: u64, tab: Tab, budget: u64) nee
         }
         .Index { bytes, unused, turn } => {
             std.sys.Fs.make_dir_all(folder)?
-            write_whole(std.path.join(folder, FROM), std.bytes.of_str(tab.path))?
-            write_whole(std.path.join(folder, INDEX), bytes.clone())?
+            // This waits until they are on the disk, so that a power cut leaves the old index or the new one.
+            std.sys.Fs.write(std.path.join(folder, FROM), std.bytes.of_str(tab.path))?
+            std.sys.Fs.write(std.path.join(folder, INDEX), bytes.clone())?
             for name in unused { let _ = try std.sys.Fs.remove(std.path.join(folder, name)) }
             r.copies[at].turn = .Some(turn)
         }
