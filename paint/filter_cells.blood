@@ -211,26 +211,48 @@ fn Picture.color_halftone(mut p: Picture, inner: Area, size: f32, angles: [f32; 
         let (sin, cos) = std.f64.sin_cos(angles[k].to_f64() * std.f64.PI / 180.0)
         turns[k] = [sin, cos]
     }
+    let inks: Vec<f32> = Vec.filled(inner.width * 4, 0.0)
+    for row in inner.y..inner.bottom() {
+        for k in 0..4u64 { soft.dots_in_row(inner.x, row, k, size, turns[k], radii, mut inks.view_of_mut()) }
+        p.repaint(Area { y: row, height: 1, ..inner }) { _, x, _ =>
+            let at = (x - inner.x).to_u64() * 4
+            let light = 1.0 - inks[at + 3]
+            [(1.0 - inks[at]) * light, (1.0 - inks[at + 1]) * light, (1.0 - inks[at + 2]) * light]
+        }
+    }
+}
+
+/// How much the dots of ink `k` cover of each pixel in a row that starts at `left`. The picture has the inks,
+/// and `turn` the sine and cosine of the angle.
+priv fn Picture.dots_in_row(soft: Picture, left: i64, y: i64, k: u64, size: f32, turn: [f64; 2], radii: [f32], mut inks: [f32]) {
     let cell = size.to_f64()
-    p.repaint(inner) { _, x, y =>
-        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
-        let inks: [f32; 4] = [0.0; 4]
-        for k in 0..4u64 {
-            let (sin, cos) = (turns[k][0], turns[k][1])
-            let (u, v) = ((px * cos + py * sin) / cell, (py * cos - px * sin) / cell)
-            let (column, row) = (std.f64.floor(u - 0.5) + 0.5, std.f64.floor(v - 0.5) + 0.5)
+    let (sin, cos) = (turn[0], turn[1])
+    let py = y.to_f64() + 0.5
+    // The four dots around a pixel, which are often those of the pixel before.
+    let (column, row): (f64, f64) = (std.f64.MAX, std.f64.MAX)
+    let around: [f32; 4] = [0.0; 4]
+    for i in 0..inks.len() / 4 {
+        let px = (left + i.to_i64()).to_f64() + 0.5
+        let (u, v) = ((px * cos + py * sin) / cell, (py * cos - px * sin) / cell)
+        let (next_column, next_row) = (std.f64.floor(u - 0.5) + 0.5, std.f64.floor(v - 0.5) + 0.5)
+        if next_column != column || next_row != row {
+            column = next_column
+            row = next_row
             for n in 0..4u64 {
                 let (cu, cv) = (column + (n % 2).to_f64(), row + (n / 2).to_f64())
                 let (cx, cy) = ((cu * cos - cv * sin) * cell, (cu * sin + cv * cos) * cell)
                 let ink = soft.pixels[soft.area.nearest(std.f64.floor(cx).to_i64(), std.f64.floor(cy).to_i64()) * 4 + k] * 64.0
                 let low = std.num.min(ink.to_u64(), 63)
-                let radius = radii[low] + (radii[low + 1] - radii[low]) * (ink - low.to_f32())
-                let away = std.f64.sqrt((u - cu) * (u - cu) + (v - cv) * (v - cv)).to_f32()
-                inks[k] = std.num.max(inks[k], unit((radius - away) * size + 0.5))
+                around[n] = radii[low] + (radii[low + 1] - radii[low]) * (ink - low.to_f32())
             }
         }
-        let light = 1.0 - inks[3]
-        [(1.0 - inks[0]) * light, (1.0 - inks[1]) * light, (1.0 - inks[2]) * light]
+        let (across, down) = ((u - column).to_f32(), (v - row).to_f32())
+        let most: f32 = 0.0
+        for n in 0..4u64 {
+            let (du, dv) = (across - (n % 2).to_f32(), down - (n / 2).to_f32())
+            most = std.num.max(most, (around[n] - std.f32.sqrt(du * du + dv * dv)) * size + 0.5)
+        }
+        inks[i * 4 + k] = unit(most)
     }
 }
 
