@@ -222,71 +222,122 @@ priv const FAR: f32 = 1.0e12
 /// Less than any alpha that a tile can keep. A blur leaves such values where there is nothing.
 priv const LEAST: f32 = 0.00001
 
-/// The squared distances along one line, from those of its pixels alone.
-priv fn distance_line(f: [f32], mut out: [f32], mut places: [u64], mut borders: [f32]) {
-    let count = f.len()
-    let k: u64 = 0
-    places[0] = 0
-    borders[0] = -FAR
-    borders[1] = FAR
-    for q in 1..count {
-        let s: f32 = 0.0
-        loop {
-            let p = places[k]
-            s = ((f[q] + (q * q).to_f32()) - (f[p] + (p * p).to_f32())) / (2.0 * (q.to_f32() - p.to_f32()))
-            if s > borders[k] || k == 0 { break }
-            k -= 1
-        }
-        if s > borders[k] { k += 1 }
-        places[k] = q
-        borders[k] = if k == 0 { -FAR } else { s }
-        borders[k + 1] = FAR
+/// How many columns are looked at together, so that threads can share them.
+priv const COLUMN_BLOCK: u64 = 256
+
+/// The square of how much a pixel misses to be covered, or `FAR` for one that isn't covered at all.
+/// With `is_opposite`, what isn't covered counts as covered.
+@inline(always)
+priv fn missing_square(value: f32, is_opposite: bool) -> f32 {
+    let covered = if is_opposite { 1.0 - value } else { value }
+    let gap = unit(1.0 - covered)
+    if covered < LEAST { FAR } else { gap * gap }
+}
+
+/// The squared distances to what is covered along each column of a block. The numbers of a column
+/// come one after another.
+priv fn Mask.near_in_columns(m: Mask, left: u64, is_opposite: bool) -> Vec<f32> {
+    let (count, height) = (std.num.min(COLUMN_BLOCK, m.area.width - left), m.area.height)
+    let columns: Vec<f32> = Vec.filled(count * height, FAR)
+    for y in 0..height {
+        let line = m.values.view_of()[y * m.area.width + left..y * m.area.width + left + count]
+        for x in 0..count { columns[x * height + y] = missing_square(line[x], is_opposite) }
     }
-    k = 0
-    for q in 0..count {
-        while borders[k + 1] < q.to_f32() { k += 1 }
-        let away = q.to_f32() - places[k].to_f32()
-        out[q] = away * away + f[places[k]]
+    let row = DistanceRow.new(height)
+    for x in 0..count {
+        copy_values(columns.view_of()[x * height..(x + 1) * height], mut row.squares.view_of_mut())
+        row.nearest(mut columns.slice_mut(x * height, (x + 1) * height))
+    }
+    columns
+}
+
+/// Room for the distances along one line.
+priv struct DistanceRow { squares: Vec<f32>, places: Vec<u32>, borders: Vec<f32> }
+
+priv fn DistanceRow.new(count: u64) -> DistanceRow { DistanceRow { squares: Vec.filled(count, FAR), places: Vec.filled(count, 0), borders: Vec.filled(count, 0.0) } }
+
+/// The squared distances along a line, from the `squares` of its pixels alone. Each pixel gives a
+/// parabola, and the lowest ones count from one border to the next, after Felzenszwalb and
+/// Huttenlocher.
+priv fn DistanceRow.nearest(mut r: DistanceRow, mut out: [f32]) {
+    let width = out.len()
+    let (f, places, borders) = (r.squares.view_of(), r.places.view_of_mut(), r.borders.view_of_mut())
+    let count: u64 = 0
+    for q in 0..width {
+        if f[q] >= FAR { continue }
+        let border = -FAR
+        while count > 0 {
+            let p = places[count - 1].to_u64()
+            border = ((f[q] + (q * q).to_f32()) - (f[p] + (p * p).to_f32())) / (2.0 * (q - p).to_f32())
+            if border > borders[count - 1] { break }
+            count -= 1
+            border = -FAR
+        }
+        places[count] = q.to_u32()
+        borders[count] = border
+        count += 1
+    }
+    if count == 0 { for value in mut out { value = FAR }; return }
+    let start: u64 = 0
+    for k in 0..count {
+        let end = if k + 1 < count { std.num.min((std.num.max(borders[k + 1], -1.0) + 1.0).to_u64(), width) } else { width }
+        if end <= start { continue }
+        let (place, least) = (places[k].to_f32(), f[places[k].to_u64()])
+        for q in start..end { let away = q.to_f32() - place; out[q] = away * away + least }
+        start = end
     }
 }
+
+/// How far the pixels of row `y` are from what is covered.
+priv fn DistanceRow.measure(mut r: DistanceRow, blocks: [Vec<f32>], y: u64, height: u64, mut out: [f32]) {
+    for x in 0..out.len() { r.squares[x] = blocks[x / COLUMN_BLOCK][x % COLUMN_BLOCK * height + y] }
+    r.nearest(mut out)
+    for value in mut out { value = std.f32.sqrt(value) }
+}
+
+priv fn block_starts(width: u64) -> Vec<u64> { [i * COLUMN_BLOCK for i in 0..(width + COLUMN_BLOCK - 1) / COLUMN_BLOCK] }
 
 /// How far each pixel is from the nearest one that `m` covers. Pixels that are covered in part
 /// count as edges, so the result is smooth. It is 0 inside.
 pub fn Mask.distance(m: Mask) -> Mask {
-    let (width, height) = (m.area.width, m.area.height)
-    if width == 0 || height == 0 { return Mask { area: m.area } }
-    let squares: Vec<f32> = []
-    for value in m.values {
-        let gap = unit(1.0 - value)
-        squares.push(if value < LEAST { FAR } else { gap * gap })
-    }
-    let longest = std.num.max(width, height)
-    let line: Vec<f32> = Vec.filled(longest, 0.0)
-    let done: Vec<f32> = Vec.filled(longest, 0.0)
-    let places: Vec<u64> = Vec.filled(longest, 0)
-    let borders: Vec<f32> = Vec.filled(longest + 1, 0.0)
-    for x in 0..width {
-        for y in 0..height { line[y] = squares[y * width + x] }
-        distance_line(line.view_of()[0..height], mut done.view_of_mut(), mut places.view_of_mut(), mut borders.view_of_mut())
-        for y in 0..height { squares[y * width + x] = done[y] }
-    }
-    for y in 0..height {
-        for x in 0..width { line[x] = squares[y * width + x] }
-        distance_line(line.view_of()[0..width], mut done.view_of_mut(), mut places.view_of_mut(), mut borders.view_of_mut())
-        for x in 0..width { squares[y * width + x] = std.f32.sqrt(done[x]) }
-    }
-    Mask { area: m.area, values: move squares }
+    let out = Mask.filled(m.area, 0.0)
+    if m.area.is_empty() { return out }
+    let blocks = [m.near_in_columns(left, false) for left in block_starts(m.area.width)]
+    let row = DistanceRow.new(m.area.width)
+    for y in 0..m.area.height { row.measure(blocks, y, m.area.height, mut out.values.slice_mut(y * m.area.width, (y + 1) * m.area.width)) }
+    out
 }
 
 /// Makes what is covered larger by this many pixels, or smaller if it is below 0, with round corners.
 pub fn Mask.grow(mut m: Mask, by: f32) {
-    if by == 0.0 { return }
-    if by < 0.0 { for value in mut m.values { value = 1.0 - value } }
-    let reach = std.f32.abs(by)
-    let distances = m.distance()
-    for i in 0..m.values.len() {
-        let covered = unit(reach + 1.0 - distances.values[i])
-        m.values[i] = std.num.max(m.values[i], covered)
-        if by < 0.0 { m.values[i] = 1.0 - m.values[i] }
+    if by == 0.0 || m.area.is_empty() { return }
+    let width = m.area.width
+    let blocks = [m.near_in_columns(left, by < 0.0) for left in block_starts(width)]
+    let row = DistanceRow.new(width)
+    let distances: Vec<f32> = Vec.filled(width, 0.0)
+    for y in 0..m.area.height {
+        row.measure(blocks, y, m.area.height, mut distances.view_of_mut())
+        grow_row(distances, by, mut m.values.slice_mut(y * width, (y + 1) * width))
     }
+}
+
+/// The same with all threads.
+pub fn Mask.grow_all(mut m: Mask, by: f32) needs { std.tasks.Tasks } {
+    if by == 0.0 || m.area.is_empty() { return }
+    let (width, height) = (m.area.width, m.area.height)
+    let blocks = std.tasks.par_map_dynamic(block_starts(width), 1) { left => m.near_in_columns(left, by < 0.0) }
+    std.tasks.par_for_chunks_mut<f32>(mut m.values.view_of_mut(), width * 16) { i, mut part =>
+        let row = DistanceRow.new(width)
+        let distances: Vec<f32> = Vec.filled(width, 0.0)
+        for y in 0..part.len() / width {
+            row.measure(blocks, i * 16 + y, height, mut distances.view_of_mut())
+            grow_row(distances, by, mut part[y * width..(y + 1) * width])
+        }
+    }
+}
+
+priv fn grow_row(distances: [f32], by: f32, mut values: [f32]) {
+    let reach = std.f32.abs(by) + 1.0
+    if by > 0.0 { for x in 0..values.len() { values[x] = std.num.max(values[x], unit(reach - distances[x])) }; return }
+    for x in 0..values.len() { values[x] = 1.0 - std.num.max(1.0 - values[x], unit(reach - distances[x])) }
 }

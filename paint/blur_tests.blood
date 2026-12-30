@@ -97,3 +97,42 @@ test "a part of a blurred picture is the same as all of it" {
     }
     assert p.blurred(Area { x: 500, y: 500, width: 4, height: 4 }, 3.0).is_clear() && p.blurred(Area {}, 3.0).pixels.is_empty()
 }
+
+test "distances and growing are right for any picture" {
+    provide { std.tasks.PoolTasks } {
+        for (width, height, share) in [(300u64, 21u64, 0.02f32), (17, 60, 0.4), (260, 9, 0.9), (1, 30, 0.1), (40, 1, 0.1)] {
+            // Pixels that are covered in full, in part and not at all.
+            let m = Mask.filled(Area { x: 4, y: -3, width, height }, 0.0)
+            for i in 0..m.values.len() {
+                let kind = chance(i.to_i64(), 1)
+                if kind < share { m.values[i] = if chance(i.to_i64(), 2) < 0.5 { 1.0 } else { chance(i.to_i64(), 3) } }
+            }
+            for is_opposite in [false, true] {
+                let from = m.part(m.area)
+                if is_opposite { from.invert() }
+                let distances = from.distance()
+                let plain = Mask.filled(m.area, 0.0)
+                for i in 0..m.values.len() {
+                    let least: f32 = 1.0e12
+                    for j in 0..m.values.len() {
+                        if from.values[j] < 0.00001 { continue }
+                        let (dx, dy) = ((i % width).to_f32() - (j % width).to_f32(), (i / width).to_f32() - (j / width).to_f32())
+                        least = std.num.min(least, dx * dx + dy * dy + (1.0 - from.values[j]) * (1.0 - from.values[j]))
+                    }
+                    plain.values[i] = std.f32.sqrt(least)
+                    assert std.f32.abs(distances.values[i] - plain.values[i]) < 0.001 * std.num.max(plain.values[i], 1.0)
+                }
+                for by in [0.6f32, 2.0, 7.5] {
+                    let (one, all) = (m.part(m.area), m.part(m.area))
+                    one.grow(if is_opposite { -by } else { by })
+                    all.grow_all(if is_opposite { -by } else { by })
+                    assert one.values == all.values
+                    for i in 0..m.values.len() {
+                        let value = std.num.max(from.values[i], unit(by + 1.0 - plain.values[i]))
+                        assert std.f32.abs(one.values[i] - (if is_opposite { 1.0 - value } else { value })) < 0.001
+                    }
+                }
+            }
+        }
+    }
+}

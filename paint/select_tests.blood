@@ -34,23 +34,27 @@ test "selections add, subtract and intersect" {
 }
 
 test "a border has its width on both sides of the edge" {
-    let m = mask_of_path(shape.rectangle(shape.Bounds.of(20.0, 20.0, 40.0, 40.0)), Area { width: 80, height: 80 }, 0.0, true)
-    m.border(4.0)
-    assert m.at(18, 40) > 0.9 && m.at(21, 40) > 0.9 && m.at(16, 40) < 0.1 && m.at(24, 40) < 0.1 && m.at(40, 40) == 0.0
+    provide { std.tasks.PoolTasks } {
+        let m = mask_of_path(shape.rectangle(shape.Bounds.of(20.0, 20.0, 40.0, 40.0)), Area { width: 80, height: 80 }, 0.0, true)
+        m.border(4.0)
+        assert m.at(18, 40) > 0.9 && m.at(21, 40) > 0.9 && m.at(16, 40) < 0.1 && m.at(24, 40) < 0.1 && m.at(40, 40) == 0.0
+    }
 }
 
 test "expanding and contracting move the edge" {
-    let square = mask_of_path(shape.rectangle(shape.Bounds.of(20.0, 20.0, 40.0, 40.0)), Area { width: 80, height: 80 }, 0.0, true)
-    let large = square.part(square.area)
-    large.expand(5.0)
-    assert large.at(15, 40) > 0.99 && large.at(14, 40) < 0.01
-    square.contract(5.0, false)
-    assert square.at(25, 40) > 0.99 && square.at(24, 40) < 0.01
-    let all = Mask.filled(Area { width: 40, height: 40 }, 1.0)
-    all.contract(5.0, false)
-    assert mask_sum(all) == 1600.0
-    all.contract(5.0, true)
-    assert is_almost(mask_sum(all), 900.0, 2.0)
+    provide { std.tasks.PoolTasks } {
+        let square = mask_of_path(shape.rectangle(shape.Bounds.of(20.0, 20.0, 40.0, 40.0)), Area { width: 80, height: 80 }, 0.0, true)
+        let large = square.part(square.area)
+        large.expand(5.0)
+        assert large.at(15, 40) > 0.99 && large.at(14, 40) < 0.01
+        square.contract(5.0, false)
+        assert square.at(25, 40) > 0.99 && square.at(24, 40) < 0.01
+        let all = Mask.filled(Area { width: 40, height: 40 }, 1.0)
+        all.contract(5.0, false)
+        assert mask_sum(all) == 1600.0
+        all.contract(5.0, true)
+        assert is_almost(mask_sum(all), 900.0, 2.0)
+    }
 }
 
 test "smoothing takes out dots and gaps" {

@@ -79,21 +79,21 @@ pub fn Mask.smooth(mut m: Mask, radius: f32) needs { std.tasks.Tasks } {
     for value in mut m.values { value = std.num.clamp((value - 0.5) * steep + 0.5, 0.0, 1.0) }
 }
 
-pub fn Mask.expand(mut m: Mask, by: f32) { m.grow(std.num.max(by, 0.0)) }
+pub fn Mask.expand(mut m: Mask, by: f32) needs { std.tasks.Tasks } { m.grow_all(std.num.max(by, 0.0)) }
 
 /// Makes it smaller. With `is_from_sides`, also where it touches the sides of its area.
-pub fn Mask.contract(mut m: Mask, by: f32, is_from_sides: bool) {
-    if !is_from_sides { m.grow(-std.num.max(by, 0.0)); return }
+pub fn Mask.contract(mut m: Mask, by: f32, is_from_sides: bool) needs { std.tasks.Tasks } {
+    if !is_from_sides { m.grow_all(-std.num.max(by, 0.0)); return }
     let wide = m.part(m.area.grown(std.f32.ceil(by).to_u64() + 2))
-    wide.grow(-std.num.max(by, 0.0))
+    wide.grow_all(-std.num.max(by, 0.0))
     m = wide.part(m.area)
 }
 
 /// Only keeps a band with this width along the edge.
-pub fn Mask.border(mut m: Mask, width: f32) {
+pub fn Mask.border(mut m: Mask, width: f32) needs { std.tasks.Tasks } {
     let inner = m.part(m.area)
-    m.grow(width * 0.5)
-    inner.grow(-width * 0.5)
+    m.grow_all(width * 0.5)
+    inner.grow_all(-width * 0.5)
     for i in 0..m.values.len() { m.values[i] = std.num.min(m.values[i], 1.0 - inner.values[i]) }
 }
 
