@@ -1,0 +1,307 @@
+/// Path data as SVG writes it: letters for commands, followed by numbers.
+namespace shape
+
+/// Reads path data. Fails at the first mistake.
+pub fn Path.from_svg(data: str) -> Path fails { std.Malformed } {
+    let (path, mistake) = read_svg_path(data)
+    if mistake is .Some(at) { fail std.Malformed { at } }
+    path
+}
+
+/// Reads path data up to the first mistake, as browsers do. Also gives the byte that the mistake is at.
+pub fn read_svg_path(data: str) -> (Path, Option<u64>) {
+    let r = SvgReader { bytes: data.clone() }
+    let (path, mistake) = r.read()
+    (move path, mistake)
+}
+
+priv struct SvgReader { bytes: str, at: u64 = 0 }
+
+@inline
+priv fn SvgReader.peek(r: SvgReader) -> u8 { if r.at < r.bytes.len() { r.bytes.byte(r.at) } else { 0 } }
+
+@inline
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn SvgReader.skip_space(mut r: SvgReader) {
+    while r.at < r.bytes.len() && (r.peek() == ' ' || (r.peek() >= 9 && r.peek() <= 13)) { r.at += 1 }
+}
+
+/// Skips space with up to one comma in it.
+priv fn SvgReader.skip_comma(mut r: SvgReader) {
+    r.skip_space()
+    if r.peek() == ',' { r.at += 1; r.skip_space() }
+}
+
+/// The number that starts here. Numbers may follow each other without a space, as in `1.5.5-3`.
+priv fn SvgReader.number(mut r: SvgReader) -> Option<f64> {
+    let start = r.at
+    if r.peek() == '+' || r.peek() == '-' { r.at += 1 }
+    let digits: u64 = 0
+    while is_digit(r.peek()) { r.at += 1; digits += 1 }
+    if r.peek() == '.' {
+        r.at += 1
+        while is_digit(r.peek()) { r.at += 1; digits += 1 }
+    }
+    if digits == 0 { r.at = start; return .None }
+    if r.peek() == 'e' || r.peek() == 'E' {
+        let before = r.at
+        r.at += 1
+        if r.peek() == '+' || r.peek() == '-' { r.at += 1 }
+        if !is_digit(r.peek()) { r.at = before }
+        while is_digit(r.peek()) { r.at += 1 }
+    }
+    let from = if r.bytes.byte(start) == '+' { start + 1 } else { start }
+    let text = r.bytes[from..r.at].clone()
+    // The standard parser wants digits on both sides of a point.
+    let is_negative = text.starts_with("-")
+    if is_negative { text = text[1..text.len()].clone() }
+    if text.starts_with(".") { text = "0$text" }
+    text = text.replace(".e", ".0e").replace(".E", ".0e")
+    if text.ends_with(".") { text = "${text}0" }
+    let value = std.num.parse_f64(text) ?? 0.0
+    .Some(if is_negative { -value } else { value })
+}
+
+/// The flag of an arc, which is a single digit that needs no space after it.
+priv fn SvgReader.flag(mut r: SvgReader) -> Option<f64> {
+    if r.peek() != '0' && r.peek() != '1' { return .None }
+    r.at += 1
+    .Some(if r.bytes.byte(r.at - 1) == '1' { 1.0 } else { 0.0 })
+}
+
+/// How many numbers a command takes, or none for something that isn't a command.
+priv fn count_of(command: u8) -> Option<u64> {
+    match command { 'M' | 'L' | 'T' => .Some(2), 'H' | 'V' => .Some(1), 'S' | 'Q' => .Some(4), 'C' => .Some(6), 'A' => .Some(7), 'Z' => .Some(0), _ => .None }
+}
+
+priv fn SvgReader.read(mut r: SvgReader) -> (Path, Option<u64>) {
+    let path = Path {}
+    let (here, start) = (Point {}, Point {})
+    // The last handle of the curve before, which the next one can mirror.
+    let (cubic, quadratic): (Option<Point>, Option<Point>) = (.None, .None)
+    let is_open = false
+    r.skip_space()
+    while r.at < r.bytes.len() {
+        let letter = r.peek()
+        let is_relative = letter >= 'a' && letter <= 'z'
+        let command = if is_relative { letter - 32 } else { letter }
+        let .Some(count) = count_of(command) else { return (move path, .Some(r.at)) }
+        if path.is_empty() && command != 'M' { return (move path, .Some(r.at)) }
+        r.at += 1
+        r.skip_space()
+        if command == 'Z' {
+            if is_open { path.close() }
+            is_open = false
+            here = start
+            cubic = .None
+            quadratic = .None
+            continue
+        }
+        let is_first = true
+        while true {
+            let n: [f64; 7] = [0.0; 7]
+            for i in 0..count {
+                if i > 0 { r.skip_comma() }
+                let value = if command == 'A' && (i == 3 || i == 4) { r.flag() } else { r.number() }
+                let .Some(number) = value else { return (move path, .Some(r.at)) }
+                n[i] = number
+            }
+            let home = if is_relative { here } else { Point {} }
+            // After the first place, moving means drawing lines.
+            if command == 'M' && is_first {
+                here = home.plus(at(n[0], n[1]))
+                start = here
+                path.move_to(here)
+                is_open = true
+            } else {
+                if !is_open { path.move_to(here); is_open = true }
+                let (next_cubic, next_quadratic): (Option<Point>, Option<Point>) = (.None, .None)
+                match command {
+                    'M' | 'L' => { here = home.plus(at(n[0], n[1])); path.line_to(here) }
+                    'H' => { here = at(home.x + n[0], here.y); path.line_to(here) }
+                    'V' => { here = at(here.x, home.y + n[0]); path.line_to(here) }
+                    'C' | 'S' => {
+                        let from: u64 = if command == 'C' { 2 } else { 0 }
+                        let b = if command == 'C' { home.plus(at(n[0], n[1])) } else { here.times(2.0).minus(cubic ?? here) }
+                        let c = home.plus(at(n[from], n[from + 1]))
+                        here = home.plus(at(n[from + 2], n[from + 3]))
+                        path.curve_to(b, c, here)
+                        next_cubic = .Some(c)
+                    }
+                    'Q' | 'T' => {
+                        let handle = if command == 'Q' { home.plus(at(n[0], n[1])) } else { here.times(2.0).minus(quadratic ?? here) }
+                        let to = home.plus(if command == 'Q' { at(n[2], n[3]) } else { at(n[0], n[1]) })
+                        path.curve_to(here.mix(handle, 2.0 / 3.0), to.mix(handle, 2.0 / 3.0), to)
+                        here = to
+                        next_quadratic = .Some(handle)
+                    }
+                    _ => {
+                        let to = home.plus(at(n[5], n[6]))
+                        add_svg_arc(here, to, n[0], n[1], n[2], n[3] == 1.0, n[4] == 1.0, mut path)
+                        here = to
+                    }
+                }
+                cubic = next_cubic
+                quadratic = next_quadratic
+            }
+            is_first = false
+            let end = r.at
+            r.skip_comma()
+            let next = r.peek()
+            if !is_digit(next) && next != '-' && next != '+' && next != '.' {
+                // A comma has to be followed by another number.
+                r.at = end
+                r.skip_space()
+                break
+            }
+        }
+    }
+    (move path, .None)
+}
+
+/// Adds an arc of an ellipse, given by its radii, its turn in degrees, whether it is the longer
+/// way around, and whether it turns from x towards y.
+priv fn add_svg_arc(from: Point, to: Point, rx: f64, ry: f64, turn: f64, is_large: bool, is_forward: bool, mut out: Path) {
+    if from == to { return }
+    let (x, y) = (std.f64.abs(rx), std.f64.abs(ry))
+    if x < 0.000000001 || y < 0.000000001 { return out.line_to(to) }
+    let turned = Matrix.turning(turn * std.f64.PI / 180.0)
+    let round = Matrix.scaling(x, y).then(turned)
+    let .Some(back) = round.inverse() else { return out.line_to(to) }
+    // On a circle with a radius of 1, the center is on the line that halves the chord.
+    let (a, d) = (back.apply(from), back.apply(to))
+    let half = a.distance(d) * 0.5
+    // Radii that are too small grow until they reach.
+    let scale = std.num.max(half, 1.0)
+    let away = std.f64.sqrt(std.num.max(scale * scale - half * half, 0.0))
+    let side: f64 = if is_large == is_forward { -1.0 } else { 1.0 }
+    let center = a.mix(d, 0.5).plus(d.minus(a).unit().turned().times(away * side))
+    let (first, last) = (a.minus(center), d.minus(center))
+    let angle = std.f64.atan2(first.cross(last), first.dot(last))
+    if is_forward && angle < 0.0 { angle += std.f64.TAU }
+    if !is_forward && angle > 0.0 { angle -= std.f64.TAU }
+    let curves: Vec<Cubic> = [Cubic.line(center, a)]
+    add_turn(center, angle, mut curves)
+    for i in 1..curves.len() {
+        let q = curves[i].transformed(round)
+        out.curve_to(q.b, q.c, if i + 1 == curves.len() { to } else { q.d })
+    }
+}
+
+/// Writes path data that is as short as it gets, with up to `decimals` digits after the point.
+pub fn Path.to_svg(p: Path, decimals: u64) -> str {
+    let places = std.num.min(decimals, 9)
+    let w = SvgWriter { places, scale: std.f64.pow(10.0, places.to_f64()) }
+    for contour in p.contours {
+        if contour.anchors.is_empty() { continue }
+        let start = w.rounded(contour.anchors[0].point)
+        w.write('M', [start], w.here)
+        w.here = start
+        w.handle = start
+        for i in 0..contour.len() {
+            let q = contour.curve(i)
+            // Closing draws the last line.
+            if contour.is_closed && i + 1 == contour.len() && q.is_straight() { continue }
+            w.write_curve(q)
+        }
+        if contour.is_closed { w.text.push("Z"); w.last = 'Z'; w.here = start }
+    }
+    w.text
+}
+
+/// A place in whole steps of the last digit, so that rounding never adds up.
+@derive(Copy, Eq)
+priv struct Step { x: i64, y: i64 }
+
+priv struct SvgWriter {
+    places: u64
+    scale: f64
+    text: str = ""
+    here: Step = Step { x: 0, y: 0 }
+    /// The last handle, or `here` after something other than a curve.
+    handle: Step = Step { x: 0, y: 0 }
+    last: u8 = 0
+}
+
+priv fn SvgWriter.rounded(w: SvgWriter, p: Point) -> Step { Step { x: std.f64.round(p.x * w.scale).to_i64(), y: std.f64.round(p.y * w.scale).to_i64() } }
+
+priv fn SvgWriter.write_curve(mut w: SvgWriter, q: Cubic) {
+    let (from, to) = (w.here, w.rounded(q.d))
+    if q.is_straight() {
+        if from == to { return }
+        if from.y == to.y { w.write_numbers('H', [to.x], [to.x - from.x]) } else if from.x == to.x { w.write_numbers('V', [to.y], [to.y - from.y]) } else { w.write('L', [to], from) }
+        w.handle = to
+    } else {
+        let (b, c) = (w.rounded(q.b), w.rounded(q.c))
+        let mirrored = Step { x: from.x * 2 - w.handle.x, y: from.y * 2 - w.handle.y }
+        if b == mirrored { w.write('S', [c, to], from) } else { w.write('C', [b, c, to], from) }
+        w.handle = c
+    }
+    w.here = to
+}
+
+priv fn SvgWriter.write(mut w: SvgWriter, command: u8, places: [Step], from: Step) {
+    let (whole, relative): (Vec<i64>, Vec<i64>) = ([], [])
+    for place in places {
+        whole.push(place.x)
+        whole.push(place.y)
+        relative.push(place.x - from.x)
+        relative.push(place.y - from.y)
+    }
+    w.write_numbers(command, whole, relative)
+}
+
+/// Writes the numbers from the origin or from the last place, whichever is shorter.
+priv fn SvgWriter.write_numbers(mut w: SvgWriter, command: u8, whole: [i64], relative: [i64]) {
+    let (first, second) = (w.command_text(command, whole), w.command_text(command + 32, relative))
+    if second.len() < first.len() { w.text.push(second); w.last = command + 32 } else { w.text.push(first); w.last = command }
+}
+
+priv fn SvgWriter.command_text(w: SvgWriter, command: u8, numbers: [i64]) -> str {
+    let out: Vec<u8> = []
+    // The same command goes on without its letter, and so do lines after a move.
+    let is_going_on = (w.last == command && command != 'M' && command != 'm') || (w.last == 'M' && command == 'L') || (w.last == 'm' && command == 'l')
+    if !is_going_on { out.push(command) }
+    let has_point = is_going_on && w.has_point()
+    for i in 0..numbers.len() {
+        let text = number_text(numbers[i], w.places)
+        let is_first = i == 0 && !is_going_on
+        if !is_first && !text.starts_with("-") && !(text.starts_with(".") && has_point) { out.push(' ') }
+        out.push_str(text)
+        has_point = text.contains(".")
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether the last number that was written has a point, so that another one may start with its own.
+priv fn SvgWriter.has_point(w: SvgWriter) -> bool {
+    let i = w.text.len()
+    while i > 0 {
+        let byte = w.text.byte(i - 1)
+        if byte == '.' { return true }
+        if !is_digit(byte) { return false }
+        i -= 1
+    }
+    false
+}
+
+/// A number of steps with its point in the right place, and without zeros that don't matter.
+priv fn number_text(steps: i64, places: u64) -> str {
+    let one: u64 = 1
+    for _ in 0..places { one = one * 10 }
+    let size = (if steps < 0 { -steps } else { steps }).to_u64()
+    let (whole, rest) = (size / one, size % one)
+    let out = if steps < 0 { "-" } else { "" }
+    if whole > 0 || rest == 0 { std.text.push_u64(mut out, whole) }
+    if rest > 0 {
+        let digits = ""
+        std.text.push_u64(mut digits, rest)
+        let zeros = places - digits.len()
+        out.push(".")
+        for _ in 0..zeros { out.push("0") }
+        while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+        out.push(digits)
+    }
+    out
+}

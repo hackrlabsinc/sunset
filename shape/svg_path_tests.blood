@@ -1,0 +1,61 @@
+namespace shape
+
+test "every command, whole and relative" {
+    let a = Path.from_svg("M10 10 L20 10 H30 V20 C30 30 20 30 20 20 S10 10 10 20 Q5 30 0 20 T-10 20 Z")?
+    let b = Path.from_svg("m10,10l10 0h10v10c0 10-10 10-10 0s-10-10-10 0q-5 10-10 0t-10 0z")?
+    assert a.contours.len() == 1 && a.contours[0].is_closed && a.contours[0].anchors.len() == 8
+    for i in 0..a.contours[0].len() {
+        let (p, q) = (a.contours[0].curve(i), b.contours[0].curve(i))
+        assert p.a.distance(q.a) < 0.000001 && p.b.distance(q.b) < 0.000001 && p.c.distance(q.c) < 0.000001
+    }
+    // S mirrors the handle before it.
+    assert a.contours[0].curve(4).b == at(20.0, 10.0)
+    // A quadratic curve goes through the middle of its handle and chord.
+    assert a.contours[0].curve(5).at(0.5).distance(at(5.0, 25.0)) < 0.000001 && a.contours[0].curve(6).at(0.5).distance(at(-5.0, 15.0)) < 0.000001
+}
+
+test "numbers without spaces, exponents and repeated commands" {
+    let p = Path.from_svg("M1.5.5-3-4+2,1e1 1E-1.25\n")?
+    let points = [anchor.point for anchor in p.contours[0].anchors]
+    assert points.len() == 4 && points[0] == at(1.5, 0.5) && points[1] == at(-3.0, -4.0) && points[2] == at(2.0, 10.0) && points[3] == at(0.1, 0.25)
+    let after = Path.from_svg("M5 5h10v10zl3 3")?
+    assert after.contours.len() == 2 && after.contours[1].anchors[0].point == at(5.0, 5.0) && after.contours[1].anchors[1].point == at(8.0, 8.0)
+}
+
+test "arcs are parts of circles" {
+    let half = Path.from_svg("M0 0A10 10 0 0120 0")?
+    assert is_close(half.length(), std.f64.PI * 10.0, 0.01) && is_close(half.bounds().top, -10.0, 0.001)
+    let large = Path.from_svg("M0 0a10 10 0 1 0 10 10z")?
+    assert is_close(std.f64.abs(large.area()), std.f64.PI * 75.0 + 50.0, 0.1)
+    let small = Path.from_svg("M0 0a10 10 0 0 0 10 10z")?
+    assert is_close(std.f64.abs(small.area()), std.f64.PI * 25.0 - 50.0, 0.1)
+    // Radii that are too small grow, and the turn of an ellipse counts.
+    assert is_close(Path.from_svg("M0 0A1 1 0 0 1 20 0")?.length(), std.f64.PI * 10.0, 0.01)
+    let tilted = Path.from_svg("M0 0A20 10 90 0 1 20 0")?
+    assert is_close(tilted.bounds().top, -20.0, 0.001)
+}
+
+test "mistakes are found where they are" {
+    let (path, mistake) = read_svg_path("M0 0L10 10 L5 x")
+    assert mistake == Option<u64>.Some(14) && path.contours[0].anchors.len() == 2
+    assert read_svg_path("L5 5").1 == Option<u64>.Some(0) && read_svg_path("").1 is .None
+}
+
+test "written paths are short and read back the same" {
+    let square = box(10.0, 10.0, 20.0, 20.0)
+    assert square.to_svg(2) == "M10 10H30V30H10Z"
+    assert line(at(0.5, -0.25), at(1.0, 0.125)).to_svg(3) == "M.5-.25 1 .125"
+    let shapes = wavy()
+    shapes.append(disc(33.3333, 47.1, 12.25))
+    shapes.append(star(at(-50.0, 20.5), 17.7, 0.4, 7, 0.3))
+    let text = shapes.to_svg(3)
+    let back = Path.from_svg(text)?
+    assert back.anchor_count() == shapes.anchor_count() && back.to_svg(3) == text
+    for i in 0..shapes.contours.len() {
+        assert back.contours[i].is_closed == shapes.contours[i].is_closed
+        for k in 0..shapes.contours[i].anchors.len() {
+            let (a, b) = (shapes.contours[i].anchors[k], back.contours[i].anchors[k])
+            assert a.point.distance(b.point) < 0.0008 && a.before.distance(b.before) < 0.0008 && a.after.distance(b.after) < 0.0008
+        }
+    }
+}
