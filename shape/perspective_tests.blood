@@ -1,0 +1,48 @@
+namespace shape
+
+test "corners go where they were pulled" {
+    let bounds = Bounds.of(10.0, 10.0, 100.0, 50.0)
+    let corners = [at(0.0, 0.0), at(90.0, 20.0), at(80.0, 70.0), at(-10.0, 100.0)]
+    let .Some(m) = Homography.to_corners(bounds, corners) else { assert false; return }
+    let from = bounds.corners()
+    for i in 0..4 { assert m.apply(from[i]).distance(corners[i]) < 0.000001 }
+    let .Some(back) = m.inverse() else { assert false; return }
+    assert back.apply(m.apply(at(33.0, 44.0))).distance(at(33.0, 44.0)) < 0.000001
+    // The diagonals still cross at the middle.
+    let middle = m.apply(bounds.center())
+    assert is_close(corners[2].minus(corners[0]).unit().cross(middle.minus(corners[0])), 0.0, 0.000001) && is_close(corners[3].minus(corners[1]).unit().cross(middle.minus(corners[1])), 0.0, 0.000001)
+    let out = rectangle(bounds).pulled(bounds, corners, true, 0.01)
+    assert out.anchor_count() == 4 && is_close(out.area(), polygon(corners).area(), 0.0001)
+    assert is_close(rectangle(bounds).pulled(bounds, corners, false, 0.01).area(), polygon(corners).area(), 0.0001)
+    assert Homography.to_corners(bounds, [at(0.0, 0.0), at(50.0, 0.0), at(100.0, 0.0), at(0.0, 50.0)]) is .None
+}
+
+test "parallel lines go to their vanishing points" {
+    let g = PerspectiveGrid.two_point(at(500.0, 600.0), at(0.0, 300.0), at(1000.0, 300.0), 50.0)
+    assert g.project(0.0, 0.0, 0.0) == at(500.0, 600.0)
+    assert g.project(1.0e9, 3.0, 0.0).distance(at(1000.0, 300.0)) < 0.001 && g.project(2.0, 1.0e9, 5.0).distance(at(0.0, 300.0)) < 0.001
+    // Upright lines stay upright, and get shorter farther away.
+    let (low, high) = (g.project(4.0, 0.0, 0.0), g.project(4.0, 0.0, 1.0))
+    assert is_near(low.x, high.x) && low.y - high.y < 50.0 && is_near(g.project(0.0, 0.0, 1.0).y, 550.0)
+    // Cells at the corner have the wanted size.
+    assert is_close(g.project(0.001, 0.0, 0.0).distance(g.origin) / 0.001, 50.0, 0.1)
+}
+
+test "planes agree with places in space" {
+    let g = PerspectiveGrid.three_point(at(500.0, 600.0), at(-100.0, 300.0), at(1200.0, 320.0), at(520.0, -4000.0), 40.0)
+    assert g.plane(.Right).apply(at(3.0, 2.0)).distance(g.project(3.0, 0.0, 2.0)) < 0.000001
+    assert g.plane(.Left).apply(at(3.0, 2.0)).distance(g.project(0.0, 3.0, 2.0)) < 0.000001
+    assert g.plane(.Ground).apply(at(3.0, 2.0)).distance(g.project(3.0, 2.0, 0.0)) < 0.000001
+    assert g.lines(.Ground, 4, 3).contours.len() == 9
+    let crossing = g.project(2.0, 0.0, 1.0)
+    let .Some(found) = g.snap(.Right, crossing.plus(at(2.0, 1.0)), 5.0) else { assert false; return }
+    assert found.distance(crossing) < 0.000001 && g.snap(.Right, crossing.plus(at(9.0, 0.0)), 5.0) is .None
+}
+
+test "a circle in perspective is still an ellipse" {
+    let g = PerspectiveGrid.one_point(at(200.0, 400.0), at(300.0, 100.0), 50.0)
+    let m = g.plane(.Ground)
+    let out = disc(3.0, 3.0, 2.0).projected(m, 0.005)
+    let .Some(back) = m.inverse() else { assert false; return }
+    for curve in out.contours[0].curves() { for t in [0.3f64, 0.6] { assert is_close(back.apply(curve.at(t)).distance(at(3.0, 3.0)), 2.0, 0.003) } }
+}

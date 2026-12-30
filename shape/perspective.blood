@@ -1,0 +1,162 @@
+/// Flat things seen from an angle: any four corners, and grids with vanishing points.
+namespace shape
+
+/// A transform that keeps lines straight but not parallel. `x` becomes
+/// `(a * x + b * y + c) / (g * x + h * y + i)`, and `y` becomes `(d * x + e * y + f)` over the same.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Homography {
+    pub a: f64 = 1.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub d: f64 = 0.0
+    pub e: f64 = 1.0
+    pub f: f64 = 0.0
+    pub g: f64 = 0.0
+    pub h: f64 = 0.0
+    pub i: f64 = 1.0
+}
+
+/// Where a place goes. Places on or behind the horizon end up very far away.
+pub fn Homography.apply(m: Homography, p: Point) -> Point {
+    let depth = std.num.max(m.depth(p), 0.000000001)
+    at((m.a * p.x + m.b * p.y + m.c) / depth, (m.d * p.x + m.e * p.y + m.f) / depth)
+}
+
+/// How far away a place is, where 1 is as far as the origin of a grid. It is 0 on the horizon.
+pub fn Homography.depth(m: Homography, p: Point) -> f64 { m.g * p.x + m.h * p.y + m.i }
+
+pub fn Homography.of(m: Matrix) -> Homography { Homography { a: m.a, b: m.c, c: m.e, d: m.b, e: m.d, f: m.f } }
+
+/// Does `m`, then `next`.
+pub fn Homography.then(m: Homography, next: Homography) -> Homography {
+    Homography {
+        a: next.a * m.a + next.b * m.d + next.c * m.g, b: next.a * m.b + next.b * m.e + next.c * m.h, c: next.a * m.c + next.b * m.f + next.c * m.i
+        d: next.d * m.a + next.e * m.d + next.f * m.g, e: next.d * m.b + next.e * m.e + next.f * m.h, f: next.d * m.c + next.e * m.f + next.f * m.i
+        g: next.g * m.a + next.h * m.d + next.i * m.g, h: next.g * m.b + next.h * m.e + next.i * m.h, i: next.g * m.c + next.h * m.f + next.i * m.i
+    }
+}
+
+/// None if it flattens everything to a line.
+pub fn Homography.inverse(m: Homography) -> Option<Homography> {
+    let (x, y, z) = (m.e * m.i - m.f * m.h, m.f * m.g - m.d * m.i, m.d * m.h - m.e * m.g)
+    let determinant = m.a * x + m.b * y + m.c * z
+    if std.f64.abs(determinant) < 0.000000000001 { return .None }
+    let by = 1.0 / determinant
+    .Some(Homography {
+        a: x * by, b: (m.c * m.h - m.b * m.i) * by, c: (m.b * m.f - m.c * m.e) * by
+        d: y * by, e: (m.a * m.i - m.c * m.g) * by, f: (m.c * m.d - m.a * m.f) * by
+        g: z * by, h: (m.b * m.g - m.a * m.h) * by, i: (m.a * m.e - m.b * m.d) * by
+    })
+}
+
+/// Puts the corners of `from` at four places, clockwise from the top left. None if three of them
+/// are on one line, or if one is inside of the others.
+pub fn Homography.to_corners(from: Bounds, to: [Point; 4]) -> Option<Homography> {
+    if from.width() <= 0.0 || from.height() <= 0.0 { return .None }
+    let turns = [to[(i + 1) % 4].minus(to[i]).cross(to[(i + 2) % 4].minus(to[(i + 1) % 4])) for i in 0..4]
+    for turn in turns { if turn * turns[0] <= 0.0 { return .None } }
+    let (p, q, r, s) = (to[0], to[1], to[2], to[3])
+    let (first, second, rest) = (q.minus(r), s.minus(r), p.minus(q).plus(r).minus(s))
+    let whole = first.cross(second)
+    let (g, h) = (rest.cross(second) / whole, first.cross(rest) / whole)
+    let square = Homography {
+        a: q.x - p.x + g * q.x, b: s.x - p.x + h * s.x, c: p.x
+        d: q.y - p.y + g * q.y, e: s.y - p.y + h * s.y, f: p.y
+        g, h, i: 1.0
+    }
+    let home = Matrix { a: 1.0 / from.width(), d: 1.0 / from.height(), e: -from.left / from.width(), f: -from.top / from.height() }
+    .Some(Homography.of(home).then(square))
+}
+
+pub fn Path.projected(p: Path, m: Homography, tolerance: f64) -> Path { p.mapped(tolerance) { q => m.apply(q) } }
+
+/// Pulls the corners of `bounds` to four places, clockwise from the top left. In perspective, lines
+/// stay straight. Otherwise, all of it stretches evenly, which works for any four places.
+pub fn Path.pulled(p: Path, bounds: Bounds, corners: [Point; 4], is_perspective: bool, tolerance: f64) -> Path {
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return p.clone() }
+    if is_perspective && Homography.to_corners(bounds, corners) is .Some(m) { return p.projected(m, tolerance) }
+    p.mapped(tolerance) { q =>
+        let (x, y) = ((q.x - bounds.left) / bounds.width(), (q.y - bounds.top) / bounds.height())
+        corners[0].mix(corners[1], x).mix(corners[3].mix(corners[2], x), y)
+    }
+}
+
+/// Where parallel lines go: to a point that they never reach, or on in the same direction.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Vanishing { Point { at: shape.Point }, Direction { along: shape.Point } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GridPlane { Left, Right, Ground }
+
+/// A drawing in perspective, with three directions that are square to each other. Lengths on it
+/// are in cells.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PerspectiveGrid {
+    /// The corner where the three planes meet.
+    pub origin: Point
+    pub left: Vanishing
+    pub right: Vanishing
+    pub up: Vanishing
+    /// The size of a cell at the origin, in pixels.
+    pub cell: f64 = 50.0
+}
+
+/// Seen from the front, with everything going away towards one point.
+pub fn PerspectiveGrid.one_point(origin: Point, vanishing: Point, cell: f64) -> PerspectiveGrid {
+    PerspectiveGrid { origin, left: .Point { at: vanishing }, right: .Direction { along: at(1.0, 0.0) }, up: .Direction { along: at(0.0, -1.0) }, cell }
+}
+
+/// Seen from a corner, with upright lines that stay parallel.
+pub fn PerspectiveGrid.two_point(origin: Point, left: Point, right: Point, cell: f64) -> PerspectiveGrid {
+    PerspectiveGrid { origin, left: .Point { at: left }, right: .Point { at: right }, up: .Direction { along: at(0.0, -1.0) }, cell }
+}
+
+/// Seen from above or below, where upright lines meet too.
+pub fn PerspectiveGrid.three_point(origin: Point, left: Point, right: Point, up: Point, cell: f64) -> PerspectiveGrid {
+    PerspectiveGrid { origin, left: .Point { at: left }, right: .Point { at: right }, up: .Point { at: up }, cell }
+}
+
+/// What one cell in a direction adds to the place and to its depth. At the origin, a cell has its size.
+priv fn PerspectiveGrid.step(g: PerspectiveGrid, to: Vanishing) -> (Point, f64) {
+    match to {
+        .Point { at } => {
+            let depth = g.cell / std.num.max(at.distance(g.origin), 0.001)
+            (at.times(depth), depth)
+        }
+        .Direction { along } => (along.unit().times(g.cell), 0.0)
+    }
+}
+
+/// Where a place in space is on the page, in cells to the right, to the left and up.
+pub fn PerspectiveGrid.project(g: PerspectiveGrid, right: f64, left: f64, up: f64) -> Point {
+    let (x, y, z) = (g.step(g.right), g.step(g.left), g.step(g.up))
+    let depth = std.num.max(1.0 + x.1 * right + y.1 * left + z.1 * up, 0.000000001)
+    g.origin.plus(x.0.times(right)).plus(y.0.times(left)).plus(z.0.times(up)).times(1.0 / depth)
+}
+
+/// Puts drawings on a plane. On the walls, `x` goes away from the corner and `y` goes up. On the
+/// ground, `x` goes right and `y` goes left.
+pub fn PerspectiveGrid.plane(g: PerspectiveGrid, plane: GridPlane) -> Homography {
+    let (x, y) = match plane { .Left => (g.step(g.left), g.step(g.up)), .Right => (g.step(g.right), g.step(g.up)), .Ground => (g.step(g.right), g.step(g.left)) }
+    Homography { a: x.0.x, b: y.0.x, c: g.origin.x, d: x.0.y, e: y.0.y, f: g.origin.y, g: x.1, h: y.1, i: 1.0 }
+}
+
+/// The lines of a plane, up to this many cells in both directions.
+pub fn PerspectiveGrid.lines(g: PerspectiveGrid, plane: GridPlane, columns: u64, rows: u64) -> Path {
+    let m = g.plane(plane)
+    let out = Path {}
+    let (width, height) = (columns.to_f64(), rows.to_f64())
+    for i in 0..=columns { out.append(line(m.apply(at(i.to_f64(), 0.0)), m.apply(at(i.to_f64(), height)))) }
+    for i in 0..=rows { out.append(line(m.apply(at(0.0, i.to_f64())), m.apply(at(width, i.to_f64())))) }
+    out
+}
+
+/// The closest crossing of grid lines, for snapping. None at the horizon.
+pub fn PerspectiveGrid.snap(g: PerspectiveGrid, plane: GridPlane, p: Point, reach: f64) -> Option<Point> {
+    let m = g.plane(plane)
+    let .Some(back) = m.inverse() else { return .None }
+    if back.depth(p) <= 0.0 { return .None }
+    let cell = back.apply(p)
+    let snapped = m.apply(at(std.f64.round(cell.x), std.f64.round(cell.y)))
+    if snapped.distance(p) <= reach { .Some(snapped) } else { .None }
+}
