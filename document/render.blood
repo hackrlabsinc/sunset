@@ -193,7 +193,7 @@ priv fn Node.reads_around(n: Node) -> bool {
 priv fn Node.frame(n: Node, stamp: u64) -> Frame { Frame { stamp, bounds: n.bounds() ?? shape.Bounds.nothing(), reach: n.reach() } }
 
 /// The frame of a node, which `prepare` keeps.
-priv fn Scene.frame(s: Scene, node: Node) -> Frame { if s.cache.frames.get_cloned(node.id) is .Some(kept) { kept } else { node.frame(0) } }
+fn Scene.frame(s: Scene, node: Node) -> Frame { if s.cache.frames.get_cloned(node.id) is .Some(kept) { kept } else { node.frame(0) } }
 
 /// Filters that reach further than this are drawn once for the whole node. Each tile would need most
 /// of it anyway.
@@ -370,7 +370,7 @@ priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], scale: f64) needs { le
 }
 
 /// The smaller version that something is drawn from after a transform in the document.
-priv fn level_of(m: shape.Matrix, scale: f64) -> u64 { paint.level_for(m.then(shape.Matrix.scaling(scale, scale)).scale()) }
+fn level_of(m: shape.Matrix, scale: f64) -> u64 { paint.level_for(m.then(shape.Matrix.scaling(scale, scale)).scale()) }
 
 /// Gets the smaller versions up to `level` ready.
 priv fn Cache.halve(mut c: Cache, source: Source, tiles: paint.Tiles, level: u64) needs { std.tasks.Tasks } {
@@ -533,7 +533,7 @@ fn Scene.compose(s: Scene, nodes: [Node], mut below: paint.Picture) {
 }
 
 /// The highest node that covers the whole area. Those below it can't be seen.
-priv fn Scene.first_shown(s: Scene, nodes: [Node], area: paint.Area) -> u64 {
+fn Scene.first_shown(s: Scene, nodes: [Node], area: paint.Area) -> u64 {
     for k in 0..nodes.len() {
         let i = nodes.len() - 1 - k
         if nodes[i].can_cover() && s.covers(nodes[i], area) { return i }
@@ -595,10 +595,9 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
     let extra = if has_effects { props.effects.reach() } else { 0.0 }
     let bounds = scaled_bounds(frame.bounds, s.scale)
     let effects_area = part.grown(std.f64.ceil(extra * s.scale).to_u64())
-    let content = if s.cache.filtered.get_view(node.id) is .Some(done) && done.scale == s.scale && done.stamp == node.stamp() { done.picture.part(effects_area) } else { s.with_filters(node, bounds, effects_area) }
+    let content = s.finished_content(node, bounds, effects_area)
     if s.masks(node, effects_area) is .Some(mask) { content.fade_by(mask) }
-    // What covers everything has no edges, so gradients go over the page.
-    let canvas = Canvas { scale: s.scale.to_f32(), bounds: if bounds.is_nothing() { scaled_bounds(s.page, s.scale) } else { bounds }, patterns: s.patterns }
+    let canvas = Canvas { scale: s.scale.to_f32(), bounds: s.gradient_bounds(bounds), patterns: s.patterns }
     if has_effects {
         let alpha = content.alpha()
         content.fade(props.fill)
@@ -610,8 +609,18 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
     below.blend(content, props.blend, props.opacity, false)
 }
 
+/// Where the gradients of effects go, for a node with these bounds. What covers everything has no edges,
+/// so there it's the page.
+fn Scene.gradient_bounds(s: Scene, bounds: shape.Bounds) -> shape.Bounds { if bounds.is_nothing() { scaled_bounds(s.page, s.scale) } else { bounds } }
+
 /// Pixels of the screen that drawing at another size or angle can add around a node.
-priv const AROUND: u64 = 3
+const AROUND: u64 = 3
+
+/// The pixels of a node after its filters. `bounds` is where its content is on the screen.
+fn Scene.finished_content(s: Scene, node: Node, bounds: shape.Bounds, area: paint.Area) -> paint.Picture {
+    if s.cache.filtered.get_view(node.id) is .Some(done) && done.scale == s.scale && done.stamp == node.stamp() { return done.picture.part(area) }
+    s.with_filters(node, bounds, area)
+}
 
 priv fn Scene.draw_clipped(s: Scene, node: Node, mut base: paint.Picture) {
     if node.content is .Adjustment(adjustment) { return s.adjust(node, adjustment, mut base) }
@@ -650,12 +659,12 @@ fn scaled_bounds(b: shape.Bounds, scale: f64) -> shape.Bounds {
     shape.Bounds { left: b.left * scale, top: b.top * scale, right: b.right * scale, bottom: b.bottom * scale }
 }
 
-priv fn Scene.on_screen(s: Scene, b: shape.Bounds) -> paint.Area { paint.Area.of_bounds(scaled_bounds(b, s.scale)) }
+fn Scene.on_screen(s: Scene, b: shape.Bounds) -> paint.Area { paint.Area.of_bounds(scaled_bounds(b, s.scale)) }
 
 fn Node.has_masks(n: Node) -> bool { (n.mask is .Some(mask) && mask.is_on) || (n.props.vector_mask is .Some(path) && path.is_on) }
 
 /// Both masks of a node as one, or none if it shows everything.
-priv fn Scene.masks(s: Scene, node: Node, area: paint.Area) -> Option<paint.Mask> {
+fn Scene.masks(s: Scene, node: Node, area: paint.Area) -> Option<paint.Mask> {
     let out: Option<paint.Mask> = .None
     if node.mask is .Some(mask) && mask.is_on {
         out = .Some(s.soft_mask(Source { id: node.id, is_mask: true }, mask, area))

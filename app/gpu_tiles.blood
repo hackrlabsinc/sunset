@@ -1,0 +1,46 @@
+/// Draws the tiles of the view on the graphics card, if there is one that can.
+namespace sunset
+
+/// The most bytes of layers that stay on a graphics card with its own memory, and on one that
+/// shares the memory of the CPU.
+priv const OWN_BUDGET: u64 = 1024 * 1024 * 1024
+priv const SHARED_BUDGET: u64 = 512 * 1024 * 1024
+
+/// Nothing where the CPU has to draw. `SUNSET_GPU=off` in the environment asks for that.
+fn open_gpu() -> Vec<document.GpuView> needs { bloodyui.GpuHost, graphics.Native, std.sys.Env } {
+    if (std.sys.Env.var("SUNSET_GPU") ?? "") == "off" { return [] }
+    let .Some(shared) = bloodyui.shared_gpu() else { return [] }
+    let budget = match shared.kind { .Discrete => OWN_BUDGET, .Integrated => SHARED_BUDGET, _ => return [] }
+    let .Some(gpu) = graphics.Gpu.open(shared.device) else { return [] }
+    let out: Vec<document.GpuView> = []
+    if document.GpuView.open(gpu, budget) is .Some(view) { out.push(move view) }
+    out
+}
+
+/// Draws tiles without waiting for them. Returns false if the CPU has to do it.
+fn ViewTiles.draw_on_gpu(
+    mut t: ViewTiles, mut gpu: document.GpuView, cache: document.Cache, d: document.Document, keys: [paint.TileKey], ratio: f64, paper: document.Paper, mut window: ui.Window,
+) -> bool needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native, std.tasks.Tasks } {
+    let targets: Vec<document.GpuTarget> = []
+    let fresh: Vec<(paint.TileKey, ui.ImageId, graphics.Texture)> = []
+    for key in keys {
+        if t.shown.get_view(key) is .Some(tile) && tile.texture is .Some(texture) { targets.push(document.GpuTarget { texture, area: tile_area(key) }); continue }
+        let .Some((image, texture)) = make_target(gpu.gpu(), mut window) else { break }
+        fresh.push((key, image, texture))
+        targets.push(document.GpuTarget { texture, area: tile_area(key) })
+    }
+    if targets.len() < keys.len() || !gpu.draw(cache, d, targets, ratio, paper) {
+        for (_, image, texture) in fresh { window.release_image(image); texture.release() }
+        return false
+    }
+    for (key, image, texture) in fresh { t.place(key, ShownTile { image, texture: .Some(texture), area: tile_rect(key, ratio) }, mut window) }
+    for key in keys { let _ = t.shown.modify(key) { mut tile => tile.stale = paint.Area {} } }
+    true
+}
+
+priv fn make_target(gpu: graphics.Gpu, mut window: ui.Window) -> Option<(ui.ImageId, graphics.Texture)> needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native } {
+    let texture = gpu.texture(TILE.to_u64(), TILE.to_u64())?
+    let image = bloodyui.show_gpu_texture(mut window, ui.ImageId.none(), texture.view())
+    if image.is_none() { texture.release(); return .None }
+    .Some((image, texture))
+}

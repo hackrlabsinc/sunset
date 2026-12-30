@@ -398,6 +398,7 @@ pub struct Pyramid {
     waiting: Vec<Set<TileKey>> = []
 }
 
+/// The halves in a pyramid.
 pub const LEVELS: u64 = 7
 
 /// The level to draw from at a scale. 0 is the full size.

@@ -1,0 +1,138 @@
+/// The parts of a document that only the CPU can draw, such as text, shapes, filters and effects.
+/// They are drawn once, and the graphics card puts them in their place.
+namespace document
+
+/// Pictures of a node, in pixels of the screen.
+struct NodePictures {
+    scale: f64
+    stamp: u64
+    /// What goes below the content, such as shadows, and then the content.
+    pictures: Vec<paint.Tiles> = []
+    blends: Vec<paint.Blend> = []
+    /// Both masks as one, if the graphics card can't draw them.
+    mask: Option<paint.Tiles> = .None
+    /// The parts that are drawn, in squares of `PART`.
+    done: Map<paint.TileKey, bool> = Map.new()
+}
+
+/// The side of the squares that the CPU draws at once.
+const PART: u64 = 512
+priv const PART_TILES: i64 = 2
+
+fn part_area(key: paint.TileKey) -> paint.Area { paint.Area { x: key.column * PART.to_i64(), y: key.row * PART.to_i64(), width: PART, height: PART } }
+
+/// What the CPU draws of a node.
+@derive(Copy)
+struct CpuPart { has_content: bool, has_mask: bool }
+
+/// Effects and filters look at the masked content, so all of it is one picture then.
+fn Node.cpu_part(n: Node) -> CpuPart {
+    let has_effects = !n.props.effects.is_empty()
+    let is_drawn = match n.content { .Shape(_) | .Text(_) => true, .Fill(ink) => !(ink is .Solid(_) | .Gradient(_)), _ => false }
+    let is_soft = (n.mask is .Some(mask) && mask.is_on && mask.feather > 0.0) || (n.props.vector_mask is .Some(path) && path.is_on)
+    CpuPart { has_content: has_effects || !n.props.filters.is_empty() || is_drawn, has_mask: !has_effects && is_soft }
+}
+
+/// One square of the pictures of a node.
+struct DrawnPart { id: u64, key: paint.TileKey, pictures: Vec<paint.Picture> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Mask> = .None }
+
+/// Draws like `Scene.draw_with`, but keeps what goes below the content apart.
+fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey) -> DrawnPart {
+    let out = DrawnPart { id: node.id, key }
+    // Text is often much smaller than a square.
+    let area = if node.reach() is .Some(reach) { part_area(key).common(s.on_screen(reach).grown(1)) } else { part_area(key) }
+    if area.is_empty() { return move out }
+    let part = node.cpu_part()
+    if part.has_mask { out.mask = s.masks(node, area) }
+    if !part.has_content { return move out }
+    let effects = node.props.effects
+    let has_effects = !effects.is_empty()
+    let bounds = scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), s.scale)
+    let around = area.grown(std.f64.ceil((if has_effects { effects.reach() } else { 0.0 }) * s.scale).to_u64())
+    let content = s.finished_content(node, bounds, around)
+    if !has_effects { out.pictures.push(move content); out.blends.push(.Normal); return move out }
+    if s.masks(node, around) is .Some(mask) { content.fade_by(mask) }
+    let canvas = Canvas { scale: s.scale.to_f32(), bounds: s.gradient_bounds(bounds), patterns: s.patterns }
+    let alpha = content.alpha()
+    content.fade(node.props.fill)
+    for i in 0..effects.drop_shadows.len() {
+        let shadow = effects.drop_shadows[effects.drop_shadows.len() - 1 - i]
+        if !shadow.is_on { continue }
+        // On nothing, every blend mode leaves the layer as it is.
+        let below = paint.Picture.clear(area)
+        Effects { drop_shadows: [shadow] }.draw_behind(mut below, alpha, canvas, 1.0)
+        out.pictures.push(move below)
+        out.blends.push(shadow.blend)
+    }
+    if effects.outer_glow is .Some(glow) && glow.is_on {
+        let below = paint.Picture.clear(area)
+        Effects { outer_glow: .Some(glow.clone()) }.draw_behind(mut below, alpha, canvas, 1.0)
+        out.pictures.push(move below)
+        out.blends.push(glow.blend)
+    }
+    effects.draw_inside(mut content, alpha, canvas)
+    out.pictures.push(content.part(area))
+    out.blends.push(.Normal)
+    out
+}
+
+/// Adds the squares that nodes still need for an area of the screen.
+fn Scene.missing_parts(s: Scene, nodes: [Node], area: paint.Area, known: Map<u64, NodePictures>, mut out: Vec<(u64, paint.TileKey)>) {
+    for node in nodes {
+        if !node.props.is_visible || node.props.opacity <= 0.0 { continue }
+        let part = node.cpu_part()
+        if !part.has_content { s.missing_parts(node.children, area, known, mut out) }
+        if !part.has_content && !part.has_mask { continue }
+        if node.reach() is .Some(reach) && (reach.is_nothing() || !s.on_screen(reach).overlaps(area)) { continue }
+        for key in parts_in(area) {
+            if known.get_view(node.id) is .Some(old) && old.done.contains(key) { continue }
+            let wanted = (node.id, key)
+            if !out.contains(wanted) { out.push(wanted) }
+        }
+    }
+}
+
+fn parts_in(area: paint.Area) -> Vec<paint.TileKey> {
+    let out: Vec<paint.TileKey> = []
+    for tile in paint.keys_in(area) {
+        let key = paint.halved_key(tile)
+        if !out.contains(key) { out.push(key) }
+    }
+    out
+}
+
+fn NodePictures.add(mut n: NodePictures, move part: DrawnPart) {
+    let DrawnPart { id: _, key, pictures, blends, mask } = move part
+    while n.pictures.len() < pictures.len() { n.pictures.push(paint.Tiles.colors()) }
+    for i in 0..pictures.len() {
+        // A journal is for the tiles of one picture.
+        let journal: Vec<paint.TileChange> = []
+        if !pictures[i].is_clear() { n.pictures[i].write(pictures[i], mut journal) }
+    }
+    n.blends = move blends
+    if move mask is .Some(pixels) {
+        let tiles = std.mem.take(mut n.mask) ?? paint.Tiles.mask(0.0)
+        let journal: Vec<paint.TileChange> = []
+        tiles.write_mask(pixels, mut journal)
+        n.mask = .Some(move tiles)
+    }
+    let _ = n.done.put(key, true)
+}
+
+/// The tiles of a square.
+fn part_tiles(key: paint.TileKey) -> Vec<paint.TileKey> {
+    let out: Vec<paint.TileKey> = []
+    for row in 0..PART_TILES { for column in 0..PART_TILES { out.push(paint.TileKey { column: key.column * PART_TILES + column, row: key.row * PART_TILES + row }) } }
+    out
+}
+
+/// Takes out a square, so that it is drawn again.
+fn NodePictures.drop_part(mut n: NodePictures, key: paint.TileKey) {
+    let _ = n.done.remove(key)
+    for tile in part_tiles(key) {
+        for i in 0..n.pictures.len() { let _ = n.pictures[i].swap(paint.TileChange { key: tile, tile: .None }) }
+        let .Some(mask) = std.mem.take(mut n.mask) else { continue }
+        let _ = mask.swap(paint.TileChange { key: tile, tile: .None })
+        n.mask = .Some(move mask)
+    }
+}

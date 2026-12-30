@@ -60,7 +60,7 @@ priv fn numbers_in(words: [str], from: u64) -> Option<[f32; 3]> {
     .Some([number_in(words[from])?, number_in(words[from + 1])?, number_in(words[from + 2])?])
 }
 
-priv fn ColorTable.is_complete(t: ColorTable) -> bool {
+fn ColorTable.is_complete(t: ColorTable) -> bool {
     if t.size < 2 || t.size > 65536 || (!t.is_line && t.size > 256) { return false }
     t.values.len() == if t.is_line { t.size * 3 } else { t.size * t.size * t.size * 3 }
 }

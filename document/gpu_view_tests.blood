@@ -1,0 +1,287 @@
+/// The graphics card has to draw what the CPU draws. Without one, these tests have nothing to do.
+namespace document
+
+/// A layer with every kind of color and alpha, across several tiles.
+fn colorful(id: u64, x: i64, y: i64, seed: i64) -> Node {
+    let area = paint.Area { width: 300, height: 280 }
+    let p = paint.Picture.clear(area)
+    for row in 0..280i64 {
+        for column in 0..300i64 {
+            // Smooth in some places and noise in others.
+            let noise = if column / 40 % 2 == 0 { paint.chance(column + seed, row) } else { 0.0 }
+            let color = paint.Color {
+                r: std.num.clamp(column.to_f32() / 300.0 + noise * 0.5, 0.0, 1.0)
+                g: std.num.clamp(((row + seed * 31) % 280).to_f32() / 280.0 - noise * 0.3, 0.0, 1.0)
+                b: paint.chance(column / 16 + seed, row / 16)
+                a: if row < 20 { 0.0 } else if row < 150 { 1.0 } else { paint.chance(column / 8, row / 8 + seed) }
+            }
+            let i = area.index(column, row) * 4
+            let c = color.multiplied()
+            for k in 0..4u64 { p.pixels[i + k] = c[k] }
+        }
+    }
+    Node { id, props: Props { name: "Layer $id" }, content: .Pixels(Pixels { tiles: paint.Tiles.of(p), x, y }) }
+}
+
+fn soft_mask_tiles(seed: i64) -> paint.Tiles {
+    let area = paint.Area { width: 200, height: 300 }
+    paint.Tiles.of_mask(paint.Mask { area, values: [paint.chance((i % 200).to_i64() / 9 + seed, (i / 200).to_i64() / 9) for i in 0..area.pixels()] })
+}
+
+fn stack_of(move nodes: Vec<Node>) -> Document {
+    let d = Document.new(400, 360)
+    for node in move nodes { let _ = d.apply(.Insert { parent: 0, index: d.nodes.len(), node: move node }) }
+    d.reserve_ids()
+    d
+}
+
+/// Shows in a failed test what it was about.
+fn problem(is_fine: bool, what: str) -> str { if is_fine { "" } else { what.clone() } }
+
+/// None without a graphics card. With one, a shader that doesn't compile fails the test.
+fn open_view() -> Option<GpuView> needs { graphics.Native } {
+    let gpu = graphics.Gpu.open_own()?
+    let view = GpuView.open(gpu, 256 * 1024 * 1024)
+    assert view is .Some(_)
+    view
+}
+
+priv const EVERYTHING: Damage = Damage { is_all: true }
+
+/// Draws an area on both, and returns the largest difference of a channel, and how many are more
+/// than 1 apart, in steps of 8 bits.
+fn gpu_difference(mut g: GpuView, mut d: Document, mut cache: Cache, area: paint.Area, scale: f64) -> (u64, u64) needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let damage = d.take_damage()
+    g.follow(1, d, damage, scale)
+    cache.prepare(mut d, scale)
+    let .Some(texture) = g.gpu.texture(area.width, area.height) else { return (999, 999) }
+    // With boards, transparent parts stay transparent.
+    let paper = Paper { canvas: d.area(), right: 0.0, bottom: 0.0, has_boards: true }
+    if !g.draw(cache, d, [GpuTarget { texture, area }], scale, paper) { return (998, 998) }
+    let .Some(shown) = g.gpu.read(texture) else { return (997, 997) }
+    texture.release()
+    let p = cache.render(d, area, scale)
+    let (most, count): (u64, u64) = (0, 0)
+    for i in 0..area.pixels() {
+        let alpha = p.pixels[i * 4 + 3]
+        for k in 0..4u64 {
+            // A color that hardly shows can be any.
+            let value = if k == 3 { alpha } else if alpha > 0.02 { p.pixels[i * 4 + k] / alpha } else { continue }
+            let byte = (std.num.clamp(value, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+            let other = shown[i * 4 + k].to_u64()
+            let away = if byte > other { byte - other } else { other - byte }
+            most = std.num.max(most, away)
+            if away > 1 { count += 1 }
+        }
+    }
+    (most, count)
+}
+
+/// Draws a document at some scales, and fails if anything is more than a step away.
+fn check_same(mut g: GpuView, what: str, move nodes: Vec<Node>) needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let d = stack_of(move nodes)
+    for (scale, area) in [(1.0f64, paint.Area { x: -20, y: 10, width: 400, height: 300 }), (0.37, paint.Area { width: 160, height: 140 }), (2.6, paint.Area { x: 300, y: 200, width: 256, height: 256 })] {
+        d.damage.is_all = true
+        let (most, count) = gpu_difference(mut g, mut d, mut Cache {}, area, scale)
+        assert problem(most <= 1, "$what at $scale: $most, $count") == ""
+    }
+}
+
+test "every blend mode is the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            for group in paint.BLENDS {
+                for blend in group {
+                    for is_clipped in [false, true] {
+                        let above = colorful(2, 40, 30, 7)
+                        above.props = Props { blend, opacity: 0.8, fill: 0.9, is_clipped }
+                        g.owner = 0
+                        check_same(mut g, "$blend $is_clipped", [colorful(1, 0, 0, 1), move above])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every adjustment with values that do something.
+fn strong_adjustments() -> Vec<paint.Adjustment> {
+    let color = paint.Color { r: 0.8, g: 0.3, b: 0.1 }
+    let change = paint.HueChange { hue: 70.0, saturation: 30.0, lightness: -20.0 }
+    let ranges = paint.hue_ranges()
+    ranges[0].change = change
+    ranges[3].change = paint.HueChange { hue: -50.0, saturation: -60.0, lightness: 40.0 }
+    let curve: Vec<paint.CurvePoint> = [paint.curve_point(0.0, 20.0), paint.curve_point(90.0, 150.0), paint.curve_point(255.0, 230.0)]
+    let levels = paint.Levels { black: 20.0, gamma: 1.6, white: 220.0, out_black: 10.0 }
+    let inks: Vec<paint.InkChange> = [paint.InkChange { cyan: i.to_f32() * 20.0 - 80.0, magenta: 40.0, yellow: -30.0, black: i.to_f32() * 5.0 } for i in 0..9u64]
+    // Swaps colors around.
+    let cube: Vec<f32> = []
+    for b in 0..5u64 { for g in 0..5u64 { for r in 0..5u64 { cube.push(b.to_f32() / 4.0); cube.push(r.to_f32() / 4.0); cube.push((g * g).to_f32() / 16.0) } } }
+    [
+        .BrightnessContrast { brightness: 40.0, contrast: 30.0, is_legacy: false }
+        .BrightnessContrast { brightness: -30.0, contrast: 50.0, is_legacy: true }
+        .Levels { all: levels, red: paint.Levels {}, green: levels, blue: paint.Levels { gamma: 0.5 } }
+        .Curves { all: curve.clone(), red: paint.straight_curve(), green: curve.clone(), blue: paint.straight_curve() }
+        .Exposure { exposure: 0.7, offset: 0.02, gamma: 1.2 }
+        .Vibrance { vibrance: 60.0, saturation: -20.0 }
+        .HueSaturation { all: change, ranges: paint.hue_ranges(), is_colorize: false }
+        .HueSaturation { all: paint.HueChange { hue: 10.0 }, ranges: move ranges, is_colorize: false }
+        .HueSaturation { all: paint.HueChange { hue: 200.0, saturation: 40.0, lightness: 10.0 }, ranges: paint.hue_ranges(), is_colorize: true }
+        .ColorBalance { shadows: paint.Balance { cyan_red: 60.0 }, midtones: paint.Balance { magenta_green: -40.0 }, highlights: paint.Balance { yellow_blue: 80.0 }, keeps_luminosity: true }
+        .ColorBalance { shadows: paint.Balance { cyan_red: 60.0 }, midtones: paint.Balance { magenta_green: -40.0 }, highlights: paint.Balance { yellow_blue: 80.0 }, keeps_luminosity: false }
+        .BlackWhite { mix: paint.GrayMix {}, is_tinted: false, tint: color }
+        .BlackWhite { mix: paint.GrayMix { reds: 120.0, blues: -40.0 }, is_tinted: true, tint: color }
+        .PhotoFilter { color, density: 60.0, keeps_luminosity: true }
+        .PhotoFilter { color, density: 60.0, keeps_luminosity: false }
+        .ChannelMixer { red: paint.ChannelMix { green: 90.0, constant: 10.0 }, green: paint.ChannelMix { red: 50.0, blue: 50.0 }, blue: paint.ChannelMix { red: -50.0, blue: 140.0 }, gray: paint.ChannelMix {}, is_monochrome: false }
+        .ChannelMixer { red: paint.ChannelMix {}, green: paint.ChannelMix {}, blue: paint.ChannelMix {}, gray: paint.ChannelMix { red: 30.0, green: 60.0, blue: 20.0 }, is_monochrome: true }
+        .ColorLookup { table: paint.ColorTable { size: 5, values: move cube }, strength: 80.0 }
+        .ColorLookup { table: paint.ColorTable { size: 3, is_line: true, values: [0.1, 0.0, 1.0, 0.7, 0.2, 0.5, 0.9, 1.0, 0.0] }, strength: 100.0 }
+        .Invert
+        .Desaturate
+        .GradientMap { gradient: paint.Gradient.between(color, paint.WHITE) }
+        .SelectiveColor { ranges: inks.clone(), is_absolute: false }
+        .SelectiveColor { ranges: move inks, is_absolute: true }
+        .MatchColor { from: paint.ColorSpread {}, to: paint.ColorSpread { light: 0.6, red: 0.05, light_spread: 0.1, red_spread: 0.08 }, luminance: 110.0, intensity: 90.0, fade: 20.0 }
+        .ReplaceColor { color, fuzziness: 120.0, change }
+    ]
+}
+
+test "every adjustment is the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            for adjustment in strong_adjustments() {
+                let node = Node { id: 2, props: Props { opacity: 0.9 }, content: .Adjustment(adjustment.clone()) }
+                g.owner = 0
+                check_same(mut g, adjustment.title(), [colorful(1, 10, 10, 3), move node])
+            }
+        }
+    }
+}
+
+test "steps in the colors are at the same place on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            for adjustment in [paint.Adjustment.Posterize { levels: 5.0 }, .Threshold { level: 128.0 }] {
+                let d = stack_of([colorful(1, 0, 0, 3), Node { id: 2, content: .Adjustment(adjustment.clone()) }])
+                g.owner = 0
+                let (_, count) = gpu_difference(mut g, mut d, mut Cache {}, d.area(), 1.0)
+                // A color right on the edge can go either way.
+                assert problem(count <= 300, "${adjustment.title()}: $count") == ""
+            }
+        }
+    }
+}
+
+fn group_of(id: u64, move children: Vec<Node>, move props: Props) -> Node { Node { id, props: move props, content: .Group, children: move children } }
+
+test "groups, masks and clipped layers are the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            for blend in [paint.Blend.PassThrough, .Normal, .Multiply] {
+                let inner = colorful(3, 60, 20, 5)
+                inner.props.blend = .Screen
+                inner.mask = .Some(LayerMask { tiles: soft_mask_tiles(3), x: 80, y: 30, density: 0.7 })
+                let clipped = colorful(4, 30, 60, 9)
+                clipped.props = Props { is_clipped: true, blend: .Overlay, opacity: 0.7 }
+                let inverted = Node { id: 5, props: Props { is_clipped: true, opacity: 0.5 }, content: .Adjustment(.Invert) }
+                let group = group_of(2, [move inner, move clipped, move inverted], Props { blend, opacity: 0.85, fill: 0.9 })
+                group.mask = .Some(LayerMask { tiles: soft_mask_tiles(8), x: 20, y: 5, feather: if blend == .Normal { 6.0 } else { 0.0 } })
+                let shown = Node { id: 6, props: Props { opacity: 0.4 }, content: .Adjustment(.Desaturate), mask: .Some(LayerMask { tiles: soft_mask_tiles(1), x: 100, y: 90 }) }
+                g.owner = 0
+                check_same(mut g, "$blend", [colorful(1, 0, 0, 1), move group, move shown])
+            }
+        }
+    }
+}
+
+test "what the CPU makes and what is turned is the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            let turn = shape.Matrix.turning(0.4).then(shape.Matrix.scaling(0.8, 1.3)).then(shape.Matrix.moving(shape.at(90.0, 12.0)))
+            let turned = colorful(2, 10, 10, 5)
+            if turned.content is .Pixels(pixels) { turned.content = .Pixels(Pixels { tiles: pixels.tiles.clone(), x: 10, y: 10, lift: .Some(turn) }) }
+            turned.mask = .Some(LayerMask { tiles: soft_mask_tiles(4), lift: .Some(turn) })
+            check_same(mut g, "Turned", [colorful(1, 0, 0, 1), move turned])
+            let square_mark = square(2, shape.Bounds.of(50.0, 40.0, 180.0, 150.0), [Mark.fill(BLUE), Mark.stroke(RED, 9.0)])
+            square_mark.props.effects = Effects { drop_shadows: [Shadow {}, Shadow { blend: .Normal, angle: 10.0, color: RED }], outer_glow: .Some(Glow {}), outlines: [Outline {}] }
+            square_mark.props.opacity = 0.7
+            square_mark.props.fill = 0.5
+            let blurred = colorful(3, 70, 80, 2)
+            blurred.props.filters = [LiveFilter { filter: .GaussianBlur { radius: 5.0 } }]
+            blurred.props.vector_mask = .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(80.0, 90.0, 200.0, 150.0)) })
+            blurred.props.is_clipped = true
+            let paper = Node { id: 4, content: .Fill(.Gradient(paint.Gradient {})) }
+            let base = Node { id: 5, content: .Fill(.Solid(paint.Color { r: 0.4, g: 0.5, b: 0.9, a: 0.6 })) }
+            g.owner = 0
+            check_same(mut g, "Pictures", [move paper, move base, move square_mark, move blurred])
+        }
+    }
+}
+
+test "gradients are the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            // No pixel is right where the end of an angle meets its start. It could go either way.
+            for kind in [paint.GradientKind.Linear, .Radial, .Angle, .Reflected, .Diamond] {
+                let gradient = paint.Gradient { kind, from: shape.at(0.3, 0.4), to: shape.at(0.7931, 0.6123), ..paint.Gradient.between(RED, paint.Color { g: 0.8, b: 0.3, a: 0.4 }) }
+                g.owner = 0
+                check_same(mut g, "$kind", [colorful(1, 0, 0, 1), Node { id: 2, content: .Fill(.Gradient(move gradient)) }])
+            }
+        }
+    }
+}
+
+test "changes reach the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        if open_view() is .Some(g) {
+            let marked = square(3, shape.Bounds.of(50.0, 40.0, 180.0, 150.0), [Mark.fill(BLUE)])
+            marked.props.effects = Effects { drop_shadows: [Shadow {}] }
+            let d = stack_of([colorful(1, 0, 0, 1), colorful(2, 60, 40, 4), move marked])
+            let _ = d.apply(.Mask { id: 2, mask: .Some(LayerMask { tiles: soft_mask_tiles(4) }) })
+            let cache = Cache {}
+            let area = paint.Area { width: 200, height: 180 }
+            for step in 0..9u64 {
+                match step {
+                    1 => d.edit_tiles(2, .Content, paint.Area { x: 70, y: 60, width: 50, height: 40 }) { mut tiles, x, y, mut journal =>
+                        tiles.write(paint.Picture.filled((paint.Area { x: 70, y: 60, width: 50, height: 40 }).moved(-x, -y), RED), mut journal)
+                    }
+                    2 => d.edit_tiles(2, .Mask, paint.Area { x: 90, y: 60, width: 50, height: 90 }) { mut tiles, x, y, mut journal =>
+                        tiles.write_mask(paint.Mask.filled((paint.Area { x: 90, y: 60, width: 50, height: 90 }).moved(-x, -y), 1.0), mut journal)
+                    }
+                    3 => d.make("Fade", [.Props { id: 3, props: Props { opacity: 0.5, effects: Effects { drop_shadows: [Shadow { distance: 30.0 }] } } }])
+                    4 => { let _ = d.undo() }
+                    5 => d.make("Off", [.Mask { id: 2, mask: .None }])
+                    6 => { let _ = d.undo() }
+                    7 => d.make("Gone", [.Remove { id: 3 }])
+                    8 => { let _ = d.undo() }
+                    _ => ()
+                }
+                let (most, count) = gpu_difference(mut g, mut d, mut cache, area, 0.5)
+                assert problem(most <= 1, "step $step: $most, $count") == ""
+            }
+        }
+    }
+}
+
+/// A graphics card with little memory.
+priv fn check_room() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    if graphics.Gpu.open_own() is .Some(gpu) {
+        // Room for 8 tiles with colors, and each layer has 4.
+        if GpuView.open(gpu, 8 * 512 * 1024) is .Some(g) {
+            let d = stack_of([colorful(1, 0, 0, 1), colorful(2, 0, 0, 2), colorful(3, 0, 0, 3)])
+            let cache = Cache {}
+            // All three at once are too many.
+            assert gpu_difference(mut g, mut d, mut cache, d.area(), 1.0).0 == 998
+            for hidden in [1u64, 2, 3, 1] {
+                for id in 1..4u64 { let _ = d.apply(.Props { id, props: Props { is_visible: id != hidden, blend: .Difference } }) }
+                let (most, count) = gpu_difference(mut g, mut d, mut cache, d.area(), 1.0)
+                assert problem(most <= 1, "without $hidden: $most, $count") == ""
+            }
+        }
+    }
+}
+
+test "tiles that don't fit make others leave" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_room() }
+}

@@ -86,10 +86,8 @@ fn toward_white(c: [f32; 3], lightness: f32) -> [f32; 3] {
     if t >= 0.0 { [c[0] + (1.0 - c[0]) * t, c[1] + (1.0 - c[1]) * t, c[2] + (1.0 - c[2]) * t] } else { [c[0] * (1.0 + t), c[1] * (1.0 + t), c[2] * (1.0 + t)] }
 }
 
-fn Picture.change_hues(mut p: Picture, all: HueChange, ranges: [HueRange]) {
-    let has_ranges = false
-    for r in ranges { if r.change != (HueChange {}) { has_ranges = true } }
-    if !has_ranges { return p.recolor() { c => all.apply(c) } }
+/// What all ranges together change at each degree.
+fn hue_sums(ranges: [HueRange]) -> Vec<HueChange> {
     let sums: Vec<HueChange> = []
     for degree in 0..361u64 {
         let sum = HueChange {}
@@ -99,6 +97,14 @@ fn Picture.change_hues(mut p: Picture, all: HueChange, ranges: [HueRange]) {
         }
         sums.push(sum)
     }
+    sums
+}
+
+fn Picture.change_hues(mut p: Picture, all: HueChange, ranges: [HueRange]) {
+    let has_ranges = false
+    for r in ranges { if r.change != (HueChange {}) { has_ranges = true } }
+    if !has_ranges { return p.recolor() { c => all.apply(c) } }
+    let sums = hue_sums(ranges)
     p.recolor() { c =>
         let hsl = to_hsl(c)
         let low = std.num.min(hsl[0].to_u64(), 359)
@@ -137,7 +143,7 @@ fn Picture.balance(mut p: Picture, shadows: Balance, midtones: Balance, highligh
 /// How much 100 on a slider adds at most.
 priv const BALANCE_REACH: f32 = 0.35
 
-priv fn balance_tones(dark: f32, middle: f32, light: f32) -> Tones {
+fn balance_tones(dark: f32, middle: f32, light: f32) -> Tones {
     Tones.of() { x =>
         let shadow = 1.0 - std.f32.smoothstep(0.0, 0.6, x)
         let highlight = std.f32.smoothstep(0.4, 1.0, x)
@@ -311,7 +317,7 @@ pub fn ColorSpread.of(p: Picture) -> ColorSpread {
 }
 
 /// Colors that hardly differ must not become noise.
-priv fn stretch_to(from: f32, to: f32) -> f32 { std.num.min(to / std.num.max(from, 0.0001), 8.0) }
+fn stretch_to(from: f32, to: f32) -> f32 { std.num.min(to / std.num.max(from, 0.0001), 8.0) }
 
 /// Moves and stretches the colors so that they are spread like others, after Reinhard and others.
 fn Picture.match_color(mut p: Picture, from: ColorSpread, to: ColorSpread, brightness: f32, intensity: f32, fade: f32) {

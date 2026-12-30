@@ -50,6 +50,9 @@ pub fn Gradient.color_at(g: Gradient, share: f32) -> Color {
 /// The steps of a table for `draw_gradient`.
 priv const RAMP: u64 = 1024
 
+/// The colors from the start to the end, multiplied by their alpha.
+pub fn Gradient.ramp(g: Gradient) -> Vec<[f32; 4]> { [g.color_at(i.to_f32() / (RAMP - 1).to_f32()).multiplied() for i in 0..RAMP] }
+
 /// How far along the gradient a place is. `along` is how far it is from the start in the direction
 /// of the end, and `across` to the side, both as shares of its length.
 @inline(always)
@@ -69,7 +72,7 @@ priv fn GradientKind.share(k: GradientKind, along: f64, across: f64) -> f64 {
 /// Fills `area` with a gradient from one place to another, in pixels.
 pub fn Gradient.draw(g: Gradient, area: Area, from: shape.Point, to: shape.Point) -> Picture {
     let out = Picture.clear(area)
-    let ramp: Vec<[f32; 4]> = [g.color_at(i.to_f32() / (RAMP - 1).to_f32()).multiplied() for i in 0..RAMP]
+    let ramp = g.ramp()
     let way = to.minus(from)
     let square = std.num.max(way.dot(way), 0.000000001)
     let i: u64 = 0

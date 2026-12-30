@@ -1,0 +1,127 @@
+/// Tiles that are on the graphics card. They stay there until they change or others need the room.
+namespace document
+
+/// What a tile on the graphics card was made from.
+@derive(Copy, Eq, Hash)
+enum GpuKind {
+    Content
+    Mask
+    /// The pixels of a smart object, by their version.
+    Placed
+    Selection
+    /// A picture that the CPU made, by its place in `NodePictures.pictures`.
+    Picture { place: u64 }
+}
+
+@derive(Copy, Eq, Hash)
+struct GpuKey { id: u64, kind: GpuKind, level: u64, key: paint.TileKey }
+
+@derive(Copy)
+struct GpuSlot {
+    /// Its place, in units of `UNIT`.
+    place: u64
+    is_mask: bool
+    /// The last frame that drew it.
+    used: u64
+}
+
+/// The bytes of a mask tile. A tile with colors takes four of these in a row.
+priv const UNIT: u64 = 131072
+priv const FIRST_SIZE: u64 = 64 * 1024 * 1024
+
+struct GpuStore {
+    gpu: graphics.Gpu
+    memory: graphics.Buffer
+    /// The most bytes that it may take.
+    budget: u64
+    slots: Map<GpuKey, GpuSlot> = Map.new()
+    /// The first unit after all that were ever used.
+    end: u64 = 0
+    free_colors: Vec<u64> = []
+    free_masks: Vec<u64> = []
+    frame: u64 = 1
+    /// The bytes that went to the graphics card, for measuring.
+    sent: u64 = 0
+}
+
+fn GpuStore.new(gpu: graphics.Gpu, budget: u64) -> Option<GpuStore> needs { graphics.Native } {
+    let most = std.num.min(budget, gpu.largest_buffer() / (UNIT * 4) * (UNIT * 4))
+    let memory = gpu.buffer(std.num.min(FIRST_SIZE, most))?
+    .Some(GpuStore { gpu, memory, budget: most })
+}
+
+/// Forgets everything, and gives most of the memory back.
+fn GpuStore.reset(mut s: GpuStore) needs { graphics.Native } {
+    s.slots.clear()
+    s.free_colors.clear()
+    s.free_masks.clear()
+    s.end = 0
+    if s.memory.size <= FIRST_SIZE { return }
+    if s.gpu.buffer(FIRST_SIZE) is .Some(smaller) { s.memory.release(); s.memory = smaller }
+}
+
+fn GpuStore.forget(mut s: GpuStore, key: GpuKey) {
+    let .Some(slot) = s.slots.remove(key) else { return }
+    if slot.is_mask { s.free_masks.push(slot.place) } else { s.free_colors.push(slot.place) }
+}
+
+fn GpuStore.forget_all(mut s: GpuStore, of: GpuKey -> bool) {
+    for key in s.slots.keys_view().to_vec() { if of(key) { s.forget(key) } }
+}
+
+/// The unit where a tile is, after sending it if it isn't there yet. None if there is no room.
+fn GpuStore.place(mut s: GpuStore, key: GpuKey, tile: [u16]) -> Option<u64> needs { graphics.Native } {
+    let frame = s.frame
+    if s.slots.get_view(key) is .Some(slot) {
+        let place = slot.place
+        if slot.used != frame { let _ = s.slots.modify(key) { mut slot => slot.used = frame } }
+        return .Some(place)
+    }
+    let is_mask = tile.len() == paint.SIDE * paint.SIDE
+    let place = s.room(is_mask)?
+    s.gpu.write_halves(s.memory, place * UNIT, tile)
+    s.sent += tile.len() * 2
+    s.slots.insert(key, GpuSlot { place, is_mask, used: frame })
+    .Some(place)
+}
+
+priv fn GpuStore.room(mut s: GpuStore, is_mask: bool) -> Option<u64> needs { graphics.Native } {
+    if is_mask && s.free_masks.try_pop() is .Some(place) { return .Some(place) }
+    let place = s.color_room()?
+    if is_mask { for i in 1..4u64 { s.free_masks.push(place + i) } }
+    .Some(place)
+}
+
+priv fn GpuStore.color_room(mut s: GpuStore) -> Option<u64> needs { graphics.Native } {
+    if s.free_colors.try_pop() is .Some(place) { return .Some(place) }
+    if (s.end + 4) * UNIT > s.memory.size && !s.grow() {
+        s.drop_oldest()
+        return s.free_colors.try_pop()
+    }
+    let place = s.end
+    s.end += 4
+    .Some(place)
+}
+
+priv fn GpuStore.grow(mut s: GpuStore) -> bool needs { graphics.Native } {
+    let size = std.num.min(s.memory.size * 2, s.budget)
+    if size <= s.memory.size { return false }
+    let .Some(larger) = s.gpu.buffer(size) else { return false }
+    s.gpu.move_bytes(s.memory, larger, s.memory.size)
+    // What was written to the old memory has to be there before the copy, and what comes next after it.
+    if !s.gpu.submit() { return false }
+    s.memory.release()
+    s.memory = larger
+    true
+}
+
+/// Makes room for a quarter of what is there, from what wasn't drawn for the longest time.
+priv fn GpuStore.drop_oldest(mut s: GpuStore) {
+    let old: Vec<(u64, GpuKey)> = []
+    for key in s.slots.keys_view() {
+        let .Some(slot) = s.slots.get_view(key) else { continue }
+        if slot.used < s.frame && !slot.is_mask { old.push((slot.used, key)) }
+    }
+    old.sort_by_key { pair => pair.0 }
+    for i in 0..std.num.min(old.len(), s.slots.len() / 4 + 1) { s.forget(old[i].1) }
+}

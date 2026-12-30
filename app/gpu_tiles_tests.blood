@@ -1,0 +1,64 @@
+/// The graphics card has to draw the same tiles as the CPU, with the paper and the selection.
+namespace sunset
+
+/// Colors in the document, with some of it transparent.
+fn striped_paper(width: u64, height: u64) -> document.Document {
+    let area = paint.Area { width, height }
+    let p = paint.Picture.clear(area)
+    for i in 0..area.pixels() {
+        let (x, y) = ((i % width).to_i64(), (i / width).to_i64())
+        let color = paint.Color { r: paint.chance(x / 7, y / 9), g: x.to_f32() / width.to_f32(), b: 0.2, a: if (x + y) / 50 % 3 == 0 { 0.3 } else { 1.0 } }
+        let c = color.multiplied()
+        for k in 0..4u64 { p.pixels[i * 4 + k] = c[k] }
+    }
+    let d = document.Document.new(width, height)
+    let _ = d.apply(.Insert { parent: 0, index: 0, node: document.Node { id: 1, content: .Pixels(document.Pixels { tiles: paint.Tiles.of(p) }) } })
+    d.reserve_ids()
+    d
+}
+
+/// How many bytes of the tiles differ by more than 1.
+fn count_different(d: document.Document, ratio: f64) -> u64 needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(gpu) = graphics.Gpu.open_own() else { return 0 }
+    let .Some(view) = document.GpuView.open(gpu, 64 * 1024 * 1024) else { return 999_999 }
+    let paper = document.Paper { canvas: scaled_area(d.area(), ratio), right: d.width.to_f64() * ratio, bottom: d.height.to_f64() * ratio, has_boards: shows_outside(d) }
+    let changed = d.clone()
+    let cache = document.Cache {}
+    view.follow(1, changed, changed.take_damage(), ratio)
+    cache.prepare(mut changed, ratio)
+    let count: u64 = 0
+    for key in [paint.TileKey { column: 0, row: 0 }, paint.TileKey { column: 1, row: 0 }, paint.TileKey { column: 1, row: 1 }] {
+        let .Some(texture) = gpu.texture(TILE.to_u64(), TILE.to_u64()) else { return 999_998 }
+        if !view.draw(cache, changed, [document.GpuTarget { texture, area: tile_area(key) }], ratio, paper) { return 999_997 }
+        let .Some(shown) = gpu.read(texture) else { return 999_996 }
+        texture.release()
+        let wanted = draw_part(cache, changed, tile_area(key), ratio, paper)
+        for i in 0..wanted.len() {
+            // Colors that don't show only have to be close to their neighbors.
+            if i % 4 < 3 && wanted[i / 4 * 4 + 3] == 0 && shown[i / 4 * 4 + 3] == 0 { continue }
+            let (a, b) = (wanted[i].to_i64(), shown[i].to_i64())
+            if a - b > 1 || b - a > 1 { count += 1 }
+        }
+    }
+    count
+}
+
+test "tiles of the graphics card have the same paper at the edges of the canvas" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = striped_paper(701, 523)
+        for ratio in [1.0f64, 0.73, 1.13, 0.37, 2.0] { assert count_different(d, ratio) == 0 }
+        // Ends a tiny bit after a whole pixel.
+        assert count_different(striped_paper(900, 600), 1.2033333778381348) == 0
+    }
+}
+
+test "the outline of a selection is the same on the graphics card" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = striped_paper(701, 523)
+        let tiles = paint.Tiles.mask(0.0)
+        let journal: Vec<paint.TileChange> = []
+        tiles.write_mask(paint.Mask.filled(paint.Area { x: 40, y: 50, width: 300, height: 211 }, 1.0), mut journal)
+        d.selection = .Some(move tiles)
+        for ratio in [1.0f64, 0.73, 1.13] { assert count_different(d, ratio) == 0 }
+    }
+}

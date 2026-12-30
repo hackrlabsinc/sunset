@@ -62,10 +62,11 @@ priv const RATIOS: [f64; 6] = [0.3, 0.5, 1.0, 1.37, 2.0, 6.0]
 
 test "the window shows the document as it is after any change" (seed: u64) {
     let window = ui.Window.headless(.Dark)
-    provide { ui.WindowHost, lettering.Native, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, bloodyui.GpuHost, graphics.Native, lettering.Native, std.tasks.PoolTasks } {
         let dice = ViewDice { state: seed.wrapping_mul(0x632BE59BD9B4E019) }
         let tab = Tab { key: 1, document: document.Document.new(700, 600) }
         for _ in 0..4 { dice.change(mut tab.document) }
+        let (gpu, none): (Vec<document.GpuView>, Vec<document.GpuView>) = ([], [])
         let ratio = RATIOS[dice.below(6)]
         let part = ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 260.0 }
         for step in 0..12 {
@@ -74,11 +75,11 @@ test "the window shows the document as it is after any change" (seed: u64) {
             if dice.below(6) == 0 { ratio = RATIOS[dice.below(6)] }
             if dice.below(4) == 0 { part.x = dice.below(400).to_f32(); part.y = dice.below(300).to_f32() }
             // The rest of a frame can wait while the document changes again.
-            if dice.below(4) == 0 { let _ = tab.prepare_part(ratio, part, mut window); continue }
-            while tab.prepare_part(ratio, part, mut window) {}
+            if dice.below(4) == 0 { let _ = tab.prepare_part(ratio, part, mut gpu, mut window); continue }
+            while tab.prepare_part(ratio, part, mut gpu, mut window) {}
             let fresh = Tab { key: 2, document: tab.document.copied() }
             fresh.document.selection = tab.document.selection.clone()
-            while fresh.prepare_part(ratio, part, mut window) {}
+            while fresh.prepare_part(ratio, part, mut none, mut window) {}
             for key in wanted_tiles(ratio, part) {
                 let most: i64 = 0
                 assert(tab.tiles.shown.get_view(key) is .Some(kept) && fresh.tiles.shown.get_view(key) is .Some(new) && kept.stale.is_empty() && kept.pixels.len() == new.pixels.len())

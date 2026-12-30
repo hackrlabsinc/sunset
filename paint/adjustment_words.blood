@@ -1,0 +1,115 @@
+/// Adjustments as numbers that a shader reads. `adjusted` in the shader of `document` does the same
+/// as `Adjustment.apply`, so both change together.
+namespace paint
+
+/// Adds the kind of the adjustment and what it needs. Tables are made here, once for all pixels.
+pub fn Adjustment.write_words(a: Adjustment, mut out: Vec<u32>) {
+    match a {
+        .BrightnessContrast { brightness, contrast, is_legacy } => {
+            let tones = brightness_tones(brightness, contrast, is_legacy)
+            push_tones(tones, tones, tones, false, mut out)
+        }
+        .Levels { all, red, green, blue } => {
+            let last = all.tones()
+            push_tones(red.tones().then(last), green.tones().then(last), blue.tones().then(last), false, mut out)
+        }
+        .Curves { all, red, green, blue } => {
+            let last = curve_tones(all)
+            push_tones(curve_tones(red).then(last), curve_tones(green).then(last), curve_tones(blue).then(last), false, mut out)
+        }
+        .Exposure { exposure, offset, gamma } => {
+            let tones = exposure_tones(exposure, offset, gamma)
+            push_tones(tones, tones, tones, false, mut out)
+        }
+        .ColorBalance { shadows, midtones, highlights, keeps_luminosity } => {
+            let red = balance_tones(shadows.cyan_red, midtones.cyan_red, highlights.cyan_red)
+            let green = balance_tones(shadows.magenta_green, midtones.magenta_green, highlights.magenta_green)
+            let blue = balance_tones(shadows.yellow_blue, midtones.yellow_blue, highlights.yellow_blue)
+            push_tones(red, green, blue, keeps_luminosity, mut out)
+        }
+        .Vibrance { vibrance, saturation } => { out.push(2); push_all([share_of(vibrance), 1.0 + share_of(saturation)], mut out) }
+        .HueSaturation { all, ranges, is_colorize } => {
+            if is_colorize {
+                out.push(3)
+                push_all([turned_hue(all.hue, 0.0), share_of(std.num.clamp(all.saturation, 0.0, 100.0)), all.lightness], mut out)
+                return
+            }
+            let has_ranges = for r in ranges { if r.change != (HueChange {}) { break true } } else { false }
+            out.push(4)
+            out.push(if has_ranges { 1 } else { 0 })
+            push_change(all, mut out)
+            if has_ranges { for sum in hue_sums(ranges) { push_change(sum, mut out) } }
+        }
+        .BlackWhite { mix, is_tinted, tint } => {
+            out.push(5)
+            out.push(if is_tinted { 1 } else { 0 })
+            push_all([tint.r, tint.g, tint.b, mix.reds, mix.yellows, mix.greens, mix.cyans, mix.blues, mix.magentas], mut out)
+        }
+        .PhotoFilter { color, density, keeps_luminosity } => {
+            let d = share_of(density)
+            out.push(6)
+            out.push(if keeps_luminosity { 1 } else { 0 })
+            push_all([1.0 + (color.r - 1.0) * d, 1.0 + (color.g - 1.0) * d, 1.0 + (color.b - 1.0) * d], mut out)
+        }
+        .ChannelMixer { red, green, blue, gray, is_monochrome } => push_mixes(if is_monochrome { [gray, gray, gray] } else { [red, green, blue] }, mut out)
+        .Invert => push_mixes([ChannelMix { red: -100.0, constant: 100.0 }, ChannelMix { green: -100.0, constant: 100.0 }, ChannelMix { blue: -100.0, constant: 100.0 }], mut out)
+        .ColorLookup { table, strength } => {
+            if !table.is_complete() { out.push(0); return }
+            let last = (table.size - 1).to_f32()
+            out.push(8)
+            out.push(if table.is_line { 1 } else { 0 })
+            out.push(table.size.to_u32())
+            push_all([share_of(strength), table.low.r, table.low.g, table.low.b], mut out)
+            for (low, high) in [(table.low.r, table.high.r), (table.low.g, table.high.g), (table.low.b, table.high.b)] { out.push((last / std.num.max(high - low, 0.000001)).to_bits()) }
+            push_all(table.values, mut out)
+        }
+        .Posterize { levels } => { out.push(9); out.push(std.num.max(std.f32.round(levels), 2.0).to_bits()) }
+        .Threshold { level } => { out.push(10); out.push((level / 255.0 - 0.00001).to_bits()) }
+        .GradientMap { gradient } => {
+            out.push(11)
+            out.push(if gradient.has_dither { 1 } else { 0 })
+            for i in 0..STEPS + 1 {
+                let c = gradient.color_at(i.to_f32() / STEPS.to_f32())
+                push_all([c.r, c.g, c.b], mut out)
+            }
+        }
+        .SelectiveColor { ranges, is_absolute } => {
+            out.push(12)
+            out.push(if is_absolute { 1 } else { 0 })
+            for i in 0..9u64 {
+                let r = if i < ranges.len() { ranges[i] } else { InkChange {} }
+                push_all([share_of(r.cyan), share_of(r.magenta), share_of(r.yellow), share_of(r.black)], mut out)
+            }
+        }
+        .Desaturate => out.push(13)
+        .MatchColor { from, to, luminance, intensity, fade } => {
+            let strength = share_of(intensity)
+            out.push(14)
+            push_all([from.light, from.red, from.yellow, to.light, to.red * strength, to.yellow * strength], mut out)
+            push_all([stretch_to(from.light_spread, to.light_spread), stretch_to(from.red_spread, to.red_spread) * strength, stretch_to(from.yellow_spread, to.yellow_spread) * strength], mut out)
+            push_all([share_of(luminance), 1.0 - share_of(fade)], mut out)
+        }
+        .ReplaceColor { color, fuzziness, change } => {
+            out.push(15)
+            push_all([color.r, color.g, color.b, fuzziness], mut out)
+            push_change(change, mut out)
+        }
+    }
+}
+
+priv fn push_all(values: [f32], mut out: Vec<u32>) { for value in values { out.push(value.to_bits()) } }
+
+priv fn push_tones(red: Tones, green: Tones, blue: Tones, keeps_luminosity: bool, mut out: Vec<u32>) {
+    out.push(1)
+    out.push(if keeps_luminosity { 1 } else { 0 })
+    push_all(red.entries, mut out)
+    push_all(green.entries, mut out)
+    push_all(blue.entries, mut out)
+}
+
+priv fn push_change(c: HueChange, mut out: Vec<u32>) { push_all([c.hue, c.saturation, c.lightness], mut out) }
+
+priv fn push_mixes(rows: [ChannelMix], mut out: Vec<u32>) {
+    out.push(7)
+    for m in rows { push_all([share_of(m.red), share_of(m.green), share_of(m.blue), share_of(m.constant)], mut out) }
+}

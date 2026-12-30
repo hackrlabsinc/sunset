@@ -5,9 +5,10 @@
 /// - `press LABEL` clicks the front node with that label
 /// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
 /// - `glide X Y X2 Y2 FRAMES EVENTS` moves there with that many pointer events in each frame, and
-///   prints how long the frames took
+///   prints how long the frames took. `card` is how long the graphics card still draws the document
 /// - `repeat COUNT STEP` does a step such as `scroll`, `key` or `do` that many times with a frame after each,
-///   and prints how long they took. The step `rest` does nothing, to see what an idle window costs.
+///   and prints the same. The step `rest` does nothing, to see what an idle window costs.
+/// - `time KEY KEY ...` presses keys, with one frame after each, and prints the same
 /// - `right X Y` clicks there with the right button, and `alt X Y` with Alt held
 /// - `tool NAME` picks a tool by its title, also one that hides behind another in the strip
 /// - `brush SIZE` sets the size of the brush, in pixels of the document
@@ -24,7 +25,7 @@
 namespace sunset
 
 fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, path: str) needs {
-    std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
+    std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs
 } {
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return } }
     let turns = bloodyui.Loop.new()
@@ -39,6 +40,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
             "nodes" => print_nodes(scene, rest)
             "glide" => if !glide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             "repeat" => if !repeat(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "time" => if !time_keys(mut turns, mut window, mut scene, mut app, words[1..]) { std.sys.Stdio.eprintln("Can't do: $line") }
             "slide" => if !slide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             "right" | "alt" => if !click_with(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             _ => if !act(mut scene, mut app, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
@@ -49,7 +51,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
 
 /// Draws frames for `ms` milliseconds.
 priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, ms: u64) needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs
 } {
     let end = std.perf.now_ns() + ms * 1_000_000
     loop {
@@ -75,16 +77,68 @@ priv fn pass_on(mut scene: ui.Scene<Msg>, mut app: App, input: ui.Input, on: (mu
     scene.input_with(mut app, input, draw, on)
 }
 
+/// How long the parts of some frames took.
+priv struct FrameTimes { input: u64 = 0, before: u64 = 0, card: u64 = 0, drawing: u64 = 0, all: Vec<u64> = [] }
+
+priv fn FrameTimes.start(mut app: App) -> FrameTimes needs { graphics.Native } {
+    for g in mut app.gpu { g.gpu().wait(); let _ = g.take_sent() }
+    FrameTimes {}
+}
+
+/// Draws the frame after some input that began at `start`. Returns whether there is more to draw.
+priv fn FrameTimes.draw(mut f: FrameTimes, start: u64, mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App) -> bool needs {
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs
+} {
+    let moved = std.perf.now_ns()
+    let has_more = before_frame(mut app, mut window)
+    if has_more { scene.invalidate() }
+    let prepared = std.perf.now_ns()
+    for g in app.gpu { g.gpu().wait() }
+    let waited = std.perf.now_ns()
+    turns.draw_frame(mut window, mut scene, app, draw)
+    let end = std.perf.now_ns()
+    f.input += moved - start
+    f.before += prepared - moved
+    f.card += waited - prepared
+    f.drawing += end - waited
+    f.all.push(end - start)
+    has_more
+}
+
+priv fn FrameTimes.print(mut f: FrameTimes, what: str, mut app: App) needs { std.sys.Stdio } {
+    let frames = f.all.len()
+    if frames == 0 { return }
+    f.all.sort()
+    let ms: fn(u64) -> str = { ns => "${(ns / 10_000).to_f64() / 100.0}" }
+    let sent: u64 = 0
+    for g in mut app.gpu { sent += g.take_sent() }
+    std.sys.Stdio.eprintln("$what: ${ms(f.all[frames / 2])} ms per frame, slowest ${ms(f.all[frames - 1])} (events ${ms(f.input / frames)}, before ${ms(f.before / frames)}, card ${ms(f.card / frames)}, draw ${ms(f.drawing / frames)}), sent ${sent / frames / 1024} KiB")
+}
+
+/// Presses keys without waiting between frames.
+priv fn time_keys(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, names: [str]) -> bool needs {
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+} {
+    let times = FrameTimes.start(mut app)
+    for name in names {
+        let .Some((key, mods)) = parse_key(name) else { return false }
+        let start = std.perf.now_ns()
+        send(mut scene, mut app, .Key { key, mods })
+        let _ = times.draw(start, mut turns, mut window, mut scene, mut app)
+    }
+    times.print("keys", mut app)
+    true
+}
+
 /// Moves the pointer without waiting between frames, to find out how much work they are.
 priv fn glide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
 } {
     if words.len() != 7 { return false }
     let n: Vec<f64> = []
     for word in words[1..7] { n.push(std.num.parse_f64(word) ?? return false) }
     let (frames, events) = (std.num.max(n[4], 1.0).to_u64(), std.num.max(n[5], 1.0).to_u64())
-    let (input, before, drawing): (u64, u64, u64) = (0, 0, 0)
-    let times: Vec<u64> = []
+    let times = FrameTimes.start(mut app)
     for frame in 0..frames {
         let start = std.perf.now_ns()
         for k in 0..events {
@@ -94,58 +148,33 @@ priv fn glide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Sce
             let event = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: std.f64.round(x * 16.0).to_i32(), b: std.f64.round(y * 16.0).to_i32(), t_ns: std.perf.now_ns() }
             let _ = turns.handle_event(mut window, mut scene, mut app, event, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) })
         }
-        let moved = std.perf.now_ns()
-        if before_frame(mut app, mut window) { scene.invalidate() }
-        let prepared = std.perf.now_ns()
-        turns.draw_frame(mut window, mut scene, app, draw)
-        let end = std.perf.now_ns()
-        input += moved - start
-        before += prepared - moved
-        drawing += end - prepared
-        times.push(end - start)
+        let _ = times.draw(start, mut turns, mut window, mut scene, mut app)
     }
-    print_times("glide", move times, input, before, drawing)
+    times.print("glide", mut app)
     true
 }
 
 /// Does a step again and again without waiting between frames.
 priv fn repeat(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
 } {
     if words.len() < 3 { return false }
     let count = std.num.max(std.num.parse_u64(words[1]) ?? return false, 1)
     let step = words[2..words.len()].to_vec()
     let rest = std.text.join(words[3..words.len()].to_vec(), " ")
-    let (input, before, drawing): (u64, u64, u64) = (0, 0, 0)
-    let times: Vec<u64> = []
+    let times = FrameTimes.start(mut app)
     for _ in 0..count {
         let start = std.perf.now_ns()
         if step[0] == "rest" { send(mut scene, mut app, .Tick { now_ns: start }) } else if !act(mut scene, mut app, step, rest) { return false }
-        let handled = std.perf.now_ns()
-        if before_frame(mut app, mut window) { scene.invalidate() }
-        let prepared = std.perf.now_ns()
-        turns.draw_frame(mut window, mut scene, app, draw)
-        let end = std.perf.now_ns()
-        input += handled - start
-        before += prepared - handled
-        drawing += end - prepared
-        times.push(end - start)
+        let _ = times.draw(start, mut turns, mut window, mut scene, mut app)
     }
-    print_times("repeat ${std.text.join(step, " ")}", move times, input, before, drawing)
+    times.print("repeat ${std.text.join(step, " ")}", mut app)
     true
-}
-
-/// Prints the middle and the slowest of `times`, and the average share of each part of a frame.
-priv fn print_times(name: str, move times: Vec<u64>, input: u64, before: u64, drawing: u64) needs { std.sys.Stdio } {
-    let frames = times.len()
-    times.sort()
-    let ms: fn(u64) -> str = { ns => "${(ns / 10_000).to_f64() / 100.0}" }
-    std.sys.Stdio.eprintln("$name: ${ms(times[frames / 2])} ms per frame, slowest ${ms(times[frames - 1])} (events ${ms(input / frames)}, before ${ms(before / frames)}, draw ${ms(drawing / frames)})")
 }
 
 /// Drags a slider without waiting between frames.
 priv fn slide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs, std.sys.Stdio
 } {
     if words.len() != 3 { return false }
     let index = std.num.parse_u64(words[1]) ?? return false
@@ -157,30 +186,18 @@ priv fn slide(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Sce
     }
     let .Some(control) = app.control_at(field) else { return false }
     let .Slider { min, max, .. } = control.kind else { return false }
-    let (before, drawing): (u64, u64) = (0, 0)
-    let (times, whole): (Vec<u64>, Vec<u64>) = ([], [])
+    let (times, whole) = (FrameTimes.start(mut app), FrameTimes {})
     for i in 0..count {
         let start = std.perf.now_ns()
         let value = min + (max - min) * (i + 1).to_f32() / count.to_f32()
         app.set_field(field, value.to_f64(), i + 1 == count)
         scene.invalidate()
         // What takes long is spread over several frames.
-        for _ in 0..MOST_FRAMES {
-            let from = std.perf.now_ns()
-            let has_more = before_frame(mut app, mut window)
-            if has_more { scene.invalidate() }
-            let prepared = std.perf.now_ns()
-            turns.draw_frame(mut window, mut scene, app, draw)
-            let end = std.perf.now_ns()
-            before += prepared - from
-            drawing += end - prepared
-            times.push(end - from)
-            if !has_more { break }
-        }
-        whole.push(std.perf.now_ns() - start)
+        for _ in 0..MOST_FRAMES { if !times.draw(std.perf.now_ns(), mut turns, mut window, mut scene, mut app) { break } }
+        whole.all.push(std.perf.now_ns() - start)
     }
-    print_times("slide", move times, 0, before, drawing)
-    print_times("slide until all shows", move whole, 0, before, drawing)
+    times.print("slide", mut app)
+    whole.print("slide until all shows", mut app)
     true
 }
 
@@ -191,7 +208,7 @@ priv const ALT_HELD: u32 = 4
 
 /// Clicks with the right button or with Alt, which the other steps can't say.
 priv fn click_with(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.sys.Fs
 } {
     if words.len() != 3 { return false }
     // Events count in sixteenths of a point.

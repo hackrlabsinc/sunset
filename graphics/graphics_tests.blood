@@ -12,36 +12,42 @@ struct Job { add: u32 }
 }
 "#
 
+/// Without a graphics card there is nothing to check.
+priv fn check_shader() needs { Native } {
+    let .Some(gpu) = Gpu.open_own() else { return }
+    defer gpu.close()
+    let .Some(pipeline) = gpu.pipeline(DOUBLE) else { assert false; return }
+    let .Some(small) = gpu.buffer(1200) else { assert false; return }
+    gpu.write_words(small, 0, [i.to_u32() for i in 0..300u64])
+    // A larger copy, as when memory grows.
+    let .Some(values) = gpu.buffer(4800) else { assert false; return }
+    gpu.move_bytes(small, values, 1200)
+    small.release()
+    let .Some(jobs) = gpu.uniform_buffer(512) else { assert false; return }
+    gpu.write_words(jobs, 256, [7, 0, 0, 0])
+    let .Some(picture) = gpu.texture(100, 3) else { assert false; return }
+    gpu.dispatch(pipeline, [.Uniform { buffer: jobs, offset: 256, size: 16 }, .Storage(values), .Target(picture)], 13, 1)
+    let .Some(bytes) = gpu.read(picture) else { assert false; return }
+    for i in 0..300u64 { assert bytes[i * 4].to_u64() + bytes[i * 4 + 1].to_u64() * 256 == i * 2 + 7 }
+    assert picture.view() != 0
+    assert !gpu.is_lost()
+}
+
 test "a shader reads a buffer and writes a texture" {
-    provide { Native } {
-        let .Some(gpu) = Gpu.open_own() else { return }
-        defer gpu.close()
-        let .Some(pipeline) = gpu.pipeline(DOUBLE) else { assert false; return }
-        let .Some(small) = gpu.buffer(1200) else { assert false; return }
-        gpu.write_words(small, 0, [i.to_u32() for i in 0..300u64])
-        // A larger copy, as when memory grows.
-        let .Some(values) = gpu.buffer(4800) else { assert false; return }
-        gpu.move_bytes(small, values, 1200)
-        small.release()
-        let .Some(jobs) = gpu.uniform_buffer(512) else { assert false; return }
-        gpu.write_words(jobs, 256, [7, 0, 0, 0])
-        let .Some(picture) = gpu.texture(100, 3) else { assert false; return }
-        gpu.dispatch(pipeline, [.Uniform { buffer: jobs, offset: 256, size: 16 }, .Storage(values), .Target(picture)], 13, 1)
-        let .Some(bytes) = gpu.read(picture) else { assert false; return }
-        for i in 0..300u64 { assert bytes[i * 4].to_u64() + bytes[i * 4 + 1].to_u64() * 256 == i * 2 + 7 }
-        assert picture.view() != 0
-        assert !gpu.is_lost()
-    }
+    provide { Native } { check_shader() }
+}
+
+/// The same.
+priv fn check_error() needs { Native } {
+    let .Some(gpu) = Gpu.open_own() else { return }
+    defer gpu.close()
+    assert gpu.pipeline("this is no shader") is .None
+    assert gpu.is_lost()
+    assert gpu.buffer(16) is .None
+    assert gpu.texture(4, 4) is .None
+    assert !gpu.submit()
 }
 
 test "after an error, everything else does nothing" {
-    provide { Native } {
-        let .Some(gpu) = Gpu.open_own() else { return }
-        defer gpu.close()
-        assert gpu.pipeline("this is no shader") is .None
-        assert gpu.is_lost()
-        assert gpu.buffer(16) is .None
-        assert gpu.texture(4, 4) is .None
-        assert !gpu.submit()
-    }
+    provide { Native } { check_error() }
 }

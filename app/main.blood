@@ -24,17 +24,18 @@ pub fn Options.from_args(args: [str]) -> Option<Options> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, lettering.Native, files.Native } {
+    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, lettering.Native, files.Native, bloodyui.GpuHost, graphics.Native } {
         let .Some(options) = Options.from_args(std.os.args()) else {
             std.sys.Stdio.eprintln("Usage: sunset [FILE]...")
             return 2
         }
         let is_scripted = !options.script.is_empty()
+        bloodyui.share_gpu()
         let window = ui.Window.open(options.width, options.height, "Sunset", .Dark, if is_scripted { ui.SurfaceMode.Headless } else { ui.SurfaceMode.Standard {} })
         if !window.is_open() { return 2 }
         defer window.close()
         let scene = ui.Scene.new<Msg>(options.width, options.height)
-        let app = App {}
+        let app = App { gpu: open_gpu() }
         let home = std.sys.Env.var("HOME") ?? "/"
         app.dialogs.places = find_places(home, std.sys.Env.var("USER") ?? "")
         app.dialogs.folder = home
@@ -81,7 +82,7 @@ pub fn main() -> u8 {
 }
 
 /// What happens between frames. Returns whether the window has to draw again.
-pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, files.Native, std.tasks.Tasks } {
+pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native, lettering.Native, files.Native, std.tasks.Tasks } {
     app.scale = bloodyui.pixels_per_point(window)
     if !app.closing.is_empty() {
         while app.closing.try_pop() is .Some(tab) { tab.tiles.release(mut window) }
@@ -92,7 +93,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.Wind
     if !app.has_tab() { return false }
     let has_new_tones = app.update_tones()
     let i = app.current
-    let has_more = app.tabs[i].prepare_tiles(mut window)
+    let has_more = app.tabs[i].prepare_tiles(mut app.gpu, mut window)
     let has_moved = app.update_typed()
     if has_more || has_moved || has_new_tones { return true }
     // Old steps of the history get smaller while nothing else happens.

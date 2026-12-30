@@ -2,13 +2,15 @@
 namespace sunset
 
 /// The side of a square in pixels of the screen.
-priv const TILE: i64 = 512
+const TILE: i64 = 512
 
-priv struct ShownTile {
+struct ShownTile {
     image: ui.ImageId
+    /// What the image shows, if the graphics card drew it.
+    texture: Option<graphics.Texture> = .None
     /// In pixels of the document.
     area: ui.Rect
-    /// What the image shows, to change a part of it.
+    /// What the image shows if the CPU drew it, to change a part of it.
     pixels: Vec<u8> = []
     /// The part that has to be drawn again, in pixels of the screen.
     stale: paint.Area = paint.Area {}
@@ -24,15 +26,10 @@ pub struct ViewTiles {
     cost: f64 = 8.0
 }
 
-/// What is behind a document.
-@derive(Copy)
-priv struct Paper {
-    /// Where the document ends, in pixels of the screen.
-    canvas: paint.Area
-    right: f64
-    bottom: f64
-    /// Without artboards, nothing shows outside of the canvas.
-    has_boards: bool
+/// Gives the image back.
+priv fn ShownTile.release(tile: ShownTile, mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
+    window.release_image(tile.image)
+    if tile.texture is .Some(texture) { texture.release() }
 }
 
 /// The images for the viewer, the older ones first.
@@ -47,15 +44,18 @@ pub fn shows_outside(d: document.Document) -> bool { !d.setup.artboards.is_empty
 
 /// Draws what is missing or changed in the part that shows. Returns whether the window needs another
 /// frame, to show what is new or to draw the rest, which waits so that the window stays quick.
-pub fn Tab.prepare_tiles(mut tab: Tab, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
-    tab.prepare_part(tab.viewer.ratio().to_f64(), tab.viewer.visible_part(), mut window)
+///
+/// The one in `gpu` draws, which is taken out when it can't any more. Without one, the CPU does.
+pub fn Tab.prepare_tiles(mut tab: Tab, mut gpu: Vec<document.GpuView>, mut window: ui.Window) -> bool needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native, lettering.Native, std.tasks.Tasks } {
+    tab.prepare_part(tab.viewer.ratio().to_f64(), tab.viewer.visible_part(), mut gpu, mut window)
 }
 
 /// The same for a part in pixels of the document.
-fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut window: ui.Window) -> bool needs { ui.WindowHost, lettering.Native, std.tasks.Tasks } {
+fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<document.GpuView>, mut window: ui.Window) -> bool needs { ui.WindowHost, bloodyui.GpuHost, graphics.Native, lettering.Native, std.tasks.Tasks } {
     if ratio <= 0.0 { return true }
     let damage = tab.document.take_damage()
     if ratio != tab.tiles.ratio { tab.tiles.start_zoom(ratio, mut window) } else { tab.tiles.mark(damage, ratio) }
+    for g in mut gpu { g.follow(tab.key, tab.document, damage, ratio) }
     tab.cache.prepare(mut tab.document, ratio)
     let wanted = wanted_tiles(ratio, part)
     tab.tiles.drop_far(wanted, mut window)
@@ -64,17 +64,26 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut window: ui.Wind
         let area = if tab.tiles.shown.get_view(key) is .Some(tile) { tile.stale } else { tile_area(key) }
         if !area.is_empty() { missing.push(StalePart { key, area }) }
     }
-    let paper = Paper { canvas: scaled_area(tab.document.area(), ratio), right: tab.document.width.to_f64() * ratio, bottom: tab.document.height.to_f64() * ratio, has_boards: shows_outside(tab.document) }
+    let paper = document.Paper { canvas: scaled_area(tab.document.area(), ratio), right: tab.document.width.to_f64() * ratio, bottom: tab.document.height.to_f64() * ratio, has_boards: shows_outside(tab.document) }
     let started = std.perf.now_ns()
     let at: u64 = 0
     while at < missing.len() && std.perf.now_ns() - started < BUDGET {
+        if !gpu.is_empty() {
+            let keys = [part.key for part in missing.view_of()[at..std.num.min(at + BATCH, missing.len())]]
+            if tab.tiles.draw_on_gpu(mut gpu[0], tab.cache, tab.document, keys, ratio, paper, mut window) { at += keys.len(); continue }
+        }
         let batch_start = std.perf.now_ns()
         let end = tab.tiles.batch_end(missing, at, BUDGET - std.num.min(batch_start - started, BUDGET))
-        let batch = missing.view_of()[at..end]
+        let batch = [tab.tiles.for_cpu(part) for part in missing.view_of()[at..end]]
         let drawn = draw_parts(tab.cache, tab.document, batch, ratio, paper)
         tab.tiles.put(batch, move drawn, ratio, mut window)
         tab.tiles.note_cost(batch, std.perf.now_ns() - batch_start)
         at = end
+    }
+    if !gpu.is_empty() && gpu[0].is_lost() {
+        gpu.clear()
+        tab.tiles.mark(document.Damage { is_all: true }, ratio)
+        return true
     }
     if at < missing.len() { return true }
     let is_new = at > 0 || !tab.tiles.before.is_empty()
@@ -86,8 +95,14 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut window: ui.Wind
 @derive(Copy)
 priv struct StalePart { key: paint.TileKey, area: paint.Area }
 
-/// Nanoseconds for tiles in one frame.
+/// The CPU has no pixels to change a part of where the graphics card drew before.
+priv fn ViewTiles.for_cpu(t: ViewTiles, part: StalePart) -> StalePart {
+    if t.shown.get_view(part.key) is .Some(tile) && !tile.pixels.is_empty() { part } else { StalePart { key: part.key, area: tile_area(part.key) } }
+}
+
+/// Nanoseconds for tiles in one frame, and how many the graphics card draws at once.
 priv const BUDGET: u64 = 8_000_000
+priv const BATCH: u64 = 16
 
 /// Rows that are drawn at once. Small pictures stay in the cache of a processor, and their memory is
 /// used again.
@@ -111,7 +126,7 @@ priv fn ViewTiles.note_cost(mut t: ViewTiles, parts: [StalePart], ns: u64) {
 }
 
 /// The pixels of each part, for the screen.
-priv fn draw_parts(cache: document.Cache, d: document.Document, parts: [StalePart], ratio: f64, paper: Paper) -> Vec<DrawnPart> needs { std.tasks.Tasks } {
+priv fn draw_parts(cache: document.Cache, d: document.Document, parts: [StalePart], ratio: f64, paper: document.Paper) -> Vec<DrawnPart> needs { std.tasks.Tasks } {
     // Blurs need what is around them, so small pieces would do most of their work again.
     let rows = if cache.reads_around { TILE.to_u64() } else { ROWS }
     let pieces: Vec<StalePart> = []
@@ -148,11 +163,11 @@ fn wanted_tiles(ratio: f64, part: ui.Rect) -> Vec<paint.TileKey> {
 
 priv fn tile_of(x: i64) -> i64 { if x >= 0 { x / TILE } else { -((TILE - 1 - x) / TILE) } }
 
-priv fn ViewTiles.start_zoom(mut t: ViewTiles, ratio: f64, mut window: ui.Window) needs { ui.WindowHost } {
+priv fn ViewTiles.start_zoom(mut t: ViewTiles, ratio: f64, mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
     // A zoom that goes on keeps the pictures of where it started, if there are any.
     let is_first = t.before.is_empty()
     for tile in t.shown.values_view() {
-        if is_first { t.before.push(ShownTile { image: tile.image, area: tile.area }) } else { window.release_image(tile.image) }
+        if is_first { t.before.push(ShownTile { image: tile.image, texture: tile.texture, area: tile.area }) } else { tile.release(mut window) }
     }
     t.shown.clear()
     t.ratio = ratio
@@ -170,37 +185,35 @@ priv fn ViewTiles.mark(mut t: ViewTiles, damage: document.Damage, ratio: f64) {
 }
 
 /// Releases tiles that no longer show.
-priv fn ViewTiles.drop_far(mut t: ViewTiles, wanted: [paint.TileKey], mut window: ui.Window) needs { ui.WindowHost } {
+priv fn ViewTiles.drop_far(mut t: ViewTiles, wanted: [paint.TileKey], mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
     if t.shown.len() <= wanted.len() + SPARE { return }
     for key in t.shown.keys_view().to_vec() {
         if has(wanted, key) { continue }
-        if t.shown.remove(key) is .Some(tile) { window.release_image(tile.image) }
+        if t.shown.remove(key) is .Some(tile) { tile.release(mut window) }
     }
 }
 
 /// Tiles that stay for a while after they went out of view.
 priv const SPARE: u64 = 24
 
-priv fn ViewTiles.release_before(mut t: ViewTiles, mut window: ui.Window) needs { ui.WindowHost } {
-    for tile in t.before { window.release_image(tile.image) }
+priv fn ViewTiles.release_before(mut t: ViewTiles, mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
+    for tile in t.before { tile.release(mut window) }
     t.before.clear()
 }
 
 /// Gives all images back, for a document that closes or is hidden.
-pub fn ViewTiles.release(mut t: ViewTiles, mut window: ui.Window) needs { ui.WindowHost } {
+pub fn ViewTiles.release(mut t: ViewTiles, mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
     t.release_before(mut window)
-    for tile in t.shown.values_view() { window.release_image(tile.image) }
+    for tile in t.shown.values_view() { tile.release(mut window) }
     t.shown.clear()
     t.ratio = 0.0
 }
 
 /// Shows parts that were drawn. Those of one tile come after each other.
-priv fn ViewTiles.put(mut t: ViewTiles, parts: [StalePart], move drawn: Vec<DrawnPart>, ratio: f64, mut window: ui.Window) needs { ui.WindowHost } {
-    let side = (TILE.to_f64() / ratio).to_f32()
+priv fn ViewTiles.put(mut t: ViewTiles, parts: [StalePart], move drawn: Vec<DrawnPart>, ratio: f64, mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
     for part in parts {
-        if t.shown.contains(part.key) { continue }
-        let area = ui.Rect { x: (part.key.column * TILE).to_f64().to_f32() / ratio.to_f32(), y: (part.key.row * TILE).to_f64().to_f32() / ratio.to_f32(), w: side, h: side }
-        t.shown.insert(part.key, ShownTile { image: ui.ImageId.none(), area, pixels: Vec.filled((TILE * TILE * 4).to_u64(), 0) })
+        if t.shown.get_view(part.key) is .Some(tile) && !tile.pixels.is_empty() { continue }
+        t.place(part.key, ShownTile { image: ui.ImageId.none(), area: tile_rect(part.key, ratio), pixels: Vec.filled((TILE * TILE * 4).to_u64(), 0) }, mut window)
     }
     for piece in drawn { let _ = t.shown.modify(piece.key) { mut tile => copy_rows(piece.pixels, piece.area, mut tile.pixels.view_of_mut(), tile_area(piece.key)) } }
     for part in parts {
@@ -209,6 +222,17 @@ priv fn ViewTiles.put(mut t: ViewTiles, parts: [StalePart], move drawn: Vec<Draw
             tile.stale = paint.Area {}
         }
     }
+}
+
+/// Shows an image at the place of a tile.
+fn ViewTiles.place(mut t: ViewTiles, key: paint.TileKey, move tile: ShownTile, mut window: ui.Window) needs { ui.WindowHost, graphics.Native } {
+    if t.shown.replace(key, move tile) is .Some(old) { old.release(mut window) }
+}
+
+/// Where a tile is in the document.
+fn tile_rect(key: paint.TileKey, ratio: f64) -> ui.Rect {
+    let side = (TILE.to_f64() / ratio).to_f32()
+    ui.Rect { x: (key.column * TILE).to_f64().to_f32() / ratio.to_f32(), y: (key.row * TILE).to_f64().to_f32() / ratio.to_f32(), w: side, h: side }
 }
 
 priv fn copy_rows(from: [u8], area: paint.Area, mut to: [u8], whole: paint.Area) {
@@ -223,7 +247,7 @@ priv fn copy_rows(from: [u8], area: paint.Area, mut to: [u8], whole: paint.Area)
 priv fn copy_bytes(from: [u8], mut to: [u8]) { for i in 0..to.len() { to[i] = from[i] } }
 
 /// The pixels of a part of the screen.
-priv fn draw_part(cache: document.Cache, d: document.Document, area: paint.Area, ratio: f64, paper: Paper) -> Vec<u8> {
+fn draw_part(cache: document.Cache, d: document.Document, area: paint.Area, ratio: f64, paper: document.Paper) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(area.pixels() * 4, 0)
     let shown = if paper.has_boards { area } else { area.common(paper.canvas) }
     if shown.is_empty() { return move out }
@@ -258,7 +282,9 @@ priv fn Row.write(r: Row, line: [f32], shares: [f32], mut out: [u8]) {
         if share <= 0.0 { continue }
         // A checkerboard shows through what is transparent.
         let back: f32 = if alpha >= share { 0.0 } else { (share - alpha) * (if ((r.x + i.to_i64()) / CHECK % 2 == 0) == is_even { 1.0 } else { 0.87 }) }
-        for k in 0..3u64 { out[i * 4 + k] = byte((line[i * 4 + k] + back) / share) }
+        // Several layers that end inside of a pixel cover more of it together.
+        let whole = std.num.max(share, alpha)
+        for k in 0..3u64 { out[i * 4 + k] = byte((line[i * 4 + k] + back) / whole) }
         out[i * 4 + 3] = byte(share)
     }
 }

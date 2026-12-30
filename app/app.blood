@@ -66,6 +66,8 @@ pub struct Tab {
 pub struct PointRef { pub node: u64, pub contour: u64, pub anchor: u64 }
 
 pub struct App {
+    /// The graphics card that draws the document of the current tab, or nothing.
+    pub gpu: Vec<document.GpuView> = []
     pub tabs: Vec<Tab> = []
     pub current: u64 = 0
     pub is_dark: bool = true
