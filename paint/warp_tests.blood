@@ -1,0 +1,117 @@
+namespace paint
+
+/// Soft waves of color, which survive resampling.
+fn waves(width: u64, height: u64) -> Picture {
+    let p = Picture.filled(Area { width, height }, WHITE)
+    for i in 0..width * height {
+        let (x, y) = ((i % width).to_f32(), (i / width).to_f32())
+        p.pixels[i * 4] = 0.5 + 0.4 * std.f32.sin(x * 0.12)
+        p.pixels[i * 4 + 1] = 0.5 + 0.4 * std.f32.sin(y * 0.1)
+        p.pixels[i * 4 + 2] = 0.5 + 0.4 * std.f32.sin((x + y) * 0.07)
+    }
+    p
+}
+
+test "an even picture stays even at every size" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { x: 5, width: 40, height: 30 }, Color { r: 0.3, g: 0.6, b: 0.9 })
+        for how in RESIZINGS {
+            for (width, height) in [(80u64, 60u64), (17, 11), (40, 90)] {
+                let out = p.resized(width, height, how)
+                assert out.area == (Area { x: 5, width, height })
+                for i in 0..width * height { assert is_near(out.pixels[i * 4], 0.3, 0.0001) && is_near(out.pixels[i * 4 + 3], 1.0, 0.0001) }
+            }
+        }
+    }
+}
+
+test "a picture that is made larger and small again stays about the same" {
+    provide { std.tasks.PoolTasks } {
+        let p = waves(90, 70)
+        let whole = Mask.filled(p.area, 1.0)
+        for (how, limit) in [(Resizing.Bilinear, 0.01f32), (Resizing.Bicubic, 0.004), (Resizing.Lanczos, 0.004)] {
+            let (_, mean) = gaps(p.resized(207, 161, how).resized(90, 70, how), p, whole)
+            assert mean < limit
+        }
+    }
+}
+
+test "layers resize around their origin" {
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.of(Picture.filled(Area { x: -10, y: 20, width: 30, height: 10 }, BLACK))
+        let out = t.resized(shape.at(2.0, 0.5), .Bicubic)
+        assert out.used_area() == (Area { x: -20, y: 10, width: 60, height: 5 }) && out.color_at(-20, 10).a == 1.0
+        let half = t.resized(shape.at(0.25, 1.0), .Bicubic)
+        assert is_near(half.color_at(-3, 25).a, 0.5, 0.001) && half.color_at(0, 25).a == 1.0
+        let mask = Tiles.mask(1.0)
+        let journal: Vec<TileChange> = []
+        mask.write_mask(Mask.filled(Area { width: 10, height: 10 }, 0.0), mut journal)
+        let wide = mask.resized(shape.at(3.0, 3.0), .Bilinear)
+        assert wide.value_at(29, 29) == 0.0 && wide.value_at(30, 29) == 1.0
+    }
+}
+
+test "a homography brings corners to corners, and back" {
+    let from = Area { width: 200, height: 100 }.bounds().corners()
+    let to = [shape.at(20.0, 10.0), shape.at(180.0, 40.0), shape.at(190.0, 150.0), shape.at(5.0, 120.0)]
+    let .Some(h) = Homography.between(from, to) else { assert false; return }
+    let .Some(back) = h.inverse() else { assert false; return }
+    for i in 0..4u64 {
+        let (.Some(there), .Some(here)) = (h.apply(from[i]), back.apply(to[i])) else { assert false; return }
+        assert there.distance(to[i]) < 0.000001 && here.distance(from[i]) < 0.000001
+    }
+    assert Homography.between([shape.at(0.0, 0.0), shape.at(1.0, 0.0), shape.at(2.0, 0.0), shape.at(0.0, 5.0)], to) is .None
+}
+
+test "nothing changes without a warp" {
+    provide { std.tasks.PoolTasks } {
+        let p = waves(60, 50)
+        for how in [Sampling.Nearest, Sampling.Bilinear, Sampling.Bicubic] {
+            let (largest, _) = gaps(p.warped(Homography {}.place_map(p.area), how), p, Mask.filled(p.area, 1.0))
+            assert largest < 0.0005
+        }
+    }
+}
+
+test "a tilted picture that is cropped again looks like before" {
+    provide { std.tasks.PoolTasks } {
+        let p = waves(200, 150)
+        let to = [shape.at(30.0, 20.0), shape.at(260.0, 45.0), shape.at(250.0, 230.0), shape.at(10.0, 210.0)]
+        let .Some(h) = Homography.between(p.area.bounds().corners(), to) else { assert false; return }
+        let area = h.area(p.area)
+        assert area == (Area { x: 10, y: 20, width: 250, height: 210 })
+        let tilted = p.warped(h.place_map(area), .Bicubic)
+        assert tilted.at(12, 22)[3] == 0.0 && tilted.at(130, 120)[3] == 1.0
+        let .Some(back) = tilted.crop_perspective(to, 200, 150, .Bicubic) else { assert false; return }
+        let (_, mean) = gaps(back, p, block(p.area, p.area.grown(0).common(Area { x: 5, y: 5, width: 190, height: 140 })))
+        assert mean < 0.01
+        assert cropped_size(p.area.bounds().corners()) == (200, 150)
+    }
+}
+
+test "fine stripes turn gray when they get small" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 240, height: 240 }, WHITE)
+        for i in 0..240 * 240u64 { if i % 2 == 0 { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.0 } } }
+        let small = p.warped(Homography.of(shape.Matrix.scaling(0.125, 0.125)).place_map(Area { width: 30, height: 30 }), .Bilinear)
+        for y in 2..28i64 { for x in 2..28i64 { assert is_near(small.at(x, y)[0], 0.5, 0.02) } }
+    }
+}
+
+test "straightening turns a line to the closest axis" {
+    assert std.f64.abs(straightening(shape.at(0.0, 0.0), shape.at(100.0, 10.0)) + std.f64.atan2(10.0, 100.0)) < 0.000001
+    let upright = straightening(shape.at(0.0, 0.0), shape.at(10.0, 100.0))
+    let turned = shape.Matrix.turning(upright).apply(shape.at(10.0, 100.0))
+    assert std.f64.abs(turned.x) < 0.000001
+    for (width, height, angle) in [(400.0f64, 300.0f64, 0.1f64), (300.0, 400.0, -0.2), (1000.0, 100.0, 0.5)] {
+        let (w, h) = upright_size(width, height, angle)
+        // All corners stay inside of the turned picture, and one touches its side.
+        let nearest: f64 = 1.0e9
+        for corner in shape.Bounds.of(-w / 2.0, -h / 2.0, w, h).corners() {
+            let p = shape.Matrix.turning(-angle).apply(corner)
+            nearest = std.num.min(nearest, std.num.min(width / 2.0 - std.f64.abs(p.x), height / 2.0 - std.f64.abs(p.y)))
+        }
+        assert std.f64.abs(nearest) < 0.000001
+    }
+    assert upright_size(400.0, 300.0, 0.0) == (400.0, 300.0)
+}

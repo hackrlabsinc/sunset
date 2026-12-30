@@ -1,0 +1,198 @@
+/// Draws pictures that are bent in any way.
+namespace paint
+
+/// For each corner between the pixels of an area, the place in the source that shows there.
+pub struct PlaceMap {
+    pub area: Area
+    /// Rows of `width + 1` places. `NOWHERE` shows nothing.
+    pub places: Vec<[f32; 2]>
+}
+
+/// Far outside of every picture.
+pub const NOWHERE: [f32; 2] = [-1.0e9, -1.0e9]
+
+pub fn PlaceMap.nowhere(area: Area) -> PlaceMap { PlaceMap { area, places: Vec.filled((area.width + 1) * (area.height + 1), NOWHERE) } }
+
+/// Asks for the place of each corner.
+pub fn PlaceMap.of(area: Area, place: (shape.Point) -> shape.Point) -> PlaceMap {
+    let places: Vec<[f32; 2]> = Vec.with_capacity((area.width + 1) * (area.height + 1))
+    for y in area.y..area.bottom() + 1 {
+        for x in area.x..area.right() + 1 {
+            let from = place(shape.at(x.to_f64(), y.to_f64()))
+            places.push([from.x.to_f32(), from.y.to_f32()])
+        }
+    }
+    PlaceMap { area, places: move places }
+}
+
+/// The source pixels that the map shows.
+pub fn PlaceMap.source_area(m: PlaceMap) -> Area {
+    let b = shape.Bounds.nothing()
+    for place in m.places { if place[0] > -1.0e8 { b = b.with_point(shape.at(place[0].to_f64(), place[1].to_f64())) } }
+    if b.is_nothing() { return Area {} }
+    Area.around(b.left - 3.0, b.top - 3.0, b.right + 3.0, b.bottom + 3.0)
+}
+
+/// Draws the whole map.
+pub fn Picture.warped(p: Picture, m: PlaceMap, how: Sampling) -> Picture needs { std.tasks.Tasks } {
+    let out = Picture.clear(m.area)
+    if m.area.is_empty() || p.area.is_empty() { return out }
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), m.area.width * 4) { row, mut line => warp_row(p, m, row, how, mut line) }
+    out
+}
+
+/// The same without services, for the parts of a picture that are drawn by many threads.
+pub fn Picture.warped_part(p: Picture, m: PlaceMap, how: Sampling) -> Picture {
+    let out = Picture.clear(m.area)
+    if p.area.is_empty() { return out }
+    for row in 0..m.area.height { warp_row(p, m, row, how, mut out.pixels.slice_mut(row * m.area.width * 4, (row + 1) * m.area.width * 4)) }
+    out
+}
+
+pub fn Mask.warped(m: Mask, map: PlaceMap) -> Mask needs { std.tasks.Tasks } {
+    let p = Picture.clear(m.area)
+    for i in 0..m.values.len() { p.pixels[i * 4 + 3] = m.values[i] }
+    p.warped(map, .Bilinear).alpha()
+}
+
+priv const MOST_SAMPLES: f32 = 12.0
+
+priv fn warp_row(p: Picture, m: PlaceMap, row: u64, how: Sampling, mut line: [f32]) {
+    let stride = m.area.width + 1
+    let (left, top, right, bottom) = (p.area.x.to_f32() - 2.0, p.area.y.to_f32() - 2.0, p.area.right().to_f32() + 2.0, p.area.bottom().to_f32() + 2.0)
+    for x in 0..m.area.width {
+        let i = row * stride + x
+        let (a, b, c, d) = (m.places[i], m.places[i + 1], m.places[i + stride], m.places[i + stride + 1])
+        if std.num.max(std.num.max(a[0], b[0]), std.num.max(c[0], d[0])) < left || std.num.min(std.num.min(a[0], b[0]), std.num.min(c[0], d[0])) > right { continue }
+        if std.num.max(std.num.max(a[1], b[1]), std.num.max(c[1], d[1])) < top || std.num.min(std.num.min(a[1], b[1]), std.num.min(c[1], d[1])) > bottom { continue }
+        // A pixel that only a part of the map covers has no clear place.
+        if std.num.min(std.num.min(a[0], b[0]), std.num.min(c[0], d[0])) < -1.0e8 { continue }
+        // A pixel that covers several pixels of the source is their mean.
+        let across = std.num.max(std.f32.hypot(b[0] - a[0], b[1] - a[1]), std.f32.hypot(d[0] - c[0], d[1] - c[1]))
+        let down = std.num.max(std.f32.hypot(c[0] - a[0], c[1] - a[1]), std.f32.hypot(d[0] - b[0], d[1] - b[1]))
+        let columns = if how == .Nearest { 1u64 } else { std.num.clamp(std.f32.ceil(across - 0.05), 1.0, MOST_SAMPLES).to_u64() }
+        let rows = if how == .Nearest { 1u64 } else { std.num.clamp(std.f32.ceil(down - 0.05), 1.0, MOST_SAMPLES).to_u64() }
+        let sum = std.simd.f32x4.splat(0.0)
+        for sy in 0..rows {
+            let v = (sy.to_f32() + 0.5) / rows.to_f32()
+            let (start_x, start_y) = (a[0] + (c[0] - a[0]) * v, a[1] + (c[1] - a[1]) * v)
+            let (end_x, end_y) = (b[0] + (d[0] - b[0]) * v, b[1] + (d[1] - b[1]) * v)
+            for sx in 0..columns {
+                let u = (sx.to_f32() + 0.5) / columns.to_f32()
+                sum = sum + p.sample_wide(start_x + (end_x - start_x) * u, start_y + (end_y - start_y) * u, how)
+            }
+        }
+        std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(1.0 / (columns * rows).to_f32()), mut line, x * 4)
+    }
+}
+
+/// `Picture.sample`, faster where all pixels exist.
+@inline(always)
+priv fn Picture.sample_wide(p: Picture, x: f32, y: f32, how: Sampling) -> simd<f32, 4> {
+    let (u, v) = (x - 0.5 - p.area.x.to_f32(), y - 0.5 - p.area.y.to_f32())
+    if how == .Nearest || u < 1.0 || v < 1.0 || u >= p.area.width.to_f32() - 3.0 || v >= p.area.height.to_f32() - 3.0 {
+        return std.simd.f32x4.from_array(p.sample(x.to_f64(), y.to_f64(), how))
+    }
+    let (column, row) = (u.to_u64(), v.to_u64())
+    let (tx, ty) = (u - column.to_f32(), v - row.to_f32())
+    let stride = p.area.width * 4
+    let at = row * stride + column * 4
+    if how == .Bilinear {
+        let (a, b) = (std.simd.f32x4.load_slice(p.pixels, at), std.simd.f32x4.load_slice(p.pixels, at + 4))
+        let (c, d) = (std.simd.f32x4.load_slice(p.pixels, at + stride), std.simd.f32x4.load_slice(p.pixels, at + stride + 4))
+        let (upper, lower) = (a + (b - a) * std.simd.f32x4.splat(tx), c + (d - c) * std.simd.f32x4.splat(tx))
+        return upper + (lower - upper) * std.simd.f32x4.splat(ty)
+    }
+    let (wx, wy) = (bicubic_shares(tx), bicubic_shares(ty))
+    let sum = std.simd.f32x4.splat(0.0)
+    for j in 0..4u64 {
+        let first = at + j * stride - stride - 4
+        let line = std.simd.f32x4.load_slice(p.pixels, first) * std.simd.f32x4.splat(wx[0]) + std.simd.f32x4.load_slice(p.pixels, first + 4) * std.simd.f32x4.splat(wx[1])
+        let rest = std.simd.f32x4.load_slice(p.pixels, first + 8) * std.simd.f32x4.splat(wx[2]) + std.simd.f32x4.load_slice(p.pixels, first + 12) * std.simd.f32x4.splat(wx[3])
+        sum = sum + (line + rest) * std.simd.f32x4.splat(wy[j])
+    }
+    let alpha = std.num.clamp(std.simd.f32x4.lane(sum, 3), 0.0, 1.0)
+    std.simd.f32x4.max(std.simd.f32x4.min(sum, std.simd.f32x4.splat(alpha)), std.simd.f32x4.splat(0.0))
+}
+
+@inline(always)
+priv fn bicubic_shares(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t)
+    [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3]
+}
+
+/// Puts a bent triangle into the map: `to` is where its corners show, and `from` their places.
+pub fn PlaceMap.add_triangle(mut m: PlaceMap, to: [shape.Point; 3], from: [shape.Point; 3]) {
+    let turn = to[1].minus(to[0]).cross(to[2].minus(to[0]))
+    if std.f64.abs(turn) < 0.0000001 { return }
+    let left = std.num.max(std.f64.ceil(std.num.min(to[0].x, std.num.min(to[1].x, to[2].x)) - 0.000001).to_i64(), m.area.x)
+    let right = std.num.min(std.f64.floor(std.num.max(to[0].x, std.num.max(to[1].x, to[2].x)) + 0.000001).to_i64(), m.area.right())
+    let top = std.num.max(std.f64.ceil(std.num.min(to[0].y, std.num.min(to[1].y, to[2].y)) - 0.000001).to_i64(), m.area.y)
+    let bottom = std.num.min(std.f64.floor(std.num.max(to[0].y, std.num.max(to[1].y, to[2].y)) + 0.000001).to_i64(), m.area.bottom())
+    for y in top..bottom + 1 {
+        for x in left..right + 1 {
+            let p = shape.at(x.to_f64(), y.to_f64())
+            let b = p.minus(to[0]).cross(to[2].minus(to[0])) / turn
+            let c = to[1].minus(to[0]).cross(p.minus(to[0])) / turn
+            if b < -0.000001 || c < -0.000001 || b + c > 1.000001 { continue }
+            let place = from[0].times(1.0 - b - c).plus(from[1].times(b)).plus(from[2].times(c))
+            m.places[(y - m.area.y).to_u64() * (m.area.width + 1) + (x - m.area.x).to_u64()] = [place.x.to_f32(), place.y.to_f32()]
+        }
+    }
+}
+
+/// A grid of points that a rectangle was bent to.
+pub struct BentGrid {
+    pub source: shape.Bounds
+    pub columns: u64
+    pub rows: u64
+    /// Rows of `columns + 3` points, with one more around the rectangle on each side.
+    points: Vec<shape.Point>
+}
+
+/// Bends a rectangle by a function that takes places in it from 0 to 1.
+pub fn BentGrid.of(source: shape.Bounds, columns: u64, rows: u64, place: (f64, f64) -> shape.Point) -> BentGrid {
+    let stride = columns + 3
+    let points: Vec<shape.Point> = Vec.filled(stride * (rows + 3), shape.Point {})
+    for y in 1..rows + 2 { for x in 1..columns + 2 { points[y * stride + x] = place((x - 1).to_f64() / columns.to_f64(), (y - 1).to_f64() / rows.to_f64()) } }
+    // The outer ones go straight on, so that the edge of the picture is as soft as elsewhere.
+    for y in 1..rows + 2 {
+        points[y * stride] = points[y * stride + 1].mix(points[y * stride + 2], -1.0)
+        points[y * stride + stride - 1] = points[y * stride + stride - 2].mix(points[y * stride + stride - 3], -1.0)
+    }
+    for x in 0..stride {
+        points[x] = points[stride + x].mix(points[2 * stride + x], -1.0)
+        let last = (rows + 2) * stride + x
+        points[last] = points[last - stride].mix(points[last - 2 * stride], -1.0)
+    }
+    BentGrid { source, columns, rows, points: move points }
+}
+
+/// A good number of columns or rows for a size in pixels.
+pub fn grid_steps(size: f64) -> u64 { std.num.clamp(std.f64.ceil(size / 8.0), 12.0, 400.0).to_u64() }
+
+/// The area that the bent rectangle takes up.
+pub fn BentGrid.area(g: BentGrid) -> Area {
+    let b = shape.Bounds.nothing()
+    for y in 1..g.rows + 2 { for x in 1..g.columns + 2 { b = b.with_point(g.points[y * (g.columns + 3) + x]) } }
+    Area.of_bounds(b).grown(1)
+}
+
+pub fn BentGrid.place_map(g: BentGrid, area: Area) -> PlaceMap {
+    let out = PlaceMap.nowhere(area)
+    let stride = g.columns + 3
+    let (wide, high) = (g.source.width() / g.columns.to_f64(), g.source.height() / g.rows.to_f64())
+    let whole = area.bounds()
+    for y in 0..g.rows + 2 {
+        for x in 0..g.columns + 2 {
+            let i = y * stride + x
+            let (a, b, c, d) = (g.points[i], g.points[i + 1], g.points[i + stride + 1], g.points[i + stride])
+            if !shape.Bounds.between(a, b).with_point(c).with_point(d).grown(1.0).overlaps(whole) { continue }
+            let s = shape.at(g.source.left + (x.to_f64() - 1.0) * wide, g.source.top + (y.to_f64() - 1.0) * high)
+            let (t, u, v) = (s.plus(shape.at(wide, 0.0)), s.plus(shape.at(wide, high)), s.plus(shape.at(0.0, high)))
+            out.add_triangle([a, b, c], [s, t, u])
+            out.add_triangle([a, c, d], [s, u, v])
+        }
+    }
+    out
+}
