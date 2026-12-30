@@ -71,18 +71,20 @@ test "contrast makes an edge harder, and shift moves it" {
 }
 
 test "cleaning an edge takes out the color of the old background" {
-    let p = Picture.filled(Area { width: 40, height: 10 }, Color { g: 1.0 })
-    let m = Mask.filled(p.area, 0.0)
-    for y in 0..10u64 {
-        for x in 0..24u64 {
-            let i = y * 40 + x
-            let share: f32 = if x < 20 { 1.0 } else { 1.0 - (x - 19).to_f32() * 0.2 }
-            m.values[i] = share
-            p.pixels[i * 4] = share
-            p.pixels[i * 4 + 1] = 1.0 - share
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 40, height: 10 }, Color { g: 1.0 })
+        let m = Mask.filled(p.area, 0.0)
+        for y in 0..10u64 {
+            for x in 0..24u64 {
+                let i = y * 40 + x
+                let share: f32 = if x < 20 { 1.0 } else { 1.0 - (x - 19).to_f32() * 0.2 }
+                m.values[i] = share
+                p.pixels[i * 4] = share
+                p.pixels[i * 4 + 1] = 1.0 - share
+            }
         }
+        let clean = decontaminate(p, m, 1.0)
+        for x in 0..24i64 { assert clean.at(x, 5)[0] > 0.99 && clean.at(x, 5)[1] < 0.01 }
+        assert clean.at(30, 5)[1] == 1.0
     }
-    let clean = decontaminate(p, m, 1.0)
-    for x in 0..24i64 { assert clean.at(x, 5)[0] > 0.99 && clean.at(x, 5)[1] < 0.01 }
-    assert clean.at(30, 5)[1] == 1.0
 }

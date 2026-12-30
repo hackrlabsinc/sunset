@@ -61,30 +61,36 @@ test "a clone stamp copies from its offset, and not what it just painted" {
 }
 
 test "healing carries details over, but not the light of their place" {
-    let p = slope(200, 80, 0.2, 0.8)
-    let t = Tiles.of(p)
-    let journal: Vec<TileChange> = []
-    let stroke = BrushStroke.start(Brush { size: 40.0, ..Brush {} }, .Copy { x: 90, y: 0, mode: .Normal }, pen_at(50.0, 40.0), 0, 0, 1)
-    stroke.draw(mut t, .None, .None, mut journal)
-    assert t.color_at(50, 40).r > 0.6
-    stroke.heal(mut t, .None, .None, mut journal)
-    for x in 28..75i64 { assert is_almost(t.color_at(x, 40).r, p.at(x, 40)[0], 0.006) }
+    provide { std.tasks.PoolTasks } {
+        let p = slope(200, 80, 0.2, 0.8)
+        let t = Tiles.of(p)
+        let journal: Vec<TileChange> = []
+        let stroke = BrushStroke.start(Brush { size: 40.0, ..Brush {} }, .Copy { x: 90, y: 0, mode: .Normal }, pen_at(50.0, 40.0), 0, 0, 1)
+        stroke.draw(mut t, .None, .None, mut journal)
+        assert t.color_at(50, 40).r > 0.6
+        stroke.heal(mut t, .None, .None, mut journal)
+        for x in 28..75i64 { assert is_almost(t.color_at(x, 40).r, p.at(x, 40)[0], 0.006) }
+    }
 }
 
 test "a smooth fill goes evenly from one side to the other" {
-    let p = slope(120, 90, 0.1, 0.9)
-    let hole = Mask.filled(p.area, 0.0)
-    for y in 10..80u64 { for x in 20..100u64 { hole.values[y * 120 + x] = 1.0; for k in 0..3u64 { p.pixels[(y * 120 + x) * 4 + k] = 1.0 } } }
-    let out = fill_smoothly(p, hole)
-    for x in 20..100i64 { assert is_almost(out.at(x, 45)[0], 0.1 + 0.8 * x.to_f32() / 119.0, 0.01) }
+    provide { std.tasks.PoolTasks } {
+        let p = slope(120, 90, 0.1, 0.9)
+        let hole = Mask.filled(p.area, 0.0)
+        for y in 10..80u64 { for x in 20..100u64 { hole.values[y * 120 + x] = 1.0; for k in 0..3u64 { p.pixels[(y * 120 + x) * 4 + k] = 1.0 } } }
+        let out = fill_smoothly(p, hole)
+        for x in 20..100i64 { assert is_almost(out.at(x, 45)[0], 0.1 + 0.8 * x.to_f32() / 119.0, 0.01) }
+    }
 }
 
 test "a patch takes other pixels and fits them in" {
-    let t = Tiles.of(slope(200, 80, 0.2, 0.8))
-    let journal: Vec<TileChange> = []
-    t.write(Picture.filled(Area { x: 40, y: 30, width: 6, height: 6 }, BLACK), mut journal)
-    t.patch(Mask.filled(Area { x: 35, y: 25, width: 16, height: 16 }, 1.0), 80, 0, mut journal)
-    assert is_almost(t.color_at(43, 33).r, 0.2 + 0.6 * 43.0 / 199.0, 0.01)
+    provide { std.tasks.PoolTasks } {
+        let t = Tiles.of(slope(200, 80, 0.2, 0.8))
+        let journal: Vec<TileChange> = []
+        t.write(Picture.filled(Area { x: 40, y: 30, width: 6, height: 6 }, BLACK), mut journal)
+        t.patch(Mask.filled(Area { x: 35, y: 25, width: 16, height: 16 }, 1.0), 80, 0, mut journal)
+        assert is_almost(t.color_at(43, 33).r, 0.2 + 0.6 * 43.0 / 199.0, 0.01)
+    }
 }
 
 test "a gate only lets a stroke change one color" {
@@ -135,4 +141,20 @@ test "a background eraser only takes one color, and recoloring keeps the light" 
     recolor.draw(mut painted, .None, .None, mut kept)
     let c = painted.color_at(20, 20)
     assert c.b > c.r + 0.3 && is_almost(c.luminance(), 0.3, 0.02) && painted.color_at(5, 20) == WHITE
+}
+
+test "a hole that is healed is as smooth as it can be, also where the picture ends" {
+    provide { std.tasks.PoolTasks } {
+        // A slope only stays as it is if each pixel ends at the mean of its neighbors. The odd size and the
+        // hole at the side reach the last column of both halves.
+        for (width, height) in [(41u64, 37u64), (40, 38), (9, 70)] {
+            let area = Area { x: -3, y: 5, width, height }
+            let p = Picture.clear(area)
+            for i in 0..area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = 0.2 + (i / width).to_f32() * 0.005 }; p.pixels[i * 4 + 3] = 1.0 }
+            let cover = Mask.filled(area, 0.0)
+            for i in 0..area.pixels() { if i % width >= width - 6 && i / width >= 10 && i / width < 22 { cover.values[i] = 1.0 } }
+            let out = heal(p, Picture.clear(area), cover)
+            for i in 0..out.pixels.len() { assert is_almost(out.pixels[i], p.pixels[i], 0.002) }
+        }
+    }
 }

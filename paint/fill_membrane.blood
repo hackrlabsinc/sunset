@@ -10,112 +10,222 @@ priv enum Spot { Known, Open, Absent }
 priv struct Membrane { width: u64, height: u64, spots: Vec<Spot>, values: Vec<f32> }
 
 /// Solves small sizes first, because each round only carries a value to the next pixel.
-priv fn Membrane.stretch(mut m: Membrane) {
-    if std.num.max(m.width, m.height) <= 8 { m.relax(80, 1.0); return }
+priv fn Membrane.stretch(mut m: Membrane) needs { std.tasks.Tasks } {
+    if !m.spots.contains(.Open) { return }
+    if std.num.max(m.width, m.height) <= 8 { m.relax(80, 0); return }
     let half = m.halved()
     half.stretch()
-    for y in 0..m.height {
-        for x in 0..m.width {
-            let i = y * m.width + x
-            if m.spots[i] == .Open { half.read_between(x, y, mut m.values.slice_mut(i * 4, i * 4 + 4)) }
+    let (width, spots) = (m.width, m.spots.view_of())
+    let coarse: view Membrane = half
+    std.tasks.par_for_chunks_mut<f32>(mut m.values.view_of_mut(), width * 4 * ROWS) { part, mut out =>
+        for i in 0..out.len() / 4 {
+            let at = part * ROWS * width + i
+            if spots[at] == .Open { std.simd.f32x4.store_slice(coarse.read_between(at % width, at / width), mut out, i * 4) }
         }
     }
-    m.relax(12, 1.5)
-    m.relax(2, 1.0)
+    m.relax(2, 12)
 }
 
-priv fn Membrane.halved(m: Membrane) -> Membrane {
+/// How far a pixel moves for each step to the mean of its neighbors, which settles sooner than 1.
+priv const FURTHER: f32 = 1.5
+/// How many rows a thread takes at once.
+const ROWS: u64 = 16
+
+priv fn Membrane.halved(m: Membrane) -> Membrane needs { std.tasks.Tasks } {
     let (width, height) = ((m.width + 1) / 2, (m.height + 1) / 2)
     let half = Membrane { width, height, spots: Vec.filled(width * height, Spot.Absent), values: Vec.filled(width * height * 4, 0.0) }
-    for i in 0..width * height {
-        let (left, top) = (i % width * 2, i / width * 2)
-        let known: f32 = 0.0
-        for y in top..std.num.min(top + 2, m.height) {
-            for x in left..std.num.min(left + 2, m.width) {
-                let from = y * m.width + x
-                if m.spots[from] == .Open && known == 0.0 { half.spots[i] = .Open }
-                if m.spots[from] != .Known { continue }
-                half.spots[i] = .Known
-                known += 1.0
-                for k in 0..4u64 { half.values[i * 4 + k] += m.values[from * 4 + k] }
-            }
+    std.tasks.par_for_chunks_mut<f32>(mut half.values.view_of_mut(), width * 4 * ROWS) { part, mut out =>
+        for i in 0..out.len() / 4 {
+            let at = part * ROWS * width + i
+            let (sum, known) = m.known_in(at % width * 2, at / width * 2)
+            if known > 0.0 { std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(1.0 / known), mut out, i * 4) }
         }
-        if known > 0.0 { for k in 0..4u64 { half.values[i * 4 + k] /= known } }
+    }
+    std.tasks.par_for_chunks_mut<Spot>(mut half.spots.view_of_mut(), width * ROWS) { part, mut out =>
+        for i in 0..out.len() {
+            let at = part * ROWS * width + i
+            out[i] = m.spot_of_four(at % width * 2, at / width * 2)
+        }
     }
     half
 }
 
+/// The sum of those known of the four pixels from here on, and how many they are.
+@inline(always)
+priv fn Membrane.known_in(m: Membrane, left: u64, top: u64) -> (simd<f32, 4>, f32) {
+    let (sum, known) = (std.simd.f32x4.splat(0.0), 0.0f32)
+    for y in top..std.num.min(top + 2, m.height) {
+        for x in left..std.num.min(left + 2, m.width) {
+            if m.spots[y * m.width + x] == .Known { sum = sum + std.simd.f32x4.load_slice(m.values, (y * m.width + x) * 4); known += 1.0 }
+        }
+    }
+    (sum, known)
+}
+
+/// Known if one of the four pixels from here on is, or else open if one of them is.
+@inline(always)
+priv fn Membrane.spot_of_four(m: Membrane, left: u64, top: u64) -> Spot {
+    let found = Spot.Absent
+    for y in top..std.num.min(top + 2, m.height) {
+        for x in left..std.num.min(left + 2, m.width) {
+            let spot = m.spots[y * m.width + x]
+            if spot == .Known { return .Known }
+            if spot == .Open { found = .Open }
+        }
+    }
+    found
+}
+
 /// Reads the half size between the four pixels around a pixel of the full size.
-priv fn Membrane.read_between(half: Membrane, x: u64, y: u64, mut out: [f32]) {
+@inline(always)
+priv fn Membrane.read_between(half: Membrane, x: u64, y: u64) -> simd<f32, 4> {
     let (column, row) = (x / 2, y / 2)
     let beside = if x % 2 == 1 { std.num.min(column + 1, half.width - 1) } else { column.saturating_sub(1) }
     let above = if y % 2 == 1 { std.num.min(row + 1, half.height - 1) } else { row.saturating_sub(1) }
-    let sum: [f32; 4] = [0.0; 4]
+    let sum = std.simd.f32x4.splat(0.0)
     let total: f32 = 0.0
     for (from, weight) in [(row * half.width + column, 9.0f32), (row * half.width + beside, 3.0f32), (above * half.width + column, 3.0f32), (above * half.width + beside, 1.0f32)] {
         if half.spots[from] == .Absent { continue }
         total += weight
-        for k in 0..4u64 { sum[k] += half.values[from * 4 + k] * weight }
+        sum = sum + std.simd.f32x4.load_slice(half.values, from * 4) * std.simd.f32x4.splat(weight)
     }
-    if total > 0.0 { for k in 0..4u64 { out[k] = sum[k] / total } }
+    if total > 0.0 { sum * std.simd.f32x4.splat(1.0 / total) } else { sum }
 }
 
-/// Moves each open pixel to the mean of its neighbors, and a bit further with `speed` above 1.
-priv fn Membrane.relax(mut m: Membrane, rounds: u64, speed: f32) {
-    let width = m.width
-    let open = [i for i in 0..m.spots.len() if m.spots[i] == .Open]
-    let (spots, values) = (m.spots.view_of(), m.values.view_of_mut())
-    for round in 0..rounds {
-        for step in 0..open.len() {
-            // Goes there and back, so that no side is ahead.
-            let i = open[if round % 2 == 0 { step } else { open.len() - 1 - step }]
-            let x = i % width
-            let sum = std.simd.f32x4.splat(0.0)
-            let count: f32 = 0.0
-            if x > 0 && spots[i - 1] != .Absent { sum = sum + std.simd.f32x4.load_slice(values, i * 4 - 4); count += 1.0 }
-            if x + 1 < width && spots[i + 1] != .Absent { sum = sum + std.simd.f32x4.load_slice(values, i * 4 + 4); count += 1.0 }
-            if i >= width && spots[i - width] != .Absent { sum = sum + std.simd.f32x4.load_slice(values, (i - width) * 4); count += 1.0 }
-            if i + width < spots.len() && spots[i + width] != .Absent { sum = sum + std.simd.f32x4.load_slice(values, (i + width) * 4); count += 1.0 }
-            if count == 0.0 { continue }
+/// One half of the pixels, like the black or the white fields of a chessboard. Each one only has
+/// neighbors in the other half, so all of a half can move at once. There is a border around the
+/// picture, and what is absent is 0.
+priv struct Fields {
+    values: Vec<f32>
+    /// One divided by how many neighbors there are, or 0 for a pixel that doesn't move.
+    shares: Vec<f32>
+}
+
+/// Moves each open pixel to the mean of its neighbors, `far` times a good bit further and then
+/// `rounds` times just there.
+priv fn Membrane.relax(mut m: Membrane, rounds: u64, far: u64) needs { std.tasks.Tasks } {
+    let (first, second) = (m.fields(0), m.fields(1))
+    let stride = m.width / 2 + 2
+    for round in 0..far + rounds {
+        let speed: f32 = if round < far { FURTHER } else { 1.0 }
+        first.relax(second, stride, 0, speed)
+        second.relax(first, stride, 1, speed)
+    }
+    let (width, spots) = (m.width, m.spots.view_of())
+    let halves: [view Fields; 2] = [first, second]
+    std.tasks.par_for_chunks_mut<f32>(mut m.values.view_of_mut(), width * 4 * ROWS) { part, mut out =>
+        for i in 0..out.len() / 4 {
+            let at = part * ROWS * width + i
+            if spots[at] != .Open { continue }
+            let (x, y) = (at % width + 1, at / width + 1)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(halves[(x + y) % 2].values, (y * stride + x / 2) * 4), mut out, i * 4)
+        }
+    }
+}
+
+/// The pixels in one half, for which column and row have an even sum for a `color` of 0. Both count
+/// from the border on.
+priv fn Membrane.fields(m: Membrane, color: u64) -> Fields needs { std.tasks.Tasks } {
+    let stride = m.width / 2 + 2
+    let out = Fields { values: Vec.filled(stride * (m.height + 2) * 4, 0.0), shares: Vec.filled(stride * (m.height + 2), 0.0) }
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), stride * 4 * ROWS) { part, mut made =>
+        for i in 0..made.len() / 4 {
+            let at = part * ROWS * stride + i
+            let .Some(from) = m.under(at % stride, at / stride, color) else { continue }
+            if m.spots[from] != .Absent { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(m.values, from * 4), mut made, i * 4) }
+        }
+    }
+    std.tasks.par_for_chunks_mut<f32>(mut out.shares.view_of_mut(), stride * ROWS) { part, mut made =>
+        for i in 0..made.len() {
+            let at = part * ROWS * stride + i
+            let .Some(from) = m.under(at % stride, at / stride, color) else { continue }
+            if m.spots[from] == .Open { made[i] = m.share_of(from) }
+        }
+    }
+    out
+}
+
+/// The pixel that a field stands for, or nothing on the border.
+@inline(always)
+priv fn Membrane.under(m: Membrane, column: u64, row: u64, color: u64) -> Option<u64> {
+    let x = column * 2 + (row + color) % 2
+    if x == 0 || row == 0 || x > m.width || row > m.height { .None } else { .Some((row - 1) * m.width + x - 1) }
+}
+
+/// One divided by the number of neighbors that exist, or 0 without any.
+priv fn Membrane.share_of(m: Membrane, i: u64) -> f32 {
+    let (x, count) = (i % m.width, 0.0f32)
+    if x > 0 && m.spots[i - 1] != .Absent { count += 1.0 }
+    if x + 1 < m.width && m.spots[i + 1] != .Absent { count += 1.0 }
+    if i >= m.width && m.spots[i - m.width] != .Absent { count += 1.0 }
+    if i + m.width < m.spots.len() && m.spots[i + m.width] != .Absent { count += 1.0 }
+    if count > 0.0 { 1.0 / count } else { 0.0 }
+}
+
+/// Moves one half by what is in the `other` one.
+priv fn Fields.relax(mut f: Fields, other: Fields, stride: u64, color: u64, speed: f32) needs { std.tasks.Tasks } {
+    let (shares, near) = (f.shares.view_of(), other.values.view_of())
+    std.tasks.par_for_chunks_mut<f32>(mut f.values.view_of_mut(), stride * 4 * ROWS) { part, mut values =>
+        for i in 0..values.len() / 4 {
+            let at = part * ROWS * stride + i
+            let share = shares[at]
+            if share == 0.0 { continue }
+            // The neighbors above and below are at the same place in their row, and one beside is too.
+            let beside = if (at / stride + color) % 2 == 1 { at + 1 } else { at - 1 }
+            let sum = std.simd.f32x4.load_slice(near, (at - stride) * 4) + std.simd.f32x4.load_slice(near, (at + stride) * 4)
+                + std.simd.f32x4.load_slice(near, at * 4) + std.simd.f32x4.load_slice(near, beside * 4)
             let old = std.simd.f32x4.load_slice(values, i * 4)
-            std.simd.f32x4.store_slice(old + (sum * std.simd.f32x4.splat(1.0 / count) - old) * std.simd.f32x4.splat(speed), mut values, i * 4)
+            std.simd.f32x4.store_slice(old + (sum * std.simd.f32x4.splat(share) - old) * std.simd.f32x4.splat(speed), mut values, i * 4)
         }
     }
 }
 
 /// Puts `source` where `cover` is, with its details but the light and color of what is around it.
 /// All three have the same area, which needs some pixels around what is covered.
-pub fn heal(before: Picture, source: Picture, cover: Mask) -> Picture {
-    let count = before.area.pixels()
-    let out = before.part(before.area)
-    if count == 0 { return out }
+pub fn heal(before: Picture, source: Picture, cover: Mask) -> Picture needs { std.tasks.Tasks } {
+    if before.area.is_empty() { return Picture.clear(before.area) }
     // The difference is only known around the hole, and has to get smoothly across.
     let m = Membrane {
         width: before.area.width, height: before.area.height, spots: [if value > 0.0 { Spot.Open } else { Spot.Known } for value in cover.values]
-        values: [before.pixels[i] - source.pixels[i] for i in 0..count * 4]
+        values: Vec.filled(before.area.pixels() * 4, 0.0)
     }
     if !m.spots.contains(.Known) { return source.part(before.area) }
-    m.stretch()
-    for i in 0..count {
-        let share = cover.values[i]
-        if share <= 0.0 { continue }
-        let a = std.num.clamp(source.pixels[i * 4 + 3] + m.values[i * 4 + 3], 0.0, 1.0)
-        for k in 0..4u64 {
-            let healed = if k == 3 { a } else { std.num.clamp(source.pixels[i * 4 + k] + m.values[i * 4 + k], 0.0, a) }
-            out.pixels[i * 4 + k] += (healed - out.pixels[i * 4 + k]) * share
+    let part_size = before.area.width * ROWS
+    std.tasks.par_for_chunks_mut<f32>(mut m.values.view_of_mut(), part_size * 4) { part, mut gaps =>
+        let start = part * part_size * 4
+        for i in 0..gaps.len() { gaps[i] = before.pixels[start + i] - source.pixels[start + i] }
+    }
+    // What was filled to go on from its surroundings may fit in already.
+    let fits = std.tasks.par_map_dynamic([y for y in 0..m.height], ROWS) { y =>
+        for i in y * m.width..(y + 1) * m.width {
+            if m.spots[i] == .Known && std.simd.f32x4.reduce_max(std.simd.f32x4.abs(std.simd.f32x4.load_slice(m.values, i * 4))) > 0.0 { break false }
+        } else { true }
+    }
+    if fits.contains(false) { m.stretch() } else { m.values = Vec.filled(m.values.len(), 0.0) }
+    let out = before.clone()
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), part_size * 4) { part, mut made =>
+        for i in 0..made.len() / 4 {
+            let at = part * part_size + i
+            let share = cover.values[at]
+            if share <= 0.0 { continue }
+            let whole = std.simd.f32x4.load_slice(source.pixels, at * 4) + std.simd.f32x4.load_slice(m.values, at * 4)
+            let alpha = std.simd.f32x4.splat(unit(std.simd.f32x4.lane(whole, 3)))
+            let healed = std.simd.f32x4.max(std.simd.f32x4.min(whole, alpha), std.simd.f32x4.splat(0.0))
+            let old = std.simd.f32x4.load_slice(made, i * 4)
+            std.simd.f32x4.store_slice(old + (healed - old) * std.simd.f32x4.splat(share), mut made, i * 4)
         }
     }
     out
 }
 
 /// Fills what is covered with a smooth mix of the colors around it.
-pub fn fill_smoothly(p: Picture, cover: Mask) -> Picture { heal(p, Picture.clear(p.area), cover) }
+pub fn fill_smoothly(p: Picture, cover: Mask) -> Picture needs { std.tasks.Tasks } { heal(p, Picture.clear(p.area), cover) }
 
 /// The area to read for `heal`.
 pub fn heal_area(covered: Area) -> Area { covered.grown(2) }
 
 /// Replaces what is selected with what is this far to the right and below, and fits it in.
-pub fn Tiles.patch(mut t: Tiles, selection: Mask, x: i64, y: i64, mut journal: Vec<TileChange>) {
+pub fn Tiles.patch(mut t: Tiles, selection: Mask, x: i64, y: i64, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
     let area = heal_area(selection.area)
     let source = t.read(area.moved(x, y))
     source.area = area
@@ -141,7 +251,7 @@ pub fn BrushStroke.cover(s: BrushStroke, area: Area, selection: Option<view Tile
 
 /// Ends a stroke of a healing brush, which painted with `Ink.Copy` so far: what it copied gets the
 /// light and color of the place where it is now.
-pub fn BrushStroke.heal(s: BrushStroke, mut tiles: Tiles, selection: Option<view Tiles>, source: Option<view Tiles>, mut journal: Vec<TileChange>) {
+pub fn BrushStroke.heal(s: BrushStroke, mut tiles: Tiles, selection: Option<view Tiles>, source: Option<view Tiles>, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
     if s.touched.is_empty() || !(s.ink is .Copy { .. }) { return }
     let area = heal_area(s.touched.moved(-s.x, -s.y))
     let before = tiles.read_before(journal, area)
@@ -154,7 +264,7 @@ pub fn BrushStroke.heal(s: BrushStroke, mut tiles: Tiles, selection: Option<view
 priv const SURELY: f32 = 0.98
 
 /// The colors of what is selected in full, spread over what is selected in part.
-fn spread_inner(p: Picture, m: Mask) -> Picture {
+fn spread_inner(p: Picture, m: Mask) -> Picture needs { std.tasks.Tasks } {
     let skin = Membrane {
         width: p.area.width, height: p.area.height, values: p.pixels.clone()
         spots: [if value >= SURELY { Spot.Known } else if value > 0.0 { Spot.Open } else { Spot.Absent } for value in m.values]

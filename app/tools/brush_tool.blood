@@ -131,7 +131,7 @@ priv fn Tab.draw_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) {
     slot = .Some(ActiveStroke { node, layer, kind: move next, heals })
 }
 
-fn App.release_brush(mut app: App, touch: Touch) {
+fn App.release_brush(mut app: App, touch: Touch) needs { std.tasks.Tasks } {
     let i = app.current
     let .Some(active) = std.mem.take(mut app.tools.stroke) else { return }
     let ActiveStroke { node, layer, kind, heals } = move active
@@ -147,7 +147,7 @@ fn App.release_brush(mut app: App, touch: Touch) {
     app.tabs[i].document.commit()
 }
 
-priv fn Tab.heal_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) {
+priv fn Tab.heal_stroke(mut tab: Tab, mut slot: Option<ActiveStroke>) needs { std.tasks.Tasks } {
     let .Some(active) = std.mem.take(mut slot) else { return }
     let .Brush(stroke) = active.kind else { return }
     let chosen = std.mem.take(mut tab.document.selection)

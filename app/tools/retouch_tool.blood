@@ -34,7 +34,7 @@ fn App.press_patch(mut app: App, touch: Touch) -> Drag {
     .Patch { outline: if chosen is .Some(tiles) { paint.contours(tiles.read_mask(tiles.used_area())) } else { [] } }
 }
 
-fn App.release_patch(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) {
+fn App.release_patch(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks } {
     let i = app.current
     let by = touch.at.minus(touch.from)
     let (x, y) = (std.f64.round(by.x).to_i64(), std.f64.round(by.y).to_i64())

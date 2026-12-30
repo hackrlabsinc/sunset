@@ -128,15 +128,19 @@ priv fn color_fit_for(s: [f32], calm: f32) -> [f32; 4] {
 
 /// Gives pixels at a soft edge the color of what is selected next to them, so that nothing of the
 /// old background shows. `amount` goes from 0 to 1. The alpha stays.
-pub fn decontaminate(p: Picture, m: Mask, amount: f32) -> Picture {
-    let out = p.part(p.area)
+pub fn decontaminate(p: Picture, m: Mask, amount: f32) -> Picture needs { std.tasks.Tasks } {
+    let out = p.clone()
     let inner = spread_inner(p, m)
-    for i in 0..m.values.len() {
-        let a = p.pixels[i * 4 + 3]
-        if m.values[i] <= 0.0 || m.values[i] >= SURELY || inner.pixels[i * 4 + 3] <= 0.0 { continue }
-        for k in 0..3u64 {
-            let clean = inner.pixels[i * 4 + k] / inner.pixels[i * 4 + 3] * a
-            out.pixels[i * 4 + k] += (std.num.clamp(clean, 0.0, a) - out.pixels[i * 4 + k]) * amount
+    let part_size = p.area.width * ROWS
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), std.num.max(part_size, 1) * 4) { part, mut made =>
+        for i in 0..made.len() / 4 {
+            let at = part * part_size + i
+            let (a, inner_a) = (p.pixels[at * 4 + 3], inner.pixels[at * 4 + 3])
+            if m.values[at] <= 0.0 || m.values[at] >= SURELY || inner_a <= 0.0 { continue }
+            for k in 0..3u64 {
+                let clean = std.num.clamp(inner.pixels[at * 4 + k] / inner_a * a, 0.0, a)
+                made[i * 4 + k] += (clean - made[i * 4 + k]) * amount
+            }
         }
     }
     out
