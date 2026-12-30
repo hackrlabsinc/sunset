@@ -44,6 +44,10 @@ fn largest_change(a: paint.Picture, b: paint.Picture) -> f32 {
 }
 
 fn shadowed() -> Props { Props { opacity: 0.8, effects: Effects { drop_shadows: [Shadow {}], outlines: [Outline {}] } } }
+
+/// Every pixel comes from somewhere else in the node, and one next to it from around that.
+fn moved_around() -> Props { Props { filters: [LiveFilter { filter: .Offset { x: 70.0, y: 40.0, outside: .Wrap } }, LiveFilter { filter: .BoxBlur { radius: 3.0 } }] } }
+
 fn blurred(radius: f32) -> Props { Props { filters: [LiveFilter { filter: .GaussianBlur { radius } }] } }
 
 const SCALES: [f64; 4] = [0.2, 0.7, 1.0, 1.6]
@@ -99,7 +103,7 @@ fn check_change(d: Document, scale: f64, move change: Change) needs { lettering.
 
 test "changes show with a cache in use, and only where the damage is" {
     provide { lettering.Native, std.tasks.PoolTasks } {
-        for props in [Props {}, shadowed(), blurred(30.0)] {
+        for props in [Props {}, shadowed(), blurred(30.0), moved_around()] {
             let d = mixed(props)
             for scale in [0.2f64, 0.7] {
                 check_change(d, scale, .Shift { id: 2, x: 31, y: -17 })
@@ -107,7 +111,10 @@ test "changes show with a cache in use, and only where the damage is" {
                 check_change(d, scale, .Props { id: 3, props: Props { opacity: 0.4 } })
                 check_change(d, scale, .Props { id: 4, props: Props { opacity: 0.4, blend: .Multiply } })
                 check_change(d, scale, .Content { id: 6, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(10.0, 20.0, 60.0, 70.0)), marks: [Mark.fill(RED)] }) })
-                check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
+                // This changes how large the node is, and `damage_pixels` doesn't know that such filters then move all of it.
+                if props.filters.is_empty() || props.filters[0].filter.moves_along() {
+                    check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
+                }
                 check_change(d, scale, .Mask { id: 2, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(spots(paint.Area { width: 60, height: 60 }).alpha()), x: 80, y: 60, feather: 3.0 }) })
                 check_change(d, scale, .Props { id: 3, props: Props { vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(170.0, 70.0, 60.0, 60.0)) }) } })
                 check_change(d, scale, .Shift { id: 2, x: 30, y: 10 })
@@ -120,5 +127,12 @@ test "changes show with a cache in use, and only where the damage is" {
                 check_change(d, scale, .Move { id: 5, parent: 0, index: 0 })
             }
         }
+    }
+}
+
+test "a filter that stays in the frame doesn't make a node larger" {
+    provide { lettering.Native } {
+        let (d, plain) = (mixed(moved_around()), mixed(Props {}))
+        assert d.nodes[1].reach() == .Some((plain.nodes[1].reach() ?? shape.Bounds.nothing()).grown(3.0))
     }
 }

@@ -125,3 +125,20 @@ test "filters that move along give the same anywhere" {
     }
     assert checked == 18
 }
+
+test "parts can be drawn from one picture" {
+    let layer = test_layer()
+    let frame = FRAME.bounds()
+    let wrong: Vec<str> = []
+    for group in filter_groups() {
+        for f in group.filters {
+            let whole_layer = filtered(f, layer, FRAME)
+            for part in [Area { x: 41, y: 13, width: 23, height: 17 }, Area { x: 10, y: -7, width: 9, height: 60 }] {
+                let drawn = f.drawn(layer, part, frame)
+                assert drawn.area == part
+                if largest_change(drawn, whole_layer, part.common(FRAME)) > 0.003 { wrong.push(f.title()) }
+            }
+        }
+    }
+    assert std.text.join(wrong, ", ") == ""
+}

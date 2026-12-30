@@ -110,31 +110,33 @@ priv fn Picture.average_way(p: Picture, inside: Area, way: f64, at: (u64) -> sha
 }
 
 /// As if the picture turned by `angle` degrees while it was taken.
-fn Picture.spin_blur(mut p: Picture, frame: shape.Bounds, inner: Area, angle: f32, center: shape.Point) {
+fn Picture.spin_blur(p: Picture, frame: shape.Bounds, inner: Area, angle: f32, center: shape.Point) -> Picture {
     let whole_turn = angle.to_f64() * std.f64.PI / 180.0
-    if whole_turn == 0.0 { return }
+    let out = p.part(inner)
+    if whole_turn == 0.0 { return move out }
     let turns: Vec<(f64, f64)> = [std.f64.sin_cos(whole_turn * (i.to_f64() / (SAMPLES - 1).to_f64() - 0.5)) for i in 0..SAMPLES]
-    let from = p.clone()
     let inside = Area.of_bounds(frame)
-    p.redraw(inner.common(inside)) { _, x, y =>
+    out.redraw(inner.common(inside)) { _, x, y =>
         let away = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(center)
-        from.average_way(inside, away.length() * std.f64.abs(whole_turn)) { i =>
+        p.average_way(inside, away.length() * std.f64.abs(whole_turn)) { i =>
             let (sin, cos) = turns[i]
             shape.at(center.x + away.x * cos - away.y * sin, center.y + away.x * sin + away.y * cos)
         }
     }
+    out
 }
 
 /// As if the camera zoomed in while it took the picture. `amount` is in percent.
-fn Picture.zoom_blur(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32, center: shape.Point) {
+fn Picture.zoom_blur(p: Picture, frame: shape.Bounds, inner: Area, amount: f32, center: shape.Point) -> Picture {
     let by = amount.to_f64() / 100.0
-    if by == 0.0 { return }
-    let from = p.clone()
+    let out = p.part(inner)
+    if by == 0.0 { return move out }
     let inside = Area.of_bounds(frame)
-    p.redraw(inner.common(inside)) { _, x, y =>
+    out.redraw(inner.common(inside)) { _, x, y =>
         let away = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5).minus(center)
-        from.average_way(inside, away.length() * by) { i => center.plus(away.times(1.0 - by * i.to_f64() / (SAMPLES - 1).to_f64())) }
+        p.average_way(inside, away.length() * by) { i => center.plus(away.times(1.0 - by * i.to_f64() / (SAMPLES - 1).to_f64())) }
     }
+    out
 }
 
 /// Where each row of an iris starts and ends, from the middle of it. The first row is `-reach`.

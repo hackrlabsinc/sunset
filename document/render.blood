@@ -207,7 +207,10 @@ priv fn Cache.prepare_filters(mut c: Cache, d: Document, node: Node, scale: f64)
     let area = scene.on_screen(reach).grown(AROUND)
     let others: u64 = 0
     for other in c.filtered.values_view() { others += other.picture.area.pixels() }
-    if area.is_empty() || area.pixels() + others > MAX_FILTERED { return }
+    if area.is_empty() { return }
+    // If every part needs all of it, once for each thread would take even more.
+    let is_whole = 2.0 * node.filter_reach() * scale >= area.height.to_f64()
+    if !is_whole && area.pixels() + others > MAX_FILTERED { return }
     let look = node.look()
     let next = if move old is .Some(kept) { scene.follow(node, move kept, look, area) } else { Option<paint.Picture>.None }
     let picture = if move next is .Some(made) { made } else { scene.filtered(node, area) }
@@ -251,23 +254,57 @@ priv fn Scene.follow(s: Scene, node: Node, move old: Filtered, look: Look, area:
     .Some(move picture)
 }
 
-/// Draws a node with its filters by many threads. Each needs what is around its rows, so they don't
-/// get fewer rows than that.
+/// Draws a node with its filters by many threads, one filter after the other for all of the area.
 priv fn Scene.filtered(s: Scene, node: Node, area: paint.Area) -> paint.Picture needs { std.tasks.Tasks } {
-    let reach = std.f64.ceil(node.filter_reach() * s.scale).to_u64()
-    let rows = std.num.max(std.num.max(area.height / PARTS, reach), STRIP)
     let bounds = scaled_bounds(s.frame(node).bounds, s.scale)
-    joined(std.tasks.par_map(strips(area, rows)) { strip => s.with_filters(node, bounds, strip) }, area)
+    let steps = s.steps(node, bounds)
+    let first = s.needed(node, area, steps, 0)
+    let out = joined(std.tasks.par_map_dynamic(strips(first, STRIP / 2), 1) { strip => s.content(node, strip) }, first)
+    for i in 0..steps.len() {
+        let next = s.needed(node, area, steps, i + 1)
+        // Those that spread need what is around their rows, so they don't get fewer rows than that.
+        let spread = steps[i].filter.spread(bounds)
+        let rows = std.num.max(std.num.max(next.height / PARTS, spread), if spread > 0 { STRIP } else { STRIP / 2 })
+        out = joined(std.tasks.par_map_dynamic(strips(next, rows), 1) { strip => s.filter(node, steps[i], out, bounds, strip) }, next)
+    }
+    out
 }
 
 /// The content of a node with its filters, where `bounds` is what it covers.
 priv fn Scene.with_filters(s: Scene, node: Node, bounds: shape.Bounds, area: paint.Area) -> paint.Picture {
-    let reach: f64 = 0.0
-    for live in node.props.filters { if live.is_on { reach += live.filter.scaled(s.scale.to_f32()).reach(bounds).to_f64() } }
-    let out = s.content(node, area.grown(std.f64.ceil(reach).to_u64()))
-    if node.props.filters.is_empty() { return move out }
-    s.filter(node, bounds, mut out)
-    out.part(area)
+    if node.props.filters.is_empty() { return s.content(node, area) }
+    let steps = s.steps(node, bounds)
+    let out = s.content(node, s.needed(node, area, steps, 0))
+    for i in 0..steps.len() { out = s.filter(node, steps[i], out, bounds, s.needed(node, area, steps, i + 1)) }
+    if out.area == area { out } else { out.part(area) }
+}
+
+/// A filter of a node for the current scale.
+priv struct FilterStep { index: u64, filter: paint.Filter, reach: u64 }
+
+priv fn Scene.steps(s: Scene, node: Node, bounds: shape.Bounds) -> Vec<FilterStep> {
+    let out: Vec<FilterStep> = []
+    for index in 0..node.props.filters.len() {
+        let live = node.props.filters[index]
+        if !live.is_on { continue }
+        let filter = live.filter.scaled(s.scale.to_f32())
+        let reach = filter.reach(bounds)
+        out.push(FilterStep { index, filter: move filter, reach })
+    }
+    out
+}
+
+/// What the filters from `first` on need to draw an area.
+priv fn Scene.needed(s: Scene, node: Node, area: paint.Area, steps: [FilterStep], first: u64) -> paint.Area {
+    let reach: u64 = 0
+    let is_kept_inside = false
+    for i in 0..steps.len() {
+        if i >= first { reach += steps[i].reach }
+        if steps[i].filter.stays_in_frame() { is_kept_inside = true }
+    }
+    let out = area.grown(reach)
+    // Those can read all of the node, but nothing around it.
+    if is_kept_inside && s.frame(node).reach is .Some(shown) && !shown.is_nothing() { s.on_screen(shown.grown(node.filter_spread())).grown(AROUND).common(out) } else { out }
 }
 
 /// Changes when anything about the node or what is in it does.
@@ -418,9 +455,11 @@ priv fn strips(area: paint.Area, rows: u64) -> Vec<paint.Area> {
     out
 }
 
-priv fn joined(parts: [paint.Picture], area: paint.Area) -> paint.Picture {
-    let out = paint.Picture { area, pixels: Vec.with_capacity(area.pixels() * 4) }
-    for part in parts { out.pixels.append_copy(part.pixels) }
+/// Puts strips together. All of them but the last have the same size.
+priv fn joined(parts: [paint.Picture], area: paint.Area) -> paint.Picture needs { std.tasks.Tasks } {
+    let out = paint.Picture.clear(area)
+    if parts.is_empty() || area.is_empty() { return move out }
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), parts[0].pixels.len()) { i, mut rows => let _ = rows.copy_from(parts[i].pixels.view_of()) }
     out
 }
 
@@ -490,7 +529,10 @@ priv fn Scene.covers(s: Scene, node: Node, area: paint.Area) -> bool {
             // Whole pixels of the smaller version that it is drawn from.
             let size = (1 << paint.level_for(s.scale)).to_f64()
             let (x, y) = (pixels.x.to_f64(), pixels.y.to_f64())
-            let cells = paint.Area.around((area.x.to_f64() / s.scale - x) / size + ROUNDING, (area.y.to_f64() / s.scale - y) / size + ROUNDING, (area.right().to_f64() / s.scale - x) / size - ROUNDING, (area.bottom().to_f64() / s.scale - y) / size - ROUNDING)
+            let cells = paint.Area.around(
+                (area.x.to_f64() / s.scale - x) / size + ROUNDING, (area.y.to_f64() / s.scale - y) / size + ROUNDING
+                (area.right().to_f64() / s.scale - x) / size - ROUNDING, (area.bottom().to_f64() / s.scale - y) / size - ROUNDING
+            )
             let from = paint.Area.around(cells.x.to_f64() * size, cells.y.to_f64() * size, cells.right().to_f64() * size, cells.bottom().to_f64() * size)
             for key in paint.keys_in(from) {
                 let .Some(part) = solid.get_view(key) else { return false }
@@ -565,17 +607,20 @@ priv fn Scene.adjust(s: Scene, node: Node, adjustment: paint.Adjustment, mut bel
     below.blend(changed, node.props.blend, node.props.opacity * node.props.fill, true)
 }
 
-priv fn Scene.filter(s: Scene, node: Node, frame: shape.Bounds, mut p: paint.Picture) {
-    for live in node.props.filters {
-        if !live.is_on { continue }
-        let changed = p.clone()
-        live.filter.scaled(s.scale.to_f32()).apply(mut changed, frame)
-        if node.filter_mask(live.mask) is .Some(mask) && mask.is_on {
-            if live.blend != .Normal { let base = p.clone(); base.blend(changed, live.blend, 1.0, true); changed = move base }
-            let shown = s.soft_mask(Source { id: node.id, is_mask: true, part: live.mask }, mask, p.area)
-            p.mix(changed, live.opacity, .Some(shown))
-        } else if live.blend == .Normal { p.mix(changed, live.opacity, .None) } else { p.blend(changed, live.blend, live.opacity, true) }
-    }
+/// Draws an area of `p` after one of the filters.
+priv fn Scene.filter(s: Scene, node: Node, step: FilterStep, p: paint.Picture, bounds: shape.Bounds, area: paint.Area) -> paint.Picture {
+    let live = node.props.filters[step.index]
+    let changed = step.filter.drawn(p, area, bounds)
+    let mask = node.filter_mask(live.mask)
+    let is_masked = mask is .Some(m) && m.is_on
+    if !is_masked && live.blend == .Normal && live.opacity >= 1.0 { return move changed }
+    let out = p.part(area)
+    if mask is .Some(m) && m.is_on {
+        if live.blend != .Normal { let base = out.clone(); base.blend(changed, live.blend, 1.0, true); changed = move base }
+        let shown = s.soft_mask(Source { id: node.id, is_mask: true, part: live.mask }, m, area)
+        out.mix(changed, live.opacity, .Some(shown))
+    } else if live.blend == .Normal { out.mix(changed, live.opacity, .None) } else { out.blend(changed, live.blend, live.opacity, true) }
+    out
 }
 
 fn scaled_bounds(b: shape.Bounds, scale: f64) -> shape.Bounds {

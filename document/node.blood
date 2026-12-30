@@ -309,7 +309,7 @@ pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
         _ => n.bounds()?
     }
     let extra = n.props.effects.reach()
-    .Some(base.grown(extra + n.filter_reach() + 2.0))
+    .Some(base.grown(extra + n.filter_spread() + 2.0))
 }
 
 pub fn Node.filter_mask(n: Node, id: u64) -> Option<view LayerMask> {
@@ -323,6 +323,15 @@ fn Node.filter_reach(n: Node) -> f64 {
     let frame = n.bounds() ?? shape.Bounds.nothing()
     let out: f64 = 0.0
     for live in n.props.filters { if live.is_on { out += live.filter.reach(frame).to_f64() } }
+    out
+}
+
+/// How far outside of the node its filters draw.
+fn Node.filter_spread(n: Node) -> f64 {
+    if n.props.filters.is_empty() { return 0.0 }
+    let frame = n.bounds() ?? shape.Bounds.nothing()
+    let out: f64 = 0.0
+    for live in n.props.filters { if live.is_on { out += live.filter.spread(frame).to_f64() } }
     out
 }
 

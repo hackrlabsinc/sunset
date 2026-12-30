@@ -12,23 +12,22 @@ pub fn Outside.title(o: Outside) -> str { match o { .Repeat => "Repeat edge pixe
 @inline(always)
 priv fn wrapped_into(x: f64, from: f64, size: f64) -> f64 { from + std.f64.rem_euclid(x - from, size) }
 
-/// Draws every pixel of the frame from the place that `back` gives for it.
+/// Draws `inner`, where every pixel of the frame comes from the place that `back` gives for it.
 @inline(always)
-priv fn Picture.distort(mut p: Picture, frame: shape.Bounds, inner: Area, outside: Outside, back: (shape.Point) -> shape.Point) {
+priv fn Picture.distort(p: Picture, frame: shape.Bounds, inner: Area, outside: Outside, back: (shape.Point) -> shape.Point) -> Picture {
     let inside = Area.of_bounds(frame)
-    let needed = inner.common(inside)
-    if needed.is_empty() { return }
-    let from = p.clone()
+    let out = p.part(inner)
     let edges = inside.bounds()
     let (width, height) = (inside.width.to_f64(), inside.height.to_f64())
-    p.redraw(needed) { _, x, y =>
+    out.redraw(inner.common(inside)) { _, x, y =>
         let at = back(shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
         match outside {
-            .Repeat => from.sharp_between(std.num.clamp(at.x, edges.left + 0.5, edges.right - 0.5), std.num.clamp(at.y, edges.top + 0.5, edges.bottom - 0.5))
-            .Wrap => from.sharp_between(wrapped_into(at.x, edges.left, width), wrapped_into(at.y, edges.top, height))
-            .Transparent => if edges.contains(at) { from.sharp_between(at.x, at.y) } else { [0.0; 4] }
+            .Repeat => p.sharp_between(std.num.clamp(at.x, edges.left + 0.5, edges.right - 0.5), std.num.clamp(at.y, edges.top + 0.5, edges.bottom - 0.5))
+            .Wrap => p.sharp_between(wrapped_into(at.x, edges.left, width), wrapped_into(at.y, edges.top, height))
+            .Transparent => if edges.contains(at) { p.sharp_between(at.x, at.y) } else { [0.0; 4] }
         }
     }
+    out
 }
 
 /// A place in the frame as shares of its half size from the middle, so that the ellipse inside has
@@ -57,7 +56,7 @@ priv fn turned_by(p: shape.Point, angle: f64) -> shape.Point {
 }
 
 /// Turns the middle by `angle` degrees with the clock, and less towards the edges.
-fn Picture.twirl(mut p: Picture, frame: shape.Bounds, inner: Area, angle: f32) {
+fn Picture.twirl(p: Picture, frame: shape.Bounds, inner: Area, angle: f32) -> Picture {
     let oval = Oval.of(frame)
     let turn = angle.to_f64() * std.f64.PI / 180.0
     p.distort(frame, inner, .Repeat) { at =>
@@ -81,7 +80,7 @@ fn twirl_reach(frame: shape.Bounds, angle: f32) -> f64 {
 }
 
 /// Squeezes towards the middle, or away from it below 0. `amount` is in percent.
-fn Picture.pinch(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32) {
+fn Picture.pinch(p: Picture, frame: shape.Bounds, inner: Area, amount: f32) -> Picture {
     let oval = Oval.of(frame)
     let power = pinch_power(amount)
     p.distort(frame, inner, .Repeat) { at =>
@@ -119,7 +118,7 @@ priv fn on_ball(away: f64, by: f64) -> f64 {
 }
 
 /// Wraps the picture around a ball, or around a pipe. `amount` is in percent.
-fn Picture.spherize(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32, mode: SpherizeMode) {
+fn Picture.spherize(p: Picture, frame: shape.Bounds, inner: Area, amount: f32, mode: SpherizeMode) -> Picture {
     let oval = Oval.of(frame)
     let by = std.num.clamp(amount.to_f64() / 100.0, -1.0, 1.0)
     p.distort(frame, inner, .Repeat) { at =>
@@ -139,7 +138,7 @@ fn Picture.spherize(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f3
 fn spherize_reach(frame: shape.Bounds, amount: f32) -> f64 { std.f64.abs(amount.to_f64()) / 100.0 * 0.2106 * longest_half(frame) }
 
 /// Small waves of `size` pixels in both directions, as on a pond. `amount` is in percent.
-fn Picture.ripple(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32, size: f32) {
+fn Picture.ripple(p: Picture, frame: shape.Bounds, inner: Area, amount: f32, size: f32) -> Picture {
     let long = std.num.max(size, 2.0).to_f64()
     let high = ripple_height(amount, size)
     let turn = 2.0 * std.f64.PI / long
@@ -166,7 +165,7 @@ priv fn WaveShape.at(s: WaveShape, turns: f64) -> f64 {
 
 /// Several waves at once, each with a random length between two. `height` is that of all together,
 /// and `across` and `down` say in percent how much they move pixels in each direction.
-fn Picture.wave(mut p: Picture, frame: shape.Bounds, inner: Area, count: f32, shortest: f32, longest: f32, height: f32, across: f32, down: f32, form: WaveShape, seed: f32, outside: Outside) {
+fn Picture.wave(p: Picture, frame: shape.Bounds, inner: Area, count: f32, shortest: f32, longest: f32, height: f32, across: f32, down: f32, form: WaveShape, seed: f32, outside: Outside) -> Picture {
     let waves: Vec<[f64; 4]> = []
     let total = std.num.clamp(whole(count), 1, 100)
     let (low, high) = (std.num.max(std.num.min(shortest, longest), 1.0), std.num.max(std.num.max(shortest, longest), 1.0))
@@ -195,7 +194,7 @@ pub fn ZigzagStyle.title(s: ZigzagStyle) -> str { match s { .PondRipples => "Pon
 priv const ZIGZAG_HEIGHT: f64 = 0.3
 
 /// Rings around the middle, as after a stone fell in water. `amount` is in percent.
-fn Picture.zigzag(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32, ridges: f32, style: ZigzagStyle) {
+fn Picture.zigzag(p: Picture, frame: shape.Bounds, inner: Area, amount: f32, ridges: f32, style: ZigzagStyle) -> Picture {
     let oval = Oval.of(frame)
     let high = amount.to_f64() / 100.0 * ZIGZAG_HEIGHT
     let turn = std.num.max(ridges, 1.0).to_f64() * std.f64.PI
@@ -216,7 +215,7 @@ fn Picture.zigzag(mut p: Picture, frame: shape.Bounds, inner: Area, amount: f32,
 fn zigzag_reach(frame: shape.Bounds, amount: f32) -> f64 { std.f64.abs(amount.to_f64()) / 100.0 * ZIGZAG_HEIGHT * longest_half(frame) }
 
 /// Bends rows to circles around the middle, with the top edge there, or circles back to rows.
-fn Picture.polar(mut p: Picture, frame: shape.Bounds, inner: Area, is_back: bool) {
+fn Picture.polar(p: Picture, frame: shape.Bounds, inner: Area, is_back: bool) -> Picture {
     let oval = Oval.of(frame)
     let (left, top) = (oval.middle.x - oval.across, oval.middle.y - oval.down)
     let whole_turn = 2.0 * std.f64.PI
@@ -234,8 +233,8 @@ fn Picture.polar(mut p: Picture, frame: shape.Bounds, inner: Area, is_back: bool
 
 /// Moves rows to the side along a smooth line. The offsets are in percent of the width, evenly from
 /// the top to the bottom.
-fn Picture.shear(mut p: Picture, frame: shape.Bounds, inner: Area, offsets: [f32], outside: Outside) {
-    if offsets.len() < 2 || frame.is_nothing() { return }
+fn Picture.shear(p: Picture, frame: shape.Bounds, inner: Area, offsets: [f32], outside: Outside) -> Picture {
+    if offsets.len() < 2 || frame.is_nothing() { return p.part(inner) }
     let last = (offsets.len() - 1).to_f32()
     let line = curve_tones([curve_point(i.to_f32() / last * 255.0, (std.num.clamp(offsets[i], -100.0, 100.0) + 100.0) * 1.275) for i in 0..offsets.len()])
     let (top, height, width) = (frame.top, std.num.max(frame.height(), 1.0), frame.width())
@@ -243,7 +242,7 @@ fn Picture.shear(mut p: Picture, frame: shape.Bounds, inner: Area, offsets: [f32
 }
 
 /// Moves pixels by smooth noise, up to `across` and `down` pixels.
-fn Picture.displace(mut p: Picture, frame: shape.Bounds, inner: Area, across: f32, down: f32, size: f32, seed: f32) {
+fn Picture.displace(p: Picture, frame: shape.Bounds, inner: Area, across: f32, down: f32, size: f32, seed: f32) -> Picture {
     let cell = std.num.max(size, 1.0).to_f64()
     let number = seed.to_u32()
     p.distort(frame, inner, .Repeat) { at =>
@@ -259,22 +258,22 @@ priv const FRINGE_REACH: f64 = 0.01
 
 /// Bends lines straight that a lens bent, takes away colored edges, and lightens or darkens the
 /// corners. All are in percent. `midpoint` is where the corners begin.
-fn Picture.correct_lens(mut p: Picture, frame: shape.Bounds, inner: Area, distortion: f32, red: f32, blue: f32, vignette: f32, midpoint: f32) {
-    if frame.is_nothing() { return }
+fn Picture.correct_lens(p: Picture, frame: shape.Bounds, inner: Area, distortion: f32, red: f32, blue: f32, vignette: f32, midpoint: f32) -> Picture {
+    let out = p.part(inner)
+    if frame.is_nothing() { return move out }
     let middle = frame.center()
     let reach = std.num.max(half_diagonal(frame), 1.0)
     let bend = distortion.to_f64() / 100.0 * DISTORTION_REACH / (reach * reach)
-    let from = p.clone()
     let has_fringes = red != 0.0 || blue != 0.0
     let start = share_of(midpoint) * 0.9
-    p.redraw(inner.common(Area.of_bounds(frame))) { _, x, y =>
+    out.redraw(inner.common(Area.of_bounds(frame))) { _, x, y =>
         let at = shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
         let away = at.minus(middle)
         let place = away.times(1.0 + bend * away.dot(away))
-        let c = from.read_inside(frame, middle.plus(place))
+        let c = p.read_inside(frame, middle.plus(place))
         if has_fringes {
-            c[0] = from.read_inside(frame, middle.plus(place.times(1.0 + red.to_f64() * FRINGE_REACH / 100.0)))[0]
-            c[2] = from.read_inside(frame, middle.plus(place.times(1.0 + blue.to_f64() * FRINGE_REACH / 100.0)))[2]
+            c[0] = p.read_inside(frame, middle.plus(place.times(1.0 + red.to_f64() * FRINGE_REACH / 100.0)))[0]
+            c[2] = p.read_inside(frame, middle.plus(place.times(1.0 + blue.to_f64() * FRINGE_REACH / 100.0)))[2]
         }
         if vignette != 0.0 {
             let share = unit(((away.length() / reach).to_f32() - start) / (1.0 - start))
@@ -283,6 +282,7 @@ fn Picture.correct_lens(mut p: Picture, frame: shape.Bounds, inner: Area, distor
         }
         c
     }
+    out
 }
 
 @inline(always)
@@ -296,7 +296,7 @@ fn lens_reach(frame: shape.Bounds, distortion: f32, red: f32, blue: f32) -> f64 
 }
 
 /// Moves everything by whole pixels.
-fn Picture.offset_by(mut p: Picture, frame: shape.Bounds, inner: Area, x: f32, y: f32, outside: Outside) {
+fn Picture.offset_by(p: Picture, frame: shape.Bounds, inner: Area, x: f32, y: f32, outside: Outside) -> Picture {
     let (dx, dy) = (std.f32.round(x).to_f64(), std.f32.round(y).to_f64())
     p.distort(frame, inner, outside) { at => shape.at(at.x - dx, at.y - dy) }
 }

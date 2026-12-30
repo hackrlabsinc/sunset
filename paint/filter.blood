@@ -186,13 +186,11 @@ priv fn farthest(frame: shape.Bounds, from: shape.Point) -> f64 {
 pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
     let reach = f.reach(frame)
     let inner = p.area.within(reach)
-    let inside = p.area.within_frame(reach, frame)
+    if f.stays_in_frame() { return p.replace(f.bend(p, frame, p.area.within_frame(reach, frame))) }
     match f {
         .GaussianBlur { radius } => p.blur(radius)
         .BoxBlur { radius } => p.box_blur(radius)
         .MotionBlur { angle, distance } => p.motion_blur(angle, distance)
-        .SpinBlur { angle, x, y } => p.spin_blur(frame, inside, angle, place_in_frame(frame, x, y))
-        .ZoomBlur { amount, x, y } => p.zoom_blur(frame, inside, amount, place_in_frame(frame, x, y))
         .SurfaceBlur { radius, threshold } => p.surface_blur(inner, radius, threshold)
         .SmartBlur { radius, threshold, mode } => p.smart_blur(p.area.within(whole(radius)), radius, threshold, mode)
         .LensBlur { radius, blades, roundness, angle, glow, threshold } => p.lens_blur(inner, radius, whole(blades), share_of(roundness), angle, share_of(glow), threshold / 255.0)
@@ -230,16 +228,6 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Solarize => p.recolor() { c => [std.num.min(c[0], 1.0 - c[0]), std.num.min(c[1], 1.0 - c[1]), std.num.min(c[2], 1.0 - c[2])] }
         .Tiles { size, offset, gaps } => p.cut_tiles(inner, size, offset, gaps)
         .OilPaint { radius, levels } => p.oil_paint(inner, radius, levels)
-        .Twirl { angle } => p.twirl(frame, inside, angle)
-        .Pinch { amount } => p.pinch(frame, inside, amount)
-        .Spherize { amount, mode } => p.spherize(frame, inside, amount, mode)
-        .Ripple { amount, size } => p.ripple(frame, inside, amount, size)
-        .Wave { count, shortest, longest, height, across, down, form, seed, outside } => p.wave(frame, inside, count, shortest, longest, height, across, down, form, seed, outside)
-        .Zigzag { amount, ridges, style } => p.zigzag(frame, inside, amount, ridges, style)
-        .PolarCoordinates { is_back } => p.polar(frame, inside, is_back)
-        .Shear { top, upper, middle, lower, bottom, outside } => p.shear(frame, inside, [top, upper, middle, lower, bottom], outside)
-        .Displace { across, down, size, seed } => p.displace(frame, inside, across, down, size, seed)
-        .LensCorrection { distortion, red, blue, vignette, midpoint } => p.correct_lens(frame, inside, distortion, red, blue, vignette, midpoint)
         .Watercolor { size, shadows, texture } => p.watercolor(inner, size, shadows, texture)
         .Cutout { levels, simplicity } => p.cutout(inner, levels, simplicity)
         .PosterEdges { thickness, intensity, levels } => p.poster_edges(inner, thickness, intensity, levels)
@@ -255,10 +243,43 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .Texturizer { texture, size, relief, angle } => p.texturize(inner, texture, size, relief, angle)
         .Minimum { radius, is_round } => p.spread_extremes(inner, radius, true, is_round)
         .Maximum { radius, is_round } => p.spread_extremes(inner, radius, false, is_round)
-        .Offset { x, y, outside } => p.offset_by(frame, inside, x, y, outside)
         .Custom { weights, scale, offset } => p.convolve(inner, weights, scale, offset)
+        _ => ()
     }
 }
+
+/// A part of the filtered picture. What `p` doesn't have is transparent. Many threads can draw parts
+/// of the same picture.
+pub fn Filter.drawn(f: Filter, p: Picture, area: Area, frame: shape.Bounds) -> Picture {
+    if f.stays_in_frame() { return f.bend(p, frame, area) }
+    let reach = f.reach(frame)
+    let out = p.part(area.grown(reach))
+    f.apply(mut out, frame)
+    if reach == 0 { out } else { out.part(area) }
+}
+
+/// Draws `area` for the filters that stay in the frame.
+priv fn Filter.bend(f: Filter, p: Picture, frame: shape.Bounds, area: Area) -> Picture {
+    match f {
+        .SpinBlur { angle, x, y } => p.spin_blur(frame, area, angle, place_in_frame(frame, x, y))
+        .ZoomBlur { amount, x, y } => p.zoom_blur(frame, area, amount, place_in_frame(frame, x, y))
+        .Twirl { angle } => p.twirl(frame, area, angle)
+        .Pinch { amount } => p.pinch(frame, area, amount)
+        .Spherize { amount, mode } => p.spherize(frame, area, amount, mode)
+        .Ripple { amount, size } => p.ripple(frame, area, amount, size)
+        .Wave { count, shortest, longest, height, across, down, form, seed, outside } => p.wave(frame, area, count, shortest, longest, height, across, down, form, seed, outside)
+        .Zigzag { amount, ridges, style } => p.zigzag(frame, area, amount, ridges, style)
+        .PolarCoordinates { is_back } => p.polar(frame, area, is_back)
+        .Shear { top, upper, middle, lower, bottom, outside } => p.shear(frame, area, [top, upper, middle, lower, bottom], outside)
+        .Displace { across, down, size, seed } => p.displace(frame, area, across, down, size, seed)
+        .LensCorrection { distortion, red, blue, vignette, midpoint } => p.correct_lens(frame, area, distortion, red, blue, vignette, midpoint)
+        .Offset { x, y, outside } => p.offset_by(frame, area, x, y, outside)
+        _ => p.part(area)
+    }
+}
+
+/// How far outside of the frame the filter draws.
+pub fn Filter.spread(f: Filter, frame: shape.Bounds) -> u64 { if f.stays_in_frame() { 0 } else { f.reach(frame) } }
 
 /// Whether the filter reads and changes only what is in the frame, so that a picture for `apply` can
 /// end where the frame does, even if `reach` is more.
