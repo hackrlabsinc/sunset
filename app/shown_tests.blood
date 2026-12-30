@@ -141,8 +141,10 @@ test "each drag snaps to where things are when it starts" {
         // The first square goes near the one at 40, and then sticks to it.
         point_at(mut app, .Down { clicks: 1 }, 5.0, 15.0)
         point_at(mut app, .Move, 48.0, 55.0)
+        app.catch_up()
         assert(app.tools.snap_lines is .Some(_) && !app.tools.snaps.is_empty())
         point_at(mut app, .Move, 43.0, 55.0)
+        app.catch_up()
         point_at(mut app, .Up, 43.0, 55.0)
         assert(app.tools.snap_lines is .None && app.tools.snaps.is_empty())
         assert(app.tabs[0].frame() is .Some(frame) && frame.left == 40.0)
@@ -152,6 +154,36 @@ test "each drag snaps to where things are when it starts" {
         point_at(mut app, .Up, 445.0, 75.0)
         point_at(mut app, .Down { clicks: 1 }, 25.0, 15.0)
         point_at(mut app, .Move, 425.0, 35.0)
+        app.catch_up()
         assert(app.tabs[0].frame() is .Some(frame) && frame.left == 420.0)
+    }
+}
+
+test "a drag waits for the next frame, and for whatever else happens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let app = App {}
+        app.open_document(many_squares(1), "")
+        app.set_tool(.Move)
+        app.tools.options.snaps = false
+        // Without a frame around it, whose handles would be in the way.
+        app.tabs[0].pick([])
+        point_at(mut app, .Down { clicks: 1 }, 5.0, 15.0)
+        point_at(mut app, .Move, 105.0, 15.0)
+        point_at(mut app, .Move, 205.0, 25.0)
+        assert(app.tabs[0].frame() is .Some(frame) && frame.left == 0.0)
+        app.update_tones()
+        assert(app.tabs[0].frame() is .Some(frame) && frame.left == 200.0 && frame.top == 20.0)
+        assert(app.update_typed() && !app.update_typed())
+        // Letting go keeps the last place, also without a frame in between.
+        point_at(mut app, .Move, 305.0, 15.0)
+        point_at(mut app, .Up, 305.0, 15.0)
+        assert(app.tabs[0].frame() is .Some(frame) && frame.left == 300.0)
+        // Escape goes back, and nothing of the drag comes after it.
+        app.tabs[0].pick([])
+        point_at(mut app, .Down { clicks: 1 }, 305.0, 15.0)
+        point_at(mut app, .Move, 405.0, 15.0)
+        let _ = on(mut app, .Do(.Escape), ui.Cmds.new<Msg>())
+        app.update_tones()
+        assert(app.tabs[0].frame() is .Some(frame) && frame.left == 300.0)
     }
 }

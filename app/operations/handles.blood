@@ -83,7 +83,7 @@ fn App.drag_operation(mut app: App, held: Held, last: shape.Point, touch: Touch)
     let is_done = op.kind == .Liquify && app.has_tab() && op.drag_liquid(mut app.tabs[app.current].document, last, touch.at)
     if !is_done { op.drag(held, last, touch.at) }
     app.operation = .Some(move op)
-    if !is_done { app.preview_operation() }
+    if !is_done { app.tools.has_old_preview = true }
 }
 
 /// Pushes pixels, and draws only the tiles again that the brush touched. The first time, it does

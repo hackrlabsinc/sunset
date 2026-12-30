@@ -154,6 +154,12 @@ pub struct ToolState {
     pub snaps: Vec<document.Guide> = []
     /// What the open drag can snap to, once it was needed.
     pub snap_lines: Option<SnapLines> = .None
+    /// Where a drag went without doing anything there yet.
+    waiting: Option<Touch> = .None
+    /// Whether what is open changed without showing it yet.
+    has_old_preview: bool = false
+    /// Whether one of them was done after the window was last drawn.
+    pub has_caught_up: bool = false
     /// The corners of a polygon lasso so far.
     pub corners: Vec<shape.Point> = []
     /// The contour that the pen continues.
@@ -194,6 +200,7 @@ priv fn Tab.on_perspective(tab: Tab, p: shape.Point, reach: f64) -> shape.Point 
 /// Uses the tool at the pointer.
 pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
     if !app.has_tab() { return }
+    if pointer.kind != .Move { app.catch_up() }
     let i = app.current
     let scale = app.tabs[i].viewer.ratio() / app.scale
     let touch = Touch {
@@ -214,7 +221,7 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
         .Move => {
             if !app.tools.has_moved && !(app.tools.drag is .Paint | .Operate { .. }) && touch.at.distance(touch.from) < 3.0 * touch.reach { return }
             app.tools.has_moved = true
-            app.drag_to(touch)
+            if app.tools.drag.can_wait() { app.tools.waiting = .Some(touch) } else { app.drag_to(touch) }
         }
         .Up => {
             let drag = std.mem.replace(mut app.tools.drag, .None)
@@ -226,8 +233,23 @@ pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, mut cmds: ui.
     }
 }
 
+/// Whether each move starts again from where the drag began, so that only the last one counts.
+/// A mouse can send many for each frame.
+priv fn Drag.can_wait(drag: Drag) -> bool { drag is .Move { .. } | .Transform { .. } | .Points { .. } }
+
+/// Does what waited for the next frame. Everything else that happens needs it done too.
+pub fn App.catch_up(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+    let touch = std.mem.take(mut app.tools.waiting)
+    let has_old_preview = std.mem.take(mut app.tools.has_old_preview)
+    if touch is .Some(last) { app.drag_to(last) }
+    if has_old_preview { app.preview_operation() }
+    if touch is .Some(_) || has_old_preview { app.tools.has_caught_up = true }
+}
+
 /// Ends a drag as if it never started.
 pub fn App.cancel_drag(mut app: App) {
+    app.tools.waiting = .None
+    app.tools.has_old_preview = false
     if app.has_tab() { app.tabs[app.current].document.cancel() }
     app.operation = .None
     app.tools.drag = .None

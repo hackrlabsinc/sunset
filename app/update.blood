@@ -66,6 +66,7 @@ fn Msg.keeps_operation(msg: Msg) -> bool {
 }
 
 pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    if !(msg is .Viewer(.Pointer(_))) { app.catch_up() }
     if app.operation is .Some(_) && !msg.keeps_operation() {
         let ends_it = msg is .Do(.Escape) | .Do(.Undo)
         app.close_operation(!ends_it)

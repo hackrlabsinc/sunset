@@ -225,8 +225,14 @@ fn TypedMarks.read<T>(marks: TypedMarks, text: document.Text, read: (document.La
     if marks.of is .Some((_, shown)) && shown == text { read(marks.places) } else { read(text.places()) }
 }
 
-/// Places the caret and the selected letters again if they or the text changed. Returns whether it did.
+/// Places the caret and the selected letters again if they or the text changed. Returns whether the
+/// window has to be drawn for that, or for a drag that waited for the frame.
 pub fn App.update_typed(mut app: App) -> bool needs { lettering.Native } {
+    let has_new_marks = app.place_typed()
+    std.mem.take(mut app.tools.has_caught_up) || has_new_marks
+}
+
+priv fn App.place_typed(mut app: App) -> bool needs { lettering.Native } {
     let typing = app.tools.typing
     let is_same = if typing is .Some(now) && app.typed.of is .Some((before, text)) {
         now.node == before.node && now.caret == before.caret && now.anchor == before.anchor && app.tabs[app.current].document.find(now.node) is .Some(node) && node.content is .Text(shown) && shown == text

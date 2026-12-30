@@ -532,7 +532,9 @@ fn App.family_now(app: App) -> str {
 }
 
 /// Counts the tones of the picture again after it changed. A small version of it is enough.
+/// This is the first thing before each frame, so what waited for the frame is done here.
 pub fn App.update_tones(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+    app.catch_up()
     if !app.has_tab() { return }
     let is_shown = !has(app.panels.closed, "Histogram") || (app.active_node() is .Some(node) && node.content is .Adjustment(.Levels { .. } | .Curves { .. }))
     let now: Option<(u64, u64)> = .Some((app.tabs[app.current].key, app.tabs[app.current].document.history.position))
