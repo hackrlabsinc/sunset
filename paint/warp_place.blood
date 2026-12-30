@@ -62,15 +62,15 @@ priv fn warp_row(p: Picture, m: PlaceMap, row: u64, how: Sampling, mut line: [f3
             let (u, v) = p.near_corner(start_x + (end_x - start_x) * 0.5, start_y + (end_y - start_y) * 0.5)
             if p.has_around(u, v) { std.simd.f32x4.store_slice(p.bicubic(u, v), mut line, x * 4); continue }
         }
-        if std.num.max(std.num.max(a[0], b[0]), std.num.max(c[0], d[0])) < left || std.num.min(std.num.min(a[0], b[0]), std.num.min(c[0], d[0])) > right { continue }
-        if std.num.max(std.num.max(a[1], b[1]), std.num.max(c[1], d[1])) < top || std.num.min(std.num.min(a[1], b[1]), std.num.min(c[1], d[1])) > bottom { continue }
+        if std.f32.max(std.f32.max(a[0], b[0]), std.f32.max(c[0], d[0])) < left || std.f32.min(std.f32.min(a[0], b[0]), std.f32.min(c[0], d[0])) > right { continue }
+        if std.f32.max(std.f32.max(a[1], b[1]), std.f32.max(c[1], d[1])) < top || std.f32.min(std.f32.min(a[1], b[1]), std.f32.min(c[1], d[1])) > bottom { continue }
         // A pixel that only a part of the map covers has no clear place.
-        if std.num.min(std.num.min(a[0], b[0]), std.num.min(c[0], d[0])) < -1.0e8 { continue }
+        if std.f32.min(std.f32.min(a[0], b[0]), std.f32.min(c[0], d[0])) < -1.0e8 { continue }
         // A pixel that covers several pixels of the source is their mean.
-        let across = std.num.max(std.f32.hypot(b[0] - a[0], b[1] - a[1]), std.f32.hypot(d[0] - c[0], d[1] - c[1]))
-        let down = std.num.max(std.f32.hypot(c[0] - a[0], c[1] - a[1]), std.f32.hypot(d[0] - b[0], d[1] - b[1]))
-        let columns = if how == .Nearest { 1u64 } else { std.num.clamp(std.f32.ceil(across - 0.05), 1.0, MOST_SAMPLES).to_u64() }
-        let rows = if how == .Nearest { 1u64 } else { std.num.clamp(std.f32.ceil(down - 0.05), 1.0, MOST_SAMPLES).to_u64() }
+        let across = std.f32.max(std.f32.hypot(b[0] - a[0], b[1] - a[1]), std.f32.hypot(d[0] - c[0], d[1] - c[1]))
+        let down = std.f32.max(std.f32.hypot(c[0] - a[0], c[1] - a[1]), std.f32.hypot(d[0] - b[0], d[1] - b[1]))
+        let columns = if how == .Nearest { 1u64 } else { std.f32.min(std.f32.max(std.f32.ceil(across - 0.05), 1.0), MOST_SAMPLES).to_u64() }
+        let rows = if how == .Nearest { 1u64 } else { std.f32.min(std.f32.max(std.f32.ceil(down - 0.05), 1.0), MOST_SAMPLES).to_u64() }
         // The mean of many samples is as sharp with simple ones, which are much quicker.
         let kind = if how == .Bicubic && columns * rows >= 4 { Sampling.Bilinear } else { how }
         let sum = std.simd.f32x4.splat(0.0)
