@@ -269,14 +269,24 @@ pub fn Damage.add(mut damage: Damage, bounds: Option<shape.Bounds>) {
 pub fn Document.reach(d: Document, id: u64) -> Option<shape.Bounds> {
     let out = d.find(id)?.reach()?
     let at = id
-    while d.place_of(at) is .Some((parent, index)) {
-        // A node that others are clipped to, or that is clipped itself, can change what they show.
-        if parent == 0 { let _ = index; break }
+    while d.place_of(at) is .Some((parent, _)) {
+        if parent == 0 { break }
         let .Some(group) = d.find(parent) else { break }
         out = if group.follows_frame() { group.reach()? } else { out.grown(group.props.effects.reach() + group.filter_reach()) }
         at = parent
     }
     .Some(out)
+}
+
+/// If the node at a place is clipped, marks everything that the node draws on that it is clipped to.
+/// A change of the order can give it another one, and a group with clipped nodes mixes in another way.
+priv fn Document.damage_base(mut d: Document, parent: u64, index: u64) {
+    let siblings: [Node] = if parent == 0 { d.nodes } else if d.find(parent) is .Some(group) { group.children } else { return }
+    if index >= siblings.len() || !siblings[index].props.is_clipped { return }
+    let at = index
+    while at > 0 && siblings[at].props.is_clipped { at -= 1 }
+    let base = siblings[at].id
+    d.damage.add(d.reach(base))
 }
 
 /// What a node and the groups around it cover, for those where all of it depends on that.
@@ -313,6 +323,9 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
     let turn = d.turn
     match move change {
         .Props { id, props } => {
+            let changes_base = d.find(id) is .Some(node) && node.props.is_clipped != props.is_clipped
+            let (parent, index) = if changes_base { d.place_of(id)? } else { (0u64, 0u64) }
+            if changes_base { d.damage_base(parent, index) }
             d.damage.add(d.reach(id))
             let old: Option<Props> = .None
             let _ = d.change_node(id) { mut node =>
@@ -320,6 +333,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
                 node.revision = turn
             }
             d.damage.add(d.reach(id))
+            if changes_base { d.damage_base(parent, index) }
             .Some(.Props { id, props: move old? })
         }
         .Content { id, content } => {
@@ -389,6 +403,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             d.turn = std.num.max(d.turn, node.latest() + 1)
             node.revision = d.turn
             let next: Option<Node> = .Some(move node)
+            d.damage_base(parent, index)
             let is_done = change_children(mut d, parent) { mut nodes =>
                 if std.mem.take(mut next) is .Some(added) {
                     let at = std.num.min(index, nodes.len())
@@ -397,12 +412,15 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             }
             if !is_done { return .None }
             d.damage.add(d.reach(id))
+            if d.place_of(id) is .Some((_, at)) { d.damage_base(parent, at) }
             .Some(.Remove { id })
         }
         .Remove { id } => {
             d.damage.add(d.reach(id))
             let (parent, index) = d.place_of(id)?
+            d.damage_base(parent, index)
             let node = d.take(id)?
+            d.damage_base(parent, index)
             note_gone(node, mut d.touched)
             .Some(.Insert { parent, index, node: move node })
         }
@@ -410,7 +428,9 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             let (old_parent, old_index) = d.place_of(id)?
             if parent != 0 && d.is_inside(parent, id) { return .None }
             d.damage.add(d.reach(id))
+            d.damage_base(old_parent, old_index)
             let node = d.take(id)?
+            d.damage_base(old_parent, old_index)
             let _ = d.apply(.Insert { parent, index, node: move node })
             .Some(.Move { id, parent: old_parent, index: old_index })
         }

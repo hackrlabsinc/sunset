@@ -217,3 +217,25 @@ test "all that a soft or transformed mask changes is damage" {
         check_change(d, 0.7, .Tiles { id: 20, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
     }
 }
+
+test "nodes that get another base to be clipped to are drawn again" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(400, 300)
+        let place = 0u64
+        for (id, x) in [(1u64, 0i64), (2, 200)] { let _ = d.apply(.Insert { parent: 0, index: place, node: block(id, x, 0, 100, RED) }); place += 1 }
+        let clipped = block(3, 0, 0, 400, BLUE)
+        clipped.props = Props { is_clipped: true, opacity: 0.5 }
+        let _ = d.apply(.Insert { parent: 0, index: 2, node: move clipped })
+        check_change(d, 1.0, .Remove { id: 2 })
+        check_change(d, 1.0, .Move { id: 2, parent: 0, index: 0 })
+        check_change(d, 1.0, .Props { id: 2, props: Props { is_clipped: true } })
+        check_change(d, 1.0, .Insert { parent: 0, index: 2, node: block(4, 100, 150, 100, RED) })
+        // A group with a clipped node mixes by itself before it goes on what is below.
+        let _ = d.apply(.Insert { parent: 0, index: 2, node: Node { id: 5, content: .Group, props: Props { blend: .PassThrough }, children: [block(6, 150, 0, 250, BLUE)] } })
+        let _ = d.apply(.Props { id: 6, props: Props { blend: .Multiply } })
+        let _ = d.apply(.Move { id: 3, parent: 0, index: 0 })
+        let small = block(7, 160, 0, 10, RED)
+        small.props.is_clipped = true
+        check_change(d, 1.0, .Insert { parent: 0, index: 4, node: move small })
+    }
+}
