@@ -186,3 +186,28 @@ test "filters that reach far look the same in parts" {
         assert(cache.render(d, area, 1.0).at(120, 110)[3] == 0.0)
     }
 }
+
+test "a filter with a mask only changes what the mask shows" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(80, 40)
+        let id = d.take_id()
+        let _ = d.add("Shape", Node { id, content: .Shape(Drawing { path: shape.rectangle(d.bounds()), marks: [Mark.fill(paint.Color { r: 1.0 })] }) }, .None)
+        let left = paint.Mask.filled(paint.Area { width: 40, height: 40 }, 1.0)
+        d.make("Filter", [
+            .FilterMask { id, mask_id: 7, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(left) }) }
+            .Props { id, props: Props { filters: [LiveFilter { filter: .GaussianBlur { radius: 12.0 }, mask: 7 }] } }
+        ])
+        let p = render_all(d)
+        assert(p.at(1, 20)[0] < 0.8)
+        assert(std.f32.abs(p.at(78, 20)[0] - 1.0) < 0.001)
+        // The mask moves with the node.
+        d.begin("Move")
+        d.transform([id], shape.Matrix.moving(shape.at(10.0, 0.0)), true, true)
+        d.commit()
+        assert(d.find(id) is .Some(node) && node.filter_mask(7) is .Some(mask) && mask.x == 10)
+        d.undo()
+        d.undo()
+        assert(d.find(id) is .Some(node) && node.filter_masks.is_empty())
+        assert(std.f32.abs(render_all(d).at(1, 20)[0] - 1.0) < 0.001)
+    }
+}

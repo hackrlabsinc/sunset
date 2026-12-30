@@ -23,13 +23,15 @@ fn is_same_tiles(a: paint.Tiles, b: paint.Tiles) -> bool {
     true
 }
 
+fn is_same_mask(m: document.LayerMask, n: document.LayerMask) -> bool {
+    is_same_tiles(m.tiles, n.tiles) && m.x == n.x && m.y == n.y && m.is_on == n.is_on && m.is_linked == n.is_linked && m.density == n.density && m.feather == n.feather && m.lift == n.lift
+}
+
 fn is_same_node(a: document.Node, b: document.Node) -> bool {
     if a.id != b.id || a.props != b.props || a.children.len() != b.children.len() { return false }
-    let has_same_mask = match (a.mask, b.mask) {
-        (.Some(m), .Some(n)) => is_same_tiles(m.tiles, n.tiles) && m.x == n.x && m.y == n.y && m.is_on == n.is_on && m.is_linked == n.is_linked && m.density == n.density && m.feather == n.feather && m.lift == n.lift
-        (.None, .None) => true
-        _ => false
-    }
+    if a.filter_masks.len() != b.filter_masks.len() { return false }
+    for i in 0..a.filter_masks.len() { if a.filter_masks[i].id != b.filter_masks[i].id || !is_same_mask(a.filter_masks[i].mask, b.filter_masks[i].mask) { return false } }
+    let has_same_mask = match (a.mask, b.mask) { (.Some(m), .Some(n)) => is_same_mask(m, n), (.None, .None) => true, _ => false }
     let has_same_content = match (a.content, b.content) {
         (.Group, .Group) => true
         (.Pixels(p), .Pixels(q)) => is_same_tiles(p.tiles, q.tiles) && p.x == q.x && p.y == q.y && p.lift == q.lift
@@ -77,10 +79,10 @@ fn full_document() -> document.Document needs { lettering.Native } {
     let props = document.Props {
         name: "Layer ☀", is_locked: true, locks_alpha: true, locks_position: true, opacity: 0.1, fill: 0.7, blend: .VividLight, is_clipped: true, label: 3, effects: move effects
         vector_mask: .Some(document.VectorMask { path: shape.ellipse(shape.Bounds.of(1.0, 2.0, 30.0, 40.0)), is_inverted: true, feather: 1.25 })
-        filters: [document.LiveFilter { filter: .GaussianBlur { radius: 3.3 }, opacity: 0.4, blend: .Screen }]
+        filters: [document.LiveFilter { filter: .GaussianBlur { radius: 3.3 }, opacity: 0.4, blend: .Screen, mask: 12 }]
     }
     let pixels = document.Pixels { tiles: noisy_tiles(paint.Area { x: -20, y: -30, width: 560, height: 300 }, 1), x: 10, y: -11, lift: .Some(turn) }
-    add(mut d, document.Node { id: 1, props: move props, mask: .Some(move mask), content: .Pixels(move pixels) })
+    add(mut d, document.Node { id: 1, props: move props, mask: .Some(move mask), filter_masks: [document.FilterMask { id: 12, mask: document.LayerMask { tiles: paint.Tiles.of_mask(paint.Mask.filled(paint.Area { x: 40, y: 20, width: 90, height: 300 }, 0.8)), x: 3 } }], content: .Pixels(move pixels) })
     let square = shape.Bounds.of(10.0, 10.0, 50.0, 60.0)
     let drawing = document.Drawing {
         path: shape.rounded_rectangle(square, [1.0, 2.0, 3.0, 4.0]).transformed(turn), rule: .EvenOdd

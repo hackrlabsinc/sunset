@@ -1,7 +1,7 @@
 /// Adding filters and adjustments, which can be changed or taken away later.
 namespace sunset
 
-/// Puts a filter on each selected node.
+/// Puts a filter on each selected node. With a selection, it only shows there.
 fn App.add_filter(mut app: App, move filter: paint.Filter, mut cmds: ui.Cmds<Msg>) {
     if !app.has_tab() { return }
     app.finish_typing()
@@ -10,12 +10,14 @@ fn App.add_filter(mut app: App, move filter: paint.Filter, mut cmds: ui.Cmds<Msg
     let picked = app.tabs[i].picked.clone()
     let ids = app.tabs[i].document.outermost(picked)
     let changes: Vec<document.Change> = []
+    let mask_id = if app.tabs[i].document.selection is .Some(_) { app.tabs[i].document.take_id() } else { 0 }
     for id in ids {
         let .Some(node) = app.tabs[i].document.find(id) else { continue }
         // An adjustment has no pixels of its own to filter.
         if node.content is .Adjustment(_) || node.props.is_locked { continue }
         let props = node.props.clone()
-        props.filters.push(document.LiveFilter { filter: filter.clone() })
+        props.filters.push(document.LiveFilter { filter: filter.clone(), mask: mask_id })
+        if app.tabs[i].document.selection is .Some(tiles) { changes.push(.FilterMask { id, mask_id, mask: .Some(document.LayerMask { tiles: tiles.clone() }) }) }
         changes.push(.Props { id, props: move props })
     }
     if changes.is_empty() { return app.tell(.Neutral, "Select an unlocked layer to filter", mut cmds) }
@@ -45,4 +47,33 @@ fn App.add_cover(mut app: App, title: str, move content: document.Content) {
     let node = document.Node { id, props: document.Props { name: title.clone() }, mask: move mask, content: move content }
     let _ = app.tabs[i].document.add(title, move node, .Some(above))
     app.tabs[i].pick([id])
+}
+
+/// Shows a filter of the active node only where something is selected, or everywhere again.
+fn App.toggle_filter_mask(mut app: App, filter: u64, mut cmds: ui.Cmds<Msg>) {
+    let i = app.current
+    let .Some(node) = app.active_node() else { return }
+    if filter >= node.props.filters.len() { return }
+    let (id, props) = (node.id, node.props.clone())
+    let old = props.filters[filter].mask
+    if old != 0 {
+        props.filters[filter].mask = 0
+        return app.tabs[i].document.make("Show filter everywhere", [.Props { id, props: move props }, .FilterMask { id, mask_id: old, mask: .None }])
+    }
+    let mask: Option<document.LayerMask> = if app.tabs[i].document.selection is .Some(tiles) { .Some(document.LayerMask { tiles: tiles.clone() }) } else { .None }
+    if mask is .None { return app.tell(.Neutral, "Select where the filter should show first", mut cmds) }
+    let mask_id = app.tabs[i].document.take_id()
+    props.filters[filter].mask = mask_id
+    app.tabs[i].document.make("Show filter in selection", [.FilterMask { id, mask_id, mask: move mask }, .Props { id, props: move props }])
+}
+
+fn App.remove_filter(mut app: App, filter: u64) {
+    let i = app.current
+    let .Some(node) = app.active_node() else { return }
+    if filter >= node.props.filters.len() { return }
+    let (id, props, mask_id) = (node.id, node.props.clone(), node.props.filters[filter].mask)
+    props.filters = [props.filters[k].clone() for k in 0..props.filters.len() if k != filter]
+    let changes: Vec<document.Change> = [.Props { id, props: move props }]
+    if mask_id != 0 { changes.push(.FilterMask { id, mask_id, mask: .None }) }
+    app.tabs[i].document.make("Remove filter", move changes)
 }

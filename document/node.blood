@@ -7,6 +7,8 @@ pub struct Node {
     pub id: u64
     pub props: Props = Props {}
     pub mask: Option<LayerMask> = .None
+    /// Where each of its filters shows, for those that only change a part.
+    pub filter_masks: Vec<FilterMask> = []
     pub content: Content
     /// What is in a group. The first child is at the bottom.
     pub children: Vec<Node> = []
@@ -52,6 +54,9 @@ pub struct LayerMask {
     pub lift: Option<shape.Matrix> = .None
 }
 
+/// `LiveFilter.mask` has the same id.
+pub struct FilterMask { pub id: u64, pub mask: LayerMask }
+
 @derive(Eq, Show, std.Json)
 pub struct VectorMask {
     pub path: shape.Path
@@ -66,6 +71,8 @@ pub struct LiveFilter {
     pub is_on: bool = true
     pub opacity: f32 = 1.0
     pub blend: paint.Blend = .Normal
+    /// Which of `Node.filter_masks` it shows through. 0 for none.
+    pub mask: u64 = 0
 }
 
 pub enum Content {
@@ -213,6 +220,7 @@ fn Node.shift(mut n: Node, x: i64, y: i64) {
         }
         other => n.content = move other
     }
+    for part in mut n.filter_masks { if part.mask.is_linked { part.mask.x += x; part.mask.y += y } }
     let .Some(mask) = std.mem.take(mut n.mask) else { return }
     if mask.is_linked { mask.x += x; mask.y += y }
     n.mask = .Some(move mask)
@@ -228,6 +236,10 @@ fn Node.set_lift(mut n: Node, lift: Option<shape.Matrix>) -> Option<shape.Matrix
             n.content = .Pixels(move pixels)
         }
         other => n.content = move other
+    }
+    for part in mut n.filter_masks {
+        if part.mask.lift is .Some(_) { old = part.mask.lift }
+        if part.mask.is_linked { part.mask.lift = lift }
     }
     let .Some(mask) = std.mem.take(mut n.mask) else { return old }
     if mask.lift is .Some(_) { old = mask.lift }
@@ -286,6 +298,11 @@ pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
     }
     let extra = n.props.effects.reach()
     .Some(base.grown(extra + n.filter_reach() + 2.0))
+}
+
+pub fn Node.filter_mask(n: Node, id: u64) -> Option<view LayerMask> {
+    for i in 0..n.filter_masks.len() { if n.filter_masks[i].id == id { return .Some(n.filter_masks[i].mask) } }
+    .None
 }
 
 /// How far the filters of the node can move a change.

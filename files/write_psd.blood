@@ -344,7 +344,7 @@ priv fn content_picture(d: document.Document, node: document.Node, bounds: shape
         out.area = out.area.moved(pixels.x, pixels.y)
         return out
     }
-    let bare = document.Node { id: node.id, props: document.Props { filters: node.props.filters.clone() }, content: node.content.clone(), children: node.children.clone() }
+    let bare = document.Node { id: node.id, props: document.Props { filters: node.props.filters.clone() }, filter_masks: node.filter_masks.clone(), content: node.content.clone(), children: node.children.clone() }
     let reach = bare.reach() ?? bounds
     // Pixels out of the document are kept, but not without end.
     let area = paint.Area.of_bounds(reach.common(bounds.grown(std.num.max(bounds.width(), bounds.height()))))

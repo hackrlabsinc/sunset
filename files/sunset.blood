@@ -31,6 +31,7 @@ priv struct SavedNode {
     id: u64
     props: document.Props = document.Props {}
     mask: Option<SavedMask> = .None
+    filter_masks: Vec<SavedFilterMask> = []
     content: SavedContent = .Group
     children: Vec<SavedNode> = []
 }
@@ -46,6 +47,9 @@ priv struct SavedMask {
     feather: f32 = 0.0
     lift: Option<shape.Matrix> = .None
 }
+
+@derive(std.Json)
+priv struct SavedFilterMask { id: u64, mask: SavedMask }
 
 @derive(std.Json)
 priv enum SavedContent {
@@ -78,11 +82,15 @@ priv fn save_tiles(t: paint.Tiles, mut sheets: u64) -> SavedTiles {
     SavedTiles { sheet: sheets - 1, channels: t.channels, empty: t.empty, keys: move keys }
 }
 
+priv fn save_mask(m: document.LayerMask, mut sheets: u64) -> SavedMask {
+    SavedMask { tiles: save_tiles(m.tiles, mut sheets), x: m.x, y: m.y, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather, lift: m.lift }
+}
+
 priv fn save_node(node: document.Node, mut sheets: u64) -> SavedNode {
     let mask: Option<SavedMask> = .None
-    if node.mask is .Some(m) {
-        mask = .Some(SavedMask { tiles: save_tiles(m.tiles, mut sheets), x: m.x, y: m.y, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather, lift: m.lift })
-    }
+    if node.mask is .Some(m) { mask = .Some(save_mask(m, mut sheets)) }
+    let filter_masks: Vec<SavedFilterMask> = []
+    for part in node.filter_masks { filter_masks.push(SavedFilterMask { id: part.id, mask: save_mask(part.mask, mut sheets) }) }
     let content: SavedContent = match node.content {
         .Group => .Group
         .Pixels(pixels) => .Pixels { tiles: save_tiles(pixels.tiles, mut sheets), x: pixels.x, y: pixels.y, lift: pixels.lift }
@@ -94,7 +102,7 @@ priv fn save_node(node: document.Node, mut sheets: u64) -> SavedNode {
     }
     let children: Vec<SavedNode> = []
     for child in node.children { children.push(save_node(child, mut sheets)) }
-    SavedNode { id: node.id, props: node.props.clone(), mask: move mask, content: move content, children: move children }
+    SavedNode { id: node.id, props: node.props.clone(), mask: move mask, filter_masks: move filter_masks, content: move content, children: move children }
 }
 
 /// `nth_tiles` has to go through the document in the same order.
@@ -137,6 +145,7 @@ priv fn find_placed(nodes: [document.Node], version: u64) -> Option<view documen
 priv fn nth_in_nodes(nodes: [document.Node], mut left: u64) -> Option<view paint.Tiles> {
     for i in 0..nodes.len() {
         if nodes[i].mask is .Some(mask) { if left == 0 { return .Some(mask.tiles) }; left -= 1 }
+        for k in 0..nodes[i].filter_masks.len() { if left == 0 { return .Some(nodes[i].filter_masks[k].mask.tiles) }; left -= 1 }
         if nodes[i].content is .Pixels(pixels) { if left == 0 { return .Some(pixels.tiles) }; left -= 1 }
         if nth_in_nodes(nodes[i].children, mut left) is .Some(found) { return .Some(found) }
     }
@@ -297,6 +306,7 @@ priv fn SavedTiles.is_valid(t: SavedTiles) -> bool {
 priv fn list_saved_nodes(nodes: [SavedNode], mut out: Vec<SavedTiles>) {
     for node in nodes {
         if node.mask is .Some(mask) { out.push(mask.tiles.clone()) }
+        for part in node.filter_masks { out.push(part.mask.tiles.clone()) }
         if node.content is .Pixels { tiles, .. } { out.push(tiles.clone()) }
         list_saved_nodes(node.children, mut out)
     }
@@ -328,13 +338,17 @@ priv fn take_tiles(saved: SavedTiles, mut sheets: Map<u64, paint.Tiles>) -> pain
     move tiles
 }
 
+priv fn load_mask(m: SavedMask, mut sheets: Map<u64, paint.Tiles>) -> document.LayerMask fails { Error } {
+    if !is_near_enough(m.x) || !is_near_enough(m.y) { fail damaged("a mask has no place") }
+    document.LayerMask { tiles: take_tiles(m.tiles, mut sheets)?, x: m.x, y: m.y, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather, lift: m.lift }
+}
+
 priv fn load_node(move saved: SavedNode, sources: Map<u64, document.Document>, mut sheets: Map<u64, paint.Tiles>) -> document.Node fails { Error } {
-    let SavedNode { id, props, mask, content, children } = move saved
+    let SavedNode { id, props, mask, filter_masks, content, children } = move saved
     let layer_mask: Option<document.LayerMask> = .None
-    if move mask is .Some(m) {
-        if !is_near_enough(m.x) || !is_near_enough(m.y) { fail damaged("a mask has no place") }
-        layer_mask = .Some(document.LayerMask { tiles: take_tiles(m.tiles, mut sheets)?, x: m.x, y: m.y, is_on: m.is_on, is_linked: m.is_linked, density: m.density, feather: m.feather, lift: m.lift })
-    }
+    if move mask is .Some(m) { layer_mask = .Some(load_mask(m, mut sheets)?) }
+    let parts: Vec<document.FilterMask> = []
+    for part in filter_masks { parts.push(document.FilterMask { id: part.id, mask: load_mask(part.mask, mut sheets)? }) }
     let loaded: document.Content = match move content {
         .Group => .Group
         .Pixels { tiles, x, y, lift } => {
@@ -360,7 +374,7 @@ priv fn load_node(move saved: SavedNode, sources: Map<u64, document.Document>, m
     }
     let inner: Vec<document.Node> = []
     for child in move children { inner.push(load_node(move child, sources, mut sheets)?) }
-    document.Node { id, props: move props, mask: move layer_mask, content: move loaded, children: move inner }
+    document.Node { id, props: move props, mask: move layer_mask, filter_masks: move parts, content: move loaded, children: move inner }
 }
 
 priv fn load_document(move saved: SavedDocument, mut sheets: Map<u64, paint.Tiles>) -> document.Document fails { Error } {

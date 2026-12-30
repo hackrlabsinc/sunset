@@ -173,7 +173,7 @@ priv fn plain_shadow(node: document.Node) -> Option<document.Shadow> {
 /// Whether the node itself has a form in SVG, without what is in it.
 priv fn is_plain(node: document.Node) -> bool {
     if !node.props.effects.is_empty() && plain_shadow(node) is .None { return false }
-    for live in node.props.filters { if live.is_on && (live.opacity != 1.0 || live.blend != .Normal || !(live.filter is .GaussianBlur { .. })) { return false } }
+    for live in node.props.filters { if live.is_on && (live.mask != 0 || live.opacity != 1.0 || live.blend != .Normal || !(live.filter is .GaussianBlur { .. })) { return false } }
     if node.mask is .Some(mask) && mask.lift is .Some(_) { return false }
     match node.content {
         .Pixels(pixels) => pixels.lift is .None

@@ -9,13 +9,14 @@ pub fn Document.transform(mut d: Document, ids: [u64], m: shape.Matrix, scales_s
         let changes: Vec<Change> = []
         let .Some(node) = d.find(id) else { continue }
         if node.props.locks_position || node.props.is_locked { continue }
-        let has_pixels = node.content is .Pixels(_) || node.mask is .Some(_)
+        let has_pixels = node.content is .Pixels(_) || node.mask is .Some(_) || !node.filter_masks.is_empty()
         if has_pixels {
             if moves_whole { changes.push(.Shift { id, x: m.e.to_i64(), y: m.f.to_i64() }) }
             else if !is_final { changes.push(.Lift { id, lift: .Some(m) }) }
             else {
                 if node.content is .Pixels(pixels) { changes.push(.Content { id, content: .Pixels(pixels.transformed(m)) }) }
                 if node.mask is .Some(mask) && mask.is_linked { changes.push(.Mask { id, mask: .Some(mask.transformed(m)) }) }
+                for part in node.filter_masks { if part.mask.is_linked { changes.push(.FilterMask { id, mask_id: part.id, mask: .Some(part.mask.transformed(m)) }) } }
             }
         }
         match node.content {
@@ -205,7 +206,7 @@ pub fn Document.align(mut d: Document, ids: [u64], edge: Edge, frame: shape.Boun
 /// Pixels move by whole pixels, so that they stay sharp.
 pub fn Document.whole_if_pixels(d: Document, id: u64, by: shape.Point) -> shape.Point {
     for inner in d.with_children([id]) {
-        if d.find(inner) is .Some(node) && (node.content is .Pixels(_) || node.mask is .Some(_)) { return shape.at(std.f64.round(by.x), std.f64.round(by.y)) }
+        if d.find(inner) is .Some(node) && (node.content is .Pixels(_) || node.mask is .Some(_) || !node.filter_masks.is_empty()) { return shape.at(std.f64.round(by.x), std.f64.round(by.y)) }
     }
     by
 }

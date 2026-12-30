@@ -178,18 +178,20 @@ priv fn draw_node_sections(app: App, node: document.Node, mut v: ui.View<Msg>, t
         let title = if place.index > 0 { "${place.kind.title()} ${place.index + 1}" } else { place.kind.title() }
         let is_on = node.props.effects.is_shown(place)
         let controls = node.props.effects.controls(place)
-        part_section(app, mut v, t, "effect $title", title, is_on, .ShowEffect { place, is_on: !is_on }, .RemoveEffect(place)) { mut v => draw_controls(app, mut v, t, controls, 1, controls.len(), { control => Field.Effect { place, control } }) }
+        part_section(app, mut v, t, "effect $title", title, is_on, .ShowEffect { place, is_on: !is_on }, .RemoveEffect(place), .None) { mut v => draw_controls(app, mut v, t, controls, 1, controls.len(), { control => Field.Effect { place, control } }) }
     }
     for i in 0..node.props.filters.len() {
         let live = node.props.filters[i]
         let controls = live.controls()
-        part_section(app, mut v, t, "filter $i", live.filter.title(), live.is_on, .ShowFilter { filter: i, is_on: !live.is_on }, .RemoveFilter(i)) { mut v => draw_controls(app, mut v, t, controls, 0, controls.len(), { control => Field.Filter { filter: i, control } }) }
+        part_section(app, mut v, t, "filter $i", live.filter.title(), live.is_on, .ShowFilter { filter: i, is_on: !live.is_on }, .RemoveFilter(i), .Some((i, live.mask != 0))) { mut v => draw_controls(app, mut v, t, controls, 0, controls.len(), { control => Field.Filter { filter: i, control } }) }
     }
 }
 
-/// A section for something that can be hidden and taken away.
-priv fn part_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, title: str, is_on: bool, move show: PanelMsg, move remove: PanelMsg, body: (mut ui.View<Msg>) -> ()) {
+/// A section for something that can be hidden and taken away. `mask` is for filters: which one, and
+/// whether it has a mask.
+priv fn part_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, title: str, is_on: bool, move show: PanelMsg, move remove: PanelMsg, mask: Option<(u64, bool)>, body: (mut ui.View<Msg>) -> ()) {
     bloodyui.panel_section(mut v, t, key, title, !has(app.panels.closed, key), .Panel(.ToggleSection(key.clone())), { mut v =>
+        if mask is .Some((filter, has_mask)) { bloodyui.toolbar_button(mut v, t, "mask", if has_mask { "Show everywhere" } else { "Show only in selection" }, .SquareDashed, bloodyui.ToolbarButtonOptions { is_pressed: has_mask }, .Panel(.MaskFilter(filter))) }
         bloodyui.toolbar_button(mut v, t, "show", if is_on { "Hide" } else { "Show" }, if is_on { .Eye } else { .EyeOff }, bloodyui.ToolbarButtonOptions {}, .Panel(show.clone()))
         bloodyui.toolbar_button(mut v, t, "remove", "Remove", .X, bloodyui.ToolbarButtonOptions {}, .Panel(remove.clone()))
     }, { mut v => body(mut v) })

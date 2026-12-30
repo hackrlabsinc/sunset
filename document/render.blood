@@ -21,7 +21,12 @@ struct Filtered { stamp: u64, scale: f64, picture: paint.Picture }
 struct Shapes { revision: u64, scale: f64, ready: Vec<Ready> = [], mask: Option<shape.Edges> = .None }
 
 @derive(Copy, Eq, Hash)
-struct Source { id: u64, is_mask: bool }
+struct Source {
+    id: u64
+    is_mask: bool
+    /// For the mask of a filter.
+    part: u64 = 0
+}
 
 /// What was made from nodes, until they change.
 pub struct Cache {
@@ -47,6 +52,7 @@ pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { letterin
 priv fn Cache.follow_touches(mut c: Cache, d: Document) {
     let done: Vec<Source> = []
     for touch in d.touched {
+        if touch.layer == .Mask && touch.key is .None { for old in c.pyramids.keys_view().to_vec() { if old.id == touch.id && old.part != 0 { let _ = c.pyramids.remove(old) } } }
         let source = Source { id: touch.id, is_mask: touch.layer == .Mask }
         if done.contains(source) || !c.pyramids.contains(source) { continue }
         done.push(source)
@@ -99,7 +105,7 @@ priv fn Cache.prepare_filters(mut c: Cache, d: Document, node: Node, scale: f64)
     let area = scene.on_screen(reach)
     if area.is_empty() || area.pixels() > MAX_FILTERED { return }
     let picture = scene.content(node, area)
-    scene.filter(node.props.filters, scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), scale), mut picture)
+    scene.filter(node, scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), scale), mut picture)
     c.filtered.insert(node.id, Filtered { stamp, scale, picture: move picture })
 }
 
@@ -114,6 +120,7 @@ priv fn Cache.prepare_content(mut c: Cache, d: Document, node: Node, scale: f64)
     let is_small = paint.level_for(scale) > 0
     c.prepare_nodes(d, node.children, scale)
     if is_small && node.mask is .Some(mask) { c.halve(Source { id: node.id, is_mask: true }, mask.tiles) }
+    if is_small { for part in node.filter_masks { c.halve(Source { id: node.id, is_mask: true, part: part.id }, part.mask.tiles) } }
     match node.content {
         .Pixels(pixels) => { if is_small || pixels.lift is .Some(_) { c.halve(Source { id: node.id, is_mask: false }, pixels.tiles) } }
         .Placed(placed) => {
@@ -292,7 +299,7 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
     let content = if s.cache.filtered.get_view(node.id) is .Some(done) && done.scale == s.scale && done.stamp == node.stamp() { done.picture.part(effects_area) } else {
         let fresh = s.content(node, area)
         if !props.filters.is_empty() {
-            s.filter(props.filters, bounds, mut fresh)
+            s.filter(node, bounds, mut fresh)
             fresh = fresh.part(effects_area)
         }
         fresh
@@ -326,12 +333,16 @@ priv fn Scene.adjust(s: Scene, node: Node, adjustment: paint.Adjustment, mut bel
     below.blend(changed, node.props.blend, node.props.opacity * node.props.fill, true)
 }
 
-priv fn Scene.filter(s: Scene, filters: [LiveFilter], frame: shape.Bounds, mut p: paint.Picture) {
-    for live in filters {
+priv fn Scene.filter(s: Scene, node: Node, frame: shape.Bounds, mut p: paint.Picture) {
+    for live in node.props.filters {
         if !live.is_on { continue }
         let changed = p.clone()
         live.filter.scaled(s.scale.to_f32()).apply(mut changed, frame)
-        if live.blend == .Normal { p.mix(changed, live.opacity, .None) } else { p.blend(changed, live.blend, live.opacity, true) }
+        if node.filter_mask(live.mask) is .Some(mask) && mask.is_on {
+            if live.blend != .Normal { let base = p.clone(); base.blend(changed, live.blend, 1.0, true); changed = move base }
+            let shown = s.soft_mask(Source { id: node.id, is_mask: true, part: live.mask }, mask, p.area)
+            p.mix(changed, live.opacity, .Some(shown))
+        } else if live.blend == .Normal { p.mix(changed, live.opacity, .None) } else { p.blend(changed, live.blend, live.opacity, true) }
     }
 }
 
@@ -348,11 +359,7 @@ fn Node.has_masks(n: Node) -> bool { (n.mask is .Some(mask) && mask.is_on) || (n
 priv fn Scene.masks(s: Scene, node: Node, area: paint.Area) -> Option<paint.Mask> {
     let out: Option<paint.Mask> = .None
     if node.mask is .Some(mask) && mask.is_on {
-        let pad = paint.blur_reach(mask.feather * s.scale.to_f32())
-        let m = s.mask_pixels(node.id, mask, area.grown(pad))
-        if pad > 0 { m.blur(mask.feather * s.scale.to_f32()); m = m.part(area) }
-        if mask.density < 1.0 { for value in mut m.values { value = 1.0 - (1.0 - value) * mask.density } }
-        out = .Some(move m)
+        out = .Some(s.soft_mask(Source { id: node.id, is_mask: true }, mask, area))
     }
     let .Some(path) = node.props.vector_mask else { return move out }
     let .Some(shapes) = s.cache.shapes.get_view(node.id) else { return move out }
@@ -365,14 +372,23 @@ priv fn Scene.masks(s: Scene, node: Node, area: paint.Area) -> Option<paint.Mask
     .Some(move m)
 }
 
-priv fn Scene.mask_pixels(s: Scene, id: u64, mask: LayerMask, area: paint.Area) -> paint.Mask {
+/// A mask with its feather and density.
+priv fn Scene.soft_mask(s: Scene, source: Source, mask: LayerMask, area: paint.Area) -> paint.Mask {
+    let pad = paint.blur_reach(mask.feather * s.scale.to_f32())
+    let m = s.mask_pixels(source, mask, area.grown(pad))
+    if pad > 0 { m.blur(mask.feather * s.scale.to_f32()); m = m.part(area) }
+    if mask.density < 1.0 { for value in mut m.values { value = 1.0 - (1.0 - value) * mask.density } }
+    m
+}
+
+priv fn Scene.mask_pixels(s: Scene, source: Source, mask: LayerMask, area: paint.Area) -> paint.Mask {
     if mask.lift is .Some(lift) {
         let whole = shape.Matrix.moving(shape.at(mask.x.to_f64(), mask.y.to_f64())).then(lift).then(shape.Matrix.scaling(s.scale, s.scale))
         return mask.tiles.draw_mask_transformed(area, whole)
     }
     let level = paint.level_for(s.scale)
     let (x, y) = (mask.x.to_f64() * s.scale, mask.y.to_f64() * s.scale)
-    if level > 0 && s.cache.pyramids.get_view(Source { id, is_mask: true }) is .Some(pyramid) {
+    if level > 0 && s.cache.pyramids.get_view(source) is .Some(pyramid) {
         return pyramid.levels[level - 1].draw_mask(area, s.scale * (1 << level).to_f64(), x, y)
     }
     mask.tiles.draw_mask(area, s.scale, x, y)

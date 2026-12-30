@@ -72,6 +72,8 @@ pub enum PanelMsg {
     Layers { event: bloodyui.LayerEvent, list: ui.Id }
     ShowFilter { filter: u64, is_on: bool }
     RemoveFilter(u64)
+    /// Shows a filter only in the selection, or everywhere again.
+    MaskFilter(u64)
     ToggleSection(str)
     /// The histogram only shows something.
     Ignore
@@ -157,7 +159,8 @@ fn App.update_panels(mut app: App, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) n
         .GoTo(count) => if app.has_tab() { app.finish_typing(); app.cancel_drag(); app.tabs[app.current].document.go_to(count); app.tabs[app.current].tidy() }
         .Layers { event, list } => app.update_layers(move event, list, mut cmds)
         .ShowFilter { filter, is_on } => app.change_props(if is_on { "Show filter" } else { "Hide filter" }, { mut props => if filter < props.filters.len() { props.filters[filter].is_on = is_on } })
-        .RemoveFilter(filter) => app.change_props("Remove filter", { mut props => props.filters = [props.filters[i].clone() for i in 0..props.filters.len() if i != filter] })
+        .RemoveFilter(filter) => app.remove_filter(filter)
+        .MaskFilter(filter) => app.toggle_filter_mask(filter, mut cmds)
         .ToggleSection(title) => if has(app.panels.closed, title) { app.panels.closed = [other.clone() for other in app.panels.closed if other != title] } else { app.panels.closed.push(title.clone()) }
         .Ignore => ()
         .AddLayer => app.add_layer()

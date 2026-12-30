@@ -41,9 +41,10 @@ pub fn Document.rasterize(mut d: Document, id: u64) needs { lettering.Native, st
     let picture = render_node(d, id, area)
     let .Some(node) = d.find(id) else { return }
     let old = node.props.clone()
-    let children = [child.id for child in node.children]
+    let (children, masks) = ([child.id for child in node.children], [part.id for part in node.filter_masks])
     for child in children { d.change(.Remove { id: child }) }
     d.change(.Mask { id, mask: .None })
+    for mask_id in masks { d.change(.FilterMask { id, mask_id, mask: .None }) }
     d.change(.Props { id, props: Props { name: old.name.clone(), is_visible: old.is_visible, opacity: old.opacity, blend: if old.blend == .PassThrough { .Normal } else { old.blend }, is_clipped: old.is_clipped, label: old.label } })
     d.change(.Content { id, content: .Pixels(Pixels.of(picture)) })
 }

@@ -58,6 +58,8 @@ pub enum Change {
     Props { id: u64, props: Props }
     Content { id: u64, content: Content }
     Mask { id: u64, mask: Option<LayerMask> }
+    /// Adds, changes or removes where a filter shows.
+    FilterMask { id: u64, mask_id: u64, mask: Option<LayerMask> }
     Tiles { id: u64, layer: Layer, tiles: Vec<paint.TileChange> }
     /// Moves pixels and a linked mask.
     Shift { id: u64, x: i64, y: i64 }
@@ -243,6 +245,21 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             if !is_found { return .None }
             d.damage.add(d.reach(id))
             .Some(.Mask { id, mask: move old })
+        }
+        .FilterMask { id, mask_id, mask } => {
+            d.touched.push(Touch { id, layer: .Mask, key: .None })
+            let next: Option<LayerMask> = move mask
+            let old: Option<LayerMask> = .None
+            let is_found = change_node(mut d.nodes, id) { mut node =>
+                let kept: Vec<FilterMask> = []
+                for part in move std.mem.take(mut node.filter_masks) { if part.id == mask_id { let FilterMask { mask: before, .. } = move part; old = .Some(move before) } else { kept.push(move part) } }
+                if std.mem.take(mut next) is .Some(added) { kept.push(FilterMask { id: mask_id, mask: move added }) }
+                node.filter_masks = move kept
+                node.revision = turn
+            }
+            if !is_found { return .None }
+            d.damage.add(d.reach(id))
+            .Some(.FilterMask { id, mask_id, mask: move old })
         }
         .Tiles { id, layer, tiles } => d.swap_tiles(id, layer, move tiles)
         .Shift { id, x, y } => {
