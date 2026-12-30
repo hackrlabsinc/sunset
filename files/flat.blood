@@ -38,6 +38,53 @@ fn flatten(p: paint.Picture, is_deep: bool, background: Option<paint.Color>) -> 
     f
 }
 
+/// The pixels of tiles, as `flatten` gives them without a background.
+fn flatten_tiles(t: paint.Tiles, area: paint.Area, is_deep: bool) -> Flat needs { std.tasks.Tasks } {
+    let row = area.width * 4
+    let bytes: Vec<u8> = Vec.filled(if is_deep { 0 } else { row * area.height }, 0)
+    let words: Vec<u16> = Vec.filled(if is_deep { row * area.height } else { 0 }, 0)
+    if row > 0 && !is_deep {
+        std.tasks.par_for_chunks_mut<u8>(mut bytes.view_of_mut(), row * TILE_ROWS) { block, mut out =>
+            each_tile_row(t, area, block) { from, to =>
+                for i in 0..from.len() / 4 {
+                    if from[i * 4 + 3] == 0 { continue }
+                    for k in 0..4u64 { out[to + i * 4 + k] = (paint.from_word(from[i * 4 + k]) * 255.0 + 0.5).to_u8() }
+                }
+            }
+        }
+    }
+    if row > 0 && is_deep {
+        std.tasks.par_for_chunks_mut<u16>(mut words.view_of_mut(), row * TILE_ROWS) { block, mut out =>
+            each_tile_row(t, area, block) { from, to =>
+                for i in 0..from.len() / 4 {
+                    if from[i * 4 + 3] == 0 { continue }
+                    for k in 0..4u64 { out[to + i * 4 + k] = from[i * 4 + k] }
+                }
+            }
+        }
+    }
+    let f = Flat { width: area.width, height: area.height, bytes: move bytes, words: move words }
+    f.look_for_alpha()
+    f
+}
+
+/// The rows that a thread does at a time.
+priv const TILE_ROWS: u64 = 64
+
+/// Calls `each` with the pixels that tiles have in some rows of `area`, and where they go in those rows.
+priv fn each_tile_row(t: paint.Tiles, area: paint.Area, block: u64, each: ([u16], u64) -> ()) {
+    let top = area.y + (block * TILE_ROWS).to_i64()
+    let part = paint.Area { x: area.x, y: top, width: area.width, height: std.num.min(TILE_ROWS, (area.bottom() - top).to_u64()) }
+    for key in paint.keys_in(part) {
+        let .Some(tile) = t.get(key) else { continue }
+        let shared = key.area().common(part)
+        for y in shared.y..shared.bottom() {
+            let from = key.area().index(shared.x, y) * 4
+            each(tile.view_of()[from..from + shared.width * 4], part.index(shared.x, y) * 4)
+        }
+    }
+}
+
 @inline(always)
 priv fn plain_pixel(p: [f32], at: u64, back: [f32; 3], has_back: bool) -> [f32; 4] {
     let a = std.num.clamp(p[at + 3], 0.0, 1.0)

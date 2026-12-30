@@ -50,7 +50,8 @@ pub fn export_psd(d: document.Document, options: PsdOptions) -> Vec<u8> needs { 
     for plane in planes { size += plane.bytes.len() + plane.lengths.len() * 4 }
     for layer in w.layers { for channel in layer.channels { size += channel.1.bytes.len() + channel.1.lengths.len() * 4 } }
     let is_large = options.is_large || d.width > MOST_PSD_SIDE || d.height > MOST_PSD_SIDE || size > MOST_PSD_BYTES
-    let out: Vec<u8> = b"8BPS".to_vec()
+    let out: Vec<u8> = Vec.with_capacity(size + size / 64)
+    out.push_bytes(b"8BPS")
     out.push_u16_be(if is_large { 2 } else { 1 })
     out.push_bytes([0; 6])
     out.push_u16_be(planes.len().to_u16())
@@ -62,19 +63,26 @@ pub fn export_psd(d: document.Document, options: PsdOptions) -> Vec<u8> needs { 
     let resources = resource_bytes(d)
     out.push_u32_be(resources.len().to_u32())
     out.push_bytes(resources)
-    let layers = w.layer_bytes(is_large, planes.len() > 3)
-    let rest: Vec<u8> = []
+    // Layers can be large, so they go right to their place, and their sizes come after.
+    let rest = out.len()
+    push_size(mut out, 0, is_large)
     // The layers of documents with 16 bits are in a block of their own.
     let is_deep = w.bits == 16 && !w.layers.is_empty()
-    push_size(mut rest, if is_deep { 0 } else { layers.len() }, is_large)
-    if !is_deep { rest.push_bytes(layers) }
-    rest.push_u32_be(0)
-    if is_deep { push_block(mut rest, "Lr16", layers, is_large, 4) }
+    let layers = out.len()
+    push_size(mut out, 0, is_large)
+    if !is_deep { w.push_layers(mut out, is_large, planes.len() > 3); put_size(mut out, layers, is_large) }
+    out.push_u32_be(0)
+    if is_deep {
+        out.push_bytes(b"8BIMLr16")
+        let block = out.len()
+        push_size(mut out, 0, is_large)
+        w.push_layers(mut out, is_large, planes.len() > 3)
+        put_size(mut out, block, is_large)
+    }
     let patterns = pattern_bytes(d)
-    if !patterns.is_empty() { push_block(mut rest, "Patt", patterns, false, 4) }
-    if !w.sources.is_empty() { push_block(mut rest, "lnk2", w.sources, is_large, 4) }
-    push_size(mut out, rest.len(), is_large)
-    out.push_bytes(rest)
+    if !patterns.is_empty() { push_block(mut out, "Patt", patterns, false, 4) }
+    if !w.sources.is_empty() { push_block(mut out, "lnk2", w.sources, is_large, 4) }
+    put_size(mut out, rest, is_large)
     out.push_u16_be(1)
     for plane in planes { push_lengths(mut out, plane.lengths, is_large) }
     for plane in planes { out.push_bytes(plane.bytes) }
@@ -82,6 +90,12 @@ pub fn export_psd(d: document.Document, options: PsdOptions) -> Vec<u8> needs { 
 }
 
 priv fn push_size(mut out: Vec<u8>, size: u64, is_wide: bool) { if is_wide { out.push_u64_be(size) } else { out.push_u32_be(size.to_u32()) } }
+
+/// Sets the size at `at` to all that comes after it.
+priv fn put_size(mut out: Vec<u8>, at: u64, is_wide: bool) {
+    let size = out.len() - at - if is_wide { 8 } else { 4 }
+    if is_wide { out.put_u64_be(at, size) } else { out.put_u32_be(at, size.to_u32()) }
+}
 
 priv fn push_lengths(mut out: Vec<u8>, lengths: [u32], is_large: bool) { for length in lengths { if is_large { out.push_u32_be(length) } else { out.push_u16_be(length.to_u16()) } } }
 
@@ -115,7 +129,9 @@ priv fn pack_plane(f: Flat, k: u64, bits: u64) -> PackedPlane needs { std.tasks.
         }
         out
     }
-    let out = PackedPlane {}
+    let size: u64 = 0
+    for part in parts { size += part.bytes.len() }
+    let out = PackedPlane { lengths: Vec.with_capacity(f.height), bytes: Vec.with_capacity(size) }
     for part in parts { out.lengths.append_copy(part.lengths); out.bytes.push_bytes(part.bytes) }
     out
 }
@@ -192,9 +208,9 @@ fn push_pattern(mut out: Vec<u8>, p: document.Pattern) needs { std.tasks.Tasks }
     out.push_bytes(list)
 }
 
-priv fn PsdWriter.layer_bytes(w: PsdWriter, is_large: bool, has_alpha: bool) -> Vec<u8> {
-    let out: Vec<u8> = []
-    if w.layers.is_empty() { return out }
+priv fn PsdWriter.push_layers(w: PsdWriter, mut out: Vec<u8>, is_large: bool, has_alpha: bool) {
+    if w.layers.is_empty() { return }
+    let start = out.len()
     let count = w.layers.len().to_i64()
     // Less than 0 means that the merged picture has an alpha.
     out.push_u16_be(((if has_alpha { -count } else { count }) & 65535).to_u16())
@@ -228,8 +244,7 @@ priv fn PsdWriter.layer_bytes(w: PsdWriter, is_large: bool, has_alpha: bool) -> 
         out.push_bytes(extra)
     }
     for layer in w.layers { for channel in layer.channels { out.push_u16_be(1); push_lengths(mut out, channel.1.lengths, is_large); out.push_bytes(channel.1.bytes) } }
-    while out.len() % 4 != 0 { out.push(0) }
-    out
+    while (out.len() - start) % 4 != 0 { out.push(0) }
 }
 
 priv fn push_area(mut out: Vec<u8>, a: paint.Area) { for side in [a.y, a.x, a.bottom(), a.right()] { push_signed(mut out, side) } }
@@ -312,8 +327,12 @@ priv fn PsdWriter.add_mask(w: PsdWriter, mask: Option<document.LayerMask>, path_
 /// Gives a layer the pixels of a picture. Nothing around them is kept.
 priv fn PsdWriter.set_pixels(w: PsdWriter, p: paint.Picture, mut out: NewLayer) needs { std.tasks.Tasks } {
     let used = used_part(p)
-    let part = if used == p.area { p.clone() } else { p.part(used) }
-    let f = flatten(part, w.bits == 16, .None)
+    let f = if used == p.area { flatten(p, w.bits == 16, .None) } else { flatten(p.part(used), w.bits == 16, .None) }
+    w.set_flat(move f, used, mut out)
+}
+
+priv fn PsdWriter.set_flat(w: PsdWriter, move f: Flat, area: paint.Area, mut out: NewLayer) needs { std.tasks.Tasks } {
+    // Layers always have an alpha.
     f.is_opaque = false
     let planes = pack_planes(f, w.bits)
     let channels: Vec<(i64, PackedPlane)> = []
@@ -321,7 +340,7 @@ priv fn PsdWriter.set_pixels(w: PsdWriter, p: paint.Picture, mut out: NewLayer) 
     for (id, k) in [(-1i64, 3u64), (0, 0), (1, 1), (2, 2)] { channels.push((id, std.mem.take(mut planes[k]))) }
     channels.append_move(std.mem.take(mut out.channels))
     out.channels = move channels
-    out.area = used
+    out.area = area
 }
 
 /// The smallest part with all pixels that aren't transparent.
@@ -339,11 +358,6 @@ priv fn used_part(p: paint.Picture) -> paint.Area {
 
 /// The content of a node without its masks, effects and opacity.
 priv fn content_picture(d: document.Document, node: document.Node, bounds: shape.Bounds) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
-    if node.content is .Pixels(pixels) && pixels.lift is .None && node.props.filters.is_empty() {
-        let out = pixels.tiles.read(pixels.tiles.used_area())
-        out.area = out.area.moved(pixels.x, pixels.y)
-        return out
-    }
     let bare = document.Node { id: node.id, props: document.Props { filters: node.props.filters.clone() }, filter_masks: node.filter_masks.clone(), content: node.content.clone(), children: node.children.clone() }
     let reach = bare.reach() ?? bounds
     // Pixels out of the document are kept, but not without end.
@@ -406,7 +420,10 @@ priv fn PsdWriter.add_node(mut w: PsdWriter, d: document.Document, node: documen
             _ => {}
         }
     }
-    w.set_pixels(content_picture(d, node, w.bounds), mut layer)
+    if node.content is .Pixels(pixels) && pixels.lift is .None && node.props.filters.is_empty() {
+        let area = pixels.tiles.used_area()
+        w.set_flat(flatten_tiles(pixels.tiles, area, w.bits == 16), if area.is_empty() { area } else { area.moved(pixels.x, pixels.y) }, mut layer)
+    } else { w.set_pixels(content_picture(d, node, w.bounds), mut layer) }
     w.layers.push(move layer)
 }
 
