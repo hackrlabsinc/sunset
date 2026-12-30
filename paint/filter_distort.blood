@@ -254,9 +254,16 @@ fn Picture.shear(p: Picture, frame: shape.Bounds, inner: Area, offsets: [f32], o
 fn Picture.displace(p: Picture, frame: shape.Bounds, inner: Area, across: f32, down: f32, size: f32, seed: f32) -> Picture {
     let cell = std.num.max(size, 1.0).to_f64()
     let number = seed.to_u32()
+    let (sideways, downwards): (Vec<f32>, Vec<f32>) = (Vec.filled(inner.pixels(), 0.0), Vec.filled(inner.pixels(), 0.0))
+    for row in 0..inner.height {
+        let (from, to, y) = (row * inner.width, (row + 1) * inner.width, inner.y.to_f64() + row.to_f64() + 0.5)
+        cloud_row(inner.x, y, cell, number, mut sideways.slice_mut(from, to))
+        cloud_row(inner.x, y, cell, number + 7, mut downwards.slice_mut(from, to))
+    }
     p.distort(frame, inner, .Repeat) { at =>
-        let dx = std.num.clamp(cloud_at(at.x, at.y, cell, number) * 1.6, -1.0, 1.0)
-        let dy = std.num.clamp(cloud_at(at.x, at.y, cell, number + 7) * 1.6, -1.0, 1.0)
+        let i = inner.index(std.f64.floor(at.x).to_i64(), std.f64.floor(at.y).to_i64())
+        let dx = std.num.clamp(sideways[i] * 1.6, -1.0, 1.0)
+        let dy = std.num.clamp(downwards[i] * 1.6, -1.0, 1.0)
         shape.at(at.x + (dx * across).to_f64(), at.y + (dy * down).to_f64())
     }
 }
