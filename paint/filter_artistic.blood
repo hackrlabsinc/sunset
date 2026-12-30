@@ -138,6 +138,7 @@ fn Picture.neon_glow(p: Picture, area: Area, size: f32, brightness: f32, color: 
 fn Picture.plastic_wrap(p: Picture, area: Area, strength: f32, detail: f32, smoothness: f32) -> Picture {
     let soft = p.soft(area.grown(1), std.num.max(smoothness, 0.5))
     let folds = 2.0 + share_of(detail) * 8.0
+    let flat_glare = glare(FLAT_FACING)
     let out = p.part(area)
     out.recolor_places(area) { _, x, y, own =>
         let i = soft.area.index(x, y)
@@ -148,13 +149,24 @@ fn Picture.plastic_wrap(p: Picture, area: Area, strength: f32, detail: f32, smoo
         let (nx, ny) = (luminance(across) * steep, luminance(down) * steep)
         let long = std.f32.sqrt(1.0 + nx * nx + ny * ny)
         let facing = std.num.max((0.35 * nx + 0.35 * ny + 0.87) / long, 0.0)
-        let flat: f32 = 0.87
-        let shine = std.f32.pow(facing, 24.0) * (1.0 - std.f32.pow(flat, 24.0) * 0.5) - std.f32.pow(flat, 24.0) * 0.5
-        let shade = std.num.min(facing / flat, 1.0)
+        let shine = glare(facing) * (1.0 - flat_glare * 0.5) - flat_glare * 0.5
+        let shade = std.num.min(facing / FLAT_FACING, 1.0)
         let c = times_rgb(own, 1.0 - (1.0 - shade) * 0.5 * share_of(strength))
         mix_rgb(c, [1.0; 3], unit(shine) * share_of(strength))
     }
     out
+}
+
+/// How much flat foil faces the light.
+priv const FLAT_FACING: f32 = 0.87
+
+/// To the power of 24.
+@inline(always)
+priv fn glare(facing: f32) -> f32 {
+    let cube = facing * facing * facing
+    let sixth = cube * cube
+    let twelfth = sixth * sixth
+    twelfth * twelfth
 }
 
 @derive(Copy, Eq, Show, std.Json)
