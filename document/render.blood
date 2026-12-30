@@ -311,10 +311,11 @@ priv fn Scene.needed(s: Scene, node: Node, area: paint.Area, steps: [FilterStep]
     if is_kept_inside && s.frame(node).reach is .Some(shown) && !shown.is_nothing() { s.on_screen(shown.grown(node.filter_spread())).grown(AROUND).common(out) } else { out }
 }
 
-/// Changes when anything about the node or what is in it does.
-priv fn Node.stamp(n: Node) -> u64 {
-    let out = n.revision.wrapping_mul(31).wrapping_add(n.id)
-    for child in n.children { out = out.wrapping_mul(1_000_003).wrapping_add(child.stamp()) }
+/// Changes when anything about the node or what is in it does. Revisions and ids are small numbers
+/// that often add up to the same, so they are mixed.
+fn Node.stamp(n: Node) -> u64 {
+    let out = std.hash.mix64(std.hash.mix64(n.revision) ^ n.id)
+    for child in n.children { out = std.hash.mix64(out ^ child.stamp()) }
     out
 }
 

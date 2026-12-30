@@ -194,3 +194,13 @@ test "a filter mask that moves alone shows" {
         check_change(d, 1.0, .Lift { id: 3, lift: .Some(shape.Matrix.moving(shape.at(20.5, 10.0))) })
     }
 }
+
+test "groups with other children look different" {
+    let d = Document.new(400, 300)
+    let _ = d.apply(.Insert { parent: 0, index: 0, node: Node { id: 1, content: .Group } })
+    let _ = d.apply(.Insert { parent: 1, index: 0, node: block(100, 0, 0, 20, RED) })
+    let before = d.nodes[0].stamp()
+    let _ = d.apply(.Remove { id: 100 })
+    let _ = d.apply(.Insert { parent: 1, index: 0, node: block(38, 0, 0, 20, BLUE) })
+    assert d.nodes[0].stamp() != before
+}
