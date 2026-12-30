@@ -70,6 +70,8 @@ pub enum Change {
     /// Adds, changes or removes where a filter shows.
     FilterMask { id: u64, mask_id: u64, mask: Option<LayerMask> }
     Tiles { id: u64, layer: Layer, tiles: Vec<paint.TileChange> }
+    /// The same in old steps, which wait for long.
+    PackedTiles { id: u64, layer: Layer, tiles: Vec<paint.PackedChange> }
     /// Moves pixels and a linked mask.
     Shift { id: u64, x: i64, y: i64 }
     /// Shows pixels and a linked mask transformed, until they are drawn again for good.
@@ -97,6 +99,8 @@ pub struct History {
     open: Option<Step> = .None
     /// How many steps were ever made, minus those undone, for whether the document was saved.
     pub position: u64 = 0
+    /// Whether `pack_history` has nothing to do until the next step.
+    is_packed: bool = true
 }
 
 priv const MAX_STEPS: u64 = 200
@@ -336,6 +340,7 @@ pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
             .Some(.FilterMask { id, mask_id, mask: move old })
         }
         .Tiles { id, layer, tiles } => d.swap_tiles(id, layer, move tiles)
+        .PackedTiles { id, layer, tiles } => d.swap_tiles(id, layer, [tile.unpacked() for tile in tiles])
         .Shift { id, x, y } => {
             d.damage.add(d.reach(id))
             let is_found = d.change_node(id) { mut node => node.shift(x, y); node.revision = turn }
@@ -579,6 +584,7 @@ pub fn Document.settle(mut d: Document) {
 
 priv fn History.push(mut h: History, move step: Step) {
     h.undone.clear()
+    h.is_packed = false
     h.done.push(move step)
     h.position += 1
     if h.done.len() > MAX_STEPS { let _ = h.done.try_remove(0) }
@@ -602,6 +608,7 @@ pub fn Document.redo(mut d: Document) -> bool {
 
 /// Makes the changes of a step in the opposite order, and returns the step that takes them back.
 priv fn Document.turn_back(mut d: Document, move step: Step) -> Step {
+    d.history.is_packed = false
     let Step { name, changes, .. } = move step
     let back: Vec<Change> = []
     while changes.try_pop() is .Some(change) { if d.apply(move change) is .Some(one) { back.push(move one) } }
@@ -623,9 +630,15 @@ pub fn History.names(h: History) -> (Option<str>, Option<str>) {
 }
 
 /// Goes back or forward until this many steps are done.
-pub fn Document.go_to(mut d: Document, count: u64) {
-    while d.history.done.len() > count { if !d.undo() { return } }
-    while d.history.done.len() < count { if !d.redo() { return } }
+pub fn Document.go_to(mut d: Document, count: u64) needs { std.tasks.Tasks } {
+    while d.history.done.len() > count {
+        unpack_last(mut d.history.done)
+        if !d.undo() { return }
+    }
+    while d.history.done.len() < count {
+        unpack_last(mut d.history.undone)
+        if !d.redo() { return }
+    }
 }
 
 /// All nodes from the top to the bottom, each with how deep it is.

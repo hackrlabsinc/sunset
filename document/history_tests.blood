@@ -1,0 +1,123 @@
+/// Packing the history must never change what undo and redo give.
+namespace document
+
+/// Every pixel of the first node and its mask, to compare.
+fn words_of(d: Document) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let .Some(node) = d.find(1) else { return out }
+    if node.content is .Pixels(pixels) { put_words(pixels.tiles, mut out) }
+    out.push(7)
+    if node.mask is .Some(mask) { put_words(mask.tiles, mut out) }
+    out
+}
+
+fn put_words(t: paint.Tiles, mut out: Vec<u16>) {
+    for row in -1..3i64 {
+        for column in -1..3i64 {
+            let .Some(tile) = t.get(paint.TileKey { column, row }) else { out.push(0); continue }
+            out.push(1)
+            for word in tile { out.push(word) }
+        }
+    }
+}
+
+fn dice_of(seed: u64) -> u64 { (seed % 1000003 * 7919 + 104729) % 1000003 }
+
+/// Paints noise somewhere, on the pixels or on the mask. Some of it makes new tiles, some removes them.
+fn scribble(mut d: Document, seed: u64) {
+    let dice = dice_of(seed)
+    let area = paint.Area { x: (dice % 700).to_i64() - 200, y: (dice / 700 % 600).to_i64() - 200, width: 20 + dice % 300, height: 20 + dice % 210 }
+    d.begin("Paint $seed")
+    for part in 0..2i64 {
+        let spot = area.moved(part * 40, part * 25)
+        d.edit_tiles(1, if dice % 3 == 0 { .Mask } else { .Content }, spot) { mut tiles, x, y, mut journal =>
+            let place = spot.moved(-x, -y)
+            if tiles.channels == 1 { tiles.write_mask(paint.Mask.filled(place, (dice % 97).to_f32() / 97.0), mut journal) } else {
+                let p = paint.Picture.clear(place)
+                if dice % 5 != 0 { for i in 0..place.pixels() * 4 { p.pixels[i] = if i % 4 == 3 { 1.0 } else { (dice_of(i + dice) % 256).to_f32() / 255.0 } } }
+                tiles.write(p, mut journal)
+                tiles.drop_empty(mut journal)
+            }
+        }
+    }
+    d.commit()
+}
+
+fn canvas() -> Document {
+    let d = Document.new(512, 512)
+    let node = block(1, 0, 0, 300, RED)
+    node.mask = .Some(LayerMask { tiles: paint.Tiles.mask(1.0) })
+    let _ = d.apply(.Insert { parent: 0, index: 0, node: move node })
+    d.reserve_ids()
+    d
+}
+
+test "undo and redo give the same pixels however the history is packed" {
+    provide { std.tasks.PoolTasks } {
+        let d = canvas()
+        let states: Vec<Vec<u16>> = [words_of(d)]
+        let (at, longest): (u64, u64) = (0, 0)
+        for turn in 0..160u64 {
+            let dice = dice_of(turn * 31 + 5)
+            match dice % 12 {
+                0 | 1 | 2 | 3 | 4 | 5 | 6 => {
+                    scribble(mut d, turn)
+                    states.truncate(at + 1)
+                    states.push(words_of(d))
+                    at = states.len() - 1
+                }
+                7 | 8 => { if d.undo() { at -= 1 } }
+                9 => { d.ready_history(); if d.redo() { at += 1 } }
+                10 => { if d.redo() { at += 1 } }
+                _ => { at = dice / 12 % states.len(); d.go_to(at) }
+            }
+            longest = std.num.max(longest, states.len())
+            // Often only a part gets done before the next step.
+            for _ in 0..dice / 11 % 4 { let _ = d.pack_history(1 + dice / 17 % 5) }
+            assert d.history.position == at && words_of(d) == states[at]
+        }
+        assert longest > 12
+        d.go_to(0)
+        assert words_of(d) == states[0]
+        while d.redo() { let _ = d.pack_history(2) }
+        assert words_of(d) == states[states.len() - 1]
+    }
+}
+
+test "packing makes old steps small and leaves the last ones" {
+    provide { std.tasks.PoolTasks } {
+        let d = canvas()
+        for i in 0..8u64 {
+            d.begin("Fill $i")
+            let area = paint.Area { width: 512, height: 512 }
+            d.edit_tiles(1, .Content, area) { mut tiles, _, _, mut journal => tiles.write(paint.Picture.filled(area, if i % 2 == 0 { RED } else { BLUE }), mut journal) }
+            d.commit()
+        }
+        let before = d.history.tile_bytes()
+        let count: u64 = 0
+        while d.can_pack_history() { let _ = d.pack_history(4); count += 1 }
+        assert count > 1 && d.history.tile_bytes() < before / 2
+        assert d.pack_history(4) == 0
+        let is_old = [for change in step.changes { if change is .PackedTiles { .. } { break true } } else { false } for step in d.history.done]
+        assert is_old == [true, true, true, true, true, false, false, false]
+        // Those that get close are ready before they are needed.
+        assert d.undo() && d.undo()
+        while d.can_pack_history() { let _ = d.pack_history(4) }
+        for change in d.history.done[4].changes { assert !(change is .PackedTiles { .. }) }
+        // A command that is still going on keeps its tiles.
+        d.begin("Open")
+        assert d.undo() && !d.is_open()
+    }
+}
+
+test "an open command waits with packing" {
+    provide { std.tasks.PoolTasks } {
+        let d = canvas()
+        for i in 0..6u64 { scribble(mut d, i) }
+        d.begin("Drag")
+        assert d.pack_history(100) == 0 && !d.history.is_packed
+        d.cancel()
+        while d.can_pack_history() { let _ = d.pack_history(100) }
+        assert d.history.is_packed
+    }
+}

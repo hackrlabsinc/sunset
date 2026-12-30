@@ -1,0 +1,74 @@
+/// Tiles as compressed bytes, for files and for old steps of the history.
+namespace paint
+
+/// How well tiles are compressed. Higher levels take longer and save little.
+priv const LEVEL: u8 = 1
+
+/// Each number becomes the difference from the one before it, which is mostly close to 0. High and
+/// low bytes are apart, since the high ones repeat more.
+pub fn pack_tile(words: [u16], channels: u64) -> Vec<u8> {
+    let row = SIDE * channels
+    let plain: Vec<u8> = Vec.filled(words.len() * 2, 0)
+    let to = plain.view_of_mut()
+    let at: u64 = 0
+    for y in 0..SIDE {
+        for channel in 0..channels {
+            let from = y * row + channel
+            let last: u16 = if y > 0 { words[from - row] } else { 0 }
+            for x in 0..SIDE {
+                let word = words[from + x * channels]
+                let change = word.wrapping_sub(last)
+                to[at + x] = (change >> 8).to_u8()
+                to[at + SIDE + x] = (change & 255).to_u8()
+                last = word
+            }
+            at += SIDE * 2
+        }
+    }
+    std.compress.deflate.deflate_level(plain, LEVEL)
+}
+
+/// None if the bytes don't make a whole tile.
+pub fn unpack_tile(bytes: [u8], channels: u64) -> Option<Vec<u16>> {
+    let row = SIDE * channels
+    let size = row * SIDE * 2
+    let .Ok(plain) = try std.compress.deflate.inflate_raw(bytes, size) else { return .None }
+    if plain.len() != size { return .None }
+    let from = plain.view_of()
+    let out: Vec<u16> = Vec.filled(size / 2, 0)
+    let words = out.view_of_mut()
+    let at: u64 = 0
+    for y in 0..SIDE {
+        for channel in 0..channels {
+            let to = y * row + channel
+            let last: u16 = if y > 0 { words[to - row] } else { 0 }
+            for x in 0..SIDE {
+                last = last.wrapping_add(from[at + x].to_u16() << 8 | from[at + SIDE + x].to_u16())
+                words[to + x * channels] = last
+            }
+            at += SIDE * 2
+        }
+    }
+    .Some(move out)
+}
+
+/// A `TileChange` that takes little memory.
+pub struct PackedChange { pub key: TileKey, channels: u64, bytes: Option<Vec<u8>> }
+
+pub fn TileChange.packed(c: TileChange) -> PackedChange {
+    let .Some(words) = c.tile else { return PackedChange { key: c.key, channels: 0, bytes: .None } }
+    let channels = words.len() / (SIDE * SIDE)
+    PackedChange { key: c.key, channels, bytes: .Some(pack_tile(words, channels)) }
+}
+
+/// The change as it was.
+pub fn PackedChange.unpacked(c: PackedChange) -> TileChange {
+    let .Some(bytes) = c.bytes else { return TileChange { key: c.key, tile: .None } }
+    let tile = unpack_tile(bytes, c.channels)
+    // Without the tile, undoing would erase what was there.
+    assert tile is .Some(_)
+    TileChange { key: c.key, tile: move tile }
+}
+
+/// How many bytes it takes.
+pub fn PackedChange.size(c: PackedChange) -> u64 { if c.bytes is .Some(bytes) { bytes.len() } else { 0 } }

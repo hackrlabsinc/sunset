@@ -1,0 +1,91 @@
+/// Packs the tiles in steps that are far from the next undo or redo. Each stroke keeps every tile that it
+/// touched, which adds up to gigabytes with large brushes.
+namespace document
+
+/// How many steps in each direction stay as they are, so that undo and redo don't have to wait.
+priv const READY_STEPS: u64 = 3
+
+/// Whether `pack_history` has something to do.
+pub fn Document.can_pack_history(d: Document) -> bool { !d.history.is_packed && !d.is_open() }
+
+/// Packs some tiles of old steps, and unpacks those that got close, `most` at once for calls between
+/// frames. Returns how many it did.
+pub fn Document.pack_history(mut d: Document, most: u64) -> u64 needs { std.tasks.Tasks } {
+    if !d.can_pack_history() { return 0 }
+    let left = most
+    pack_steps(mut d.history.done, mut left)
+    pack_steps(mut d.history.undone, mut left)
+    d.history.is_packed = left > 0
+    most - left
+}
+
+/// Unpacks the next steps to undo and redo with all threads, in case nothing was done between frames.
+pub fn Document.ready_history(mut d: Document) needs { std.tasks.Tasks } {
+    unpack_last(mut d.history.done)
+    unpack_last(mut d.history.undone)
+}
+
+/// How many bytes the tiles of all steps take.
+pub fn History.tile_bytes(h: History) -> u64 {
+    let sum: u64 = 0
+    for steps in [h.done.view_of(), h.undone.view_of()] {
+        for step in steps {
+            for change in step.changes {
+                match change {
+                    .Tiles { tiles, .. } => for one in tiles { if one.tile is .Some(words) { sum += words.len() * 2 } }
+                    .PackedTiles { tiles, .. } => for one in tiles { sum += one.size() }
+                    _ => {}
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// The last step is the next one to undo or redo. `left` is how many tiles may still be done.
+priv fn pack_steps(mut steps: Vec<Step>, mut left: u64) needs { std.tasks.Tasks } {
+    for i in 0..steps.len() {
+        if left == 0 { return }
+        let is_old = i + READY_STEPS < steps.len()
+        let is_right = for change in steps[i].changes { if is_old && change is .Tiles { .. } || !is_old && change is .PackedTiles { .. } { break false } } else { true }
+        if !is_right { steps[i].changes = with_tiles_packed(std.mem.take(mut steps[i].changes), is_old, mut left) }
+    }
+}
+
+priv fn unpack_last(mut steps: Vec<Step>) needs { std.tasks.Tasks } {
+    if steps.is_empty() { return }
+    let (last, all) = (steps.len() - 1, std.u64.MAX)
+    steps[last].changes = with_tiles_packed(std.mem.take(mut steps[last].changes), false, mut all)
+}
+
+/// Packs or unpacks tiles until `left` is 0. The tiles of one change don't depend on each other, so it
+/// can become several changes.
+priv fn with_tiles_packed(move changes: Vec<Change>, is_packed: bool, mut left: u64) -> Vec<Change> needs { std.tasks.Tasks } {
+    let out: Vec<Change> = []
+    for change in move changes {
+        if left == 0 { out.push(move change); continue }
+        match move change {
+            .Tiles { id, layer, tiles } if is_packed => {
+                let some = last_of(mut tiles, left)
+                left -= std.num.min(std.num.max(some.len(), 1), left)
+                out.push(.PackedTiles { id, layer, tiles: std.tasks.par_map_dynamic(some, 1) { one => one.packed() } })
+                if !tiles.is_empty() { out.push(.Tiles { id, layer, tiles: move tiles }) }
+            }
+            .PackedTiles { id, layer, tiles } if !is_packed => {
+                let some = last_of(mut tiles, left)
+                left -= std.num.min(std.num.max(some.len(), 1), left)
+                out.push(.Tiles { id, layer, tiles: std.tasks.par_map_dynamic(some, 1) { one => one.unpacked() } })
+                if !tiles.is_empty() { out.push(.PackedTiles { id, layer, tiles: move tiles }) }
+            }
+            other => out.push(move other)
+        }
+    }
+    out
+}
+
+/// Takes up to `count` items from the end.
+priv fn last_of<T>(mut items: Vec<T>, count: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    while out.len() < count && items.try_pop() is .Some(item) { out.push(move item) }
+    out
+}

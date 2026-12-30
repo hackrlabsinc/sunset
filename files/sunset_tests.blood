@@ -134,9 +134,9 @@ test "a saved document has a small picture of itself" {
 
 test "tiles survive packing, also with the largest steps" {
     let words: Vec<u16> = [if i % 3 == 0 { 65535 } else { (i * 7919 % 65536).to_u16() } for i in 0..paint.SIDE * paint.SIDE * 4]
-    let .Some(back) = unpack_tile(pack_tile(words, 4), 4) else { assert false; return }
+    let .Some(back) = paint.unpack_tile(paint.pack_tile(words, 4), 4) else { assert false; return }
     assert back == words
-    assert unpack_tile(pack_tile(words, 4), 1) is .None
+    assert paint.unpack_tile(paint.pack_tile(words, 4), 1) is .None
 }
 
 fn failure_of(bytes: [u8]) -> Option<Error> needs { std.tasks.Tasks } { match try load(bytes) { .Ok(_) => .None, .Err(e) => .Some(e) } }

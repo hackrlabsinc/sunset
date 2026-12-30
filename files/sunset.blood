@@ -190,7 +190,7 @@ priv fn pack_part(d: document.Document, part: Part) -> zip.Entry {
 priv fn pack_tiles(t: paint.Tiles, first: u64, mut bytes: Vec<u8>) {
     let keys = t.keys()
     for i in first..std.num.min(first + TILES_IN_ENTRY, keys.len()) {
-        let packed: Vec<u8> = if t.get(keys[i]) is .Some(tile) { pack_tile(tile.view_of(), t.channels) } else { [] }
+        let packed: Vec<u8> = if t.get(keys[i]) is .Some(tile) { paint.pack_tile(tile.view_of(), t.channels) } else { [] }
         bytes.push_u32_le(packed.len().to_u32())
         bytes.push_bytes(packed)
     }
@@ -360,7 +360,7 @@ priv fn unpack_part(archive: zip.Archive, list: SavedTiles, index: u64) -> Optio
     let first = index * TILES_IN_ENTRY
     for i in first..std.num.min(first + TILES_IN_ENTRY, list.keys.len() / 2) {
         let length = reader.u32_le()?
-        let tile = unpack_tile(reader.take(length.to_u64())?, list.channels)?
+        let tile = paint.unpack_tile(reader.take(length.to_u64())?, list.channels)?
         out.push(paint.TileChange { key: paint.TileKey { column: list.keys[i * 2], row: list.keys[i * 2 + 1] }, tile: .Some(move tile) })
     }
     .Some(move out)

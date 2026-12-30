@@ -186,8 +186,14 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
     app.cancel_drag()
     let picked = app.tabs[i].picked.clone()
     match command {
-        .Undo => if app.tabs[i].document.undo() { app.tools.pen = .None }
-        .Redo => { let _ = app.tabs[i].document.redo() }
+        .Undo => {
+            app.tabs[i].document.ready_history()
+            if app.tabs[i].document.undo() { app.tools.pen = .None }
+        }
+        .Redo => {
+            app.tabs[i].document.ready_history()
+            let _ = app.tabs[i].document.redo()
+        }
         .Duplicate => {
             app.tabs[i].document.begin("Duplicate")
             let ids = app.tabs[i].document.copy_in_place(picked)

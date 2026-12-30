@@ -119,7 +119,7 @@ priv fn KeptDocument.look_at(p: KeptDocument, d: document.Document, look: Look) 
     let .Some(tiles) = nth_tiles(d, mut left) else { return (0, []) }
     let .Some(tile) = tiles.get(look.key) else { return (0, []) }
     let mark = mark_of(tile.view_of())
-    (mark, if p.places.contains(mark) { [] } else { pack_tile(tile.view_of(), tiles.channels) })
+    (mark, if p.places.contains(mark) { [] } else { paint.pack_tile(tile.view_of(), tiles.channels) })
 }
 
 priv fn KeptDocument.make_index(mut p: KeptDocument, d: document.Document, sheets: [Sheet]) -> KeptIndex {
@@ -257,7 +257,7 @@ priv fn read_places(own: [u64], index: u64, list: SavedTiles, by_number: Map<u64
         let (at, length) = (own[i * 4 + 1], own[i * 4 + 2])
         let file = bytes[by_number.get_cloned(own[i * 4])?].view_of()
         if at > file.len() || length > file.len() - at { return .None }
-        let tile = unpack_tile(file[at..at + length], list.channels)?
+        let tile = paint.unpack_tile(file[at..at + length], list.channels)?
         out.push(paint.TileChange { key: paint.TileKey { column: list.keys[i * 2], row: list.keys[i * 2 + 1] }, tile: .Some(move tile) })
     }
     .Some(move out)

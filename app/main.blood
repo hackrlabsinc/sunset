@@ -94,5 +94,15 @@ pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.Wind
     let i = app.current
     let has_more = app.tabs[i].prepare_tiles(mut window)
     let has_moved = app.update_typed()
-    has_more || has_moved
+    if has_more || has_moved { return true }
+    // Old steps of the history get smaller while nothing else happens.
+    if !(app.tools.drag is .None) || app.operation is .Some(_) || !app.tabs[i].document.can_pack_history() { return false }
+    let count = app.tabs[i].document.pack_history(PACKED_AT_ONCE)
+    if app.tabs[i].document.can_pack_history() { return true }
+    // The app keeps the memory of the tiles otherwise.
+    if count > 0 { files.Native.trim() }
+    false
 }
+
+/// How many tiles of the history are packed between two frames, which takes one or two milliseconds.
+priv const PACKED_AT_ONCE: u64 = 16
