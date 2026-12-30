@@ -1,0 +1,596 @@
+/// Saves documents as SVG files that stay easy to read and to change.
+namespace files
+
+/// How to write an SVG file.
+@derive(Eq, Show, std.Json)
+pub struct SvgOptions {
+    /// Whether letters become paths, so that they look the same without the font.
+    pub has_outlines: bool = false
+    /// Digits after the point.
+    pub decimals: u64 = 3
+    /// The color behind everything.
+    pub background: Option<paint.Color> = .None
+    /// How many pixels in each direction stand for one of the document, where something has to
+    /// become pixels.
+    pub detail: f64 = 2.0
+}
+
+/// What was written so far. Gradients and masks come first in the file, so they are apart.
+priv struct SvgWriter {
+    body: str = ""
+    shared: str = ""
+    depth: u64 = 1
+    count: u64 = 0
+    ids: Map<str, bool> = Map.new()
+    options: SvgOptions
+    page: shape.Bounds
+}
+
+/// The document as an SVG file. What the format doesn't have, such as adjustments, becomes pixels.
+pub fn export_svg(d: document.Document, options: SvgOptions) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } { export_svg_part(d, d.bounds(), options) }
+
+/// A part of the document, such as an artboard.
+pub fn export_svg_part(d: document.Document, bounds: shape.Bounds, options: SvgOptions) -> Vec<u8> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let w = SvgWriter { options: options.clone(), page: bounds }
+    if options.background is .Some(color) { w.line("<rect${w.box(bounds)}${paint_text("fill", color, 1.0)}/>") }
+    w.nodes(d, d.nodes)
+    let sides = "width=\"${w.number(bounds.width())}\" height=\"${w.number(bounds.height())}\""
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" $sides viewBox=\"${w.number(bounds.left)} ${w.number(bounds.top)} ${w.number(bounds.width())} ${w.number(bounds.height())}\">\n"
+    if !w.shared.is_empty() { out.push("  <defs>\n${w.shared}  </defs>\n") }
+    out.push(w.body)
+    out.push("</svg>\n")
+    std.bytes.of_str(out)
+}
+
+priv fn SvgWriter.number(w: SvgWriter, x: f64) -> str { short_number(x, w.options.decimals) }
+
+priv fn SvgWriter.box(w: SvgWriter, b: shape.Bounds) -> str { " x=\"${w.number(b.left)}\" y=\"${w.number(b.top)}\" width=\"${w.number(b.width())}\" height=\"${w.number(b.height())}\"" }
+
+priv fn SvgWriter.line(mut w: SvgWriter, text: str) {
+    for _ in 0..w.depth { w.body.push("  ") }
+    w.body.push(text)
+    w.body.push("\n")
+}
+
+/// Something for others to use. `make` gets its id.
+priv fn SvgWriter.share(mut w: SvgWriter, kind: str) -> str {
+    w.count += 1
+    let id = "$kind${w.count}"
+    while w.ids.contains(id) { w.count += 1; id = "$kind${w.count}" }
+    w.ids.insert(id.clone(), true)
+    id
+}
+
+priv fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out, text)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn share_text(x: f32) -> str { short_number(x.to_f64(), 4) }
+
+/// An attribute for a color, and one for its opacity if it has any.
+priv fn paint_text(name: str, color: paint.Color, opacity: f32) -> str {
+    let share = color.a * opacity
+    let out = " $name=\"${hex_color(color)}\""
+    if share < 1.0 { out.push(" $name-opacity=\"${share_text(share)}\"") }
+    out
+}
+
+fn hex_color(color: paint.Color) -> str {
+    let out = "#"
+    let rgb = color.rgb()
+    for i in 0..6u32 { out.push_scalar(std.enc.hex_digit_lower((rgb >> (20 - i * 4) & 15).to_u64()).to_u32()) }
+    out
+}
+
+/// Letters, digits and lines from the name, and a number if there already is one like it.
+priv fn SvgWriter.id_of(mut w: SvgWriter, name: str) -> str {
+    let clean = ""
+    for c in name.chars() {
+        let is_plain = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_')
+        if is_plain || c >= 192 { clean.push_scalar(c) } else if !clean.is_empty() && !clean.ends_with("-") { clean.push("-") }
+    }
+    clean = clean.trim_matches("-")
+    if clean.is_empty() || !(std.text.is_ascii_alpha(clean.byte(0)) || clean.byte(0) >= 128) { clean = "layer-$clean".trim_matches("-") }
+    let out = clean.clone()
+    let count: u64 = 2
+    while w.ids.contains(out) { out = "$clean-$count"; count += 1 }
+    w.ids.insert(out.clone(), true)
+    out
+}
+
+/// Whether the look of a node depends on what is below it in a way that SVG doesn't have.
+priv fn needs_pixels_below(node: document.Node) -> bool {
+    if !node.props.is_visible { return false }
+    if node.content is .Adjustment(_) { return true }
+    if node.props.blend != .Normal && node.props.blend != .PassThrough && blend_name(node.props.blend) is .None { return true }
+    if !node.is_group() || node.props.blend != .PassThrough { return false }
+    let is_faded = node.props.opacity < 1.0 || node.props.fill < 1.0 || node.mask is .Some(_) || node.props.vector_mask is .Some(_) || !node.props.effects.is_empty()
+    node.children.any { child => needs_pixels_below(child) || (is_faded && has_blends(child)) }
+}
+
+priv fn has_blends(node: document.Node) -> bool { (node.props.blend != .Normal && node.props.blend != .PassThrough) || node.children.any { child => has_blends(child) } }
+
+/// Writes nodes from the bottom to the top. If one needs the pixels below it, all up to it become
+/// one picture.
+priv fn SvgWriter.nodes(mut w: SvgWriter, d: document.Document, nodes: [document.Node]) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let start: u64 = 0
+    for i in 0..nodes.len() { if !nodes[i].props.is_clipped && needs_pixels_below(nodes[i]) { start = i + 1 } }
+    while start > 0 && start < nodes.len() && nodes[start].props.is_clipped { start += 1 }
+    if start > 0 { w.picture(with_nodes(d, nodes[0..start].to_vec()), "") }
+    while start < nodes.len() {
+        let end = start + 1
+        while end < nodes.len() && nodes[end].props.is_clipped { end += 1 }
+        w.node(d, nodes[start], nodes[start + 1..end])
+        start = end
+    }
+}
+
+fn with_nodes(d: document.Document, move nodes: Vec<document.Node>) -> document.Document {
+    document.Document { name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, patterns: d.patterns.clone(), nodes: move nodes }
+}
+
+/// Draws a document, and writes the part of the page that shows anything.
+priv fn SvgWriter.picture(mut w: SvgWriter, d: document.Document, attributes: str) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let reach = shape.Bounds.nothing()
+    for node in d.nodes { reach = reach.with(node.reach() ?? w.page) }
+    let used = draw_preview_of(d, reach.common(w.page))
+    if used.is_empty() { return }
+    let bounds = used.bounds()
+    let detail = if w.options.detail > 0.0 { w.options.detail } else { 1.0 }
+    let area = scaled_area(bounds, detail)
+    w.line("<image${w.box(bounds)}$attributes href=\"${png_address(document.render_part(d, area, detail))}\"/>")
+}
+
+priv fn png_address(p: paint.Picture) -> str needs { Native, std.tasks.Tasks } {
+    let bytes = write_png(flatten(p, false, .None), 72.0)
+    let out = "data:image/png;base64,"
+    std.enc.push_base64(mut out, bytes, bytes.len(), .Standard)
+    out
+}
+
+/// Whether a shadow can be a filter.
+priv fn plain_shadow(node: document.Node) -> Option<document.Shadow> {
+    let e = node.props.effects.clone()
+    if e.drop_shadows.len() != 1 { return .None }
+    let shadow = e.drop_shadows[0].clone()
+    if (document.Effects { drop_shadows: [shadow.clone()] }) != e || shadow.spread > 0.0 || !shadow.is_on || node.props.fill < 1.0 { return .None }
+    let is_black = shadow.color.r == 0.0 && shadow.color.g == 0.0 && shadow.color.b == 0.0
+    if shadow.blend == .Normal || (shadow.blend == .Multiply && is_black) { .Some(shadow) } else { .None }
+}
+
+/// Whether the node itself has a form in SVG, without what is in it.
+priv fn is_plain(node: document.Node) -> bool {
+    if !node.props.effects.is_empty() && plain_shadow(node) is .None { return false }
+    for live in node.props.filters { if live.is_on && (live.opacity != 1.0 || live.blend != .Normal || !(live.filter is .GaussianBlur { .. })) { return false } }
+    if node.mask is .Some(mask) && mask.lift is .Some(_) { return false }
+    match node.content {
+        .Pixels(pixels) => pixels.lift is .None
+        .Shape(drawing) => drawing.marks.all { mark => has_svg_ink(mark.ink) && (mark.blend == .Normal || blend_name(mark.blend) is .Some(_)) }
+        .Text(text) => text.marks.all { mark => has_svg_ink(mark.ink) && (mark.blend == .Normal || blend_name(mark.blend) is .Some(_)) }
+        .Fill(ink) => has_svg_ink(ink)
+        _ => true
+    }
+}
+
+priv fn has_svg_ink(ink: document.Ink) -> bool { if ink is .Gradient(g) { g.kind != .Angle && g.kind != .Diamond } else { true } }
+
+/// Writes a node and those that are clipped to it.
+priv fn SvgWriter.node(mut w: SvgWriter, d: document.Document, node: document.Node, clipped: [document.Node]) needs { Native, lettering.Native, std.tasks.Tasks } {
+    if node.content is .Adjustment(_) { return }
+    let names = " id=\"${w.id_of(node.props.name)}\""
+    if !node.props.name.is_empty() && names != " id=\"${node.props.name}\"" { names.push(" data-name=\"${escaped(node.props.name)}\"") }
+    if !node.props.is_visible { names.push(" display=\"none\"") }
+    let blend = node.props.blend
+    if blend != .Normal && blend != .PassThrough && blend_name(blend) is .Some(name) { names.push(" style=\"mix-blend-mode:$name\"") }
+    let edge: Option<shape.Path> = .None
+    if !clipped.is_empty() { edge = clip_edge(node) }
+    let is_whole = clipped.is_empty() || (edge is .Some(_) && clipped.all { other => !needs_pixels_below(other) })
+    if !is_plain(node) || !is_whole {
+        // The picture has everything but the blend mode.
+        let alone = node.clone_visible()
+        let all: Vec<document.Node> = [move alone]
+        for other in clipped { all.push(other.clone()) }
+        return w.picture(with_nodes(d, move all), names)
+    }
+    if node.props.blend == .Normal && node.is_group() && (node.children.any { child => has_blends(child) }) && node.props.opacity * node.props.fill == 1.0 { names.push(" isolation=\"isolate\"") }
+    let outer = if node.props.opacity * node.props.fill < 1.0 { " opacity=\"${share_text(node.props.opacity * node.props.fill)}\"" } else { "" }
+    let inner = ""
+    let blur: f32 = 0.0
+    // Two blurs after each other are one with the length of both as sides.
+    for live in node.props.filters { if live.is_on && live.filter is .GaussianBlur { radius } { blur = std.f32.sqrt(blur * blur + radius * radius) } }
+    let around = (node.reach() ?? w.page).grown(8.0)
+    if blur > 0.0 {
+        let id = w.share("blur")
+        w.shared.push("    <filter id=\"$id\" filterUnits=\"userSpaceOnUse\"${w.box(around)} color-interpolation-filters=\"sRGB\"><feGaussianBlur stdDeviation=\"${share_text(blur)}\"/></filter>\n")
+        inner.push(" filter=\"url(#$id)\"")
+    }
+    if node.props.vector_mask is .Some(mask) && mask.is_on { inner.push(w.vector_mask(mask)) }
+    if node.mask is .Some(mask) && mask.is_on {
+        let value = w.pixel_mask(mask)
+        // An element has only one mask.
+        if inner.contains(" mask=") { outer.push(value) } else { inner.push(value) }
+    }
+    if plain_shadow(node) is .Some(shadow) {
+        let id = w.share("shadow")
+        let turn = shadow.angle.to_f64() * std.f64.PI / 180.0
+        let by = shape.at(-std.f64.cos(turn), std.f64.sin(turn)).times(shadow.distance.to_f64())
+        let numbers = "dx=\"${w.number(by.x)}\" dy=\"${w.number(by.y)}\" stdDeviation=\"${share_text(shadow.size * 0.5)}\""
+        w.shared.push("    <filter id=\"$id\" filterUnits=\"userSpaceOnUse\"${w.box(around)} color-interpolation-filters=\"sRGB\"><feDropShadow $numbers${paint_text("flood", shadow.color, shadow.opacity).replace("flood=", "flood-color=")}/></filter>\n")
+        outer.push(" filter=\"url(#$id)\"")
+    }
+    let is_double = !inner.is_empty() && (outer.contains(" filter=") || outer.contains(" mask="))
+    let attributes = if is_double { inner.clone() } else { "$names$outer$inner" }
+    if is_double { w.line("<g$names$outer>"); w.depth += 1 }
+    if clipped.is_empty() { w.content(d, node, attributes) } else {
+        w.line("<g$attributes>")
+        w.depth += 1
+        w.content(d, node, "")
+        let id = w.share("clip")
+        w.shared.push("    <clipPath id=\"$id\"><path d=\"${path_to_data(edge ?? shape.Path {}, w.options.decimals)}\"/></clipPath>\n")
+        w.line("<g clip-path=\"url(#$id)\">")
+        w.depth += 1
+        w.nodes(d, clipped)
+        w.depth -= 1
+        w.line("</g>")
+        w.depth -= 1
+        w.line("</g>")
+    }
+    if is_double { w.depth -= 1; w.line("</g>") }
+}
+
+priv fn document.Node.clone_visible(n: document.Node) -> document.Node {
+    let out = n.clone()
+    out.props.is_visible = true
+    out.props.is_clipped = false
+    if out.props.blend != .PassThrough { out.props.blend = .Normal }
+    out
+}
+
+/// What a node covers, if it is all there and nothing around the path shows.
+priv fn clip_edge(node: document.Node) -> Option<shape.Path> needs { lettering.Native } {
+    if !node.props.effects.is_empty() || !node.props.filters.is_empty() { return .None }
+    match node.content {
+        .Shape(drawing) => { if drawing.marks.len() != 1 || drawing.marks[0].opacity < 1.0 || !(drawing.marks[0].kind is .Fill) || !is_solid(drawing.marks[0].ink) { return .None } }
+        .Text(text) => { if !text.marks.is_empty() || (text.runs.any { run => run.style.color.a < 1.0 }) { return .None } }
+        _ => return .None
+    }
+    let out = shape.Path {}
+    add_outlines(node, mut out)
+    .Some(move out)
+}
+
+priv fn is_solid(ink: document.Ink) -> bool {
+    match ink { .Solid(color) => color.a == 1.0, .Gradient(g) => g.stops.all { stop => stop.color.a == 1.0 }, _ => false }
+}
+
+priv fn SvgWriter.vector_mask(mut w: SvgWriter, mask: document.VectorMask) -> str {
+    let data = path_to_data(mask.path, w.options.decimals)
+    if mask.feather <= 0.0 {
+        let id = w.share("clip")
+        // The page with a hole.
+        let rest = if mask.is_inverted { "$data${path_to_data(shape.rectangle(w.page.grown(1000.0)), 0)}" } else { data }
+        w.shared.push("    <clipPath id=\"$id\"><path d=\"$rest\"${if mask.is_inverted { " clip-rule=\"evenodd\"" } else { "" }}/></clipPath>\n")
+        return " clip-path=\"url(#$id)\""
+    }
+    let (id, soft) = (w.share("mask"), w.share("blur"))
+    let area = w.box(w.page.grown(1.0))
+    let colors = if mask.is_inverted { ("#fff", "#000") } else { ("#000", "#fff") }
+    w.shared.push("    <filter id=\"$soft\" filterUnits=\"userSpaceOnUse\"${w.box(w.page.grown(mask.feather.to_f64() * 3.0 + 1.0))} color-interpolation-filters=\"sRGB\"><feGaussianBlur stdDeviation=\"${share_text(mask.feather)}\"/></filter>\n")
+    w.shared.push("    <mask id=\"$id\" maskUnits=\"userSpaceOnUse\"$area><rect$area fill=\"${colors.0}\"/><path d=\"$data\" fill=\"${colors.1}\" filter=\"url(#$soft)\"/></mask>\n")
+    " mask=\"url(#$id)\""
+}
+
+/// The values that hide a node, as they are after density and feather.
+fn mask_values(mask: document.LayerMask, area: paint.Area) -> paint.Mask {
+    let reach = paint.blur_reach(mask.feather)
+    let out = mask.tiles.read_mask(area.grown(reach).moved(-mask.x, -mask.y))
+    out.area = area.grown(reach)
+    if reach > 0 { out.blur(mask.feather); out = out.part(area) }
+    if mask.density < 1.0 { for value in mut out.values { value = 1.0 - (1.0 - value) * mask.density } }
+    out
+}
+
+priv fn SvgWriter.pixel_mask(mut w: SvgWriter, mask: document.LayerMask) -> str needs { Native, std.tasks.Tasks } {
+    let area = paint.Area.of_bounds(w.page)
+    let values = mask_values(mask, area)
+    let picture = paint.Picture.clear(area)
+    for i in 0..values.values.len() { for k in 0..4u64 { picture.pixels[i * 4 + k] = if k == 3 { 1.0 } else { values.values[i] } } }
+    let id = w.share("mask")
+    let box = w.box(area.bounds())
+    w.shared.push("    <mask id=\"$id\" maskUnits=\"userSpaceOnUse\"$box><image$box href=\"${png_address(picture)}\"/></mask>\n")
+    " mask=\"url(#$id)\""
+}
+
+priv fn matrix_text(m: shape.Matrix, decimals: u64) -> str {
+    if m == (shape.Matrix {}) { return "" }
+    let (x, y) = (short_number(m.e, decimals), short_number(m.f, decimals))
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 { return " transform=\"translate($x $y)\"" }
+    " transform=\"matrix(${short_number(m.a, 6)} ${short_number(m.b, 6)} ${short_number(m.c, 6)} ${short_number(m.d, 6)} $x $y)\""
+}
+
+priv fn SvgWriter.content(mut w: SvgWriter, d: document.Document, node: document.Node, attributes: str) needs { Native, lettering.Native, std.tasks.Tasks } {
+    match node.content {
+        .Group => {
+            w.line("<g$attributes>")
+            w.depth += 1
+            w.nodes(d, node.children)
+            w.depth -= 1
+            w.line("</g>")
+        }
+        .Shape(drawing) => w.drawing(d, drawing, attributes)
+        .Text(text) => { if w.options.has_outlines || !is_plain_text(text) { w.letters(d, text, attributes) } else { w.text(text, attributes) } }
+        .Fill(ink) => {
+            let value = w.ink(d, "fill", ink, d.bounds(), 1.0)
+            if !value.is_empty() { w.line("<rect${w.box(d.bounds())}$value$attributes/>") }
+        }
+        .Pixels(pixels) => {
+            let area = pixels.tiles.used_area()
+            if area.is_empty() { return }
+            w.line("<image${w.box(area.moved(pixels.x, pixels.y).bounds())}$attributes href=\"${png_address(pixels.tiles.read(area))}\"/>")
+        }
+        .Placed(placed) => {
+            // The mask of an element is in its own space, so the transform goes on one inside.
+            let picture = document.render_all(placed.source.view())
+            let image = "<image width=\"${placed.source.view().width}\" height=\"${placed.source.view().height}\"${matrix_text(placed.matrix, w.options.decimals)}"
+            if attributes.contains("url(#") {
+                w.line("<g$attributes>$image href=\"${png_address(picture)}\"/></g>")
+            } else { w.line("$image$attributes href=\"${png_address(picture)}\"/>") }
+        }
+        .Adjustment(_) => {}
+    }
+}
+
+/// An attribute with the ink, or nothing if it doesn't draw. `bounds` are what its shares are of.
+priv fn SvgWriter.ink(mut w: SvgWriter, d: document.Document, name: str, ink: document.Ink, bounds: shape.Bounds, opacity: f32) -> str needs { Native, std.tasks.Tasks } {
+    let share = if opacity < 1.0 { " $name-opacity=\"${share_text(opacity)}\"" } else { "" }
+    match ink {
+        .None => ""
+        .Solid(color) => paint_text(name, color, opacity)
+        .Gradient(gradient) => {
+            let whole = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), bounds)
+            let g = plain_gradient(gradient)
+            let (from, to) = (whole.apply(g.from), whole.apply(g.to))
+            let id = w.share("gradient")
+            let kind = if g.kind == .Radial { "radialGradient" } else { "linearGradient" }
+            let place = if g.kind == .Radial { "cx=\"${w.number(from.x)}\" cy=\"${w.number(from.y)}\" r=\"${w.number(from.distance(to))}\"" } else {
+                "x1=\"${w.number(from.x)}\" y1=\"${w.number(from.y)}\" x2=\"${w.number(to.x)}\" y2=\"${w.number(to.y)}\""
+            }
+            w.shared.push("    <$kind id=\"$id\" gradientUnits=\"userSpaceOnUse\" $place>\n")
+            for stop in g.stops { w.shared.push("      <stop offset=\"${share_text(stop.at)}\"${paint_text("stop", stop.color, 1.0).replace("stop=", "stop-color=")}/>\n") }
+            w.shared.push("    </$kind>\n")
+            " $name=\"url(#$id)\"$share"
+        }
+        .Pattern { id: pattern, scale, angle } => {
+            for known in d.patterns {
+                if known.id != pattern { continue }
+                let id = w.share("pattern")
+                let size = "width=\"${known.width}\" height=\"${known.height}\""
+                let picture = known.tiles.read(paint.Area { width: known.width, height: known.height })
+                let matrix = shape.Matrix.scaling(scale, scale).then(shape.Matrix.turning(angle * std.f64.PI / 180.0))
+                w.shared.push("    <pattern id=\"$id\" patternUnits=\"userSpaceOnUse\" $size${matrix_text(matrix, 6).replace(" transform=", " patternTransform=")}><image $size href=\"${png_address(picture)}\"/></pattern>\n")
+                return " $name=\"url(#$id)\"$share"
+            }
+            ""
+        }
+    }
+}
+
+/// The same linear or radial gradient with all colors in order and mixed evenly.
+fn plain_gradient(g: paint.Gradient) -> paint.Gradient {
+    let stops: Vec<paint.Stop> = []
+    for i in 0..g.stops.len() {
+        let stop = g.stops[i]
+        stops.push(paint.Stop { at: stop.at, color: stop.color })
+        if i + 1 < g.stops.len() && std.f32.abs(stop.middle - 0.5) > 0.001 {
+            let next = g.stops[i + 1]
+            stops.push(paint.Stop { at: stop.at + (next.at - stop.at) * stop.middle, color: stop.color.mix(next.color, 0.5) })
+        }
+    }
+    if g.is_reversed { stops = [paint.Stop { at: 1.0 - stops[stops.len() - 1 - i].at, color: stops[stops.len() - 1 - i].color } for i in 0..stops.len()] }
+    if g.kind != .Reflected { return paint.Gradient { kind: g.kind, stops: move stops, from: g.from, to: g.to } }
+    // One that goes both ways from its start is a line that is twice as long.
+    let both: Vec<paint.Stop> = [paint.Stop { at: 0.5 - stops[stops.len() - 1 - i].at * 0.5, color: stops[stops.len() - 1 - i].color } for i in 0..stops.len()]
+    for stop in stops { both.push(paint.Stop { at: 0.5 + stop.at * 0.5, color: stop.color }) }
+    paint.Gradient { stops: move both, from: g.from.times(2.0).minus(g.to), to: g.to }
+}
+
+/// Whether the strokes of SVG can do it.
+fn is_plain_stroke(s: shape.Stroke) -> bool { s.start == .None && s.end == .None && s.profile.is_empty() }
+
+priv fn SvgWriter.stroke_text(w: SvgWriter, s: shape.Stroke, by: f64) -> str {
+    let out = " stroke-width=\"${w.number(s.width * by)}\""
+    if s.cap != .Butt { out.push(if s.cap == .Round { " stroke-linecap=\"round\"" } else { " stroke-linecap=\"square\"" }) }
+    if s.join != .Miter { out.push(if s.join == .Round { " stroke-linejoin=\"round\"" } else { " stroke-linejoin=\"bevel\"" }) }
+    if s.join == .Miter && s.miter_limit != 4.0 { out.push(" stroke-miterlimit=\"${w.number(s.miter_limit)}\"") }
+    if !s.dashes.is_empty() {
+        out.push(" stroke-dasharray=\"")
+        for i in 0..s.dashes.len() { if i > 0 { out.push(" ") }; out.push(w.number(s.dashes[i])) }
+        out.push("\"")
+        if s.dash_offset != 0.0 { out.push(" stroke-dashoffset=\"${w.number(s.dash_offset)}\"") }
+    }
+    out
+}
+
+/// The element for a path, or for the basic shape that it is, without its end.
+priv fn SvgWriter.outline(w: SvgWriter, drawing: document.Drawing) -> str {
+    match drawing.live {
+        .Rectangle { bounds, radii, matrix } => {
+            let is_even = radii.all { radius => radius == radii[0] }
+            if matrix.b == 0.0 && matrix.c == 0.0 && matrix.a > 0.0 && matrix.d > 0.0 && is_even && (radii[0] == 0.0 || std.f64.abs(matrix.a - matrix.d) < 0.000001) {
+                let radius = std.num.min(radii[0], std.num.min(bounds.width(), bounds.height()) * 0.5) * matrix.a
+                return "<rect${w.box(matrix.apply_bounds(bounds))}${if radius > 0.0 { " rx=\"${w.number(radius)}\"" } else { "" }}"
+            }
+        }
+        .Ellipse { bounds, matrix } => {
+            if matrix.b == 0.0 && matrix.c == 0.0 {
+                let b = matrix.apply_bounds(bounds)
+                let (center, rx, ry) = (b.center(), b.width() * 0.5, b.height() * 0.5)
+                let place = "cx=\"${w.number(center.x)}\" cy=\"${w.number(center.y)}\""
+                return if std.f64.abs(rx - ry) < 0.000001 { "<circle $place r=\"${w.number(rx)}\"" } else { "<ellipse $place rx=\"${w.number(rx)}\" ry=\"${w.number(ry)}\"" }
+            }
+        }
+        _ => {}
+    }
+    "<path d=\"${path_to_data(drawing.path, w.options.decimals)}\"${if drawing.rule == .EvenOdd { " fill-rule=\"evenodd\"" } else { "" }}"
+}
+
+priv fn SvgWriter.drawing(mut w: SvgWriter, d: document.Document, drawing: document.Drawing, attributes: str) needs { Native, std.tasks.Tasks } {
+    let shown: Vec<document.Mark> = [mark.clone() for mark in drawing.marks if mark.is_visible && mark.ink != .None]
+    let bounds = drawing.path.bounds()
+    let outline = w.outline(drawing)
+    if shown.is_empty() { return w.line("$outline fill=\"none\"$attributes/>") }
+    // Most shapes have a fill, a stroke, or both in this order, which fit on one element.
+    let is_simple = shown.len() <= 2 && shown.all { mark => mark.blend == .Normal && (if mark.kind is .Stroke(s) { is_plain_stroke(s) && (s.side == .Center || !is_closed(drawing.path)) } else { true }) }
+    if is_simple && (shown.len() == 1 || (shown[0].kind is .Fill && !(shown[1].kind is .Fill))) {
+        let text = outline
+        if !(shown[0].kind is .Fill) { text.push(" fill=\"none\"") }
+        for mark in shown {
+            if mark.kind is .Stroke(s) { text.push(w.ink(d, "stroke", mark.ink, bounds.grown(s.width * 0.5), mark.opacity)); text.push(w.stroke_text(s, 1.0)) } else { text.push(w.ink(d, "fill", mark.ink, bounds, mark.opacity)) }
+        }
+        return w.line("$text$attributes/>")
+    }
+    w.line("<g$attributes>")
+    w.depth += 1
+    for mark in shown {
+        let blend = if mark.blend != .Normal && blend_name(mark.blend) is .Some(name) { " style=\"mix-blend-mode:$name\"" } else { "" }
+        let .Stroke(s) = mark.kind else { w.line("$outline${w.ink(d, "fill", mark.ink, bounds, mark.opacity)}$blend/>"); continue }
+        let around = bounds.grown(s.width * 0.5)
+        let has_side = s.side != .Center && is_closed(drawing.path)
+        let by = if has_side { 2.0 } else { 1.0 }
+        let clip = if has_side { w.vector_mask(document.VectorMask { path: as_union(drawing.path, drawing.rule), is_inverted: s.side == .Outside }) } else { "" }
+        if is_plain_stroke(s) { w.line("$outline fill=\"none\"${w.ink(d, "stroke", mark.ink, around, mark.opacity)}${w.stroke_text(s, by)}$clip$blend/>"); continue }
+        let path = path_of_lines(shape.Stroke { width: s.width * by, ..s.clone() }.outline(drawing.path.flatten(shape.Matrix {}, 0.05), 0.05))
+        w.line("<path d=\"${path_to_data(path, w.options.decimals)}\"${w.ink(d, "fill", mark.ink, around, mark.opacity)}$clip$blend/>")
+    }
+    w.depth -= 1
+    w.line("</g>")
+}
+
+fn is_closed(path: shape.Path) -> bool { !path.contours.is_empty() && path.contours.all { contour => contour.is_closed } }
+
+fn path_of_lines(lines: [shape.Polyline]) -> shape.Path {
+    let out = shape.Path {}
+    for line in lines { if line.points.len() > 1 { out.contours.push(shape.Contour { anchors: [shape.Anchor.corner(point) for point in line.points], is_closed: line.is_closed }) } }
+    out
+}
+
+/// The letters of a text as drawings, from the bottom to the top.
+fn text_drawings(text: document.Text) -> Vec<document.Drawing> needs { lettering.Native } {
+    let laid = text.layout()
+    let out: Vec<document.Drawing> = []
+    let every = shape.Path {}
+    for run in 0..text.runs.len() {
+        let path = shape.Path {}
+        for glyph in laid.glyphs { if glyph.run == run { path.append(glyph.path.transformed(text.matrix)) } }
+        if path.is_empty() { continue }
+        if !text.marks.is_empty() { every.append(path.clone()) }
+        if text.runs[run].style.color.a > 0.0 { out.push(document.Drawing { path: move path, marks: [document.Mark.fill(text.runs[run].style.color)] }) }
+    }
+    if text.marks.is_empty() || every.is_empty() { return out }
+    let marks = text.marks.clone()
+    let bounds = every.bounds()
+    let whole = text.matrix.apply_bounds(text.extent)
+    for mark in mut marks {
+        if mark.kind.clone() is .Stroke(s) { mark.kind = .Stroke(s.scaled(text.matrix.scale())) }
+        // The inks of texts are for their lines, and not only for what the letters cover.
+        if mark.ink.clone() is .Gradient(g) {
+            let back = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), whole).then(shape.Matrix.fitting(bounds, shape.Bounds.of(0.0, 0.0, 1.0, 1.0)))
+            mark.ink = .Gradient(paint.Gradient { from: back.apply(g.from), to: back.apply(g.to), ..g })
+        }
+    }
+    out.push(document.Drawing { path: move every, marks: move marks })
+    out
+}
+
+priv fn SvgWriter.letters(mut w: SvgWriter, d: document.Document, text: document.Text, attributes: str) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let drawings = text_drawings(text)
+    if drawings.len() == 1 { return w.drawing(d, drawings[0], "$attributes aria-label=\"${escaped(text.text)}\"") }
+    w.line("<g$attributes aria-label=\"${escaped(text.text)}\">")
+    w.depth += 1
+    for drawing in drawings { w.drawing(d, drawing, "") }
+    w.depth -= 1
+    w.line("</g>")
+}
+
+/// Whether `text` elements can do it: at most one stroke with a color.
+priv fn is_plain_text(text: document.Text) -> bool {
+    let shown = text.marks.count { mark => mark.is_visible && mark.ink != .None }
+    shown == 0 || (shown == 1 && text.marks.all { mark => if mark.kind is .Stroke(s) { mark.ink is .Solid(_) && mark.blend == .Normal && s.side == .Center && is_plain_stroke(s) } else { mark.ink == .None } })
+}
+
+priv fn font_text(style: document.TextStyle) -> str {
+    let font = style.font.clone()
+    let out = " font-family=\"${escaped(font.face.family)}\" font-size=\"${short_number(font.size, 4)}\""
+    if font.face.weight != 400 { out.push(" font-weight=\"${font.face.weight}\"") }
+    if font.face.is_italic { out.push(" font-style=\"italic\"") }
+    if font.tracking != 0.0 { out.push(" letter-spacing=\"${short_number(font.tracking * font.size / 1000.0, 4)}\"") }
+    if style.is_underlined || style.is_struck { out.push(" text-decoration=\"${if style.is_underlined && style.is_struck { "underline line-through" } else if style.is_underlined { "underline" } else { "line-through" }}\"") }
+    if !font.features.is_empty() {
+        let list = ""
+        for feature in font.features {
+            let equals = feature.find("=") ?? feature.len()
+            let value = if equals < feature.len() { feature[equals + 1..feature.len()].clone() } else { "1" }
+            list.push("${if list.is_empty() { "" } else { ", " }}'${feature[0..equals]}' $value")
+        }
+        out.push(" style=\"font-feature-settings:${escaped(list)}\"")
+    }
+    out.push(paint_text("fill", style.color, 1.0))
+    out
+}
+
+/// One element for the text, with one inside of it for each line and change of style.
+priv fn SvgWriter.text(mut w: SvgWriter, text: document.Text, attributes: str) needs { lettering.Native } {
+    let laid = text.layout()
+    let stroke = ""
+    for mark in text.marks { if mark.is_visible && mark.kind is .Stroke(s) && mark.ink is .Solid(color) { stroke = "${paint_text("stroke", color, mark.opacity)}${w.stroke_text(s, 1.0)}" } }
+    // The page is the space of masks and filters, so the transform is on the inside then.
+    let matrix = matrix_text(text.matrix, w.options.decimals)
+    let is_apart = attributes.contains("url(#") && !matrix.is_empty()
+    let (outer, inner) = if is_apart { ("<g$attributes>", "") } else { ("", attributes.clone()) }
+    let out = "$outer<text xml:space=\"preserve\"$inner$matrix$stroke${if text.align == .Center { " text-anchor=\"middle\"" } else if text.align == .Right { " text-anchor=\"end\"" } else { "" }}>"
+    let end = ""
+    if text.path is .Some(path) {
+        let id = w.share("line")
+        w.shared.push("    <path id=\"$id\" d=\"${path_to_data(path, w.options.decimals)}\"/>\n")
+        let start = if laid.lines.is_empty() { 0.0 } else { anchor_of(text.align, laid.lines[0]) }
+        out.push("<textPath href=\"#$id\" startOffset=\"${w.number(start)}\">")
+        end = "</textPath>"
+    }
+    for line in laid.lines {
+        // Words of justified lines each have their place.
+        let starts: Vec<(u64, f64)> = [(line.start, anchor_of(text.align, line))]
+        if text.align == .Justify {
+            for glyph in laid.glyphs { if glyph.start > line.start && glyph.start < line.end && glyph.advance > 0.0 && text.text.byte(glyph.start - 1) == ' ' && text.text.byte(glyph.start) != ' ' { starts.push((glyph.start, glyph.x)) } }
+        }
+        for i in 0..starts.len() {
+            let (from, x) = starts[i]
+            let to = if i + 1 < starts.len() { let (next, _) = starts[i + 1]; next } else { line.end }
+            let place = if text.path is .Some(_) { "" } else { " x=\"${w.number(x)}\" y=\"${w.number(line.baseline)}\"" }
+            out.push(w.runs(text, from, to, place))
+        }
+        if text.path is .Some(_) { break }
+    }
+    out.push("$end</text>${if is_apart { "</g>" } else { "" }}")
+    w.line(out)
+}
+
+priv fn anchor_of(align: document.TextAlign, line: document.LaidLine) -> f64 { match align { .Center => (line.left + line.right) * 0.5, .Right => line.right, _ => line.left } }
+
+/// Some bytes of a text, where `place` is for the first of them.
+priv fn SvgWriter.runs(w: SvgWriter, text: document.Text, from: u64, to: u64, place: str) -> str {
+    let out = ""
+    let (at, raised): (u64, f64) = (0, 0.0)
+    let is_first = true
+    for run in text.runs {
+        let (start, end) = (std.num.max(at, from), std.num.min(at + run.length, to))
+        at += run.length
+        if end <= start { continue }
+        let shift = if run.style.shift != raised { " dy=\"${w.number(raised - run.style.shift)}\"" } else { "" }
+        raised = run.style.shift
+        out.push("<tspan${if is_first { place.clone() } else { "" }}$shift${font_text(run.style)}>${escaped(text.text[start..end].clone())}</tspan>")
+        is_first = false
+    }
+    out
+}

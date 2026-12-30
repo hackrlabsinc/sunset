@@ -1,0 +1,178 @@
+/// Text in SVG files.
+namespace files
+
+/// Letters that follow each other without a jump.
+priv struct SvgPiece {
+    text: document.Text
+    /// Where its first baseline starts.
+    at: shape.Point
+    /// Pieces of the same line are aligned together.
+    line: u64
+}
+
+priv struct SvgPen { pieces: Vec<SvgPiece> = [], line: u64 = 0, is_new: bool = true, start: shape.Point = shape.Point {}, ends_in_space: bool = true }
+
+/// The nodes for a `text` element. Letters stay together until the file moves some of them.
+fn SvgTree.text_nodes(t: SvgTree, element: u64, look: SvgLook, matrix: shape.Matrix, space: SvgSpace, mut s: SvgState) -> Vec<document.Node> needs { lettering.Native } {
+    let pen = SvgPen {}
+    t.add_letters(element, look, space, .None, mut pen)
+    let pieces = std.mem.take(mut pen.pieces)
+    if !pieces.is_empty() {
+        let last = pieces.len() - 1
+        let trimmed = pieces[last].text.text.trim_end().len()
+        let whole = pieces[last].text.text.len()
+        if trimmed < whole { pieces[last].text.replace(trimmed, whole, "") }
+    }
+    let out: Vec<document.Node> = []
+    let at: u64 = 0
+    while at < pieces.len() {
+        let end = at + 1
+        while end < pieces.len() && pieces[end].line == pieces[at].line { end += 1 }
+        let align = pieces[at].text.align
+        let (offset, width): (f64, f64) = (0.0, 0.0)
+        for i in at..end { width = std.num.max(width, pieces[i].at.x + advance_of(pieces[i].text) - pieces[at].at.x) }
+        // One piece by itself can keep its alignment.
+        if end - at > 1 { offset = match align { .Center => -width * 0.5, .Right => -width, _ => 0.0 } }
+        for i in at..end {
+            let text = pieces[i].text.clone()
+            if text.text.trim().is_empty() { continue }
+            if end - at > 1 { text.align = .Left }
+            text.matrix = shape.Matrix.moving(pieces[i].at.plus(shape.at(offset, 0.0))).then(matrix)
+            let name = text.text.clone()
+            out.push(document.Node { id: s.made.take_id(), props: document.Props { name: move name }, content: .Text((move text).measured()) })
+        }
+        at = end
+    }
+    out
+}
+
+/// How far the pen moves over a piece.
+priv fn advance_of(text: document.Text) -> f64 needs { lettering.Native } {
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    for run in text.runs {
+        sum += lettering.measure(text.text[at..at + run.length].clone(), run.style.font).width
+        at += run.length
+    }
+    sum
+}
+
+priv fn SvgTree.lengths(t: SvgTree, element: u64, name: str, whole: f64, size: f64) -> Vec<f64> {
+    let .Some(text) = t.attribute(element, name) else { return [] }
+    let spaced = "$text".replace(",", " ")
+    let out: Vec<f64> = []
+    for word in spaced.split_whitespace() { if svg_length(word, whole, size) is .Some(x) { out.push(x) } }
+    out
+}
+
+priv fn SvgTree.add_letters(t: SvgTree, element: u64, look: SvgLook, space: SvgSpace, path: Option<shape.Path>, mut pen: SvgPen) needs { lettering.Native } {
+    let size = look.font.size
+    let (xs, ys) = (t.lengths(element, "x", space.width, size), t.lengths(element, "y", space.height, size))
+    let (dxs, dys) = (t.lengths(element, "dx", space.width, size), t.lengths(element, "dy", space.height, size))
+    let has_moves = !xs.is_empty() || !ys.is_empty() || !dxs.is_empty() || !dys.is_empty() || path is .Some(_)
+    let letter: u64 = 0
+    let color = t.letter_color(look)
+    let keeps_spaces = t.property(element, "white-space") is .Some(how) && how.starts_with("pre") || t.attribute(element, "space") is .Some(other) && other == "preserve"
+    for kid in t.elements[element].kids {
+        match kid {
+            .Element(inner) => {
+                let name = t.elements[inner].name.clone()
+                if t.property(inner, "display") is .Some(how) && how == "none" { continue }
+                let own = t.look(inner, look, space)
+                if name == "tspan" || name == "a" { t.add_letters(inner, own, space, path.clone(), mut pen) }
+                if name == "textPath" {
+                    let link = t.attribute(inner, "href") ?? continue
+                    let along = t.plain_path(t.target(link) ?? continue, space) ?? continue
+                    let count = pen.pieces.len()
+                    t.add_letters(inner, own, space, .Some(move along), mut pen)
+                    if count < pen.pieces.len() && t.attribute(inner, "startOffset") is .Some(text) {
+                        let length: f64 = 0.0
+                        for line in along_lines(pen.pieces[count].text) { length += line.length() }
+                        pen.pieces[count].text.indent = svg_length(text, length, size) ?? 0.0
+                    }
+                }
+            }
+            .Text(raw) => {
+                let text = if keeps_spaces { raw.replace("\n", " ").replace("\t", " ") } else { single_spaces(raw, pen.ends_in_space) }
+                if text.is_empty() { continue }
+                pen.ends_in_space = !keeps_spaces && text.ends_with(" ")
+                if !has_moves { pen.add(text, look, color, path.clone()); continue }
+                // Each letter with a place of its own starts a piece, and so does the one after the last.
+                let most = std.num.max(std.num.max(xs.len(), ys.len()), std.num.max(dxs.len(), dys.len()))
+                let rest = ""
+                for c in text.chars() {
+                    if letter < most {
+                        if letter < xs.len() || letter < ys.len() {
+                            let here = pen.end()
+                            pen.line += 1
+                            pen.start = shape.at(xs.get(letter) ?? here.x, ys.get(letter) ?? here.y)
+                            pen.is_new = true
+                        }
+                        let by = shape.at(dxs.get(letter) ?? 0.0, dys.get(letter) ?? 0.0)
+                        if by.x != 0.0 || by.y != 0.0 { pen.start = pen.end().plus(by); pen.is_new = true }
+                        let one = ""
+                        one.push_scalar(c)
+                        if letter + 1 == most { rest = move one } else { pen.add(one, look, color, path.clone()) }
+                    } else { rest.push_scalar(c) }
+                    letter += 1
+                }
+                if !rest.is_empty() { pen.add(rest, look, color, path.clone()) }
+            }
+        }
+    }
+}
+
+priv fn along_lines(text: document.Text) -> Vec<shape.Polyline> { if text.path is .Some(path) { path.flatten(shape.Matrix {}, 0.05) } else { [] } }
+
+/// Runs of spaces and line breaks count as one space, or as none after another space.
+priv fn single_spaces(text: str, has_space: bool) -> str {
+    let out = ""
+    let was_space = has_space
+    for c in text.chars() {
+        let is_space = c == ' ' || (c >= 9 && c <= 13)
+        if !is_space { out.push_scalar(c) } else if !was_space { out.push(" ") }
+        was_space = is_space
+    }
+    out
+}
+
+/// Where the next letter goes.
+priv fn SvgPen.end(p: SvgPen) -> shape.Point needs { lettering.Native } {
+    if p.is_new || p.pieces.is_empty() { return p.start }
+    let last = p.pieces.len() - 1
+    p.pieces[last].at.plus(shape.at(advance_of(p.pieces[last].text), 0.0))
+}
+
+priv fn SvgPen.add(mut p: SvgPen, text: str, look: SvgLook, color: paint.Color, path: Option<shape.Path>) needs { lettering.Native } {
+    let marks: Vec<document.Mark> = []
+    if look.is_visible && look.stroke is .Color(ink) && look.line.width > 0.0 {
+        marks.push(document.Mark { kind: .Stroke(look.line.clone()), ink: .Solid(ink), opacity: look.stroke_opacity })
+    }
+    let font = look.font.clone()
+    font.tracking = if font.size > 0.0 { look.letter_gap / font.size * 1000.0 } else { 0.0 }
+    let run = document.TextRun { length: text.len(), style: document.TextStyle { font: move font, color, is_underlined: look.is_underlined, is_struck: look.is_struck } }
+    let last = p.pieces.len()
+    let goes_on = !p.is_new && last > 0 && p.pieces[last - 1].text.marks == marks && p.pieces[last - 1].text.path == path
+    if goes_on {
+        p.pieces[last - 1].text.text.push(text)
+        p.pieces[last - 1].text.runs.push(move run)
+        return
+    }
+    let whole = document.Text { text: text.clone(), runs: [move run], align: look.align, marks: move marks, path: path.clone() }
+    let here = p.end()
+    p.pieces.push(SvgPiece { text: move whole, at: here, line: p.line })
+    p.is_new = false
+}
+
+/// The color of letters. They can't have a gradient each, so they get its first color.
+priv fn SvgTree.letter_color(t: SvgTree, look: SvgLook) -> paint.Color {
+    if !look.is_visible { return paint.Color { a: 0.0 } }
+    match look.fill {
+        .None => paint.Color { a: 0.0 }
+        .Color(c) => c.with_alpha(c.a * look.fill_opacity)
+        .Server { element, fallback } => {
+            let stops = t.stops(element, look)
+            if stops.is_empty() { fallback ?? paint.Color { a: 0.0 } } else { stops[0].color.with_alpha(stops[0].color.a * look.fill_opacity) }
+        }
+    }
+}

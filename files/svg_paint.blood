@@ -1,0 +1,125 @@
+/// The gradients of SVG files.
+namespace files
+
+/// Looks for an attribute here and in the gradients that this one builds on.
+fn SvgTree.inherited(t: SvgTree, element: u64, name: str) -> Option<view str> {
+    let place = element
+    for _ in 0..8 {
+        if t.attribute(place, name) is .Some(found) { return .Some(found) }
+        let link: Option<u64> = if t.attribute(place, "href") is .Some(text) { t.target(text) } else { .None }
+        let .Some(next) = link else { return .None }
+        place = next
+    }
+    .None
+}
+
+fn SvgTree.stops(t: SvgTree, element: u64, look: SvgLook) -> Vec<paint.Stop> {
+    let place = element
+    for _ in 0..8 {
+        let out: Vec<paint.Stop> = []
+        let last: f32 = 0.0
+        for kid in t.elements[place].kids {
+            let .Element(stop) = kid else { continue }
+            if t.elements[stop].name != "stop" { continue }
+            let own = if t.property(stop, "color") is .Some(text) { svg_color(text, look.color) ?? look.color } else { look.color }
+            let color = if t.property(stop, "stop-color") is .Some(text) { svg_color(text, own) ?? paint.BLACK } else { paint.BLACK }
+            let opacity = if t.property(stop, "stop-opacity") is .Some(text) { svg_opacity(text) ?? 1.0 } else { 1.0 }
+            let at = if t.attribute(stop, "offset") is .Some(text) { svg_opacity(text) ?? 0.0 } else { 0.0 }
+            last = std.num.max(last, at)
+            out.push(paint.Stop { at: last, color: color.with_alpha(color.a * opacity) })
+        }
+        if !out.is_empty() { return out }
+        let link: Option<u64> = if t.attribute(place, "href") is .Some(text) { t.target(text) } else { .None }
+        place = link ?? return []
+    }
+    []
+}
+
+/// What an ink is made for.
+@derive(Copy)
+struct SvgPlace {
+    /// Of the element, in its own space.
+    local: shape.Bounds
+    /// What shares of a gradient are of, in the document.
+    bounds: shape.Bounds
+    matrix: shape.Matrix
+    space: SvgSpace
+}
+
+/// The ink of a gradient, or nothing if it can't be drawn.
+fn SvgTree.gradient(t: SvgTree, element: u64, look: SvgLook, place: SvgPlace) -> document.Ink {
+    let stops = t.stops(element, look)
+    if stops.is_empty() { return .None }
+    let last = stops[stops.len() - 1].color
+    if stops.len() == 1 { return .Solid(last) }
+    let is_shared = !(t.inherited(element, "gradientUnits") is .Some(units) && units == "userSpaceOnUse")
+    // A line has no box to take shares of.
+    if is_shared && (place.local.width() <= 0.0 || place.local.height() <= 0.0) { return .None }
+    let space = if is_shared { SvgSpace { width: 1.0, height: 1.0 } } else { place.space }
+    let own = if t.inherited(element, "gradientTransform") is .Some(text) { svg_transform(text) } else { shape.Matrix {} }
+    let whole = own.then(if is_shared { shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), place.local) } else { shape.Matrix {} }).then(place.matrix)
+    let is_radial = t.elements[element].name == "radialGradient"
+    let (from, to) = if is_radial {
+        let center = shape.at(t.paint_length(element, "cx", 0.5, space.width), t.paint_length(element, "cy", 0.5, space.height))
+        let radius = t.paint_length(element, "r", 0.5, space.diagonal())
+        if radius <= 0.0 { return .Solid(last) }
+        // Circles stay circles, so an ellipse becomes one of the same size.
+        let middle = whole.apply(center)
+        (middle, middle.plus(shape.at(radius * whole.scale(), 0.0)))
+    } else {
+        let start = shape.at(t.paint_length(element, "x1", 0.0, space.width), t.paint_length(element, "y1", 0.0, space.height))
+        let end = shape.at(t.paint_length(element, "x2", 1.0, space.width), t.paint_length(element, "y2", 0.0, space.height))
+        let way = end.minus(start)
+        let .Some(back) = whole.inverse() else { return .Solid(last) }
+        if way.length() < 0.000000000001 { return .Solid(last) }
+        // Lines of one color can be slanted against the way after a transform, and the way has to
+        // be at a right angle to them.
+        let slope = shape.at(back.a * way.x + back.b * way.y, back.c * way.x + back.d * way.y).times(1.0 / way.dot(way))
+        let first = whole.apply(start)
+        (first, first.plus(slope.times(1.0 / slope.dot(slope))))
+    }
+    let spread = if t.inherited(element, "spreadMethod") is .Some(text) { text.to_owned() } else { "pad" }
+    let g = paint.Gradient { kind: if is_radial { .Radial } else { .Linear }, stops: move stops, from, to, has_dither: false }
+    if spread == "repeat" || spread == "reflect" { g = repeated(g, place.bounds, spread == "reflect") }
+    .Gradient(in_shares(g, place.bounds))
+}
+
+/// A length of a gradient or pattern, or of what it builds on. `otherwise` is a share of `whole`.
+fn SvgTree.paint_length(t: SvgTree, element: u64, name: str, otherwise: f64, whole: f64) -> f64 {
+    if t.inherited(element, name) is .Some(text) { svg_length(text, whole, 16.0) ?? otherwise * whole } else { otherwise * whole }
+}
+
+/// Turns the ends of a gradient from places into shares of the bounds.
+fn in_shares(g: paint.Gradient, bounds: shape.Bounds) -> paint.Gradient {
+    let back = shape.Matrix.fitting(bounds, shape.Bounds.of(0.0, 0.0, 1.0, 1.0))
+    paint.Gradient { from: back.apply(g.from), to: back.apply(g.to), ..g.clone() }
+}
+
+priv const MOST_REPEATS: f64 = 64.0
+
+/// The same gradient many times in a row, as far as the bounds go. Its ends are places.
+priv fn repeated(g: paint.Gradient, bounds: shape.Bounds, is_mirrored: bool) -> paint.Gradient {
+    let way = g.to.minus(g.from)
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    for corner in bounds.corners() {
+        let at = corner.minus(g.from)
+        let share = if g.kind == .Radial { at.length() / way.length() } else { at.dot(way) / way.dot(way) }
+        low = std.num.min(low, share)
+        high = std.num.max(high, share)
+    }
+    let (first, end) = (std.num.max(std.f64.floor(low), -MOST_REPEATS), std.num.min(std.f64.ceil(high), MOST_REPEATS))
+    let count = end - first
+    let stops: Vec<paint.Stop> = []
+    for i in 0..count.to_u64() {
+        let turn = first.to_i64() + i.to_i64()
+        for n in 0..g.stops.len() {
+            let stop = if is_mirrored && turn % 2 != 0 { let other = g.stops[g.stops.len() - 1 - n]; paint.Stop { at: 1.0 - other.at, ..other } } else { g.stops[n] }
+            // Every turn fills its whole share.
+            let shares: Vec<f32> = [stop.at]
+            if n == 0 && stop.at > 0.0 { shares = [0.0, stop.at] }
+            if n + 1 == g.stops.len() && stop.at < 1.0 { shares.push(1.0) }
+            for share in shares { stops.push(paint.Stop { at: ((i.to_f64() + share.to_f64()) / count).to_f32(), color: stop.color }) }
+        }
+    }
+    paint.Gradient { stops: move stops, from: g.from.plus(way.times(first)), to: g.from.plus(way.times(end)), ..g.clone() }
+}

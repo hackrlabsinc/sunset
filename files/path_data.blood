@@ -1,0 +1,203 @@
+/// Paths as text, in the form that SVG has.
+namespace files
+
+/// Goes through text that has numbers in it.
+struct Words { at: u64 = 0 }
+
+fn is_gap(c: u8) -> bool { c == ' ' || c == ',' || (c >= 9 && c <= 13) }
+
+fn Words.skip_gaps(mut w: Words, d: [u8]) { while w.at < d.len() && is_gap(d[w.at]) { w.at += 1 } }
+
+/// The next number. Numbers may touch, as in `1-2` and `.5.5`.
+fn Words.number(mut w: Words, d: [u8]) -> Option<f64> {
+    w.skip_gaps(d)
+    let start = w.at
+    let at = start
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let digits: u64 = 0
+    while at < d.len() && std.text.is_ascii_digit(d[at]) { at += 1; digits += 1 }
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        while at < d.len() && std.text.is_ascii_digit(d[at]) { at += 1; digits += 1 }
+    }
+    if digits == 0 { return .None }
+    if at + 1 < d.len() && (d[at] == 'e' || d[at] == 'E') {
+        let after = if d[at + 1] == '-' || d[at + 1] == '+' { at + 2 } else { at + 1 }
+        // The `e` of a unit such as `em` isn't an exponent.
+        if after < d.len() && std.text.is_ascii_digit(d[after]) {
+            at = after
+            while at < d.len() && std.text.is_ascii_digit(d[at]) { at += 1 }
+        }
+    }
+    w.at = at
+    let skip = if d[start] == '+' { start + 1 } else { start }
+    let .Ok(value) = try std.num.parse_f64_bytes(d[skip..at]) else { return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// All numbers up to the first thing that isn't one.
+fn numbers_of(text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let w = Words {}
+    while w.number(text) is .Some(x) { out.push(x) }
+    out
+}
+
+/// A flag of an arc, which is one digit that may touch what follows.
+priv fn Words.flag(mut w: Words, d: [u8]) -> Option<bool> {
+    w.skip_gaps(d)
+    if w.at >= d.len() || (d[w.at] != '0' && d[w.at] != '1') { return .None }
+    w.at += 1
+    .Some(d[w.at - 1] == '1')
+}
+
+priv fn Words.point(mut w: Words, d: [u8], from: shape.Point) -> Option<shape.Point> {
+    let x = w.number(d)?
+    let y = w.number(d)?
+    .Some(shape.at(from.x + x, from.y + y))
+}
+
+/// The path of the `d` attribute. If a part of it is broken, the path ends before that.
+pub fn path_from_data(text: str) -> shape.Path {
+    let path = shape.Path {}
+    let _ = read_path(std.bytes.of_str(text), mut path)
+    path
+}
+
+/// None if it ended early.
+priv fn read_path(d: [u8], mut path: shape.Path) -> Option<()> {
+    let w = Words {}
+    let (here, start): (shape.Point, shape.Point) = (shape.Point {}, shape.Point {})
+    // What the smooth commands mirror: the last handle, if the last command was a curve of the same kind.
+    let (cubic, quadratic): (Option<shape.Point>, Option<shape.Point>) = (.None, .None)
+    let command: u8 = 0
+    let is_open = false
+    loop {
+        w.skip_gaps(d)
+        if w.at >= d.len() { return .Some(()) }
+        if std.text.is_ascii_alpha(d[w.at]) { command = d[w.at]; w.at += 1 } else if command == 0 || command == 'z' || command == 'Z' { return .None }
+        let is_relative = std.text.is_ascii_lower(command)
+        let from = if is_relative { here } else { shape.Point {} }
+        let kind = std.text.ascii_upper(command)
+        if kind != 'M' && kind != 'Z' && !is_open {
+            path.move_to(here)
+            is_open = true
+        }
+        let (last_cubic, last_quadratic) = (cubic ?? here, quadratic ?? here)
+        cubic = .None
+        quadratic = .None
+        match kind {
+            'M' => {
+                here = w.point(d, from)?
+                start = here
+                path.move_to(here)
+                is_open = true
+                // More points after the first are lines.
+                command = if is_relative { 'l' } else { 'L' }
+            }
+            'L' => { here = w.point(d, from)?; path.line_to(here) }
+            'H' => { here = shape.at(from.x + w.number(d)?, here.y); path.line_to(here) }
+            'V' => { here = shape.at(here.x, from.y + w.number(d)?); path.line_to(here) }
+            'C' | 'S' => {
+                let first = if kind == 'C' { w.point(d, from)? } else { here.times(2.0).minus(last_cubic) }
+                let second = w.point(d, from)?
+                here = w.point(d, from)?
+                path.curve_to(first, second, here)
+                cubic = .Some(second)
+            }
+            'Q' | 'T' => {
+                let handle = if kind == 'Q' { w.point(d, from)? } else { here.times(2.0).minus(last_quadratic) }
+                let to = w.point(d, from)?
+                path.curve_to(here.mix(handle, 2.0 / 3.0), to.mix(handle, 2.0 / 3.0), to)
+                here = to
+                quadratic = .Some(handle)
+            }
+            'A' => {
+                let (rx, ry, turn) = (w.number(d)?, w.number(d)?, w.number(d)?)
+                let (is_large, is_clockwise) = (w.flag(d)?, w.flag(d)?)
+                let to = w.point(d, from)?
+                add_arc(mut path, here, to, shape.at(rx, ry), turn, is_large, is_clockwise)
+                here = to
+            }
+            'Z' => { if is_open { path.close() }; here = start; is_open = false }
+            _ => return .None
+        }
+    }
+}
+
+/// Adds a part of an ellipse as curves of at most a quarter turn.
+fn add_arc(mut path: shape.Path, from: shape.Point, to: shape.Point, radii: shape.Point, degrees: f64, is_large: bool, is_clockwise: bool) {
+    let (rx, ry) = (std.f64.abs(radii.x), std.f64.abs(radii.y))
+    if from == to { return }
+    if rx < 0.000000001 || ry < 0.000000001 { return path.line_to(to) }
+    let turn = shape.Matrix.turning(degrees * std.f64.PI / 180.0)
+    // In a space where the ellipse is a circle with a radius of 1, both ends are on that circle.
+    let whole = shape.Matrix.scaling(rx, ry).then(turn)
+    let .Some(back) = whole.inverse() else { return path.line_to(to) }
+    let (a, b) = (back.apply(from), back.apply(to))
+    let half = b.minus(a).times(0.5)
+    let middle = a.mix(b, 0.5)
+    // Radii that are too short for the distance grow until they fit.
+    let grow = std.num.max(half.length(), 1.0)
+    let rise = std.f64.sqrt(std.num.max(1.0 - half.dot(half) / (grow * grow), 0.0)) * grow
+    let side = half.turned().unit().times(if is_large == is_clockwise { -rise } else { rise })
+    let center = middle.plus(side)
+    let (first, last) = (std.f64.atan2(a.y - center.y, a.x - center.x), std.f64.atan2(b.y - center.y, b.x - center.x))
+    let sweep = last - first
+    if is_clockwise && sweep < 0.0 { sweep += 2.0 * std.f64.PI }
+    if !is_clockwise && sweep > 0.0 { sweep -= 2.0 * std.f64.PI }
+    let count = std.num.max(std.f64.ceil(std.f64.abs(sweep) / (std.f64.PI * 0.5) - 0.000001), 1.0)
+    let step = sweep / count
+    let placed = shape.Matrix.scaling(grow, grow).then(shape.Matrix.moving(center)).then(whole)
+    let reach = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    for i in 0..count.to_u64() {
+        let (start, end) = (first + step * i.to_f64(), first + step * (i + 1).to_f64())
+        let (p, q) = (shape.at(std.f64.cos(start), std.f64.sin(start)), shape.at(std.f64.cos(end), std.f64.sin(end)))
+        path.curve_to(placed.apply(p.plus(p.turned().times(reach))), placed.apply(q.minus(q.turned().times(reach))), if i + 1 == count.to_u64() { to } else { placed.apply(q) })
+    }
+}
+
+/// A number with at most `decimals` digits after the point, and without zeros at the end.
+fn short_number(x: f64, decimals: u64) -> str {
+    let out = ""
+    push_number(mut out, x, decimals)
+    out
+}
+
+fn push_number(mut out: str, x: f64, decimals: u64) {
+    if !std.f64.is_finite(x) { return out.push("0") }
+    let grid = std.f64.pow(10.0, decimals.to_f64())
+    let rounded = std.f64.round(x * grid) / grid
+    // There is no use for -0.
+    out.push_f64_trimmed(if rounded == 0.0 { 0.0 } else { rounded }, std.num.min(decimals, 17).to_u8())
+}
+
+fn push_point(mut out: str, p: shape.Point, decimals: u64) {
+    push_number(mut out, p.x, decimals)
+    out.push(" ")
+    push_number(mut out, p.y, decimals)
+}
+
+/// The path as the `d` attribute of SVG.
+pub fn path_to_data(path: shape.Path, decimals: u64) -> str {
+    let out = ""
+    for contour in path.contours {
+        if contour.anchors.is_empty() { continue }
+        out.push("M")
+        push_point(mut out, contour.anchors[0].point, decimals)
+        for i in 0..contour.len() {
+            let curve = contour.curve(i)
+            // Closing draws the last line.
+            if curve.is_straight() && contour.is_closed && i + 1 == contour.len() { continue }
+            if curve.is_straight() { out.push("L"); push_point(mut out, curve.d, decimals); continue }
+            out.push("C")
+            push_point(mut out, curve.b, decimals)
+            out.push(" ")
+            push_point(mut out, curve.c, decimals)
+            out.push(" ")
+            push_point(mut out, curve.d, decimals)
+        }
+        if contour.is_closed { out.push("Z") }
+    }
+    out
+}

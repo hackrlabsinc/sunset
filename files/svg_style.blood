@@ -1,0 +1,199 @@
+/// How the elements of an SVG file look.
+namespace files
+
+enum SvgPaint { None, Color(paint.Color), Server { element: u64, fallback: Option<paint.Color> } }
+
+/// What elements take over from those around them.
+struct SvgLook {
+    fill: SvgPaint = .Color(paint.Color {})
+    stroke: SvgPaint = .None
+    fill_opacity: f32 = 1.0
+    stroke_opacity: f32 = 1.0
+    color: paint.Color = paint.Color {}
+    rule: shape.FillRule = .NonZero
+    clip_rule: shape.FillRule = .NonZero
+    line: shape.Stroke = shape.Stroke { miter_limit: 4.0 }
+    keeps_width: bool = false
+    has_stroke_first: bool = false
+    is_visible: bool = true
+    font: lettering.Type = lettering.Type { size: 16.0 }
+    letter_gap: f64 = 0.0
+    align: document.TextAlign = .Left
+    is_underlined: bool = false
+    is_struck: bool = false
+}
+
+/// What percentages are of.
+@derive(Copy)
+struct SvgSpace { width: f64, height: f64 }
+
+fn SvgSpace.diagonal(s: SvgSpace) -> f64 { std.f64.sqrt((s.width * s.width + s.height * s.height) * 0.5) }
+
+/// A length in pixels. `whole` is what percentages are of.
+fn svg_length(text: str, whole: f64, font_size: f64) -> Option<f64> {
+    let w = Words {}
+    let x = w.number(text)?
+    let unit = std.text.ascii_lower_str(text[w.at..text.len()].trim())
+    .Some(x * match unit { "%" => whole / 100.0, "pt" => 96.0 / 72.0, "pc" => 16.0, "in" => 96.0, "cm" => 96.0 / 2.54, "mm" => 96.0 / 25.4, "q" => 96.0 / 101.6, "em" | "rem" => font_size, "ex" | "ch" => font_size * 0.5, _ => 1.0 })
+}
+
+/// A number or a percentage as a share.
+fn svg_share(text: str) -> Option<f64> {
+    let w = Words {}
+    let x = w.number(text)?
+    .Some(if w.at < text.len() && text.byte(w.at) == '%' { x / 100.0 } else { x })
+}
+
+fn svg_opacity(text: str) -> Option<f32> { .Some(std.num.clamp(svg_share(text)?, 0.0, 1.0).to_f32()) }
+
+/// A color as in style sheets. `current` is what `currentColor` means.
+fn svg_color(text: str, current: paint.Color) -> Option<paint.Color> {
+    let clean = std.text.ascii_lower_str(text.trim())
+    if clean == "currentcolor" { return .Some(current) }
+    if clean == "transparent" { return .Some(paint.Color { a: 0.0 }) }
+    if clean.starts_with("hsl") { return hsl_color(clean) }
+    let packed = if clean.starts_with("#") { color.parse_hex(clean)? } else if clean.starts_with("rgb") { color.parse_rgb(clean)? } else { color.lookup_named(clean)? }
+    .Some(paint.Color.from_rgb(packed >> 8).with_alpha((packed & 255).to_f32() / 255.0))
+}
+
+priv fn hsl_color(text: str) -> Option<paint.Color> {
+    let open = text.find("(") ?? return .None
+    let inside = text[open + 1..text.len()].clone().replace("%", " ").replace("/", " ").replace("deg", " ")
+    let n = numbers_of(inside)
+    if n.len() < 3 { return .None }
+    let (hue, saturation, light) = (n[0] / 30.0, std.num.clamp(n[1] / 100.0, 0.0, 1.0), std.num.clamp(n[2] / 100.0, 0.0, 1.0))
+    let reach = saturation * std.num.min(light, 1.0 - light)
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let raw = [0.0f64, 8.0, 4.0][k] + hue
+        let turn = raw - std.f64.floor(raw / 12.0) * 12.0
+        out[k] = (light - reach * std.num.clamp(std.num.min(turn - 3.0, 9.0 - turn), -1.0, 1.0)).to_f32()
+    }
+    let alpha = if n.len() < 4 { 1.0 } else if text.contains(",") && text.ends_with("%)") && n.len() == 4 { n[3] / 100.0 } else { n[3] }
+    .Some(paint.Color { r: out[0], g: out[1], b: out[2], a: std.num.clamp(alpha, 0.0, 1.0).to_f32() })
+}
+
+priv fn SvgTree.paint(t: SvgTree, text: str, look: SvgLook) -> Option<SvgPaint> {
+    let clean = text.trim()
+    if clean == "none" { return .Some(.None) }
+    if clean.starts_with("url") {
+        let rest = clean[(clean.find(")") ?? clean.len() - 1) + 1..clean.len()].trim()
+        let fallback = svg_color(rest, look.color)
+        let .Some(element) = t.target(clean) else { return .Some(if fallback is .Some(c) { .Color(c) } else { .None }) }
+        return .Some(.Server { element, fallback })
+    }
+    .Some(.Color(svg_color(clean, look.color)?))
+}
+
+/// The look of an element inside of others that look like `look`.
+fn SvgTree.look(t: SvgTree, element: u64, look: SvgLook, space: SvgSpace) -> SvgLook {
+    let out = look.clone()
+    if t.property(element, "font-size") is .Some(text) {
+        out.font.size = match text.to_owned() {
+            "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0, "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0
+            "smaller" => look.font.size / 1.2, "larger" => look.font.size * 1.2
+            size => svg_length(size, look.font.size, look.font.size) ?? look.font.size
+        }
+    }
+    let size = out.font.size
+    if t.property(element, "color") is .Some(text) { out.color = svg_color(text, look.color) ?? look.color }
+    if t.property(element, "fill") is .Some(text) { if t.paint(text, out) is .Some(found) { out.fill = move found } }
+    if t.property(element, "stroke") is .Some(text) { if t.paint(text, out) is .Some(found) { out.stroke = move found } }
+    if t.property(element, "fill-opacity") is .Some(text) { out.fill_opacity = svg_opacity(text) ?? look.fill_opacity }
+    if t.property(element, "stroke-opacity") is .Some(text) { out.stroke_opacity = svg_opacity(text) ?? look.stroke_opacity }
+    if t.property(element, "fill-rule") is .Some(text) { if text != "inherit" { out.rule = if text == "evenodd" { .EvenOdd } else { .NonZero } } }
+    if t.property(element, "clip-rule") is .Some(text) { if text != "inherit" { out.clip_rule = if text == "evenodd" { .EvenOdd } else { .NonZero } } }
+    if t.property(element, "stroke-width") is .Some(text) { out.line.width = std.num.max(svg_length(text, space.diagonal(), size) ?? look.line.width, 0.0) }
+    if t.property(element, "stroke-linecap") is .Some(text) { out.line.cap = if text == "round" { .Round } else if text == "square" { .Square } else { .Butt } }
+    if t.property(element, "stroke-linejoin") is .Some(text) { out.line.join = if text == "round" { .Round } else if text == "bevel" { .Bevel } else { .Miter } }
+    if t.property(element, "stroke-miterlimit") is .Some(text) { out.line.miter_limit = std.num.max(numbers_of(text).get(0) ?? 4.0, 1.0) }
+    if t.property(element, "stroke-dashoffset") is .Some(text) { out.line.dash_offset = svg_length(text, space.diagonal(), size) ?? 0.0 }
+    if t.property(element, "stroke-dasharray") is .Some(text) {
+        let dashes: Vec<f64> = []
+        let spaced = "$text".replace(",", " ")
+        for word in spaced.split_whitespace() { if svg_length(word, space.diagonal(), size) is .Some(x) && x >= 0.0 { dashes.push(x) } }
+        // An odd list goes on with itself, so that lines and gaps swap.
+        if dashes.len() % 2 == 1 { let again = dashes.clone(); dashes.append_move(move again) }
+        let sum = dashes.fold(0.0) { a, b => a + b }
+        out.line.dashes = if sum > 0.0 { move dashes } else { [] }
+    }
+    if t.property(element, "vector-effect") is .Some(text) { out.keeps_width = text == "non-scaling-stroke" }
+    if t.property(element, "paint-order") is .Some(text) { out.has_stroke_first = text.trim_start().starts_with("stroke") }
+    if t.property(element, "visibility") is .Some(text) { if text != "inherit" { out.is_visible = text == "visible" } }
+    if t.property(element, "font-family") is .Some(text) { out.font.face.family = font_family(text) }
+    if t.property(element, "font-style") is .Some(text) { out.font.face.is_italic = text == "italic" || text.starts_with("oblique") }
+    if t.property(element, "font-weight") is .Some(text) {
+        out.font.face.weight = match text.to_owned() { "normal" => 400, "bold" => 700, "bolder" => if look.font.face.weight < 600 { 700 } else { 900 }, "lighter" => if look.font.face.weight > 500 { 400 } else { 100 }, n => std.num.parse_u32(n) ?? look.font.face.weight }
+    }
+    if t.property(element, "letter-spacing") is .Some(text) { out.letter_gap = svg_length(text, size, size) ?? 0.0 }
+    if t.property(element, "text-anchor") is .Some(text) { out.align = if text == "middle" { .Center } else if text == "end" { .Right } else { .Left } }
+    if t.property(element, "text-decoration") is .Some(text) {
+        out.is_underlined = text.contains("underline") || (look.is_underlined && text != "none")
+        out.is_struck = text.contains("line-through") || (look.is_struck && text != "none")
+    }
+    out
+}
+
+/// The first font of a list.
+priv fn font_family(text: str) -> str {
+    let first = text.split(",")[0].trim().trim_matches("\"").trim_matches("'")
+    if first == "system-ui" || first == "cursive" || first == "fantasy" { "sans-serif" } else { first }
+}
+
+/// The transform of a `transform` attribute.
+fn svg_transform(text: str) -> shape.Matrix {
+    let out = shape.Matrix {}
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("(", at) ?? break
+        let close = text.find_from(")", open) ?? break
+        let name = text[at..open].clone().trim_matches(",").trim()
+        let n = numbers_of(text[open + 1..close].clone().replace("px", " ").replace("deg", " "))
+        at = close + 1
+        let count = n.len()
+        if count == 0 { continue }
+        let radians = n[0] * std.f64.PI / 180.0
+        let step = match move name {
+            "matrix" => if count >= 6 { shape.Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] } } else { shape.Matrix {} }
+            "translate" => shape.Matrix.moving(shape.at(n[0], if count > 1 { n[1] } else { 0.0 }))
+            "scale" => shape.Matrix.scaling(n[0], if count > 1 { n[1] } else { n[0] })
+            "rotate" => if count >= 3 { shape.Matrix.turning(radians).around(shape.at(n[1], n[2])) } else { shape.Matrix.turning(radians) }
+            "skewX" => shape.Matrix.skewing(std.f64.tan(radians), 0.0)
+            "skewY" => shape.Matrix.skewing(0.0, std.f64.tan(radians))
+            _ => shape.Matrix {}
+        }
+        // The last one is done first.
+        out = step.then(out)
+    }
+    out
+}
+
+/// The transform from the view box of an element to a viewport with the origin at 0.
+fn SvgTree.view_matrix(t: SvgTree, element: u64, width: f64, height: f64) -> shape.Matrix {
+    let .Some(text) = t.attribute(element, "viewBox") else { return shape.Matrix {} }
+    let n = numbers_of(text)
+    if n.len() < 4 || n[2] <= 0.0 || n[3] <= 0.0 { return shape.Matrix {} }
+    let how = if t.attribute(element, "preserveAspectRatio") is .Some(found) { found.to_owned() } else { "xMidYMid" }
+    shape.Matrix.moving(shape.at(-n[0], -n[1])).then(fit_ratio(how, n[2], n[3], width, height))
+}
+
+/// Puts something of one size into another as `preserveAspectRatio` says.
+fn fit_ratio(how: str, width: f64, height: f64, to_width: f64, to_height: f64) -> shape.Matrix {
+    let (x, y) = (to_width / width, to_height / height)
+    if how.trim().starts_with("none") { return shape.Matrix.scaling(x, y) }
+    let scale = if how.contains("slice") { std.num.max(x, y) } else { std.num.min(x, y) }
+    let share_x = if how.contains("xMin") { 0.0 } else if how.contains("xMax") { 1.0 } else { 0.5 }
+    let share_y = if how.contains("YMin") { 0.0 } else if how.contains("YMax") { 1.0 } else { 0.5 }
+    shape.Matrix { a: scale, d: scale, e: (to_width - width * scale) * share_x, f: (to_height - height * scale) * share_y }
+}
+
+/// The blend modes that style sheets have too.
+priv const BLEND_NAMES: [(str, paint.Blend); 16] = [
+    ("multiply", .Multiply), ("screen", .Screen), ("overlay", .Overlay), ("darken", .Darken), ("lighten", .Lighten), ("color-dodge", .ColorDodge), ("color-burn", .ColorBurn), ("hard-light", .HardLight)
+    ("soft-light", .SoftLight), ("difference", .Difference), ("exclusion", .Exclusion), ("hue", .Hue), ("saturation", .Saturation), ("color", .Color), ("luminosity", .Luminosity), ("normal", .Normal)
+]
+
+fn blend_from_name(name: str) -> paint.Blend { for (known, blend) in BLEND_NAMES { if name == known { return blend } }; .Normal }
+
+/// The name in style sheets and PDF files, if they have the mode.
+fn blend_name(blend: paint.Blend) -> Option<str> { for (known, other) in BLEND_NAMES { if blend == other { return .Some(known.clone()) } }; .None }

@@ -1,0 +1,154 @@
+namespace files
+
+fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.001 }
+
+test "path data has all commands" {
+    let path = path_from_data("M1,2 l3-1.5.5.5 H10 v-4 h-1e1 Z m1 1 C 1 1 2 2 3 3 s 1 1 2 0 q1 1 2 0 t2 0")
+    assert path.contours.len() == 2 && path.contours[0].is_closed && !path.contours[1].is_closed
+    let points: Vec<shape.Point> = [anchor.point for anchor in path.contours[0].anchors]
+    assert points == [shape.at(1.0, 2.0), shape.at(4.0, 0.5), shape.at(4.5, 1.0), shape.at(10.0, 1.0), shape.at(10.0, -3.0), shape.at(0.0, -3.0)]
+    let curves = path.contours[1].curves()
+    // Closing goes back to the start, and smooth curves mirror the last handle.
+    assert curves[0].a == shape.at(2.0, 3.0) && curves[1].b == shape.at(4.0, 4.0) && curves[1].d == shape.at(5.0, 3.0)
+    assert is_near(curves[3].at(0.5).y, 2.5) && curves[3].d == shape.at(9.0, 3.0)
+    // What comes before a mistake stays.
+    assert path_from_data("M0 0 L5 5 L oops").contours[0].anchors.len() == 2
+}
+
+test "arcs stay on their ellipse" {
+    let path = path_from_data("M10 0A10 10 0 11-10 0a10 10 0 01 20 0")
+    let count: u64 = 0
+    for curve in path.contours[0].curves() { for i in 0..5 { assert std.f64.abs(curve.at(i.to_f64() / 4.0).length() - 10.0) < 0.004; count += 1 } }
+    assert count >= 20
+    // The first one turns against the clock, over the top.
+    assert is_near(path.bounds().top, -10.0)
+    assert path_from_data("M0 0 A5 5 0 0 1 20 0").bounds().top < -9.99
+}
+
+test "path data survives a round trip" {
+    let path = shape.rounded_rectangle(shape.Bounds.of(1.5, 2.0, 30.0, 20.0), [4.0; 4])
+    path.append(shape.star(shape.at(50.0, 50.0), 20.0, 8.0, 5, 0.3))
+    let again = path_from_data(path_to_data(path, 6))
+    assert again.contours.len() == 2 && path.anchor_count() == again.anchor_count()
+    for i in 0..2u64 { for n in 0..path.contours[i].len() { assert path.contours[i].curve(n).b.distance(again.contours[i].curve(n).b) < 0.00001 } }
+    assert short_number(-0.00001, 3) == "0" && short_number(1.50, 3) == "1.5" && short_number(-12.0, 2) == "-12"
+}
+
+fn drawn(body: str) -> document.Document needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    open("a.svg", std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>$body</svg>"))?
+}
+
+fn drawing_of(node: document.Node) -> document.Drawing { if node.content is .Shape(drawing) { drawing.clone() } else { document.Drawing { path: shape.Path {} } } }
+
+test "rules, classes and what elements take over" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = drawn("<style><![CDATA[ /* x */ .warm, circle.big { fill: #f80; } g rect { stroke: rgb(0,0,255); stroke-width: 2pt } #one { fill: lime !important } ]]></style><g fill='red' opacity='.5'><rect class='warm' width='10' height='10'/><rect id='one' class='warm' width='10' height='10' style='stroke:none'/></g><rect width='5' height='5'/>")?
+        assert d.nodes.len() == 2 && d.nodes[0].is_group() && d.nodes[0].props.opacity == 0.5 && d.nodes[0].props.blend == .Normal
+        let (first, second, last) = (drawing_of(d.nodes[0].children[0]), drawing_of(d.nodes[0].children[1]), drawing_of(d.nodes[1]))
+        assert first.marks[0].ink == .Solid(paint.Color.from_rgb(0xff8800))
+        assert first.marks[1].ink == .Solid(paint.Color { b: 1.0 }) && first.marks[1].kind is .Stroke(s) && is_near(s.width, 2.0 / 0.75)
+        assert second.marks.len() == 1 && second.marks[0].ink == .Solid(paint.Color { g: 1.0 }) && d.nodes[0].children[1].props.name == "one"
+        assert last.marks.len() == 1 && last.marks[0].ink == .Solid(paint.BLACK) && last.live is .Rectangle { .. }
+    }
+}
+
+test "transforms, the view box and units" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = open("a.svg", b"<?xml version='1.0'?><!DOCTYPE svg><svg width='2in' height='100' viewBox='10 0 96 50'><g transform='translate(10) rotate(90)'><rect x='1' y='2' width='3' height='4' transform='scale(2)'/></g></svg>")?
+        assert d.width == 192 && d.height == 100
+        // (2..8, 4..12) turned by 90 degrees is (-12..-4, 2..8), then moved by 10 and twice as large.
+        let b = drawing_of(d.nodes[0].children[0]).path.bounds()
+        assert is_near(b.left, (10.0 - 12.0 - 10.0) * 2.0) && is_near(b.right, (10.0 - 4.0 - 10.0) * 2.0) && is_near(b.top, 4.0) && is_near(b.bottom, 16.0)
+    }
+}
+
+test "gradients follow their box" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let stops = "<stop offset='.25' stop-color='red'/><stop offset='75%' stop-color='blue' stop-opacity='.5'/>"
+        let d = drawn("<linearGradient id='a'>$stops</linearGradient><linearGradient id='b' href='#a' gradientUnits='userSpaceOnUse' x1='30' x2='50' y1='0' y2='0'/><rect x='20' width='40' height='10' fill='url(#a)'/><rect x='20' width='40' height='10' fill='url(#b)'/><rect width='9' height='9' fill='url(#gone) green'/>")?
+        let .Gradient(shared) = drawing_of(d.nodes[0]).marks[0].ink else { assert false; return }
+        assert shared.stops[0] == (paint.Stop { at: 0.25, color: paint.Color { r: 1.0 } }) && shared.stops[1].color.a == 0.5
+        assert is_near(shared.from.x, 0.0) && is_near(shared.to.x, 1.0) && is_near(shared.from.y, shared.to.y)
+        let .Gradient(placed) = drawing_of(d.nodes[1]).marks[0].ink else { assert false; return }
+        assert is_near(placed.from.x, 0.25) && is_near(placed.to.x, 0.75)
+        assert drawing_of(d.nodes[2]).marks[0].ink == .Solid(paint.Color.from_rgb(0x008000))
+    }
+}
+
+test "clip paths, masks, patterns and uses show the right pixels" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = drawn("<defs><clipPath id='c'><rect width='20' height='20'/><rect x='10' y='10' width='20' height='20'/></clipPath><mask id='m'><rect x='50' width='25' height='50' fill='white'/><rect x='75' width='25' height='50' fill='#808080'/></mask><pattern id='p' x='2' width='10' height='10' patternUnits='userSpaceOnUse'><rect width='5' height='10' fill='blue'/></pattern><g id='u'><rect y='80' width='10' height='10'/></g></defs><rect width='50' height='50' fill='red' clip-path='url(#c)'/><rect x='50' width='50' height='50' fill='red' mask='url(#m)'/><rect y='50' width='50' height='20' fill='url(#p)'/><use href='#u' x='40' fill='lime'/>")?
+        let p = document.render_all(d)
+        for (x, y, want) in [(15i64, 15i64, [1.0f32, 0.0, 0.0, 1.0]), (25, 25, [1.0, 0.0, 0.0, 1.0]), (25, 5, [0.0; 4]), (60, 20, [1.0, 0.0, 0.0, 1.0]), (3, 60, [0.0, 0.0, 1.0, 1.0]), (10, 60, [0.0; 4]), (14, 60, [0.0, 0.0, 1.0, 1.0]), (45, 85, [0.0, 1.0, 0.0, 1.0]), (5, 85, [0.0; 4])] {
+            let have = p.at(x, y)
+            for k in 0..4u64 { if std.f32.abs(have[k] - want[k]) > 0.01 { std.r#test.fail_msg("at $x, $y: ${have[0]} ${have[1]} ${have[2]} ${have[3]}") } }
+        }
+        assert std.f32.abs(p.at(85, 20)[3] - 128.0 / 255.0) < 0.01
+    }
+}
+
+test "text keeps its styles and places" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = drawn("<text x='50' y='40' font-size='10' text-anchor='middle' font-family='\"Some Font\", serif'>  One\n   <tspan font-weight='bold' fill='red'>two</tspan> </text>")?
+        let .Text(text) = d.nodes[0].content else { assert false; return }
+        assert text.text == "One two" && text.align == .Center && text.runs.len() == 2 && text.runs[0].length == 4
+        assert text.runs[0].style.font.face.family == "Some Font" && text.runs[1].style.font.face.weight == 700 && text.runs[1].style.color == paint.Color { r: 1.0 }
+        assert text.matrix.e == 50.0 && text.matrix.f == 40.0 && is_near(text.extent.left, -text.extent.right)
+    }
+}
+
+test "damaged files and endless uses don't hang" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let broken = try open("a.svg", b"<svg")
+        assert broken is .Err(_)
+        assert drawn("<g id='a'><use href='#a'/></g><rect width='5' height='5'/><path d='M'/><rect width='-1' height='4'/>")?.nodes.len() == 2
+        assert open("a.svg", b"<svg><rect width='5' height='5'/><g><rect")?.nodes.len() >= 1
+        let packed = std.compress.gzip.compress(b"<svg width='7' height='8'/>")
+        assert open("a.svgz", packed)?.width == 7
+    }
+}
+
+test "a saved SVG looks the same when it is opened again" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = full_document()
+        let want = document.render_all(d)
+        for options in [SvgOptions { detail: 1.0 }, SvgOptions { detail: 1.0, has_outlines: true }] {
+            let (_, away) = differences(want, document.render_all(open("a", export_svg(d, options))?))
+            if away > 0.6 { std.r#test.fail_msg("off by $away") }
+        }
+    }
+}
+
+test "shapes, groups, text and clipping stay what they are" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(100, 80)
+        let live = document.Live.Rectangle { bounds: shape.Bounds.of(10.0, 10.0, 40.0, 30.0), radii: [5.0, 5.0, 5.0, 5.0], matrix: shape.Matrix {} }
+        let base = document.Node { id: 1, props: document.Props { name: "Base & more", opacity: 0.5, blend: .Multiply }, content: .Shape(document.Drawing { path: live.path() ?? shape.Path {}, live: move live, marks: [document.Mark.fill(paint.Color { r: 1.0 })] }) }
+        let top = document.Node { id: 2, props: document.Props { name: "Top", is_clipped: true }, content: .Shape(document.Drawing { path: shape.ellipse(shape.Bounds.of(30.0, 20.0, 40.0, 40.0)), marks: [document.Mark.fill(paint.WHITE), document.Mark { kind: .Stroke(shape.Stroke { width: 4.0, side: .Inside, dashes: [6.0, 3.0] }), ink: .Solid(paint.BLACK) }] }) }
+        let words = document.Text { text: "Two\nlines", align: .Right, runs: [document.TextRun { length: 9, style: document.TextStyle { shift: 2.0, font: lettering.Type { size: 12.0, tracking: 50.0 } } }], matrix: shape.Matrix { e: 90.0, f: 20.0 } }
+        d.nodes = [document.Node { id: 4, content: .Fill(.Solid(paint.Color.from_rgb(0x88ccff))) }, move base, move top, document.Node { id: 3, content: .Text((move words).measured()) }]
+        let bytes = export_svg(d, SvgOptions {})
+        let text = std.text.from_utf8_lossy(bytes)
+        assert text.contains("rx=\"5\"") && text.contains("data-name=\"Base &amp; more\"") && text.contains("mix-blend-mode:multiply") && !text.contains("<image")
+        let again = open("a", bytes)?
+        let (_, away) = differences(document.render_all(d), document.render_all(again))
+        assert away < 0.3
+        assert again.nodes[1].props.name == "Base & more" && again.nodes[1].props.opacity == 0.5 && again.nodes[1].props.blend == .Multiply
+    }
+}
+
+fn square(id: u64, x: f64) -> document.Node {
+    document.Node { id, content: .Shape(document.Drawing { path: shape.rectangle(shape.Bounds.of(x, 5.0, 10.0, 10.0)), marks: [document.Mark.fill(paint.Color { r: 1.0 })] }) }
+}
+
+test "adjustments and rare blend modes become pixels" {
+    provide { Native, lettering.Native, std.tasks.PoolTasks } {
+        let d = document.Document.new(40, 40)
+        d.nodes = [square(1, 5.0), document.Node { id: 2, content: .Adjustment(.Invert) }, square(3, 20.0)]
+        let bytes = export_svg(d, SvgOptions {})
+        let text = std.text.from_utf8_lossy(bytes)
+        assert text.count("<image") == 1 && text.count("<rect") + text.count("<path") == 1
+        let p = document.render_all(open("a", bytes)?)
+        assert p.at(10, 10)[1] > 0.99 && p.at(10, 10)[0] < 0.01 && p.at(25, 10)[0] > 0.99
+    }
+}

@@ -1,0 +1,208 @@
+/// The elements of an SVG file, with the styles that its rules give them.
+namespace files
+
+enum SvgKid { Element(u64), Text(str) }
+
+struct SvgElement {
+    name: str
+    attributes: Vec<(str, str)> = []
+    /// What rules and the `style` attribute say. Later ones win.
+    style: Vec<(str, str)> = []
+    kids: Vec<SvgKid> = []
+    parent: Option<u64> = .None
+}
+
+/// The first element is the root.
+struct SvgTree { elements: Vec<SvgElement> = [], ids: Map<str, u64> = Map.new() }
+
+/// One step of a selector, such as `g.warm`.
+priv struct SvgStep { name: str = "", id: str = "", classes: Vec<str> = [] }
+
+priv struct SvgRule { steps: Vec<SvgStep>, weight: u64, style: Vec<(str, str)> }
+
+/// An attribute, or nothing if it isn't there.
+fn SvgTree.attribute(t: SvgTree, element: u64, name: str) -> Option<view str> {
+    let attributes = t.elements[element].attributes.view_of()
+    for i in 0..attributes.len() { if attributes[i].0 == name { return .Some(attributes[i].1) } }
+    .None
+}
+
+/// A property, which can be in the style or an attribute.
+fn SvgTree.property(t: SvgTree, element: u64, name: str) -> Option<view str> {
+    let style = t.elements[element].style.view_of()
+    for n in 0..style.len() {
+        let i = style.len() - 1 - n
+        if style[i].0 == name { return .Some(style[i].1) }
+    }
+    t.attribute(element, name)
+}
+
+/// The element that a value such as `#a` or `url(#a)` is about.
+fn SvgTree.target(t: SvgTree, value: str) -> Option<u64> {
+    let start = value.find("#") ?? value.len()
+    if start == value.len() { return .None }
+    let end = value.find_from(")", start) ?? value.len()
+    let name = value[start + 1..end].trim().trim_matches("\"").trim_matches("'")
+    let found = t.ids.get_view(name)?
+    .Some(found)
+}
+
+/// Prefixes that say nothing new.
+priv fn plain_name(prefix: str, local: str) -> str { if prefix.is_empty() || prefix == "svg" || prefix == "xlink" || prefix == "xml" { local.clone() } else { "$prefix:$local" } }
+
+fn read_svg_tree(d: [u8]) -> SvgTree fails { Error } {
+    let t = SvgTree {}
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 1_073_741_824, reject_duplicate_attrs: false })
+    scanner.push(d)
+    scanner.finish()
+    let open: Vec<u64> = []
+    let rules: Vec<SvgRule> = []
+    loop {
+        let .Ok(step) = try scanner.next() else {
+            // What came before the mistake is still a drawing.
+            if t.elements.is_empty() { fail damaged("the text isn't SVG") }
+            break
+        }
+        let .Token { token } = step else { break }
+        let from = scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let element = SvgElement { name: plain_name(std.text.from_utf8_lossy(token.prefix(from)), std.text.from_utf8_lossy(token.local(from))) }
+                let list = token.attrs(from)
+                while list.next(from) is .Some(attribute) {
+                    element.attributes.push((plain_name(std.text.from_utf8_lossy(attribute.prefix(from)), std.text.from_utf8_lossy(attribute.local(from))), attribute.value(from)))
+                }
+                let place = t.elements.len()
+                if !open.is_empty() {
+                    let above = open[open.len() - 1]
+                    element.parent = .Some(above)
+                    t.elements[above].kids.push(.Element(place))
+                } else if place > 0 { break }
+                t.elements.push(move element)
+                if token.kind is .StartTag { open.push(place) }
+            }
+            .EndTag => { if !open.is_empty() { open.truncate(open.len() - 1) } }
+            .Text | .Cdata => {
+                if open.is_empty() { continue }
+                let above = open[open.len() - 1]
+                let raw = token.content(from)
+                let text = if token.kind is .Text { xml.decode(raw) } else { std.text.from_utf8_lossy(raw) }
+                if t.elements[above].name == "style" { read_rules(text, mut rules) } else { t.elements[above].kids.push(.Text(move text)) }
+            }
+            _ => {}
+        }
+    }
+    if t.elements.is_empty() { fail damaged("the text isn't SVG") }
+    for i in 0..t.elements.len() {
+        let id = if t.attribute(i, "id") is .Some(found) { found.to_owned() } else { continue }
+        if !t.ids.contains(id) { t.ids.insert(move id, i) }
+    }
+    t.apply_rules(rules)
+    t
+}
+
+/// The declarations between two braces, or in a `style` attribute.
+fn read_declarations(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let (start, depth): (u64, u64) = (0, 0)
+    for at in 0..text.len() + 1 {
+        let c = if at < text.len() { text.byte(at) } else { ';' }
+        // Addresses of pictures have semicolons of their own.
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 { depth -= 1 }
+        if c != ';' || (depth > 0 && at < text.len()) { continue }
+        let part = text[start..at].clone()
+        start = at + 1
+        let colon = part.find(":") ?? continue
+        let value = part[colon + 1..part.len()].trim()
+        if value.ends_with("!important") { value = value[0..value.len() - 10].trim() }
+        out.push((std.text.ascii_lower_str(part[0..colon].trim()), move value))
+    }
+    out
+}
+
+priv fn read_rules(text: str, mut out: Vec<SvgRule>) {
+    let at: u64 = 0
+    let clean = without_comments(text)
+    while at < clean.len() {
+        let open = clean.find_from("{", at) ?? return
+        let head = clean[at..open].trim()
+        // Rules for some screens or prints have rules inside, which are skipped with them.
+        let (depth, end): (u64, u64) = (1, open + 1)
+        while end < clean.len() && depth > 0 {
+            if clean.byte(end) == '{' { depth += 1 }
+            if clean.byte(end) == '}' { depth -= 1 }
+            end += 1
+        }
+        at = end
+        if head.starts_with("@") { continue }
+        let style = read_declarations(clean[open + 1..std.num.max(end, open + 2) - 1].clone())
+        for selector in head.split(",") {
+            let steps: Vec<SvgStep> = []
+            let is_known = true
+            for word in selector.replace(">", " ").split_whitespace() { if read_step(word) is .Some(step) { steps.push(move step) } else { is_known = false } }
+            if !is_known || steps.is_empty() { continue }
+            let weight: u64 = 0
+            for step in steps { weight += (if step.id.is_empty() { 0u64 } else { 10000 }) + step.classes.len() * 100 + if step.name.is_empty() { 0 } else { 1 } }
+            out.push(SvgRule { steps: move steps, weight, style: style.clone() })
+        }
+    }
+}
+
+priv fn without_comments(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("/*", at) ?? text.len()
+        out.push(text[at..start])
+        if start == text.len() { break }
+        at = (text.find_from("*/", start + 2) ?? text.len() - 2) + 2
+    }
+    out.replace("<!--", "").replace("-->", "")
+}
+
+/// None for selectors about states and attributes.
+priv fn read_step(word: str) -> Option<SvgStep> {
+    let out = SvgStep {}
+    let start: u64 = 0
+    for at in 1..word.len() + 1 {
+        if at < word.len() && word.byte(at) != '.' && word.byte(at) != '#' { continue }
+        let part = word[start..at].clone()
+        start = at
+        if part.contains(":") || part.contains("[") || part.contains("+") || part.contains("~") { return .None }
+        if part.starts_with(".") { out.classes.push(part[1..part.len()].clone()) } else if part.starts_with("#") { out.id = part[1..part.len()].clone() } else if part != "*" { out.name = move part }
+    }
+    .Some(move out)
+}
+
+priv fn SvgTree.fits(t: SvgTree, element: u64, step: SvgStep) -> bool {
+    if !step.name.is_empty() && t.elements[element].name != step.name { return false }
+    if !step.id.is_empty() && !(t.attribute(element, "id") is .Some(id) && id == step.id) { return false }
+    if step.classes.is_empty() { return true }
+    let have = if t.attribute(element, "class") is .Some(found) { found.split_whitespace() } else { return false }
+    step.classes.all { name => have.contains(name) }
+}
+
+/// Whether the last step fits the element, and the ones before it something around it.
+priv fn SvgTree.matches(t: SvgTree, element: u64, steps: [SvgStep]) -> bool {
+    let left = steps.len() - 1
+    if !t.fits(element, steps[left]) { return false }
+    let above = t.elements[element].parent
+    while left > 0 {
+        let .Some(place) = above else { return false }
+        if t.fits(place, steps[left - 1]) { left -= 1 }
+        above = t.elements[place].parent
+    }
+    true
+}
+
+priv fn SvgTree.apply_rules(mut t: SvgTree, rules: [SvgRule]) {
+    let order: Vec<u64> = [i for i in 0..rules.len()]
+    order.sort_by { a, b => (rules[a].weight * 1_000_000 + a).cmp(rules[b].weight * 1_000_000 + b) }
+    for element in 0..t.elements.len() {
+        let style: Vec<(str, str)> = []
+        for i in order { if t.matches(element, rules[i].steps) { style.append_cloned(rules[i].style) } }
+        if t.attribute(element, "style") is .Some(own) { style.append_move(read_declarations(own)) }
+        t.elements[element].style = move style
+    }
+}

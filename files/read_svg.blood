@@ -1,0 +1,654 @@
+/// Opens SVG files as shapes, text and groups that can still be changed.
+namespace files
+
+/// The document that is being made.
+struct SvgState { made: document.Document, depth: u64 = 0, count: u64 = 0, is_clip: bool = false }
+
+/// Elements that use others can grow without end, so there is a limit.
+priv const MOST_NODES: u64 = 1_000_000
+priv const MOST_DEPTH: u64 = 200
+
+/// Everything that a file needs from its surroundings to draw an element.
+priv struct SvgScope { look: SvgLook, matrix: shape.Matrix, space: SvgSpace }
+
+/// Whether text is an SVG file, which can start with comments and other notes.
+fn is_svg(d: [u8]) -> bool {
+    let start: u64 = if starts_with(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while start < d.len() && std.text.is_ascii_space(d[start]) { start += 1 }
+    if start >= d.len() || d[start] != '<' { return false }
+    let end = std.num.min(d.len(), start + 65536)
+    std.bytes.find(d, start, end, b"<svg") < end || std.bytes.find(d, start, end, b"<svg:svg") < end
+}
+
+/// The size is that of the root element, in pixels.
+fn read_svg(name: str, d: [u8]) -> document.Document needs { Native, lettering.Native, std.tasks.Tasks } fails { Error } {
+    let t = read_svg_tree(d)?
+    if t.elements[0].name != "svg" { fail damaged("the text isn't SVG") }
+    let box = if t.attribute(0, "viewBox") is .Some(text) { numbers_of(text) } else { [] }
+    let has_box = box.len() >= 4 && box[2] > 0.0 && box[3] > 0.0
+    let (usual_width, usual_height): (f64, f64) = if has_box { (box[2], box[3]) } else { (300.0, 150.0) }
+    let own_width = t.root_length("width")
+    let own_height = t.root_length("height")
+    // With one side, the other follows from the shape of the view box.
+    let width = own_width ?? if has_box && own_height is .Some(h) { h * box[2] / box[3] } else { usual_width }
+    let height = own_height ?? if has_box && own_width is .Some(w) { w * box[3] / box[2] } else { usual_height }
+    let (across, down) = (std.num.max(std.f64.ceil(width - 0.001), 1.0).to_u64(), std.num.max(std.f64.ceil(height - 0.001), 1.0).to_u64())
+    check_size(across, down)?
+    let s = SvgState { made: document.Document { name: name.clone(), width: across, height: down, resolution: 96.0 } }
+    let space = if has_box { SvgSpace { width: box[2], height: box[3] } } else { SvgSpace { width, height } }
+    let scope = SvgScope { look: t.look(0, SvgLook {}, space), matrix: t.view_matrix(0, width, height), space }
+    let nodes: Vec<document.Node> = []
+    t.add_kids(0, scope, mut s, mut nodes)
+    let out = s.made
+    out.nodes = move nodes
+    out
+}
+
+priv fn SvgTree.root_length(t: SvgTree, name: str) -> Option<f64> {
+    let text = t.attribute(0, name)?
+    if text.contains("%") { return .None }
+    let x = svg_length(text, 0.0, 16.0)?
+    if x > 0.0 { .Some(x) } else { .None }
+}
+
+priv fn SvgTree.length(t: SvgTree, element: u64, name: str, whole: f64, look: SvgLook) -> Option<f64> { svg_length(t.property(element, name)?, whole, look.font.size) }
+
+priv fn SvgTree.add_kids(t: SvgTree, element: u64, scope: SvgScope, mut s: SvgState, mut out: Vec<document.Node>) needs { Native, lettering.Native, std.tasks.Tasks } {
+    for kid in t.elements[element].kids { if kid is .Element(inner) { t.add_element(inner, scope, mut s, mut out) } }
+}
+
+priv fn SvgTree.add_element(t: SvgTree, element: u64, scope: SvgScope, mut s: SvgState, mut out: Vec<document.Node>) needs { Native, lettering.Native, std.tasks.Tasks } {
+    if s.depth >= MOST_DEPTH || s.count >= MOST_NODES { return }
+    s.depth += 1
+    s.count += 1
+    let own = if t.property(element, "transform") is .Some(text) { svg_transform(text).then(scope.matrix) } else { scope.matrix }
+    let inside = SvgScope { look: t.look(element, scope.look, scope.space), matrix: own, space: scope.space }
+    if t.node_of(element, inside, mut s) is .Some(node) { t.finish(element, move node, inside, mut s, mut out) }
+    s.depth -= 1
+}
+
+/// Without a look at what counts for all kinds, such as opacity.
+priv fn SvgTree.node_of(t: SvgTree, element: u64, scope: SvgScope, mut s: SvgState) -> Option<document.Node> needs { Native, lettering.Native, std.tasks.Tasks } {
+    match t.elements[element].name.clone() {
+        "g" | "a" => .Some(t.group(element, scope, mut s))
+        // Nothing has the features that could be asked for, so the first one without conditions shows.
+        "switch" => {
+            let children: Vec<document.Node> = []
+            for kid in t.elements[element].kids {
+                let .Element(inner) = kid else { continue }
+                if t.attribute(inner, "requiredExtensions") is .Some(_) || t.elements[inner].name == "foreignObject" { continue }
+                t.add_element(inner, scope, mut s, mut children)
+                if !children.is_empty() { break }
+            }
+            .Some(group_of(move children, mut s))
+        }
+        "svg" => .Some(t.viewport(element, element, scope, mut s))
+        "use" => {
+            let target = t.target(t.attribute(element, "href")?)?
+            let by = shape.at(t.length(element, "x", scope.space.width, scope.look) ?? 0.0, t.length(element, "y", scope.space.height, scope.look) ?? 0.0)
+            let moved = SvgScope { look: scope.look.clone(), matrix: shape.Matrix.moving(by).then(scope.matrix), space: scope.space }
+            let kind = t.elements[target].name.clone()
+            if kind == "symbol" || kind == "svg" {
+                moved.look = t.look(target, moved.look, scope.space)
+                return .Some(t.viewport(target, element, moved, mut s))
+            }
+            let children: Vec<document.Node> = []
+            t.add_element(target, moved, mut s, mut children)
+            if children.len() == 1 && children[0].props.opacity == 1.0 && children[0].props.effects.is_empty() && children[0].props.vector_mask is .None && children[0].mask is .None { return only_of(move children) }
+            .Some(group_of(move children, mut s))
+        }
+        "image" => t.image_node(element, scope, mut s)
+        "text" => {
+            let nodes = t.text_nodes(element, scope.look, scope.matrix, scope.space, mut s)
+            for node in mut nodes { t.add_letter_gradient(mut node, scope) }
+            if nodes.len() == 1 { only_of(move nodes) } else if nodes.is_empty() { .None } else { .Some(group_of(move nodes, mut s)) }
+        }
+        _ => t.shape_node(element, scope, mut s)
+    }
+}
+
+priv fn only_of(move nodes: Vec<document.Node>) -> Option<document.Node> {
+    let .Ok(node) = try nodes.pop() else { return .None }
+    .Some(move node)
+}
+
+priv fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+priv fn group_of(move children: Vec<document.Node>, mut s: SvgState) -> document.Node {
+    document.Node { id: s.made.take_id(), props: document.Props { name: "Group", blend: .PassThrough }, content: .Group, children: move children }
+}
+
+priv fn SvgTree.group(t: SvgTree, element: u64, scope: SvgScope, mut s: SvgState) -> document.Node needs { Native, lettering.Native, std.tasks.Tasks } {
+    let children: Vec<document.Node> = []
+    t.add_kids(element, scope, mut s, mut children)
+    group_of(move children, mut s)
+}
+
+/// An `svg` or `symbol` inside of the drawing, whose size can come from the `use` that shows it.
+priv fn SvgTree.viewport(t: SvgTree, element: u64, sizes: u64, scope: SvgScope, mut s: SvgState) -> document.Node needs { Native, lettering.Native, std.tasks.Tasks } {
+    let (whole, look) = (scope.space, scope.look.clone())
+    let width = t.length(sizes, "width", whole.width, look) ?? t.length(element, "width", whole.width, look) ?? whole.width
+    let height = t.length(sizes, "height", whole.height, look) ?? t.length(element, "height", whole.height, look) ?? whole.height
+    let corner = if element == sizes { shape.at(t.length(element, "x", whole.width, look) ?? 0.0, t.length(element, "y", whole.height, look) ?? 0.0) } else { shape.Point {} }
+    let placed = shape.Matrix.moving(corner).then(scope.matrix)
+    let box = if t.attribute(element, "viewBox") is .Some(text) { numbers_of(text) } else { [] }
+    let space = if box.len() >= 4 { SvgSpace { width: box[2], height: box[3] } } else { SvgSpace { width, height } }
+    let inner = SvgScope { look: move look, matrix: t.view_matrix(element, width, height).then(placed), space }
+    let out = t.group(element, inner, mut s)
+    let shows_all = t.property(element, "overflow") is .Some(how) && (how == "visible" || how == "auto")
+    if !shows_all {
+        let edge = shape.rectangle(shape.Bounds.of(0.0, 0.0, width, height)).transformed(placed)
+        // A mask that hides nothing is only in the way.
+        if !is_within(out, edge.bounds()) || placed.b != 0.0 || placed.c != 0.0 { out.props.vector_mask = .Some(document.VectorMask { path: move edge }) }
+    }
+    out
+}
+
+priv fn is_within(node: document.Node, edge: shape.Bounds) -> bool {
+    let .Some(reach) = drawn_bounds(node) else { return false }
+    reach.is_nothing() || (reach.left >= edge.left - 0.001 && reach.top >= edge.top - 0.001 && reach.right <= edge.right + 0.001 && reach.bottom <= edge.bottom + 0.001)
+}
+
+/// What the marks of a node reach, without the room that `reach` leaves around it.
+priv fn drawn_bounds(node: document.Node) -> Option<shape.Bounds> {
+    match node.content {
+        .Group => {
+            let out = shape.Bounds.nothing()
+            for child in node.children { out = out.with(drawn_bounds(child)?) }
+            .Some(out)
+        }
+        .Shape(drawing) => {
+            let width: f64 = 0.0
+            for mark in drawing.marks { if mark.kind is .Stroke(stroke) { width = std.num.max(width, stroke.width) } }
+            .Some(drawing.path.bounds().grown(width))
+        }
+        _ => node.bounds()
+    }
+}
+
+/// The path of a basic shape in its own space, and its numbers.
+priv fn SvgTree.outline(t: SvgTree, element: u64, look: SvgLook, space: SvgSpace) -> Option<(shape.Path, document.Live)> {
+    let zero: f64 = 0.0
+    let (x, y) = (t.length(element, "x", space.width, look) ?? zero, t.length(element, "y", space.height, look) ?? zero)
+    match t.elements[element].name.clone() {
+        "path" => {
+            let text = "${t.property(element, "d")?}"
+            if text.starts_with("path(") { text = text[5..text.len()].clone().trim_matches(")").trim_matches("\"").trim_matches("'") }
+            .Some((path_from_data(text), document.Live.None))
+        }
+        "rect" => {
+            let (width, height) = (t.length(element, "width", space.width, look) ?? zero, t.length(element, "height", space.height, look) ?? zero)
+            if width <= 0.0 || height <= 0.0 { return .None }
+            let (own_x, own_y) = (t.length(element, "rx", space.width, look), t.length(element, "ry", space.height, look))
+            let rx = std.num.clamp(own_x ?? own_y ?? zero, 0.0, width * 0.5)
+            let ry = std.num.clamp(own_y ?? own_x ?? zero, 0.0, height * 0.5)
+            let bounds = shape.Bounds.of(x, y, width, height)
+            if rx <= 0.0 || ry <= 0.0 || std.f64.abs(rx - ry) < 0.000001 {
+                let radius = if rx <= 0.0 || ry <= 0.0 { 0.0 } else { rx }
+                let live = document.Live.Rectangle { bounds, radii: Vec.filled(4, radius), matrix: shape.Matrix {} }
+                return .Some((live.path()?, move live))
+            }
+            let round = shape.rounded_rectangle(shape.Bounds.of(0.0, 0.0, width / rx, height / ry), [1.0; 4])
+            .Some((round.transformed(shape.Matrix { a: rx, d: ry, e: x, f: y }), document.Live.None))
+        }
+        "circle" | "ellipse" => {
+            let center = shape.at(t.length(element, "cx", space.width, look) ?? zero, t.length(element, "cy", space.height, look) ?? zero)
+            let (rx, ry) = if t.elements[element].name == "circle" {
+                let r = t.length(element, "r", space.diagonal(), look) ?? zero
+                (r, r)
+            } else {
+                let (own_x, own_y) = (t.length(element, "rx", space.width, look), t.length(element, "ry", space.height, look))
+                (own_x ?? own_y ?? zero, own_y ?? own_x ?? zero)
+            }
+            if rx <= 0.0 || ry <= 0.0 { return .None }
+            let live = document.Live.Ellipse { bounds: shape.Bounds.of(center.x - rx, center.y - ry, rx * 2.0, ry * 2.0), matrix: shape.Matrix {} }
+            .Some((live.path()?, move live))
+        }
+        "line" => {
+            let from = shape.at(t.length(element, "x1", space.width, look) ?? zero, t.length(element, "y1", space.height, look) ?? zero)
+            let to = shape.at(t.length(element, "x2", space.width, look) ?? zero, t.length(element, "y2", space.height, look) ?? zero)
+            .Some((shape.line(from, to), document.Live.None))
+        }
+        "polyline" | "polygon" => {
+            let n = numbers_of(t.attribute(element, "points")?)
+            if n.len() < 4 { return .None }
+            let points: Vec<shape.Point> = [shape.at(n[i * 2], n[i * 2 + 1]) for i in 0..n.len() / 2]
+            let path = shape.polygon(points)
+            if t.elements[element].name == "polyline" { path.contours[0].is_closed = false }
+            .Some((move path, document.Live.None))
+        }
+        _ => .None
+    }
+}
+
+/// The path of an element with its own transform, for text to follow.
+fn SvgTree.plain_path(t: SvgTree, element: u64, space: SvgSpace) -> Option<shape.Path> {
+    let (path, _) = t.outline(element, SvgLook {}, space)?
+    .Some(if t.property(element, "transform") is .Some(text) { path.transformed(svg_transform(text)) } else { path })
+}
+
+priv fn SvgTree.shape_node(t: SvgTree, element: u64, scope: SvgScope, mut s: SvgState) -> Option<document.Node> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let look = scope.look.clone()
+    let (path, live) = t.outline(element, look, scope.space)?
+    if path.is_empty() { return .None }
+    let local = path.bounds()
+    let whole = path.transformed(scope.matrix)
+    let bounds = whole.bounds()
+    let place = SvgPlace { local, bounds, matrix: scope.matrix, space: scope.space }
+    let marks: Vec<document.Mark> = []
+    if s.is_clip { marks.push(document.Mark.fill(paint.BLACK)) } else {
+        let ink = t.ink(look.fill, look, place, mut s)
+        // Lines have nothing to fill.
+        let has_fill = ink != .None && t.elements[element].name != "line"
+        let fill = document.Mark { ink: move ink, opacity: look.fill_opacity }
+        if has_fill && !look.has_stroke_first { marks.push(fill.clone()) }
+        let line = if look.keeps_width { look.line.clone() } else { look.line.scaled(scope.matrix.scale()) }
+        let around = SvgPlace { bounds: bounds.grown(line.width * 0.5), ..place }
+        let stroke_ink = if line.width > 0.0 { t.ink(look.stroke, look, around, mut s) } else { document.Ink.None }
+        if stroke_ink != .None { marks.push(document.Mark { kind: .Stroke(move line), ink: move stroke_ink, opacity: look.stroke_opacity }) }
+        if has_fill && look.has_stroke_first { marks.push(move fill) }
+    }
+    let rule = if s.is_clip { look.clip_rule } else { look.rule }
+    let drawing = document.Drawing { path: whole.clone(), rule, marks: move marks, live: live.transformed(scope.matrix) }
+    let props = document.Props { name: shape_title(t.elements[element].name), is_visible: look.is_visible }
+    let node = document.Node { id: s.made.take_id(), props: move props, content: .Shape(move drawing) }
+    if s.is_clip || !look.is_visible { return .Some(move node) }
+    let markers = t.marker_nodes(element, path, scope, mut s)
+    if markers.is_empty() { return .Some(move node) }
+    let children: Vec<document.Node> = [move node]
+    children.append_move(move markers)
+    .Some(group_of(move children, mut s))
+}
+
+priv fn shape_title(name: str) -> str {
+    match name.clone() { "rect" => "Rectangle", "circle" | "ellipse" => "Ellipse", "line" => "Line", "polygon" => "Polygon", _ => "Path" }
+}
+
+priv fn SvgTree.ink(t: SvgTree, from: SvgPaint, look: SvgLook, place: SvgPlace, mut s: SvgState) -> document.Ink needs { Native, lettering.Native, std.tasks.Tasks } {
+    match from {
+        .None => .None
+        .Color(color) => if color.a > 0.0 { .Solid(color) } else { .None }
+        .Server { element, fallback } => {
+            let found: document.Ink = match t.elements[element].name.clone() {
+                "linearGradient" | "radialGradient" => t.gradient(element, look, place)
+                "pattern" => t.pattern(element, place, mut s) ?? document.Ink.None
+                _ => .None
+            }
+            if found == .None && fallback is .Some(color) { .Solid(color) } else { found }
+        }
+    }
+}
+
+priv fn SvgTree.add_letter_gradient(t: SvgTree, mut node: document.Node, scope: SvgScope) {
+    let .Server { element, .. } = scope.look.fill else { return }
+    if !scope.look.is_visible || !t.elements[element].name.ends_with("Gradient") { return }
+    let .Text(text) = node.content else { return }
+    let changed = text.clone()
+    let place = SvgPlace { local: text.extent, bounds: text.matrix.apply_bounds(text.extent), matrix: scope.matrix, space: scope.space }
+    // The bounds of the text are in the space of the letters, which is only moved from the element's.
+    if scope.matrix.inverse() is .Some(back) { place.local = text.matrix.then(back).apply_bounds(text.extent) }
+    let ink = t.gradient(element, scope.look, place)
+    if ink == .None { return }
+    let marks: Vec<document.Mark> = [document.Mark { ink: move ink, opacity: scope.look.fill_opacity }]
+    marks.append_cloned(changed.marks)
+    changed.marks = move marks
+    node.content = .Text(move changed)
+}
+
+/// Arrows and dots at the points of a path.
+priv fn SvgTree.marker_nodes(t: SvgTree, element: u64, path: shape.Path, scope: SvgScope, mut s: SvgState) -> Vec<document.Node> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let out: Vec<document.Node> = []
+    let kind = t.elements[element].name.clone()
+    if kind != "path" && kind != "line" && kind != "polyline" && kind != "polygon" { return out }
+    let every = t.marker(element, "marker")
+    let (start, middle, end) = (first_of(t.marker(element, "marker-start"), every), first_of(t.marker(element, "marker-mid"), every), first_of(t.marker(element, "marker-end"), every))
+    if start is .None && middle is .None && end is .None { return out }
+    for n in 0..path.contours.len() {
+        let curves = path.contours[n].curves()
+        if curves.is_empty() { continue }
+        for i in 0..curves.len() + 1 {
+            let ahead = if i < curves.len() { curves[i].slope(0.0).unit() } else { shape.Point {} }
+            let behind = if i > 0 { curves[i - 1].slope(1.0).unit() } else { shape.Point {} }
+            let is_first = i == 0 && n == 0
+            let is_last = i == curves.len() && n + 1 == path.contours.len()
+            let .Some(marker) = if is_first { start } else if is_last { end } else { middle } else { continue }
+            let at = if i < curves.len() { curves[i].a } else { curves[i - 1].d }
+            t.add_marker(marker, at, ahead.plus(behind), is_first, scope, mut s, mut out)
+        }
+    }
+    out
+}
+
+/// They come down from groups, so this also looks at what is around the element.
+priv fn SvgTree.marker(t: SvgTree, element: u64, name: str) -> Option<u64> {
+    let place = element
+    loop {
+        if t.property(place, name) is .Some(text) { return t.target(text) }
+        place = t.elements[place].parent?
+    }
+}
+
+priv fn SvgTree.add_marker(t: SvgTree, marker: u64, at: shape.Point, way: shape.Point, is_first: bool, scope: SvgScope, mut s: SvgState, mut out: Vec<document.Node>) needs { Native, lettering.Native, std.tasks.Tasks } {
+    if t.elements[marker].name != "marker" { return }
+    let look = SvgLook {}
+    let (width, height) = (t.length(marker, "markerWidth", 0.0, look) ?? 3.0, t.length(marker, "markerHeight", 0.0, look) ?? 3.0)
+    let orient = if t.attribute(marker, "orient") is .Some(text) { text.to_owned() } else { "0" }
+    let angle = if orient.starts_with("auto") {
+        std.f64.atan2(way.y, way.x) + if orient == "auto-start-reverse" && is_first { std.f64.PI } else { 0.0 }
+    } else { (numbers_of(orient).get(0) ?? 0.0) * std.f64.PI / 180.0 }
+    let size = if t.attribute(marker, "markerUnits") is .Some(units) && units == "userSpaceOnUse" { 1.0 } else { scope.look.line.width }
+    let view_matrix = t.view_matrix(marker, width, height)
+    let corner = view_matrix.apply(shape.at(t.length(marker, "refX", width, look) ?? 0.0, t.length(marker, "refY", height, look) ?? 0.0))
+    let whole = shape.Matrix.moving(corner.times(-1.0)).then(shape.Matrix.scaling(size, size)).then(shape.Matrix.turning(angle)).then(shape.Matrix.moving(at)).then(scope.matrix)
+    let inner = SvgScope { look: t.look(marker, SvgLook { color: scope.look.color }, scope.space), matrix: view_matrix.then(whole), space: SvgSpace { width, height } }
+    let group = t.group(marker, inner, mut s)
+    group.props.name = "Marker"
+    let edge = shape.rectangle(shape.Bounds.of(0.0, 0.0, width, height)).transformed(whole)
+    let shows_all = t.property(marker, "overflow") is .Some(how) && how == "visible"
+    if !shows_all && !is_within(group, edge.bounds()) { group.props.vector_mask = .Some(document.VectorMask { path: move edge }) }
+    if !group.children.is_empty() { out.push(move group) }
+}
+
+/// The bytes of a `data:` address.
+priv fn data_bytes(address: str) -> Option<Vec<u8>> {
+    if !address.starts_with("data:") { return .None }
+    let comma = address.find(",") ?? return .None
+    let body = address[comma + 1..address.len()]
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, body)
+    if !address[0..comma].contains("base64") { return .Some(std.bytes.of_str(plain)) }
+    let clean: Vec<u8> = []
+    for c in std.bytes.of_str(plain) { if !std.text.is_ascii_space(c) && c != '=' { clean.push(c) } }
+    while clean.len() % 4 != 0 { clean.push('=') }
+    let .Ok(out) = try std.enc.base64_decode_vec(clean, .Standard) else { return .None }
+    .Some(move out)
+}
+
+/// Pictures at other addresses aren't fetched.
+priv fn SvgTree.image_node(t: SvgTree, element: u64, scope: SvgScope, mut s: SvgState) -> Option<document.Node> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let bytes = data_bytes(t.attribute(element, "href")?.trim())?
+    let .Ok(source) = try open("Image", bytes) else { return .None }
+    let (own_width, own_height) = (source.width.to_f64(), source.height.to_f64())
+    let (asked_width, asked_height) = (t.length(element, "width", scope.space.width, scope.look), t.length(element, "height", scope.space.height, scope.look))
+    let width = asked_width ?? if asked_height is .Some(h) { h * own_width / own_height } else { own_width }
+    let height = asked_height ?? if asked_width is .Some(w) { w * own_height / own_width } else { own_height }
+    if width <= 0.0 || height <= 0.0 { return .None }
+    let corner = shape.at(t.length(element, "x", scope.space.width, scope.look) ?? 0.0, t.length(element, "y", scope.space.height, scope.look) ?? 0.0)
+    let how = if t.attribute(element, "preserveAspectRatio") is .Some(found) { found.to_owned() } else { "xMidYMid" }
+    let outer = shape.Matrix.moving(corner).then(scope.matrix)
+    let matrix = fit_ratio(how, own_width, own_height, width, height).then(outer)
+    let props = document.Props { name: "Image", is_visible: scope.look.is_visible }
+    if how.contains("slice") { props.vector_mask = .Some(document.VectorMask { path: shape.rectangle(shape.Bounds.of(0.0, 0.0, width, height)).transformed(outer) }) }
+    let version = s.made.take_id()
+    .Some(document.Node { id: s.made.take_id(), props: move props, content: .Placed(document.Placed { source: Box.new(move source), version, matrix }) })
+}
+
+/// The smallest side that the picture of a pattern has, so that it stays sharp.
+priv const PATTERN_SIDE: f64 = 128.0
+
+/// Draws one tile of a pattern and keeps it in the document.
+priv fn SvgTree.pattern(t: SvgTree, element: u64, place: SvgPlace, mut s: SvgState) -> Option<document.Ink> needs { Native, lettering.Native, std.tasks.Tasks } {
+    if s.depth > 20 { return .None }
+    let is_shared = !(t.inherited(element, "patternUnits") is .Some(units) && units == "userSpaceOnUse")
+    let unit = if is_shared { SvgSpace { width: 1.0, height: 1.0 } } else { place.space }
+    let corner = shape.at(t.paint_length(element, "x", 0.0, unit.width), t.paint_length(element, "y", 0.0, unit.height))
+    let cell = shape.Bounds.of(corner.x, corner.y, t.paint_length(element, "width", 0.0, unit.width), t.paint_length(element, "height", 0.0, unit.height))
+    if is_shared { cell = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), place.local).apply_bounds(cell) }
+    if cell.width() <= 0.0 || cell.height() <= 0.0 { return .None }
+    let whole = (if t.inherited(element, "patternTransform") is .Some(text) { svg_transform(text) } else { shape.Matrix {} }).then(place.matrix)
+    let size = whole.scale()
+    if size <= 0.0 { return .None }
+    // Pixels of the tile for each unit of the pattern.
+    let shown = std.num.min(cell.width(), cell.height()) * size
+    let detail = size * std.num.max(1.0, std.f64.ceil(PATTERN_SIDE / shown))
+    if cell.width() * cell.height() * detail * detail > 16_777_216.0 { detail = std.f64.sqrt(16_777_216.0 / (cell.width() * cell.height())) }
+    let (width, height) = (std.num.max(std.f64.round(cell.width() * detail), 1.0), std.num.max(std.f64.round(cell.height() * detail), 1.0))
+    let to_tile = shape.Matrix.scaling(width / cell.width(), height / cell.height())
+    // Tiles repeat from the corner of the document, so what is in them moves to where it belongs.
+    let start = whole.inverse()?.apply(shape.Point {})
+    let first = shape.at(wrap(cell.left - start.x, cell.width()), wrap(cell.top - start.y, cell.height()))
+    let owner = t.kids_owner(element)
+    let has_box = t.inherited(element, "viewBox") is .Some(_)
+    let shares = t.inherited(element, "patternContentUnits") is .Some(units) && units == "objectBoundingBox"
+    let inside = if has_box { t.view_matrix(element, cell.width(), cell.height()) } else if shares {
+        shape.Matrix.scaling(place.local.width(), place.local.height())
+    } else { shape.Matrix {} }
+    let page = SvgState { made: document.Document.new(width.to_u64(), height.to_u64()), depth: s.depth + 10 }
+    let nodes: Vec<document.Node> = []
+    for start in [first, shape.at(first.x - cell.width(), first.y), shape.at(first.x, first.y - cell.height()), shape.at(first.x - cell.width(), first.y - cell.height())] {
+        let placed = shape.Matrix.moving(start).then(to_tile)
+        let copy = t.group(owner, SvgScope { look: t.look(owner, SvgLook {}, place.space), matrix: inside.then(placed), space: place.space }, mut page)
+        copy.props.vector_mask = .Some(document.VectorMask { path: shape.rectangle(shape.Bounds.of(0.0, 0.0, cell.width(), cell.height())).transformed(placed) })
+        nodes.push(move copy)
+    }
+    page.made.nodes = move nodes
+    page.made.patterns = s.made.patterns.clone()
+    let picture = document.render_all(page.made)
+    let id = s.made.take_id()
+    let name = if t.attribute(element, "id") is .Some(text) { text.to_owned() } else { "Pattern" }
+    s.made.patterns.push(document.Pattern { id, name: move name, width: width.to_u64(), height: height.to_u64(), tiles: paint.Tiles.of(picture) })
+    .Some(.Pattern { id, scale: size * cell.width() / width, angle: std.f64.atan2(whole.b, whole.a) * 180.0 / std.f64.PI })
+}
+
+priv fn wrap(x: f64, size: f64) -> f64 { x - std.f64.floor(x / size) * size }
+
+/// Patterns can take what is in them from another.
+priv fn SvgTree.kids_owner(t: SvgTree, element: u64) -> u64 {
+    let place = element
+    for _ in 0..8 {
+        for kid in t.elements[place].kids { if kid is .Element(_) { return place } }
+        let .Some(link) = t.attribute(place, "href") else { return place }
+        place = t.target(link) ?? return place
+    }
+    place
+}
+
+/// Adds the name, opacity, masks and effects of an element, and then the node.
+priv fn SvgTree.finish(t: SvgTree, element: u64, move made: document.Node, scope: SvgScope, mut s: SvgState, mut out: Vec<document.Node>) needs { Native, lettering.Native, std.tasks.Tasks } {
+    let node = move made
+    if t.title(element) is .Some(name) { node.props.name = move name }
+    if t.property(element, "display") is .Some(how) && how == "none" { node.props.is_visible = false }
+    if s.is_clip { if node.props.is_visible { out.push(move node) }; return }
+    // An element that uses another may already have the opacity of that one.
+    if t.property(element, "opacity") is .Some(text) { node.props.opacity *= svg_opacity(text) ?? 1.0 }
+    if t.property(element, "mix-blend-mode") is .Some(text) && text != "normal" { node.props.blend = blend_from_name(text.trim()) }
+    let is_apart = t.property(element, "isolation") is .Some(how) && how == "isolate"
+    if t.property(element, "filter") is .Some(text) { t.add_filters(text, scope, mut node.props) }
+    if node.props.blend == .PassThrough && (is_apart || node.props.opacity < 1.0) { node.props.blend = .Normal }
+    if t.property(element, "clip-path") is .Some(text) && text != "none" {
+        if t.clip_path(text, node, scope, mut s) is .Some(path) {
+            if node.props.vector_mask is .Some(_) { node = group_of([move node], mut s) }
+            node.props.vector_mask = .Some(document.VectorMask { path: move path })
+        }
+    }
+    if t.property(element, "mask") is .Some(text) && text != "none" { if t.target(text) is .Some(mask) { t.add_mask(mask, mut node, scope, mut s) } }
+    out.push(move node)
+}
+
+/// What people called it. Programs keep that in several places.
+priv fn SvgTree.title(t: SvgTree, element: u64) -> Option<str> {
+    for (name, text) in t.elements[element].attributes { if name.ends_with(":label") && !text.is_empty() { return .Some(text.clone()) } }
+    for name in ["data-name", "id"] { if t.attribute(element, name) is .Some(text) { if !text.is_empty() { return .Some(text.to_owned()) } } }
+    for kid in t.elements[element].kids {
+        let .Element(inner) = kid else { continue }
+        if t.elements[inner].name != "title" { continue }
+        for part in t.elements[inner].kids { if part is .Text(text) { return .Some(text.trim().clone()) } }
+    }
+    .None
+}
+
+/// The bounds of a node in the space of its element.
+priv fn local_bounds(node: document.Node, matrix: shape.Matrix) -> Option<shape.Bounds> {
+    if node.content is .Shape(drawing) { return .Some(drawing.path.transformed(matrix.inverse()?).bounds()) }
+    let bounds = node.bounds()?
+    if bounds.is_nothing() { .None } else { .Some(matrix.inverse()?.apply_bounds(bounds)) }
+}
+
+/// The path that shows a node, or nothing if the clip path isn't there. An empty one hides everything.
+priv fn SvgTree.clip_path(t: SvgTree, text: str, node: document.Node, scope: SvgScope, mut s: SvgState) -> Option<shape.Path> needs { Native, lettering.Native, std.tasks.Tasks } {
+    let clip = t.target(text)?
+    if t.elements[clip].name != "clipPath" { return .None }
+    let matrix = scope.matrix
+    if t.attribute(clip, "clipPathUnits") is .Some(units) && units == "objectBoundingBox" {
+        matrix = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), local_bounds(node, matrix)?).then(matrix)
+    }
+    if t.property(clip, "transform") is .Some(own) { matrix = svg_transform(own).then(matrix) }
+    let was_clip = s.is_clip
+    s.is_clip = true
+    let nodes: Vec<document.Node> = []
+    t.add_kids(clip, SvgScope { look: t.look(clip, SvgLook {}, scope.space), matrix, space: scope.space }, mut s, mut nodes)
+    s.is_clip = was_clip
+    let out = shape.Path {}
+    for inner in nodes { add_outlines(inner, mut out) }
+    if out.is_empty() { out = shape.rectangle(shape.Bounds {}) }
+    .Some(move out)
+}
+
+/// Adds everything that a node covers to a path, so that it can be filled with `NonZero`.
+fn add_outlines(node: document.Node, mut out: shape.Path) needs { lettering.Native } {
+    match node.content {
+        .Shape(drawing) => out.append(as_union(drawing.path, drawing.rule))
+        .Text(text) => { for glyph in text.layout().glyphs { out.append(as_union(glyph.path.transformed(text.matrix), .NonZero)) } }
+        _ => { for child in node.children { add_outlines(child, mut out) } }
+    }
+}
+
+priv fn signed_area(line: shape.Polyline) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..line.points.len() { sum += line.points[i].cross(line.points[(i + 1) % line.points.len()]) }
+    sum * 0.5
+}
+
+/// The same area with outer edges clockwise, so that paths that overlap add up instead of making
+/// holes. With `EvenOdd`, contours that cross each other only come close.
+fn as_union(path: shape.Path, rule: shape.FillRule) -> shape.Path {
+    let areas: Vec<f64> = []
+    let lines: Vec<shape.Polyline> = []
+    for contour in path.contours {
+        let flat = shape.Path.of(contour.clone()).flatten(shape.Matrix {}, 0.1)
+        let line = if flat.is_empty() { shape.Polyline {} } else { flat[0].clone() }
+        areas.push(signed_area(line))
+        lines.push(move line)
+    }
+    if rule == .NonZero {
+        let largest: f64 = 0.0
+        for area in areas { if std.f64.abs(area) > std.f64.abs(largest) { largest = area } }
+        return if largest < 0.0 { path.reversed() } else { path.clone() }
+    }
+    let out = shape.Path {}
+    for i in 0..path.contours.len() {
+        let depth: u64 = 0
+        for other in 0..lines.len() {
+            if other == i || lines[i].points.is_empty() || lines[other].points.is_empty() { continue }
+            if shape.winding_at(lines.view_of()[other..other + 1], lines[i].points[0]) != 0 { depth += 1 }
+        }
+        let is_right = (areas[i] >= 0.0) == (depth % 2 == 0)
+        out.contours.push(if is_right { path.contours[i].clone() } else { path.contours[i].reversed() })
+    }
+    out
+}
+
+/// Draws a `mask` element and gives it to the node as pixels.
+priv fn SvgTree.add_mask(t: SvgTree, mask: u64, mut node: document.Node, scope: SvgScope, mut s: SvgState) needs { Native, lettering.Native, std.tasks.Tasks } {
+    if t.elements[mask].name != "mask" { return }
+    let .Some(reach) = node.reach() else { return }
+    let area = paint.Area.of_bounds(reach.common(s.made.bounds()))
+    if area.is_empty() { return }
+    let local = local_bounds(node, scope.matrix) ?? return
+    let to_box = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), local)
+    let shares = t.attribute(mask, "maskContentUnits") is .Some(units) && units == "objectBoundingBox"
+    let inner = SvgScope { look: t.look(mask, SvgLook {}, scope.space), matrix: if shares { to_box.then(scope.matrix) } else { scope.matrix }, space: scope.space }
+    let page = SvgState { made: document.Document { width: s.made.width, height: s.made.height, patterns: s.made.patterns.clone() }, depth: s.depth }
+    let group = t.group(mask, inner, mut page)
+    let is_user = t.attribute(mask, "maskUnits") is .Some(units) && units == "userSpaceOnUse"
+    let unit = if is_user { scope.space } else { SvgSpace { width: 1.0, height: 1.0 } }
+    let corner = shape.at(t.paint_length(mask, "x", -0.1, unit.width), t.paint_length(mask, "y", -0.1, unit.height))
+    let edge = shape.rectangle(shape.Bounds.of(corner.x, corner.y, t.paint_length(mask, "width", 1.2, unit.width), t.paint_length(mask, "height", 1.2, unit.height)))
+    group.props.vector_mask = .Some(document.VectorMask { path: edge.transformed(if is_user { scope.matrix } else { to_box.then(scope.matrix) }) })
+    page.made.nodes = [move group]
+    let picture = document.render_part(page.made, area, 1.0)
+    let is_alpha = t.property(mask, "mask-type") is .Some(kind) && kind == "alpha"
+    let values: Vec<f32> = Vec.filled(area.pixels(), 0.0)
+    for i in 0..values.len() {
+        let at = i * 4
+        values[i] = if is_alpha { picture.pixels[at + 3] } else { 0.2125 * picture.pixels[at] + 0.7154 * picture.pixels[at + 1] + 0.0721 * picture.pixels[at + 2] }
+    }
+    let tiles = paint.Tiles.of_mask(paint.Mask { area, values: move values })
+    if node.mask is .Some(_) { let inside = std.mem.replace(mut node, group_of([], mut s)); node.children.push(move inside) }
+    node.mask = .Some(document.LayerMask { tiles: move tiles })
+}
+
+/// Blurs and shadows. Other filters are left out.
+priv fn SvgTree.add_filters(t: SvgTree, text: str, scope: SvgScope, mut props: document.Props) {
+    let size = scope.matrix.scale()
+    if text.trim().starts_with("url") {
+        let .Some(filter) = t.target(text) else { return }
+        return t.add_filter_steps(filter, size, scope, mut props)
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("(", at) ?? break
+        // Colors have brackets of their own.
+        let (end, depth): (u64, u64) = (open + 1, 1)
+        while end < text.len() && depth > 0 { if text.byte(end) == '(' { depth += 1 }; if text.byte(end) == ')' { depth -= 1 }; end += 1 }
+        let name = text[at..open].clone().trim()
+        let inside = text[open + 1..std.num.max(end, open + 2) - 1].clone()
+        at = end
+        if name == "blur" { props.filters.push(document.LiveFilter { filter: .GaussianBlur { radius: ((svg_length(inside, 0.0, 16.0) ?? 0.0) * size).to_f32() } }) }
+        if name == "drop-shadow" {
+            let numbers: Vec<f64> = []
+            let color = scope.look.color
+            let rest = inside.clone()
+            let start = rest.find("#") ?? rest.find("rgb") ?? rest.find("hsl") ?? rest.len()
+            if start < rest.len() {
+                let stop = rest.find_from(")", start) ?? (rest.find_from(" ", start) ?? rest.len()) - 1
+                color = svg_color(rest[start..stop + 1].clone(), color) ?? color
+                rest = "${rest[0..start]} ${rest[stop + 1..rest.len()]}"
+            }
+            for word in rest.split_whitespace() {
+                if svg_length(word, 0.0, 16.0) is .Some(x) { numbers.push(x) } else if svg_color(word, color) is .Some(found) { color = found }
+            }
+            if numbers.len() >= 2 { props.effects.drop_shadows.push(shadow_of(shape.at(numbers[0], numbers[1]), numbers.get(2) ?? 0.0, color, 1.0, size)) }
+        }
+    }
+}
+
+/// The size of a shadow is where it ends, which is about twice the deviation.
+priv fn shadow_of(by: shape.Point, deviation: f64, color: paint.Color, opacity: f32, size: f64) -> document.Shadow {
+    let angle = std.f64.atan2(by.y, -by.x) * 180.0 / std.f64.PI
+    document.Shadow { color: color.with_alpha(1.0), blend: .Normal, opacity: opacity * color.a, angle: angle.to_f32(), distance: (by.length() * size).to_f32(), size: (deviation * 2.0 * size).to_f32() }
+}
+
+priv fn SvgTree.number(t: SvgTree, element: u64, name: str) -> f64 { if t.attribute(element, name) is .Some(text) { numbers_of(text).get(0) ?? 0.0 } else { 0.0 } }
+
+priv fn SvgTree.add_filter_steps(t: SvgTree, filter: u64, size: f64, scope: SvgScope, mut props: document.Props) {
+    let (deviation, by, color, opacity): (f64, shape.Point, paint.Color, f32) = (0.0, shape.Point {}, paint.BLACK, 1.0)
+    let (has_offset, has_flood, has_merge, is_plain) = (false, false, false, true)
+    for kid in t.elements[filter].kids {
+        let .Element(step) = kid else { continue }
+        let flood = if t.property(step, "flood-color") is .Some(text) { svg_color(text, scope.look.color) ?? paint.BLACK } else { paint.BLACK }
+        let share = if t.property(step, "flood-opacity") is .Some(text) { svg_opacity(text) ?? 1.0 } else { 1.0 }
+        match t.elements[step].name.clone() {
+            "feGaussianBlur" => deviation = t.number(step, "stdDeviation")
+            "feOffset" => { by = shape.at(t.number(step, "dx"), t.number(step, "dy")); has_offset = true }
+            "feFlood" => { color = flood; opacity = share; has_flood = true }
+            "feDropShadow" => props.effects.drop_shadows.push(shadow_of(shape.at(t.number(step, "dx"), t.number(step, "dy")), t.number(step, "stdDeviation"), flood, share, size))
+            "feColorMatrix" => {
+                // The usual way to make a shadow is a matrix that keeps nothing but the alpha.
+                let n = if t.attribute(step, "values") is .Some(text) { numbers_of(text) } else { [] }
+                if n.len() == 20 && !has_flood && has_offset { color = paint.Color { r: n[4].to_f32(), g: n[9].to_f32(), b: n[14].to_f32() }; opacity = n[18].to_f32() }
+            }
+            "feMerge" | "feBlend" => has_merge = true
+            "feComposite" => { if t.attribute(step, "in") is .Some(what) && what == "SourceGraphic" { has_merge = true } }
+            "feComponentTransfer" => {
+                for part in t.elements[step].kids {
+                    let .Element(inner) = part else { continue }
+                    if t.elements[inner].name == "feFuncA" && t.attribute(inner, "slope") is .Some(slope) { opacity *= svg_opacity(slope) ?? 1.0 }
+                }
+            }
+            _ => is_plain = false
+        }
+    }
+    if has_merge && (has_offset || has_flood) && is_plain { props.effects.drop_shadows.push(shadow_of(by, deviation, color, opacity, size)); return }
+    if deviation > 0.0 && !has_offset && !has_merge { props.filters.push(document.LiveFilter { filter: .GaussianBlur { radius: (deviation * size).to_f32() } }) }
+}
