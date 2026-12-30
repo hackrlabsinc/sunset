@@ -56,3 +56,33 @@ test "the export dialog tells about how large the file gets" {
         assert(app.dialogs.export_size is .None)
     }
 }
+
+/// A document with a smart object that has one color.
+priv fn with_smart_object(color: paint.Color) -> document.Document {
+    let d = document.Document.new(20, 20)
+    let inside = document.Document.new(20, 20)
+    let _ = inside.add("Color", document.Node { id: inside.take_id(), content: .Fill(.Solid(color)) }, .None)
+    let (id, version) = (d.take_id(), d.take_id())
+    let _ = d.add("Place", document.Node { id, content: .Placed(document.Placed { source: Box.new(move inside), version }) }, .None)
+    d
+}
+
+test "smart objects from another document keep their own pixels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        let app = App {}
+        app.open_document(with_smart_object(paint.Color { r: 1.0 }), "")
+        app.open_document(with_smart_object(paint.Color { b: 1.0 }), "")
+        app.current = 0
+        app.copy_picked()
+        app.current = 1
+        app.paste("Paste")
+        let d = app.tabs[1].document.copied()
+        assert(document.render_all(d).at(5, 5)[0] == 1.0)
+        let opened = files.open("a.sunset", files.save(d)?)?
+        assert(document.render_all(opened).at(5, 5)[0] == 1.0)
+        // Copies in the same document still share theirs.
+        app.copy_picked()
+        app.paste("Paste")
+        assert(app.tabs[1].document.nodes[1].content is .Placed(one) && app.tabs[1].document.nodes[2].content is .Placed(two) && one.version == two.version)
+    }
+}

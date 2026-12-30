@@ -160,6 +160,20 @@ pub fn Document.renew(mut d: Document, mut node: Node) {
     for i in 0..node.children.len() { d.renew(mut node.children[i]) }
 }
 
+/// Gives the smart objects in a node from another document versions of this one, where the same
+/// number can stand for something else. `known` has those that were changed already, and their new ones.
+pub fn Document.renew_versions(mut d: Document, mut node: Node, mut known: Map<u64, u64>) {
+    match move std.mem.replace(mut node.content, .Group) {
+        .Placed(placed) => {
+            if !known.contains(placed.version) { known.insert(placed.version, d.take_id()) }
+            placed.version = known.get_cloned(placed.version) ?? placed.version
+            node.content = .Placed(move placed)
+        }
+        other => node.content = move other
+    }
+    for i in 0..node.children.len() { d.renew_versions(mut node.children[i], mut known) }
+}
+
 /// Copies nodes above themselves, in the open step. Returns the ids of the copies.
 pub fn Document.copy_in_place(mut d: Document, ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []

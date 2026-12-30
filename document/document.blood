@@ -127,7 +127,8 @@ pub fn Document.take_id(mut d: Document) -> u64 {
     d.next_id - 1
 }
 
-/// Keeps new ids and revisions above those of nodes from a file or another document.
+/// Keeps new ids and revisions above those of nodes from a file or another document. Versions of
+/// smart objects come from the same numbers.
 pub fn Document.reserve_ids(mut d: Document) {
     for node in d.nodes { d.turn = std.num.max(d.turn, node.latest()) }
     d.next_id = std.num.max(d.next_id, highest_id(d.nodes) + 1)
@@ -147,6 +148,7 @@ priv fn highest_id(nodes: [Node]) -> u64 {
     let out: u64 = 0
     for node in nodes {
         out = std.num.max(out, node.id)
+        if node.content is .Placed(placed) { out = std.num.max(out, placed.version) }
         out = std.num.max(out, highest_id(node.children))
     }
     out

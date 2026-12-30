@@ -211,3 +211,11 @@ test "a filter with a mask only changes what the mask shows" {
         assert(std.f32.abs(render_all(d).at(1, 20)[0] - 1.0) < 0.001)
     }
 }
+
+test "new numbers are never those of smart objects" {
+    let d = Document.new(10, 10)
+    let (id, version) = (d.take_id(), d.take_id())
+    let _ = d.add("Place", Node { id, content: .Placed(Placed { source: Box.new(sample()), version }) }, .None)
+    let copy = d.copied()
+    assert copy.take_id() > version
+}

@@ -17,7 +17,7 @@ fn App.copy_picked(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
         let .Some(node) = app.tabs[i].document.find(one) else { continue }
         nodes.push(node.to_owned())
     }
-    if !nodes.is_empty() { app.clipboard = move nodes }
+    if !nodes.is_empty() { app.clipboard = move nodes; app.copied_from = app.tabs[i].key }
 }
 
 /// Copies what the whole document looks like in the selection.
@@ -43,9 +43,11 @@ fn App.paste(mut app: App, name: str) {
     let (parent, index) = app.tabs[i].document.place_above(above)
     app.tabs[i].document.begin(name)
     let ids: Vec<u64> = []
+    let versions: Map<u64, u64> = Map.new()
     for node in app.clipboard {
         let copy = node.clone()
         app.tabs[i].document.renew(mut copy)
+        if app.copied_from != app.tabs[i].key { app.tabs[i].document.renew_versions(mut copy, mut versions) }
         ids.push(copy.id)
         app.tabs[i].document.change(.Insert { parent, index: index + ids.len() - 1, node: move copy })
     }

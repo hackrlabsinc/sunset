@@ -79,6 +79,8 @@ pub struct App {
     pub recording: Recording = Recording {}
     /// What was copied, from the back to the front.
     pub clipboard: Vec<document.Node> = []
+    /// `Tab.key` of where they are from.
+    pub copied_from: u64 = 0
     pub panels: PanelState = PanelState {}
     pub strip: bloodyui.ToolStripState = bloodyui.ToolStripState {}
     pub tab_bar: bloodyui.DocumentTabsState = bloodyui.DocumentTabsState {}
