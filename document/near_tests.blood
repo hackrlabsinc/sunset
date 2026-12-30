@@ -91,7 +91,9 @@ priv fn one_by_one(mut d: Document, command: u64, ids: [u64], made: u64) {
             let .Some((parent, index)) = d.place_of(id) else { continue }
             let count = if parent == 0 { d.nodes.len() } else if d.find(parent) is .Some(group) { group.children.len() } else { 1 }
             let to = match command { 3 => count - 1, 4 => std.num.min(index + 1, count - 1), 5 => if index > 0 { index - 1 } else { 0 }, _ => 0 }
-            if to == index || (command < 5 && list.len() > 1 && index == count - 1) { continue }
+            if to == index || (command == 3 && list.len() > 1 && index == count - 1) { continue }
+            // Neighbors that both move keep their order.
+            if (command == 4 || command == 5) && (d.nodes_in(parent) is .Some(nodes) && list.contains(nodes[to].id)) { continue }
             d.change(.Move { id, parent, index: to })
         }
     }
@@ -139,4 +141,14 @@ test "copies for several places are above their node, the last one first" {
     assert made.len() == 2 && [node.id for node in d.nodes][1..4].to_vec() == [id, made[1], made[0]]
     assert d.bounds_of([made[0]]) == from.moved(shape.at(10.0, 0.0)) && d.bounds_of([made[1]]) == from.moved(shape.at(20.0, 0.0))
     assert d.undo() && d.nodes.len() == before
+}
+
+test "several nodes at the end keep their order" {
+    for (order, picked, wanted) in [(Order.Forward, [2u64, 3], [1u64, 2, 3]), (.Backward, [1, 2], [1, 2, 3]), (.Forward, [1, 2], [3, 1, 2]), (.Backward, [2, 3], [2, 3, 1]), (.Forward, [1, 3], [2, 1, 3])] {
+        let d = Document { width: 8, height: 8 }
+        for i in 0u64..3 { let id = d.take_id(); d.change(.Insert { parent: 0, index: i, node: Node { id, content: .Group } }) }
+        d.reorder(picked, order)
+        let got = [node.id for node in d.nodes]
+        assert got == wanted.to_vec()
+    }
 }

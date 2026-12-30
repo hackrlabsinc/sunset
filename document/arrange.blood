@@ -301,10 +301,12 @@ pub fn Document.reorder(mut d: Document, ids: [u64], order: Order) {
             match order {
                 .ToFront => for id in nodes { if all.contains(id) { next.push(id) } }
                 .ToBack => for id in nodes { if !all.contains(id) { next.push(id) } }
-                // Several that already are at the end keep their order, as each only trades places with
-                // one that stays or that couldn't move.
-                .Forward => for i in 1..next.len() { let at = next.len() - 1 - i; if all.contains(next[at]) { next.swap(at, at + 1) } }
-                .Backward => for at in 1..next.len() { if all.contains(next[at]) { next.swap(at, at - 1) } }
+                // They never trade places with each other, so several at the end keep their order.
+                .Forward => for i in 1..next.len() {
+                    let at = next.len() - 1 - i
+                    if all.contains(next[at]) && !all.contains(next[at + 1]) { next.swap(at, at + 1) }
+                }
+                .Backward => for at in 1..next.len() { if all.contains(next[at]) && !all.contains(next[at - 1]) { next.swap(at, at - 1) } }
             }
             if next != nodes { nodes = move next; has_moved = true }
         }
