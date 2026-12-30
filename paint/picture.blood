@@ -51,6 +51,16 @@ pub fn Picture.part(p: Picture, area: Area) -> Picture {
     out
 }
 
+/// Puts a smaller picture in the place of what is there.
+pub fn Picture.replace(mut p: Picture, by: Picture) {
+    let shared = p.area.common(by.area)
+    let values = p.pixels.view_of_mut()
+    for y in shared.y..shared.bottom() {
+        let (from, to) = (by.area.index(shared.x, y) * 4, p.area.index(shared.x, y) * 4)
+        copy_values(by.pixels.view_of()[from..from + shared.width * 4], mut values[to..to + shared.width * 4])
+    }
+}
+
 pub fn Mask.part(m: Mask, area: Area) -> Mask {
     let out = Mask.filled(area, 0.0)
     let shared = area.common(m.area)

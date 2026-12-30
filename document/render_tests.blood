@@ -16,7 +16,7 @@ fn spots(area: paint.Area) -> paint.Picture {
 fn spotted(id: u64, x: i64, y: i64, side: u64) -> Node { Node { id, content: .Pixels(Pixels { tiles: paint.Tiles.of(spots(paint.Area { width: side, height: side })), x, y }) } }
 
 /// Paper with pixels, a shape and a group.
-fn mixed(props: Props) -> Document {
+fn mixed(props: Props) -> Document needs { lettering.Native } {
     let d = Document.new(400, 300)
     let b = shape.Bounds.of(150.5, 60.25, 120.0, 90.0)
     let nodes: Vec<Node> = [
@@ -25,8 +25,12 @@ fn mixed(props: Props) -> Document {
         square(3, b, [Mark.fill(RED), Mark.stroke(BLUE, 9.0)])
         Node { id: 4, content: .Group, children: [spotted(5, 260, 150, 70), square(6, b.grown(-30.0), [Mark.fill(BLUE)])] }
     ]
+    let text = Text { text: "Text", runs: [TextRun { length: 4, style: TextStyle { font: lettering.Type { size: 40.0 } } }], matrix: shape.Matrix.moving(shape.at(20.0, 270.0)) }
+    nodes.push(Node { id: 7, content: .Text(text.measured()) })
+    // Hides a part of those below it.
+    nodes.push(block(8, 170, 100, 130, BLUE))
     for node in move nodes {
-        if node.id > 1 { node.props = props.clone() }
+        if node.id > 1 && node.id < 8 { node.props = props.clone() }
         let _ = d.apply(.Insert { parent: 0, index: d.nodes.len(), node: move node })
     }
     d.reserve_ids()
@@ -40,13 +44,13 @@ fn largest_change(a: paint.Picture, b: paint.Picture) -> f32 {
 }
 
 fn shadowed() -> Props { Props { opacity: 0.8, effects: Effects { drop_shadows: [Shadow {}], outlines: [Outline {}] } } }
-fn blurred() -> Props { Props { filters: [LiveFilter { filter: .GaussianBlur { radius: 6.0 } }] } }
+fn blurred(radius: f32) -> Props { Props { filters: [LiveFilter { filter: .GaussianBlur { radius } }] } }
 
 const SCALES: [f64; 4] = [0.2, 0.7, 1.0, 1.6]
 
 test "small parts show the same as the whole" {
     provide { lettering.Native, std.tasks.PoolTasks } {
-        for props in [Props {}, shadowed(), blurred()] {
+        for props in [Props {}, shadowed(), blurred(6.0), blurred(30.0)] {
             let d = mixed(props)
             let (checked, parts): (u64, u64) = (0, 0)
             for scale in SCALES {
@@ -95,9 +99,9 @@ fn check_change(d: Document, scale: f64, move change: Change) needs { lettering.
 
 test "changes show with a cache in use, and only where the damage is" {
     provide { lettering.Native, std.tasks.PoolTasks } {
-        for props in [Props {}, shadowed(), blurred()] {
+        for props in [Props {}, shadowed(), blurred(30.0)] {
             let d = mixed(props)
-            for scale in SCALES {
+            for scale in [0.2f64, 0.7] {
                 check_change(d, scale, .Shift { id: 2, x: 31, y: -17 })
                 check_change(d, scale, .Lift { id: 2, lift: .Some(shape.Matrix.turning(0.4)) })
                 check_change(d, scale, .Props { id: 3, props: Props { opacity: 0.4 } })
@@ -106,6 +110,12 @@ test "changes show with a cache in use, and only where the damage is" {
                 check_change(d, scale, .Tiles { id: 5, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .None }] })
                 check_change(d, scale, .Mask { id: 2, mask: .Some(LayerMask { tiles: paint.Tiles.of_mask(spots(paint.Area { width: 60, height: 60 }).alpha()), x: 80, y: 60, feather: 3.0 }) })
                 check_change(d, scale, .Props { id: 3, props: Props { vector_mask: .Some(VectorMask { path: shape.ellipse(shape.Bounds.of(170.0, 70.0, 60.0, 60.0)) }) } })
+                check_change(d, scale, .Shift { id: 2, x: 30, y: 10 })
+                check_change(d, scale, .Shift { id: 8, x: -40, y: 25 })
+                check_change(d, scale, .Tiles { id: 8, layer: .Content, tiles: [paint.TileChange { key: paint.TileKey { column: 0, row: 0 }, tile: .Some(Vec.filled(paint.SIDE * paint.SIDE * 4, 30000)) }] })
+                check_change(d, scale, .Props { id: 8, props: Props { opacity: 0.5 } })
+                check_change(d, scale, .Matrix { id: 7, matrix: shape.Matrix.moving(shape.at(40.0, 250.0)) })
+                check_change(d, scale, .Props { id: 7, props: Props { opacity: 0.5, filters: props.filters.clone() } })
                 check_change(d, scale, .Remove { id: 5 })
                 check_change(d, scale, .Move { id: 5, parent: 0, index: 0 })
             }

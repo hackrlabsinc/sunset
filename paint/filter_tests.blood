@@ -106,3 +106,22 @@ test "filters can be saved and changed by their controls" {
         }
     }
 }
+
+test "filters that move along give the same anywhere" {
+    let p = Picture.clear(Area { width: 48, height: 40 })
+    for i in 0..p.area.pixels() { for k in 0..4u64 { p.pixels[i * 4 + k] = chance(i.to_i64(), k.to_i64()) * if k == 3 { 1.0 } else { 0.5 } } }
+    let checked: u64 = 0
+    for group in filter_groups() {
+        for f in group.filters {
+            if !f.moves_along() { continue }
+            let here = p.clone()
+            f.apply(mut here, p.area.bounds())
+            let there = p.clone()
+            there.area = p.area.moved(131, -77)
+            f.apply(mut there, there.area.bounds())
+            there.area = p.area
+            if largest_change(here, there, p.area) < 0.0001 { checked += 1 }
+        }
+    }
+    assert checked == 18
+}

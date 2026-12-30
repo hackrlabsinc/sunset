@@ -267,6 +267,14 @@ pub fn Filter.stays_in_frame(f: Filter) -> bool {
         .Zigzag { .. } | .PolarCoordinates { .. } | .Shear { .. } | .Displace { .. } | .LensCorrection { .. } | .Offset { .. }
 }
 
+/// Whether each pixel only depends on those around it, and not on where it or the frame is. Then the
+/// result moves with a layer.
+pub fn Filter.moves_along(f: Filter) -> bool {
+    f is .GaussianBlur { .. } | .BoxBlur { .. } | .SurfaceBlur { .. } | .SmartBlur { .. } | .LensBlur { .. } | .UnsharpMask { .. } |
+        .SmartSharpen { .. } | .HighPass { .. } | .SharpenEdges { .. } | .ReduceNoise { .. } | .Median { .. } | .DustAndScratches { .. } |
+        .Despeckle | .FindEdges | .GlowingEdges { .. } | .Minimum { .. } | .Maximum { .. } | .Custom { .. }
+}
+
 /// The same as `Area.within`, but sides that are at the edge of the frame or outside of it stay.
 priv fn Area.within_frame(a: Area, by: u64, frame: shape.Bounds) -> Area {
     if frame.is_nothing() { return Area {} }

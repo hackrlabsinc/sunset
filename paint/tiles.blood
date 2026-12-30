@@ -115,6 +115,21 @@ priv fn first_used(words: [u16], y: u64, end: u64, step: u64, last: u64, empty: 
     end
 }
 
+/// What a tile of colors has in it if nothing shows through any of that, or nothing.
+pub fn Tiles.opaque_part(t: Tiles, key: TileKey) -> Area {
+    let .Some(tile) = t.by_key.get_view(key) else { return Area {} }
+    let used = t.used.get_cloned(key) ?? t.used_in(key)
+    for y in used.y..used.bottom() {
+        // A row at a time, without a way out in between, is quicker than looking for the first gap.
+        let first = key.area().index(used.x, y) * 4
+        let line = tile.view_of()[first..first + used.width * 4]
+        let least: u16 = 65535
+        for x in 0..used.width { least = std.num.min(least, line[x * 4 + 3]) }
+        if least != 65535 { return Area {} }
+    }
+    used
+}
+
 /// The color at a pixel, which isn't multiplied by its alpha.
 pub fn Tiles.color_at(t: Tiles, x: i64, y: i64) -> Color {
     let key = TileKey { column: floor_div(x), row: floor_div(y) }

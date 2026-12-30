@@ -17,19 +17,32 @@ pub fn Tiles.halved_tile(t: Tiles, key: TileKey) -> Option<Vec<u16>> {
         }
         return .Some(move out)
     }
-    let p = t.read(from)
-    let stride = from.width * 4
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let (i, to) = (y * 2 * stride + x * 8, (y * SIDE + x) * 4)
-            let sum: [f32; 4] = [0.0; 4]
-            for k in 0..4u64 { sum[k] = p.pixels[i + k] + p.pixels[i + 4 + k] + p.pixels[i + stride + k] + p.pixels[i + stride + 4 + k] }
-            if sum[3] <= 0.0 { continue }
-            for k in 0..3u64 { out[to + k] = to_word(sum[k] / sum[3]) }
-            out[to + 3] = to_word(sum[3] * 0.25)
+    // Each of the four tiles becomes a quarter.
+    for quarter in keys_in(from) {
+        let .Some(tile) = t.by_key.get_view(quarter) else { continue }
+        let words = tile.view_of()
+        let (right, down) = ((quarter.column - key.column * 2).to_u64() * SIDE / 2, (quarter.row - key.row * 2).to_u64() * SIDE / 2)
+        for y in 0..SIDE / 2 {
+            let (above, below) = (words[y * 2 * SIDE * 4..(y * 2 + 1) * SIDE * 4], words[(y * 2 + 1) * SIDE * 4..(y * 2 + 2) * SIDE * 4])
+            for x in 0..SIDE / 2 {
+                let (one, two, three, four) = (multiplied_at(above, x * 8), multiplied_at(above, x * 8 + 4), multiplied_at(below, x * 8), multiplied_at(below, x * 8 + 4))
+                let sum: [f32; 4] = [0.0; 4]
+                for k in 0..4u64 { sum[k] = one[k] + two[k] + three[k] + four[k] }
+                if sum[3] <= 0.0 { continue }
+                let to = ((down + y) * SIDE + right + x) * 4
+                for k in 0..3u64 { out[to + k] = to_word(sum[k] / sum[3]) }
+                out[to + 3] = to_word(sum[3] * 0.25)
+            }
         }
     }
     .Some(move out)
+}
+
+/// A pixel of a tile, multiplied by its alpha.
+@inline(always)
+priv fn multiplied_at(words: [u16], i: u64) -> [f32; 4] {
+    let a = from_word(words[i + 3])
+    [from_word(words[i]) * a, from_word(words[i + 1]) * a, from_word(words[i + 2]) * a, a]
 }
 
 pub fn halved_key(key: TileKey) -> TileKey { TileKey { column: half_down(key.column), row: half_down(key.row) } }
@@ -60,6 +73,8 @@ pub fn Picture.sample(p: Picture, x: f64, y: f64, how: Sampling) -> [f32; 4] {
     let (left, top) = (std.f64.floor(x - 0.5), std.f64.floor(y - 0.5))
     let (tx, ty) = ((x - 0.5 - left).to_f32(), (y - 0.5 - top).to_f32())
     let (column, row) = (left.to_i64(), top.to_i64())
+    // Places further out only get transparent pixels.
+    if column < p.area.x - 2 || row < p.area.y - 2 || column > p.area.right() || row > p.area.bottom() { return [0.0; 4] }
     let out: [f32; 4] = [0.0; 4]
     if how == .Bilinear {
         let weights = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
@@ -70,14 +85,24 @@ pub fn Picture.sample(p: Picture, x: f64, y: f64, how: Sampling) -> [f32; 4] {
         return out
     }
     let (wx, wy) = (cubic_weights(tx), cubic_weights(ty))
-    for j in 0..4 {
-        for i in 0..4 {
-            let c = p.at(column + i.to_i64() - 1, row + j.to_i64() - 1)
-            for k in 0..4u64 { out[k] += c[k] * wx[i] * wy[j] }
+    if column > p.area.x && row > p.area.y && column + 2 < p.area.right() && row + 2 < p.area.bottom() {
+        let sum = std.simd.f32x4.splat(0.0)
+        for j in 0..4u64 {
+            let first = p.area.index(column - 1, row + j.to_i64() - 1) * 4
+            let line = p.pixels.view_of()[first..first + 16]
+            for i in 0..4u64 { sum = sum + std.simd.f32x4.load_slice(line, i * 4) * std.simd.f32x4.splat(wx[i]) * std.simd.f32x4.splat(wy[j]) }
+        }
+        out = std.simd.f32x4.to_array(sum)
+    } else {
+        for j in 0..4 {
+            for i in 0..4 {
+                let c = p.at(column + i.to_i64() - 1, row + j.to_i64() - 1)
+                for k in 0..4u64 { out[k] += c[k] * wx[i] * wy[j] }
+            }
         }
     }
     out[3] = unit(out[3])
-    for k in 0..3u64 { out[k] = std.num.clamp(out[k], 0.0, out[3]) }
+    for k in 0..3u64 { out[k] = std.num.min(std.num.max(out[k], 0.0), out[3]) }
     out
 }
 
@@ -253,6 +278,8 @@ pub fn Tiles.draw_transformed(t: Tiles, area: Area, m: shape.Matrix, how: Sampli
     let .Some(back) = m.inverse() else { return Picture.clear(area) }
     let from = area.transformed(back).grown(3).common(t.area())
     if from.is_empty() { return Picture.clear(area) }
+    // Whole pixels stay as they are.
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == std.f64.floor(m.e) && m.f == std.f64.floor(m.f) { return t.draw(area, 1.0, m.e, m.f) }
     t.read(from).transformed(back, area, how)
 }
 
@@ -274,15 +301,19 @@ pub fn level_for(scale: f64) -> u64 {
     level
 }
 
-pub fn Pyramid.of(t: Tiles) -> Pyramid {
+pub fn Pyramid.of(t: Tiles) -> Pyramid needs { std.tasks.Tasks } {
     let out = Pyramid {}
     for level in 0..LEVELS {
         let next = Tiles { channels: t.channels, empty: t.empty }
         let below: view Tiles = if level == 0 { t } else { out.levels[level - 1] }
-        for key in below.keys() {
-            let to = halved_key(key)
-            if next.by_key.contains(to) { continue }
-            if below.halved_tile(to) is .Some(tile) { next.by_key.insert(to, move tile) }
+        let wanted: Set<TileKey> = Set.new()
+        for key in below.keys() { let _ = wanted.insert(halved_key(key)) }
+        let keys = wanted.items()
+        let made = std.tasks.par_map_dynamic(keys, 1) { key => below.halved_tile(key) }
+        let i: u64 = 0
+        for one in move made {
+            if move one is .Some(tile) { next.by_key.insert(keys[i], move tile) }
+            i += 1
         }
         out.levels.push(move next)
     }
