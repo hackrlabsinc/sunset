@@ -9,7 +9,9 @@ pub fn Path.flatten(p: Path, m: Matrix, tolerance: f64) -> Vec<Polyline> {
     let out: Vec<Polyline> = []
     for contour in p.contours {
         if contour.anchors.is_empty() { continue }
-        let points: Vec<Point> = [m.apply(contour.anchors[0].point)]
+        // Letters have many short contours, where growing the list takes longer than filling it.
+        let points: Vec<Point> = Vec.with_capacity(contour.len() * 4 + 1)
+        points.push(m.apply(contour.anchors[0].point))
         for i in 0..contour.len() { contour.curve(i).transformed(m).flatten_into(tolerance, mut points) }
         if contour.is_closed && points.len() > 1 { points.truncate(points.len() - 1) }
         out.push(Polyline { points: move points, is_closed: contour.is_closed })
@@ -52,10 +54,59 @@ pub struct Edges {
 }
 
 pub fn Edges.of(lines: [Polyline]) -> Edges {
-    let out = Edges {}
+    let count: u64 = 0
+    for line in lines { count += line.points.len() }
+    let out = Edges { edges: Vec.with_capacity(count) }
     for line in lines { out.add(line) }
-    out.edges.sort_by { (a: Edge, b: Edge) -> std.Ordering => if a.top < b.top { .Less } else if a.top > b.top { .Greater } else { .Equal } }
+    out.edges = sorted_by_top(move out.edges)
     out
+}
+
+/// Edges with the same top keep their order. Most drawings have their edges spread over their
+/// height, so putting each into one of many bands gets them almost in order, which is much quicker
+/// than comparing them.
+priv fn sorted_by_top(move edges: Vec<Edge>) -> Vec<Edge> {
+    let count = edges.len()
+    let (first, last): (f64, f64) = (1.0e300, -1.0e300)
+    let is_sorted = true
+    for i in 0..count {
+        if i > 0 && edges[i].top < edges[i - 1].top { is_sorted = false }
+        first = std.num.min(first, edges[i].top)
+        last = std.num.max(last, edges[i].top)
+    }
+    if is_sorted { return move edges }
+    let scale = (count - 1).to_f64() / (last - first)
+    // Too close or too far apart to be put into bands.
+    if count < 64 || !(scale > 0.0 && scale < 1.0e200) || last - first > 1.0e200 { return by_top(move edges) }
+    // Where the next edge of each band goes.
+    let places: Vec<u32> = Vec.filled(count + 1, 0)
+    for edge in edges { places[((edge.top - first) * scale).to_u64() + 1] += 1 }
+    for i in 1..=count { places[i] += places[i - 1] }
+    let out: Vec<Edge> = Vec.filled(count, edges[0])
+    for edge in edges {
+        let band = ((edge.top - first) * scale).to_u64()
+        out[places[band].to_u64()] = edge
+        places[band] += 1
+    }
+    let steps: u64 = 0
+    for i in 1..count {
+        let held = out[i]
+        let at = i
+        while at > 0 && out[at - 1].top > held.top {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = held
+        steps += i - at
+        // Nearly all of them are in few bands.
+        if steps > count * 8 { return by_top(move out) }
+    }
+    out
+}
+
+priv fn by_top(move edges: Vec<Edge>) -> Vec<Edge> {
+    edges.sort_by { (a: Edge, b: Edge) -> std.Ordering => if a.top < b.top { .Less } else if a.top > b.top { .Greater } else { .Equal } }
+    move edges
 }
 
 priv fn Edges.add(mut e: Edges, line: Polyline) {

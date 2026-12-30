@@ -52,7 +52,7 @@ pub struct Cubic { pub a: Point, pub b: Point, pub c: Point, pub d: Point }
 
 pub fn Cubic.line(from: Point, to: Point) -> Cubic { Cubic { a: from, b: from, c: to, d: to } }
 
-pub fn Cubic.is_straight(q: Cubic) -> bool { q.a == q.b && q.c == q.d }
+pub fn Cubic.is_straight(q: Cubic) -> bool { q.a.x == q.b.x && q.a.y == q.b.y && q.c.x == q.d.x && q.c.y == q.d.y }
 
 pub fn Cubic.at(q: Cubic, t: f64) -> Point {
     let u = 1.0 - t

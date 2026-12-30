@@ -69,3 +69,34 @@ test "a straight line follows its profile, and dots start with the line" {
     let dots = Stroke { width: 4.0, dashes: [0.0, 10.0], cap: .Round }.outline(line(at(5.0, 10.0), at(20.0, 10.0)).flatten(Matrix {}, 0.05), 0.05)
     assert winding_at(dots, at(4.0, 10.0)) != 0 && winding_at(dots, at(14.0, 10.0)) != 0 && winding_at(dots, at(10.0, 10.0)) == 0
 }
+
+/// Edges with tops that `pick` makes from random numbers, each with its own `x`.
+priv fn edges_at(count: u64, pick: (u64) -> f64) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let random: u64 = 1
+    for i in 0..count {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(Edge { top: pick(random / 65536), bottom: 1.0e9, x: i.to_f64(), slope: 0.0, winding: 1 })
+    }
+    out
+}
+
+test "edges are sorted by their tops, and those with the same top keep their order" {
+    let spread = edges_at(500) { n => (n % 100_000).to_f64() * 0.01 - 300.0 }
+    let same = edges_at(500) { n => (n % 7).to_f64() }
+    let close = edges_at(500) { n => if n % 100 == 0 { 1.0e12 } else { (n % 1000).to_f64() * 0.001 } }
+    let level = edges_at(100) { _ => 5.0 }
+    let few = edges_at(10) { n => (n % 5).to_f64() }
+    for edges in [move spread, move same, move close, move level, move few, []] {
+        let sorted = sorted_by_top(edges.clone())
+        assert sorted.len() == edges.len()
+        let sum: f64 = 0.0
+        for i in 0..sorted.len() {
+            assert edges[sorted[i].x.to_u64()].top == sorted[i].top
+            sum += sorted[i].x
+            if i > 0 { assert sorted[i - 1].top < sorted[i].top || (sorted[i - 1].top == sorted[i].top && sorted[i - 1].x < sorted[i].x) }
+        }
+        let count = edges.len().to_f64()
+        assert sum == count * (count - 1.0) * 0.5
+    }
+}
