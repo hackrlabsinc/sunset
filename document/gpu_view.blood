@@ -221,7 +221,7 @@ priv fn GpuView.run_tasks(mut g: GpuView) -> bool needs { graphics.Native } {
         match task.work {
             .Layer { width, height } => g.gpu.dispatch(effects.layer, [job, words, tiles, scratch], groups(width), groups(height))
             .Mix { width, height } => g.gpu.dispatch(effects.mix, [job, words, .Unused, scratch], groups(width), groups(height))
-            .Lines { count } => g.gpu.dispatch(effects.lines, [job, .Unused, .Unused, scratch], (count + 63) / 64, 1)
+            .Lines { count, blocks } => g.gpu.dispatch(effects.lines, [job, .Unused, .Unused, scratch], (count + 63) / 64, blocks)
             .Store => g.gpu.dispatch(effects.store, [job, .Unused, .Unused, scratch, tiles], groups(paint.SIDE), groups(paint.SIDE))
             .View(_) => ()
         }

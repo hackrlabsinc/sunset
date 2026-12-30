@@ -26,8 +26,8 @@ enum GpuWork {
     Layer { width: u64, height: u64 }
     /// Changes planes in the scratch memory.
     Mix { width: u64, height: u64 }
-    /// Averages along this many lines.
-    Lines { count: u64 }
+    /// Averages along this many lines, in blocks.
+    Lines { count: u64, blocks: u64 }
     /// Keeps a tile.
     Store
 }
@@ -231,6 +231,8 @@ priv fn GpuView.add_stores(mut g: GpuView, w: Workplace, plane: u64, keys: [pain
     }
 }
 
+priv const MIN_BLOCK: u64 = 32
+
 /// Like `blur_values`: averages over boxes from `source` to `first`, from there to `second` and back.
 /// Returns the plane with the result. `second` can be `source`.
 priv fn GpuView.add_blur(mut g: GpuView, w: Workplace, channels: u64, radius: f32, source: u64, first: u64, second: u64) -> u64 {
@@ -241,7 +243,9 @@ priv fn GpuView.add_blur(mut g: GpuView, w: Workplace, channels: u64, radius: f3
         let (count, length, step, line) = if is_down { (width * channels, height, width * channels, channels) } else { (height * channels, width, channels, width * channels) }
         for size in paint.box_sizes(radius) {
             if size < 2 { continue }
-            g.add_task(.Lines { count }, [count.to_u32(), length.to_u32(), channels.to_u32(), (size / 2).to_u32(), plane.to_u32(), next.to_u32(), step.to_u32(), line.to_u32()])
+            // Each block starts with a sum over the whole box.
+            let block = std.num.max(size, MIN_BLOCK)
+            g.add_task(.Lines { count, blocks: (length + block - 1) / block }, [count.to_u32(), length.to_u32(), channels.to_u32(), (size / 2).to_u32(), plane.to_u32(), next.to_u32(), step.to_u32(), line.to_u32(), block.to_u32()])
             plane = next
             next = last
             last = plane

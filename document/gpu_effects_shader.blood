@@ -135,18 +135,19 @@ fn squared_gap(p: vec2<i32>) -> f32 {
 }
 "#
 
-/// Averages along lines, like `box_rows` and `box_columns` in `paint`. Each invocation takes one
-/// line, as every average follows from the one before it.
+/// Averages along lines, like `box_rows` and `box_columns` in `paint`. Every average follows from the
+/// one before it, so lines are cut into blocks that the graphics card can work on at the same time.
 priv const LINES_CODE: str = r#"
 struct Lines {
-    count: u32,    // of the lines
-    length: u32,
-    channels: u32, // of a pixel, each of which is a line of its own
-    half_size: u32,    // how far the box goes to each side
+    count: u32,     // of the lines
+    length: i32,
+    channels: u32,  // of a pixel, each of which is a line of its own
+    half_size: i32, // how far the box goes to each side
     source: u32,
     to: u32,
-    step: u32,     // from one number of a line to the next
-    next: u32,     // from one line to the next with the same channel
+    step: u32,      // from one number of a line to the next
+    next: u32,      // from one line to the next with the same channel
+    block: i32,
 }
 @group(0) @binding(0) var<uniform> lines: Lines;
 @group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
@@ -156,16 +157,16 @@ struct Lines {
     let start = (id.x / lines.channels) * lines.next + id.x % lines.channels;
     let source = lines.source + start;
     let to = lines.to + start;
-    let end = lines.length - 1u;
+    let end = lines.length - 1;
     let half_size = lines.half_size;
-    let share = 1.0 / f32(half_size * 2u + 1u);
-    let first = scratch[source];
-    var sum = first * f32(half_size);
-    for (var i = 0u; i < half_size; i++) { sum += scratch[source + min(i, end) * lines.step]; }
-    for (var x = 0u; x <= end; x++) {
-        sum += scratch[source + min(x + half_size, end) * lines.step];
-        scratch[to + x * lines.step] = sum * share;
-        if (x >= half_size) { sum -= scratch[source + (x - half_size) * lines.step]; } else { sum -= first; }
+    let share = 1.0 / f32(half_size * 2 + 1);
+    let first = i32(id.y) * lines.block;
+    var sum = 0.0;
+    for (var i = first - half_size; i < first + half_size; i++) { sum += scratch[source + u32(clamp(i, 0, end)) * lines.step]; }
+    for (var x = first; x <= min(first + lines.block - 1, end); x++) {
+        sum += scratch[source + u32(min(x + half_size, end)) * lines.step];
+        scratch[to + u32(x) * lines.step] = sum * share;
+        sum -= scratch[source + u32(max(x - half_size, 0)) * lines.step];
     }
 }
 "#
