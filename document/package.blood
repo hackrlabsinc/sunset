@@ -9,4 +9,6 @@ Package {
         Dep { name: "paint" }
         Dep { name: "lettering", allow_ffi: true }
     ]
+    // The tests set text.
+    ffi: .Some { value: Ffi { symbols: ["sunset_document_*"] } }
 }

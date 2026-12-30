@@ -1,0 +1,159 @@
+namespace document
+
+fn block(id: u64, x: i64, y: i64, size: u64, color: paint.Color) -> Node {
+    let tiles = paint.Tiles.of(paint.Picture.filled(paint.Area { width: size, height: size }, color))
+    Node { id, props: Props { name: "Block $id" }, content: .Pixels(Pixels { tiles: move tiles, x, y }) }
+}
+
+fn square(id: u64, b: shape.Bounds, move marks: Vec<Mark>) -> Node {
+    Node { id, props: Props { name: "Square $id" }, content: .Shape(Drawing { path: shape.rectangle(b), marks: move marks }) }
+}
+
+const RED: paint.Color = paint.Color { r: 1.0 }
+const BLUE: paint.Color = paint.Color { b: 1.0 }
+
+/// White paper with a red block on it.
+fn sample() -> Document {
+    let d = Document.new(64, 64)
+    let _ = d.apply(.Insert { parent: 0, index: 0, node: block(1, 0, 0, 64, paint.WHITE) })
+    let _ = d.apply(.Insert { parent: 0, index: 1, node: block(2, 10, 10, 20, RED) })
+    d.reserve_ids()
+    d
+}
+
+fn is_near(a: [f32; 4], b: [f32; 4]) -> bool {
+    for i in 0..4 { if std.f32.abs(a[i] - b[i]) > 0.01 { return false } }
+    true
+}
+
+test "undo and redo go back and forth through changes" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = sample()
+        let props = Props { opacity: 0.5 }
+        d.make("Opacity", [.Props { id: 2, props: move props }])
+        assert is_near(render_all(d).at(15, 15), [1.0, 0.5, 0.5, 1.0])
+        d.make("Delete", [.Remove { id: 2 }])
+        assert is_near(render_all(d).at(15, 15), [1.0, 1.0, 1.0, 1.0])
+        assert d.undo() && d.undo() && !d.undo()
+        assert is_near(render_all(d).at(15, 15), [1.0, 0.0, 0.0, 1.0])
+        assert d.redo() && d.redo() && !d.redo()
+        assert d.find(2) is .None
+    }
+}
+
+test "a brush stroke with many edits is one step" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = sample()
+        d.begin("Brush")
+        for i in 0..5i64 {
+            let area = paint.Area { x: i * 10, y: 50, width: 10, height: 10 }
+            d.edit_tiles(1, .Content, area) { mut tiles, x, y, mut journal =>
+                tiles.write(paint.Picture.filled(area.moved(-x, -y), BLUE), mut journal)
+            }
+        }
+        d.commit()
+        assert is_near(render_all(d).at(45, 55), [0.0, 0.0, 1.0, 1.0])
+        assert d.undo()
+        assert is_near(render_all(d).at(45, 55), [1.0, 1.0, 1.0, 1.0]) && is_near(render_all(d).at(5, 55), [1.0, 1.0, 1.0, 1.0])
+        assert !d.undo()
+    }
+}
+
+test "canceling a drag leaves no trace" {
+    let d = sample()
+    d.begin("Move")
+    d.change(.Move { id: 2, parent: 0, index: 0 })
+    d.rewind()
+    d.change(.Remove { id: 1 })
+    d.cancel()
+    assert d.nodes.len() == 2 && d.nodes[0].id == 1 && !d.undo()
+}
+
+test "a group can't be put into itself" {
+    let d = sample()
+    let _ = d.apply(.Insert { parent: 0, index: 2, node: Node { id: 5, content: .Group } })
+    let _ = d.apply(.Insert { parent: 5, index: 0, node: Node { id: 6, content: .Group } })
+    assert d.apply(.Move { id: 5, parent: 6, index: 0 }) is .None
+    assert d.is_inside(6, 5) && !d.is_inside(5, 6)
+}
+
+test "a clipped node only shows on its base" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = sample()
+        let node = block(3, 20, 20, 40, BLUE)
+        node.props.is_clipped = true
+        let _ = d.apply(.Insert { parent: 0, index: 2, node: move node })
+        let p = render_all(d)
+        assert is_near(p.at(25, 25), [0.0, 0.0, 1.0, 1.0]) && is_near(p.at(35, 35), [1.0, 1.0, 1.0, 1.0]) && is_near(p.at(12, 12), [1.0, 0.0, 0.0, 1.0])
+    }
+}
+
+test "a mask hides a part, and an adjustment changes what is below" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = sample()
+        let tiles = paint.Tiles.mask(1.0)
+        let journal: Vec<paint.TileChange> = []
+        tiles.write_mask(paint.Mask.filled(paint.Area { width: 20, height: 64 }, 0.0), mut journal)
+        let _ = d.apply(.Mask { id: 2, mask: .Some(LayerMask { tiles: move tiles }) })
+        let _ = d.apply(.Insert { parent: 0, index: 2, node: Node { id: 4, content: .Adjustment(.Invert) } })
+        let p = render_all(d)
+        assert is_near(p.at(15, 15), [0.0, 0.0, 0.0, 1.0]) && is_near(p.at(25, 15), [0.0, 1.0, 1.0, 1.0])
+    }
+}
+
+test "parts at any scale agree with the whole" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = sample()
+        let drawing = square(3, shape.Bounds.of(30.0, 30.0, 20.5, 20.5), [Mark.fill(BLUE), Mark.stroke(RED, 3.0)])
+        drawing.props.effects.drop_shadows = [Shadow { size: 6.0, distance: 4.0 }]
+        let _ = d.apply(.Insert { parent: 0, index: 2, node: move drawing })
+        for scale in [0.25f64, 1.0, 1.7] {
+            let size = std.f64.ceil(64.0 * scale).to_u64()
+            let whole = render_part(d, paint.Area { width: size, height: size }, scale)
+            let area = paint.Area { x: (20.0 * scale).to_i64(), y: (21.0 * scale).to_i64(), width: (24.0 * scale).to_u64(), height: (20.0 * scale).to_u64() }
+            let part = render_part(d, area, scale)
+            for y in area.y..area.bottom() { for x in area.x..area.right() { assert is_near(part.at(x, y), whole.at(x, y)) } }
+        }
+    }
+}
+
+test "a shadow shows beside its node but not on it" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(64, 64)
+        let node = square(1, shape.Bounds.of(20.0, 20.0, 20.0, 20.0), [Mark.fill(RED)])
+        node.props.effects.drop_shadows = [Shadow { size: 2.0, distance: 6.0, opacity: 1.0, blend: .Normal }]
+        let _ = d.apply(.Insert { parent: 0, index: 0, node: move node })
+        let p = render_all(d)
+        assert is_near(p.at(30, 43), [0.0, 0.0, 0.0, 1.0]) && is_near(p.at(30, 30), [1.0, 0.0, 0.0, 1.0]) && p.at(30, 10)[3] < 0.01
+    }
+}
+
+test "small views follow painting" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(1024, 1024)
+        let _ = d.apply(.Insert { parent: 0, index: 0, node: block(1, 0, 0, 1024, paint.WHITE) })
+        let cache = Cache {}
+        cache.prepare(mut d, 0.125)
+        d.begin("Brush")
+        let area = paint.Area { x: 512, y: 512, width: 64, height: 64 }
+        d.edit_tiles(1, .Content, area) { mut tiles, _, _, mut journal => tiles.write(paint.Picture.filled(area, RED), mut journal) }
+        d.commit()
+        cache.prepare(mut d, 0.125)
+        let p = cache.render(d, paint.Area { width: 128, height: 128 }, 0.125)
+        assert is_near(p.at(66, 66), [1.0, 0.0, 0.0, 1.0]) && is_near(p.at(60, 60), [1.0, 1.0, 1.0, 1.0])
+    }
+}
+
+test "text wraps, and carets are where letters start" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let t = Text { text: "One two three", width: .Some(100.0) }
+        t.runs = [TextRun { length: 13, style: TextStyle { font: lettering.Type { size: 24.0 } } }]
+        let laid = t.layout()
+        assert laid.lines.len() == 2 && laid.lines[1].start == 8
+        assert laid.caret(8).0 == 1 && laid.caret(8).1 == 0.0 && laid.caret(3).1 > 10.0
+        t.replace(4, 8, "")
+        assert t.text == "One three" && t.runs[0].length == 9
+        t.restyle(0, 3) { mut style => style.color = RED }
+        assert t.runs.len() == 2 && t.runs[0].length == 3 && t.runs[1].length == 6
+    }
+}

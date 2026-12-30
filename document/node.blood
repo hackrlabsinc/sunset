@@ -1,0 +1,241 @@
+/// What a document is made of: a tree of layers and objects.
+namespace document
+
+/// What everything in the tree has.
+pub struct Node {
+    /// Stays the same for as long as the document exists. It is never 0.
+    pub id: u64
+    pub props: Props = Props {}
+    pub mask: Option<LayerMask> = .None
+    pub content: Content
+    /// What is in a group. The first child is at the bottom.
+    pub children: Vec<Node> = []
+    /// Grows with every change, so that what was made from it can be kept until then.
+    pub revision: u64 = 0
+}
+
+/// Everything about a node that is small enough to copy.
+@derive(Eq, Show, std.Json)
+pub struct Props {
+    pub name: str = ""
+    pub is_visible: bool = true
+    /// Nothing about a locked node can change.
+    pub is_locked: bool = false
+    /// Whether painting leaves the alpha alone.
+    pub locks_alpha: bool = false
+    pub locks_position: bool = false
+    pub opacity: f32 = 1.0
+    /// Fades the content but not the effects.
+    pub fill: f32 = 1.0
+    pub blend: paint.Blend = .Normal
+    /// Whether it only shows where the first unclipped node below it does.
+    pub is_clipped: bool = false
+    /// The color of its label in the layers panel, from 1 on. 0 for none.
+    pub label: u64 = 0
+    pub vector_mask: Option<VectorMask> = .None
+    pub effects: Effects = Effects {}
+    /// Applied to the content in order, without changing its pixels.
+    pub filters: Vec<LiveFilter> = []
+}
+
+/// Shows parts of a node. White shows and black hides.
+pub struct LayerMask {
+    pub tiles: paint.Tiles
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub is_on: bool = true
+    /// Whether it moves with the content.
+    pub is_linked: bool = true
+    /// How much black hides.
+    pub density: f32 = 1.0
+    pub feather: f32 = 0.0
+    pub lift: Option<shape.Matrix> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VectorMask {
+    pub path: shape.Path
+    pub is_on: bool = true
+    pub is_inverted: bool = false
+    pub feather: f32 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LiveFilter {
+    pub filter: paint.Filter
+    pub is_on: bool = true
+    pub opacity: f32 = 1.0
+    pub blend: paint.Blend = .Normal
+}
+
+pub enum Content {
+    /// Shows the children of the node.
+    Group
+    Pixels(Pixels)
+    Shape(Drawing)
+    Text(Text)
+    /// Covers everything.
+    Fill(Ink)
+    /// Changes the colors of what is below it.
+    Adjustment(paint.Adjustment)
+    /// Another document, which keeps all of its pixels however small it is shown.
+    Placed(Placed)
+}
+
+pub struct Pixels {
+    pub tiles: paint.Tiles
+    /// Where the pixel at 0, 0 of the tiles is in the document.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    /// Where a transform that isn't finished shows it.
+    pub lift: Option<shape.Matrix> = .None
+}
+
+pub struct Placed {
+    pub source: Box<Document>
+    /// From `Document.take_id`. It is another one after every change of `source`.
+    pub version: u64
+    pub matrix: shape.Matrix = shape.Matrix {}
+}
+
+/// What fills a shape.
+@derive(Eq, Show, std.Json)
+pub enum Ink {
+    None
+    Solid(paint.Color)
+    Gradient(paint.Gradient)
+    Pattern { id: u64, scale: f64, angle: f64 }
+}
+
+/// A path with everything that is drawn along or in it.
+@derive(Eq, Show, std.Json)
+pub struct Drawing {
+    pub path: shape.Path
+    pub rule: shape.FillRule = .NonZero
+    /// The first mark is at the bottom.
+    pub marks: Vec<Mark> = []
+    /// What the path is made of, until its points are edited.
+    pub live: Live = .None
+}
+
+/// One fill or stroke.
+@derive(Eq, Show, std.Json)
+pub struct Mark {
+    pub kind: MarkKind = .Fill
+    pub ink: Ink = .None
+    pub opacity: f32 = 1.0
+    pub blend: paint.Blend = .Normal
+    pub is_visible: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MarkKind { Fill, Stroke(shape.Stroke) }
+
+/// A shape that can still be changed by its numbers. `matrix` puts it in the document.
+@derive(Eq, Show, std.Json)
+pub enum Live {
+    None
+    Rectangle { bounds: shape.Bounds, radii: Vec<f64>, matrix: shape.Matrix }
+    Ellipse { bounds: shape.Bounds, matrix: shape.Matrix }
+    Polygon { center: shape.Point, radius: f64, sides: u64, angle: f64, matrix: shape.Matrix }
+    Star { center: shape.Point, radius: f64, inner: f64, tips: u64, angle: f64, matrix: shape.Matrix }
+}
+
+/// The path of a live shape.
+pub fn Live.path(live: Live) -> Option<shape.Path> {
+    match live {
+        .None => .None
+        .Rectangle { bounds, radii, matrix } => .Some(shape.rounded_rectangle(bounds, radii).transformed(matrix))
+        .Ellipse { bounds, matrix } => .Some(shape.ellipse(bounds).transformed(matrix))
+        .Polygon { center, radius, sides, angle, matrix } => .Some(shape.regular_polygon(center, radius, sides, angle).transformed(matrix))
+        .Star { center, radius, inner, tips, angle, matrix } => .Some(shape.star(center, radius, inner, tips, angle).transformed(matrix))
+    }
+}
+
+pub fn Live.transformed(live: Live, m: shape.Matrix) -> Live {
+    match live {
+        .None => .None
+        .Rectangle { bounds, radii, matrix } => .Rectangle { bounds, radii: radii.clone(), matrix: matrix.then(m) }
+        .Ellipse { bounds, matrix } => .Ellipse { bounds, matrix: matrix.then(m) }
+        .Polygon { center, radius, sides, angle, matrix } => .Polygon { center, radius, sides, angle, matrix: matrix.then(m) }
+        .Star { center, radius, inner, tips, angle, matrix } => .Star { center, radius, inner, tips, angle, matrix: matrix.then(m) }
+    }
+}
+
+pub fn Mark.fill(color: paint.Color) -> Mark { Mark { ink: .Solid(color) } }
+
+pub fn Mark.stroke(color: paint.Color, width: f64) -> Mark { Mark { kind: .Stroke(shape.Stroke { width }), ink: .Solid(color) } }
+
+/// The part of the document that the marks touch.
+pub fn Drawing.bounds(d: Drawing) -> shape.Bounds {
+    let reach: f64 = 0.0
+    for mark in d.marks { if mark.is_visible && mark.kind is .Stroke(stroke) { reach = std.num.max(reach, stroke.reach()) } }
+    d.path.bounds().grown(reach)
+}
+
+pub fn Drawing.transformed(d: Drawing, m: shape.Matrix, scales_strokes: bool) -> Drawing {
+    let marks = d.marks.clone()
+    let by = m.scale()
+    for mark in mut marks {
+        mark.ink = mark.ink.transformed(d.path.bounds(), m)
+        if !scales_strokes { continue }
+        if mark.kind.clone() is .Stroke(stroke) { mark.kind = .Stroke(stroke.scaled(by)) }
+    }
+    Drawing { path: d.path.transformed(m), rule: d.rule, marks: move marks, live: d.live.transformed(m) }
+}
+
+/// Turns the line of a gradient with the shape, whose bounds were `before`.
+fn Ink.transformed(ink: Ink, before: shape.Bounds, m: shape.Matrix) -> Ink {
+    let .Gradient(gradient) = ink else { return ink.clone() }
+    // Moving and scaling keep the shares of the bounds.
+    if m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 { return ink.clone() }
+    let after = m.apply_bounds(before)
+    let unit = shape.Bounds.of(0.0, 0.0, 1.0, 1.0)
+    let whole = shape.Matrix.fitting(unit, before).then(m).then(shape.Matrix.fitting(after, unit))
+    .Gradient(paint.Gradient { from: whole.apply(gradient.from), to: whole.apply(gradient.to), ..gradient.clone() })
+}
+
+pub fn Node.is_group(n: Node) -> bool { n.content is .Group }
+
+/// What the node covers in the document, or nothing if it has no edges, such as a fill.
+pub fn Node.bounds(n: Node) -> Option<shape.Bounds> {
+    match n.content {
+        .Group => {
+            let out = shape.Bounds.nothing()
+            for child in n.children { out = out.with(child.bounds()?) }
+            .Some(out)
+        }
+        .Pixels(pixels) => .Some(pixels.tiles.used_area().moved(pixels.x, pixels.y).bounds())
+        .Shape(drawing) => .Some(drawing.path.bounds())
+        .Text(text) => .Some(text.matrix.apply_bounds(text.extent))
+        .Fill(_) | .Adjustment(_) => .None
+        .Placed(placed) => .Some(placed.matrix.apply_bounds(placed.source.view().bounds()))
+    }
+}
+
+/// The same with everything around it that effects and strokes draw. Tiles count as a whole, which is
+/// quicker.
+pub fn Node.reach(n: Node) -> Option<shape.Bounds> {
+    let base = match n.content {
+        .Group => {
+            let out = shape.Bounds.nothing()
+            for child in n.children { out = out.with(child.reach()?) }
+            out
+        }
+        .Pixels(pixels) => pixels.tiles.area().moved(pixels.x, pixels.y).bounds()
+        .Shape(drawing) => drawing.bounds()
+        .Text(text) => text.matrix.apply_bounds(text.extent).grown(text.size_of_largest())
+        _ => n.bounds()?
+    }
+    let extra = n.props.effects.reach()
+    for live in n.props.filters { if live.is_on { extra += live.filter.reach().to_f64() } }
+    .Some(base.grown(extra + 2.0))
+}
+
+/// A picture of it for people who can't see it, and for tooltips.
+pub fn Node.kind_title(n: Node) -> str {
+    match n.content {
+        .Group => "Group", .Pixels(_) => "Pixel layer", .Shape(_) => "Shape", .Text(_) => "Text", .Fill(_) => "Fill layer"
+        .Adjustment(_) => "Adjustment layer", .Placed(_) => "Smart object"
+    }
+}

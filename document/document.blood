@@ -1,2 +1,493 @@
-/// Placeholder until its first module.
+/// A document, and the changes that can be made and undone.
 namespace document
+
+pub struct Document {
+    pub name: str = "Untitled"
+    pub width: u64
+    pub height: u64
+    /// Pixels in an inch, for print and for sizes in points.
+    pub resolution: f64 = 72.0
+    /// The first node is at the bottom.
+    pub nodes: Vec<Node> = []
+    pub setup: Setup = Setup {}
+    pub patterns: Vec<Pattern> = []
+    /// How much of each pixel is selected. Without one, everything is.
+    pub selection: Option<paint.Tiles> = .None
+    pub history: History = History {}
+    pub damage: Damage = Damage {}
+    /// Tiles that changed since the last `Cache.prepare`.
+    touched: Vec<Touch> = []
+    next_id: u64 = 1
+    turn: u64 = 0
+}
+
+/// A page of a document. Each can be exported by itself.
+@derive(Eq, Show, std.Json)
+pub struct Artboard { pub name: str, pub bounds: shape.Bounds }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Guide { pub is_vertical: bool, pub at: f64 }
+
+/// What a document has besides its nodes.
+@derive(Eq, Show, std.Json)
+pub struct Setup {
+    pub artboards: Vec<Artboard> = []
+    pub guides: Vec<Guide> = []
+    pub swatches: Vec<paint.Color> = []
+    /// Selections that were kept, by name.
+    pub grid: f64 = 64.0
+}
+
+/// A picture that repeats.
+pub struct Pattern { pub id: u64, pub name: str, pub width: u64, pub height: u64, pub tiles: paint.Tiles }
+
+/// What has to be drawn again, in pixels of the document.
+@derive(Copy)
+pub struct Damage { pub is_all: bool = false, pub area: paint.Area = paint.Area {} }
+
+/// Which pixels of a node a change is about.
+@derive(Copy, Eq, Show)
+pub enum Layer { Content, Mask }
+
+/// A tile of a node that changed, or all of them without a key.
+@derive(Copy)
+struct Touch { id: u64, layer: Layer, key: Option<paint.TileKey> }
+
+/// One change. Making it gives the change that takes it back.
+pub enum Change {
+    Props { id: u64, props: Props }
+    Content { id: u64, content: Content }
+    Mask { id: u64, mask: Option<LayerMask> }
+    Tiles { id: u64, layer: Layer, tiles: Vec<paint.TileChange> }
+    /// Puts a node in a group, or at the top level for a `parent` of 0.
+    Insert { parent: u64, index: u64, node: Node }
+    Remove { id: u64 }
+    Move { id: u64, parent: u64, index: u64 }
+    Selection(Option<paint.Tiles>)
+    Setup(Setup)
+    Size { width: u64, height: u64 }
+}
+
+/// What one command changed.
+struct Step { name: str, changes: Vec<Change>, tag: u64 }
+
+pub struct History {
+    done: Vec<Step> = []
+    undone: Vec<Step> = []
+    /// The command that is still going on, such as a drag.
+    open: Option<Step> = .None
+    /// How many steps were ever made, minus those undone, for whether the document was saved.
+    pub position: u64 = 0
+}
+
+priv const MAX_STEPS: u64 = 200
+
+pub fn Document.new(width: u64, height: u64) -> Document { Document { width, height } }
+
+pub fn Document.area(d: Document) -> paint.Area { paint.Area { width: d.width, height: d.height } }
+pub fn Document.bounds(d: Document) -> shape.Bounds { d.area().bounds() }
+
+/// A number that no node has had.
+pub fn Document.take_id(mut d: Document) -> u64 {
+    d.next_id += 1
+    d.next_id - 1
+}
+
+/// Keeps new ids above those of nodes from a file.
+pub fn Document.reserve_ids(mut d: Document) {
+    d.next_id = std.num.max(d.next_id, highest_id(d.nodes) + 1)
+    for pattern in d.patterns { d.next_id = std.num.max(d.next_id, pattern.id + 1) }
+}
+
+priv fn highest_id(nodes: [Node]) -> u64 {
+    let out: u64 = 0
+    for node in nodes {
+        out = std.num.max(out, node.id)
+        out = std.num.max(out, highest_id(node.children))
+    }
+    out
+}
+
+/// The node with an id, wherever it is.
+pub fn Document.find(d: Document, id: u64) -> Option<view Node> { find_in(d.nodes, id) }
+
+fn find_in(nodes: [Node], id: u64) -> Option<view Node> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { return .Some(nodes[i]) }
+        if find_in(nodes[i].children, id) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Where a node is: the group that it is in, or 0, and its place there.
+pub fn Document.place_of(d: Document, id: u64) -> Option<(u64, u64)> { place_in(d.nodes, 0, id) }
+
+priv fn place_in(nodes: [Node], parent: u64, id: u64) -> Option<(u64, u64)> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { return .Some((parent, i)) }
+        if place_in(nodes[i].children, nodes[i].id, id) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Whether `id` is `outer`, or somewhere in it.
+pub fn Document.is_inside(d: Document, id: u64, outer: u64) -> bool {
+    let at = id
+    loop {
+        if at == outer { return true }
+        if at == 0 { return false }
+        at = if d.place_of(at) is .Some((parent, _)) { parent } else { 0 }
+    }
+}
+
+/// Calls `change` with a node, if there is one with that id.
+priv fn change_node(mut nodes: Vec<Node>, id: u64, change: (mut Node) -> ()) -> bool {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { change(mut nodes[i]); return true }
+        if change_node(mut nodes[i].children, id, change) { return true }
+    }
+    false
+}
+
+/// Lets `edit` change the tiles of a node or its mask, with where they are in the document.
+priv fn Node.with_tiles(mut node: Node, layer: Layer, edit: (mut paint.Tiles, i64, i64) -> ()) {
+    if layer == .Mask {
+        let .Some(mask) = std.mem.take(mut node.mask) else { return }
+        edit(mut mask.tiles, mask.x, mask.y)
+        node.mask = .Some(move mask)
+        return
+    }
+    match move std.mem.replace(mut node.content, .Group) {
+        .Pixels(pixels) => {
+            edit(mut pixels.tiles, pixels.x, pixels.y)
+            node.content = .Pixels(move pixels)
+        }
+        other => node.content = move other
+    }
+}
+
+/// Calls `change` with the nodes of a group, or with those at the top level for 0.
+priv fn change_children(mut d: Document, parent: u64, change: (mut Vec<Node>) -> ()) -> bool {
+    if parent == 0 { change(mut d.nodes); return true }
+    let is_group = false
+    let _ = change_node(mut d.nodes, parent) { mut node =>
+        if node.is_group() { change(mut node.children); is_group = true }
+    }
+    is_group
+}
+
+pub fn Damage.add(mut damage: Damage, bounds: Option<shape.Bounds>) {
+    match bounds {
+        .Some(b) => damage.area = damage.area.with(paint.Area.of_bounds(b.grown(1.0)))
+        .None => damage.is_all = true
+    }
+}
+
+/// Everything that a node draws on, with the effects of the groups around it. None if that is
+/// everything.
+pub fn Document.reach(d: Document, id: u64) -> Option<shape.Bounds> {
+    let out = d.find(id)?.reach()?
+    let at = id
+    while d.place_of(at) is .Some((parent, index)) {
+        // A node that others are clipped to, or that is clipped itself, can change what they show.
+        if parent == 0 { let _ = index; break }
+        let .Some(group) = d.find(parent) else { break }
+        let extra = group.props.effects.reach()
+        for live in group.props.filters { if live.is_on { extra += live.filter.reach().to_f64() } }
+        out = out.grown(extra)
+        at = parent
+    }
+    .Some(out)
+}
+
+/// Makes a change without a step in the history, and returns the one that takes it back. Nothing
+/// happens if its node is gone.
+pub fn Document.apply(mut d: Document, move change: Change) -> Option<Change> {
+    d.turn += 1
+    let turn = d.turn
+    match move change {
+        .Props { id, props } => {
+            d.damage.add(d.reach(id))
+            let old: Option<Props> = .None
+            let _ = change_node(mut d.nodes, id) { mut node =>
+                old = .Some(std.mem.replace(mut node.props, props.clone()))
+                node.revision = turn
+            }
+            d.damage.add(d.reach(id))
+            .Some(.Props { id, props: move old? })
+        }
+        .Content { id, content } => {
+            d.touched.push(Touch { id, layer: .Content, key: .None })
+            d.damage.add(d.reach(id))
+            let next: Option<Content> = .Some(move content)
+            let old: Option<Content> = .None
+            let _ = change_node(mut d.nodes, id) { mut node =>
+                if std.mem.take(mut next) is .Some(fresh) { old = .Some(std.mem.replace(mut node.content, move fresh)) }
+                node.revision = turn
+            }
+            d.damage.add(d.reach(id))
+            .Some(.Content { id, content: move old? })
+        }
+        .Mask { id, mask } => {
+            d.touched.push(Touch { id, layer: .Mask, key: .None })
+            let next: Option<LayerMask> = move mask
+            let old: Option<LayerMask> = .None
+            let is_found = change_node(mut d.nodes, id) { mut node =>
+                old = std.mem.replace(mut node.mask, std.mem.take(mut next))
+                node.revision = turn
+            }
+            if !is_found { return .None }
+            d.damage.add(d.reach(id))
+            .Some(.Mask { id, mask: move old })
+        }
+        .Tiles { id, layer, tiles } => d.swap_tiles(id, layer, move tiles)
+        .Insert { parent, index, node } => {
+            let id = node.id
+            node.revision = turn
+            let next: Option<Node> = .Some(move node)
+            let is_done = change_children(mut d, parent) { mut nodes =>
+                if std.mem.take(mut next) is .Some(added) {
+                    let at = std.num.min(index, nodes.len())
+                    let _ = try nodes.insert(at, move added)
+                }
+            }
+            if !is_done { return .None }
+            d.damage.add(d.reach(id))
+            .Some(.Remove { id })
+        }
+        .Remove { id } => {
+            d.damage.add(d.reach(id))
+            let (parent, index) = d.place_of(id)?
+            .Some(.Insert { parent, index, node: d.take(id)? })
+        }
+        .Move { id, parent, index } => {
+            let (old_parent, old_index) = d.place_of(id)?
+            if parent != 0 && d.is_inside(parent, id) { return .None }
+            d.damage.add(d.reach(id))
+            let node = d.take(id)?
+            let _ = d.apply(.Insert { parent, index, node: move node })
+            .Some(.Move { id, parent: old_parent, index: old_index })
+        }
+        .Selection(selection) => .Some(.Selection(std.mem.replace(mut d.selection, move selection)))
+        .Setup(setup) => .Some(.Setup(std.mem.replace(mut d.setup, move setup)))
+        .Size { width, height } => {
+            let old = Change.Size { width: d.width, height: d.height }
+            d.width = width
+            d.height = height
+            d.damage.is_all = true
+            .Some(move old)
+        }
+    }
+}
+
+/// Takes a node out of the tree.
+priv fn Document.take(mut d: Document, id: u64) -> Option<Node> {
+    let (parent, index) = d.place_of(id)?
+    let out: Option<Node> = .None
+    let _ = change_children(mut d, parent) { mut nodes => out = nodes.try_remove(index) }
+    move out
+}
+
+priv fn Document.swap_tiles(mut d: Document, id: u64, layer: Layer, move tiles: Vec<paint.TileChange>) -> Option<Change> {
+    d.turn += 1
+    let turn = d.turn
+    let next = move tiles
+    let old: Vec<paint.TileChange> = []
+    let area = paint.Area {}
+    for change in next { d.touched.push(Touch { id, layer, key: .Some(change.key) }) }
+    let is_found = change_node(mut d.nodes, id) { mut node =>
+        node.revision = turn
+        node.with_tiles(layer) { mut tiles, x, y =>
+            for change in move std.mem.take(mut next) {
+                area = area.with(change.key.area().moved(x, y))
+                old.push(tiles.swap(move change))
+            }
+        }
+    }
+    if !is_found { return .None }
+    d.damage_pixels(id, area)
+    .Some(.Tiles { id, layer, tiles: move old })
+}
+
+/// Takes what has to be drawn again.
+pub fn Document.take_damage(mut d: Document) -> Damage {
+    let out = d.damage
+    d.damage = Damage {}
+    out
+}
+
+/// Marks pixels of a node for drawing, with the effects around them.
+pub fn Document.damage_pixels(mut d: Document, id: u64, area: paint.Area) {
+    let extra: f64 = 0.0
+    let at = id
+    loop {
+        if d.find(at) is .Some(node) {
+            extra += node.props.effects.reach()
+            for live in node.props.filters { if live.is_on { extra += live.filter.reach().to_f64() } }
+        }
+        let .Some((parent, _)) = d.place_of(at) else { break }
+        if parent == 0 { break }
+        at = parent
+    }
+    d.damage.add(.Some(area.bounds().grown(extra)))
+}
+
+/// Lets `edit` write to the tiles of a node, and marks what it changed. The changes to take it back
+/// go to the open step, so call `begin` first.
+pub fn Document.edit_tiles(mut d: Document, id: u64, layer: Layer, area: paint.Area, edit: (mut paint.Tiles, i64, i64, mut Vec<paint.TileChange>) -> ()) {
+    d.turn += 1
+    let turn = d.turn
+    let journal = d.history.take_tiles(id, layer)
+    let keys: Vec<paint.TileKey> = []
+    let _ = change_node(mut d.nodes, id) { mut node =>
+        node.revision = turn
+        node.with_tiles(layer) { mut tiles, x, y =>
+            edit(mut tiles, x, y, mut journal)
+            keys = paint.keys_in(area.moved(-x, -y))
+        }
+    }
+    for key in keys { d.touched.push(Touch { id, layer, key: .Some(key) }) }
+    if !journal.is_empty() { d.history.note(.Tiles { id, layer, tiles: move journal }) }
+    d.damage_pixels(id, area)
+}
+
+/// The tiles that the open step already kept, if the last thing it did was to change the same ones.
+priv fn History.take_tiles(mut h: History, id: u64, layer: Layer) -> Vec<paint.TileChange> {
+    let .Some(step) = std.mem.take(mut h.open) else { return [] }
+    let out: Vec<paint.TileChange> = []
+    if step.changes.try_pop() is .Some(last) {
+        match move last {
+            .Tiles { id: of, layer: which, tiles } => {
+                if of == id && which == layer { out = move tiles } else { step.changes.push(.Tiles { id: of, layer: which, tiles: move tiles }) }
+            }
+            other => step.changes.push(move other)
+        }
+    }
+    h.open = .Some(move step)
+    move out
+}
+
+/// Starts a command that takes several changes, such as a drag. It ends one that was still open.
+pub fn Document.begin(mut d: Document, name: str) {
+    d.commit()
+    d.history.open = .Some(Step { name: name.clone(), changes: [], tag: 0 })
+}
+
+/// Makes a change as part of the open command. Without one, it can't be undone.
+pub fn Document.change(mut d: Document, move change: Change) {
+    let .Some(back) = d.apply(move change) else { return }
+    d.history.note(move back)
+}
+
+/// Keeps a change that takes something back in the open step.
+priv fn History.note(mut h: History, move back: Change) {
+    let .Some(step) = std.mem.take(mut h.open) else { return }
+    step.changes.push(move back)
+    h.open = .Some(move step)
+}
+
+/// Takes back what the open command did so far, and leaves it open.
+pub fn Document.rewind(mut d: Document) {
+    let .Some(step) = std.mem.take(mut d.history.open) else { return }
+    let Step { name, changes, tag } = move step
+    while changes.try_pop() is .Some(change) { let _ = d.apply(move change) }
+    d.history.open = .Some(Step { name, changes: [], tag })
+}
+
+/// Ends the open command, which becomes one step to undo.
+pub fn Document.commit(mut d: Document) {
+    let .Some(step) = std.mem.take(mut d.history.open) else { return }
+    if step.changes.is_empty() { return }
+    d.history.push(move step)
+}
+
+pub fn Document.cancel(mut d: Document) {
+    d.rewind()
+    d.history.open = .None
+}
+
+pub fn Document.is_open(d: Document) -> bool { d.history.open is .Some(_) }
+
+/// Makes changes as one step.
+pub fn Document.make(mut d: Document, name: str, move changes: Vec<Change>) {
+    d.begin(name)
+    for change in move changes { d.change(move change) }
+    d.commit()
+}
+
+/// Like `make`, but joins the step before if that had the same `tag`, such as for a slider that
+/// moves. `tag` isn't 0.
+pub fn Document.adjust(mut d: Document, name: str, tag: u64, move change: Change) {
+    d.commit()
+    let count = d.history.done.len()
+    let joins = count > 0 && d.history.done[count - 1].tag == tag && d.history.undone.is_empty()
+    let .Some(back) = d.apply(move change) else { return }
+    // The step already knows how to get back to before the first change.
+    if joins { return }
+    d.history.push(Step { name: name.clone(), changes: [move back], tag })
+}
+
+/// The next `adjust` with the same tag makes its own step.
+pub fn Document.settle(mut d: Document) {
+    let count = d.history.done.len()
+    if count > 0 { d.history.done[count - 1].tag = 0 }
+}
+
+priv fn History.push(mut h: History, move step: Step) {
+    h.undone.clear()
+    h.done.push(move step)
+    h.position += 1
+    if h.done.len() > MAX_STEPS { let _ = h.done.try_remove(0) }
+}
+
+pub fn Document.undo(mut d: Document) -> bool {
+    d.commit()
+    let .Some(step) = d.history.done.try_pop() else { return false }
+    d.history.undone.push(d.turn_back(move step))
+    d.history.position -= 1
+    true
+}
+
+pub fn Document.redo(mut d: Document) -> bool {
+    d.commit()
+    let .Some(step) = d.history.undone.try_pop() else { return false }
+    d.history.done.push(d.turn_back(move step))
+    d.history.position += 1
+    true
+}
+
+/// Makes the changes of a step in the opposite order, and returns the step that takes them back.
+priv fn Document.turn_back(mut d: Document, move step: Step) -> Step {
+    let Step { name, changes, .. } = move step
+    let back: Vec<Change> = []
+    while changes.try_pop() is .Some(change) { if d.apply(move change) is .Some(one) { back.push(move one) } }
+    Step { name, changes: move back, tag: 0 }
+}
+
+/// The names of all steps, and how many of them are done.
+pub fn History.steps(h: History) -> (Vec<str>, u64) {
+    let names: Vec<str> = [step.name.clone() for step in h.done]
+    for i in 0..h.undone.len() { names.push(h.undone[h.undone.len() - 1 - i].name.clone()) }
+    (move names, h.done.len())
+}
+
+/// Goes back or forward until this many steps are done.
+pub fn Document.go_to(mut d: Document, count: u64) {
+    while d.history.done.len() > count { if !d.undo() { return } }
+    while d.history.done.len() < count { if !d.redo() { return } }
+}
+
+/// All nodes from the top to the bottom, each with how deep it is.
+pub fn Document.flat(d: Document) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    list_flat(d.nodes, 0, mut out)
+    out
+}
+
+priv fn list_flat(nodes: [Node], depth: u64, mut out: Vec<(u64, u64)>) {
+    for i in 0..nodes.len() {
+        let node = nodes[nodes.len() - 1 - i]
+        out.push((node.id, depth))
+        list_flat(node.children, depth + 1, mut out)
+    }
+}

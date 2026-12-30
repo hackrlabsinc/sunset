@@ -1,0 +1,427 @@
+/// Turns a document into pixels. `Cache.prepare` does what needs fonts or takes long, and then any
+/// part can be drawn at any size, also by many threads at once.
+namespace document
+
+/// A shape that is ready to fill, in pixels of the screen.
+struct Ready {
+    edges: shape.Edges
+    rule: shape.FillRule = .NonZero
+    /// For strokes on one side: what they are cut by, and whether the inside stays.
+    cut: Option<(shape.Edges, bool)> = .None
+    ink: Ink
+    /// What shares of a gradient are of, in the document.
+    bounds: shape.Bounds
+    opacity: f32 = 1.0
+    blend: paint.Blend = .Normal
+}
+
+struct Shapes { revision: u64, scale: f64, ready: Vec<Ready> = [], mask: Option<shape.Edges> = .None }
+
+@derive(Copy, Eq, Hash)
+struct Source { id: u64, is_mask: bool }
+
+/// What was made from nodes, until they change.
+pub struct Cache {
+    shapes: Map<u64, Shapes> = Map.new()
+    pyramids: Map<Source, paint.Pyramid> = Map.new()
+    /// The pixels of smart objects, by their version.
+    placed: Map<u64, paint.Tiles> = Map.new()
+}
+
+/// Curves are at most this far from their true place, in pixels of the screen.
+priv const TOLERANCE: f64 = 0.08
+
+/// Gets everything ready to draw at `scale`.
+pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    c.follow_touches(d)
+    d.touched.clear()
+    c.prepare_nodes(d.nodes, scale)
+}
+
+priv fn Cache.follow_touches(mut c: Cache, d: Document) {
+    let done: Vec<Source> = []
+    for touch in d.touched {
+        let source = Source { id: touch.id, is_mask: touch.layer == .Mask }
+        if done.contains(source) || !c.pyramids.contains(source) { continue }
+        done.push(source)
+        let keys: Vec<paint.TileKey> = []
+        let is_all = false
+        for other in d.touched {
+            if other.id != touch.id || other.layer != touch.layer { continue }
+            match other.key {
+                .None => is_all = true
+                .Some(key) => { if !keys.contains(key) { keys.push(key) } }
+            }
+        }
+        let .Some(pyramid) = c.pyramids.remove(source) else { continue }
+        let .Some(node) = d.find(touch.id) else { continue }
+        if is_all { continue }
+        if source.is_mask {
+            let .Some(mask) = node.mask else { continue }
+            pyramid.update(mask.tiles, move keys)
+        } else {
+            let .Pixels(pixels) = node.content else { continue }
+            pyramid.update(pixels.tiles, move keys)
+        }
+        c.pyramids.insert(source, move pyramid)
+    }
+}
+
+priv fn Cache.prepare_nodes(mut c: Cache, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    for node in nodes { if node.props.is_visible { c.prepare_node(node, scale) } }
+}
+
+priv fn Cache.prepare_node(mut c: Cache, node: Node, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    let is_small = paint.level_for(scale) > 0
+    c.prepare_nodes(node.children, scale)
+    if is_small && node.mask is .Some(mask) { c.halve(Source { id: node.id, is_mask: true }, mask.tiles) }
+    match node.content {
+        .Pixels(pixels) => { if is_small || pixels.lift is .Some(_) { c.halve(Source { id: node.id, is_mask: false }, pixels.tiles) } }
+        .Placed(placed) => {
+            if !c.placed.contains(placed.version) {
+                let tiles = paint.Tiles.of(render_all(placed.source.view()))
+                c.halve(Source { id: placed.version, is_mask: false }, tiles)
+                c.placed.insert(placed.version, move tiles)
+            }
+        }
+        _ => ()
+    }
+    let is_ready = c.shapes.get_view(node.id) is .Some(old) && old.revision == node.revision && old.scale == scale
+    if is_ready { return }
+    c.shapes.insert(node.id, prepare_shapes(node, scale))
+}
+
+priv fn Cache.halve(mut c: Cache, source: Source, tiles: paint.Tiles) {
+    if !c.pyramids.contains(source) { c.pyramids.insert(source, paint.Pyramid.of(tiles)) }
+}
+
+priv fn prepare_shapes(node: Node, scale: f64) -> Shapes needs { lettering.Native } {
+    let view_matrix = shape.Matrix.scaling(scale, scale)
+    let out = Shapes { revision: node.revision, scale }
+    if node.props.vector_mask is .Some(mask) && mask.is_on { out.mask = .Some(shape.Edges.of(mask.path.flatten(view_matrix, TOLERANCE))) }
+    match node.content {
+        .Shape(drawing) => {
+            let lines = drawing.path.flatten(view_matrix, TOLERANCE)
+            add_marks(lines, drawing.rule, drawing.path.bounds(), drawing.marks, scale, mut out.ready)
+        }
+        .Text(text) => {
+            let laid = text.layout()
+            let whole = text.matrix.then(view_matrix)
+            let bounds = text.matrix.apply_bounds(text.extent)
+            let every: Vec<shape.Polyline> = []
+            for run in 0..text.runs.len() {
+                let lines: Vec<shape.Polyline> = []
+                for glyph in laid.glyphs { if glyph.run == run { for line in move glyph.path.flatten(whole, TOLERANCE) { lines.push(move line) } } }
+                if lines.is_empty() { continue }
+                out.ready.push(Ready { edges: shape.Edges.of(lines), ink: .Solid(text.runs[run].style.color), bounds })
+                for line in move lines { every.push(move line) }
+            }
+            if !text.marks.is_empty() { add_marks(every, .NonZero, bounds, text.marks, scale * text.matrix.scale(), mut out.ready) }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn add_marks(lines: [shape.Polyline], rule: shape.FillRule, bounds: shape.Bounds, marks: [Mark], scale: f64, mut out: Vec<Ready>) {
+    for mark in marks {
+        if !mark.is_visible || mark.ink == .None { continue }
+        let (opacity, blend) = (mark.opacity, mark.blend)
+        let .Stroke(stroke) = mark.kind else {
+            out.push(Ready { edges: shape.Edges.of(lines), rule, ink: mark.ink.clone(), bounds, opacity, blend })
+            continue
+        }
+        let is_closed = !lines.is_empty()
+        for line in lines { if !line.is_closed { is_closed = false } }
+        let side = if is_closed { stroke.side } else { shape.StrokeSide.Center }
+        // A stroke on one side is one of twice the width that is cut at the path.
+        let scaled = stroke.scaled(scale)
+        if side != .Center { scaled.width = scaled.width * 2.0 }
+        let cut: Option<(shape.Edges, bool)> = if side == .Center { .None } else { .Some((shape.Edges.of(lines), side == .Inside)) }
+        out.push(Ready { edges: shape.Edges.of(scaled.outline(lines, TOLERANCE)), cut: move cut, ink: mark.ink.clone(), bounds: bounds.grown(stroke.width * 0.5), opacity, blend })
+    }
+}
+
+/// What the parts of one drawing share.
+struct Scene { cache: view Cache, patterns: view Vec<Pattern>, scale: f64 }
+
+/// Draws a part of a prepared document. `area` is in pixels of the screen, where the document has
+/// `scale` times its size.
+pub fn Cache.render(c: Cache, d: Document, area: paint.Area, scale: f64) -> paint.Picture {
+    let out = paint.Picture.clear(area)
+    Scene { cache: c, patterns: d.patterns, scale }.compose(d.nodes, mut out)
+    out
+}
+
+/// The whole document at its own size.
+pub fn render_all(d: Document) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } { render_part(d, d.area(), 1.0) }
+
+/// A part at any size, with a cache of its own.
+pub fn render_part(d: Document, area: paint.Area, scale: f64) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
+    let cache = Cache {}
+    cache.prepare_nodes(d.nodes, scale)
+    let strips: Vec<paint.Area> = []
+    let y = area.y
+    while y < area.bottom() {
+        strips.push(paint.Area { x: area.x, y, width: area.width, height: std.num.min(STRIP, (area.bottom() - y).to_u64()) })
+        y += STRIP.to_i64()
+    }
+    let parts = std.tasks.par_map(strips) { strip => cache.render(d, strip, scale) }
+    let out = paint.Picture { area }
+    for part in parts { out.pixels.append_copy(part.pixels) }
+    out
+}
+
+priv const STRIP: u64 = 128
+
+/// Draws one node by itself at the document's size, with its masks and effects.
+pub fn render_node(d: Document, id: u64, area: paint.Area) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
+    let out = paint.Picture.clear(area)
+    let cache = Cache {}
+    let .Some(node) = d.find(id) else { return move out }
+    cache.prepare_node(node, 1.0)
+    Scene { cache, patterns: d.patterns, scale: 1.0 }.draw_with(node, Props { opacity: 1.0, blend: .Normal, ..node.props.clone() }, [], mut out)
+    out
+}
+
+fn Scene.compose(s: Scene, nodes: [Node], mut below: paint.Picture) {
+    let i: u64 = 0
+    while i < nodes.len() {
+        let base = i
+        i += 1
+        while i < nodes.len() && nodes[i].props.is_clipped { i += 1 }
+        if nodes[base].props.is_visible { s.draw(nodes[base], nodes[base + 1..i], mut below) }
+    }
+}
+
+/// Draws a node and those clipped to it.
+priv fn Scene.draw(s: Scene, node: Node, clipped: [Node], mut below: paint.Picture) { s.draw_with(node, node.props, clipped, mut below) }
+
+/// Draws a node as if it had other props.
+priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut below: paint.Picture) {
+    if props.opacity <= 0.0 { return }
+    if node.content is .Adjustment(adjustment) { return s.adjust(node, adjustment, mut below) }
+    let reach = node.reach()
+    if reach is .Some(bounds) {
+        if bounds.is_nothing() || !s.on_screen(bounds).overlaps(below.area) { return }
+    }
+    let has_effects = !props.effects.is_empty()
+    if node.is_group() && props.blend == .PassThrough && !has_effects && props.filters.is_empty() && clipped.is_empty() {
+        let is_plain = props.opacity == 1.0 && props.fill == 1.0 && !node.has_masks()
+        if is_plain { return s.compose(node.children, mut below) }
+        let changed = below.clone()
+        s.compose(node.children, mut changed)
+        match s.masks(node, below.area) {
+            .Some(mask) => below.mix(changed, props.opacity * props.fill, .Some(mask))
+            .None => below.mix(changed, props.opacity * props.fill, .None)
+        }
+        return
+    }
+    let extra = if has_effects { props.effects.reach() } else { 0.0 }
+    let filter_reach: f64 = 0.0
+    for live in props.filters { if live.is_on { filter_reach += live.filter.scaled(s.scale.to_f32()).reach().to_f64() } }
+    let effects_area = below.area.grown(std.f64.ceil(extra * s.scale).to_u64())
+    let area = effects_area.grown(std.f64.ceil(filter_reach).to_u64())
+    let content = s.content(node, area)
+    let bounds = scaled_bounds(node.bounds() ?? shape.Bounds.nothing(), s.scale)
+    if !props.filters.is_empty() {
+        s.filter(props.filters, bounds, mut content)
+        content = content.part(effects_area)
+    }
+    if s.masks(node, effects_area) is .Some(mask) { content.fade_by(mask) }
+    let canvas = Canvas { scale: s.scale.to_f32(), bounds, patterns: s.patterns }
+    if has_effects {
+        let alpha = content.alpha()
+        content.fade(props.fill)
+        props.effects.draw_behind(mut below, alpha, canvas, props.opacity)
+        props.effects.draw_inside(mut content, alpha, canvas)
+        if effects_area != below.area { content = content.part(below.area) }
+    } else { content.fade(props.fill) }
+    for other in clipped { if other.props.is_visible { s.draw_clipped(other, mut content) } }
+    below.blend(content, props.blend, props.opacity, false)
+}
+
+priv fn Scene.draw_clipped(s: Scene, node: Node, mut base: paint.Picture) {
+    if node.content is .Adjustment(adjustment) { return s.adjust(node, adjustment, mut base) }
+    // Its opacity and blend mode are for the mix with the base.
+    let layer = paint.Picture.clear(base.area)
+    s.draw_with(node, Props { opacity: 1.0, blend: .Normal, ..node.props.clone() }, [], mut layer)
+    base.blend(layer, node.props.blend, node.props.opacity, true)
+}
+
+priv fn Scene.adjust(s: Scene, node: Node, adjustment: paint.Adjustment, mut below: paint.Picture) {
+    let changed = below.clone()
+    adjustment.apply(mut changed)
+    changed.make_solid()
+    if s.masks(node, below.area) is .Some(mask) { changed.fade_by(mask) }
+    below.blend(changed, node.props.blend, node.props.opacity * node.props.fill, true)
+}
+
+priv fn Scene.filter(s: Scene, filters: [LiveFilter], frame: shape.Bounds, mut p: paint.Picture) {
+    for live in filters {
+        if !live.is_on { continue }
+        let changed = p.clone()
+        live.filter.scaled(s.scale.to_f32()).apply(mut changed, frame)
+        if live.blend == .Normal { p.mix(changed, live.opacity, .None) } else { p.blend(changed, live.blend, live.opacity, true) }
+    }
+}
+
+fn scaled_bounds(b: shape.Bounds, scale: f64) -> shape.Bounds {
+    if b.is_nothing() { return b }
+    shape.Bounds { left: b.left * scale, top: b.top * scale, right: b.right * scale, bottom: b.bottom * scale }
+}
+
+priv fn Scene.on_screen(s: Scene, b: shape.Bounds) -> paint.Area { paint.Area.of_bounds(scaled_bounds(b, s.scale)) }
+
+fn Node.has_masks(n: Node) -> bool { (n.mask is .Some(mask) && mask.is_on) || (n.props.vector_mask is .Some(path) && path.is_on) }
+
+/// Both masks of a node as one, or none if it shows everything.
+priv fn Scene.masks(s: Scene, node: Node, area: paint.Area) -> Option<paint.Mask> {
+    let out: Option<paint.Mask> = .None
+    if node.mask is .Some(mask) && mask.is_on {
+        let pad = paint.blur_reach(mask.feather * s.scale.to_f32())
+        let m = s.mask_pixels(node.id, mask, area.grown(pad))
+        if pad > 0 { m.blur(mask.feather * s.scale.to_f32()); m = m.part(area) }
+        if mask.density < 1.0 { for value in mut m.values { value = 1.0 - (1.0 - value) * mask.density } }
+        out = .Some(move m)
+    }
+    let .Some(path) = node.props.vector_mask else { return move out }
+    let .Some(shapes) = s.cache.shapes.get_view(node.id) else { return move out }
+    let .Some(edges) = shapes.mask else { return move out }
+    let pad = paint.blur_reach(path.feather * s.scale.to_f32())
+    let m = cover(edges, .NonZero, area.grown(pad))
+    if pad > 0 { m.blur(path.feather * s.scale.to_f32()); m = m.part(area) }
+    if path.is_inverted { for value in mut m.values { value = 1.0 - value } }
+    if out is .Some(other) { for i in 0..m.values.len() { m.values[i] *= other.values[i] } }
+    .Some(move m)
+}
+
+priv fn Scene.mask_pixels(s: Scene, id: u64, mask: LayerMask, area: paint.Area) -> paint.Mask {
+    if mask.lift is .Some(lift) {
+        let whole = shape.Matrix.moving(shape.at(mask.x.to_f64(), mask.y.to_f64())).then(lift).then(shape.Matrix.scaling(s.scale, s.scale))
+        return mask.tiles.draw_mask_transformed(area, whole)
+    }
+    let level = paint.level_for(s.scale)
+    let (x, y) = (mask.x.to_f64() * s.scale, mask.y.to_f64() * s.scale)
+    if level > 0 && s.cache.pyramids.get_view(Source { id, is_mask: true }) is .Some(pyramid) {
+        return pyramid.levels[level - 1].draw_mask(area, s.scale * (1 << level).to_f64(), x, y)
+    }
+    mask.tiles.draw_mask(area, s.scale, x, y)
+}
+
+/// How much of each pixel a shape covers.
+fn cover(edges: shape.Edges, rule: shape.FillRule, area: paint.Area) -> paint.Mask {
+    let out = paint.Mask.filled(area, 0.0)
+    edges.cover(rule, area.x, area.y, area.width, mut out.values.view_of_mut())
+    out
+}
+
+/// The pixels of a node before masks and effects.
+priv fn Scene.content(s: Scene, node: Node, area: paint.Area) -> paint.Picture {
+    match node.content {
+        .Group => {
+            let out = paint.Picture.clear(area)
+            s.compose(node.children, mut out)
+            out
+        }
+        .Pixels(pixels) => {
+            let (x, y) = (pixels.x.to_f64(), pixels.y.to_f64())
+            if pixels.lift is .Some(lift) { return s.transformed(node.id, pixels.tiles, shape.Matrix.moving(shape.at(x, y)).then(lift), area) }
+            let level = paint.level_for(s.scale)
+            if level > 0 && s.cache.pyramids.get_view(Source { id: node.id, is_mask: false }) is .Some(pyramid) {
+                return pyramid.levels[level - 1].draw(area, s.scale * (1 << level).to_f64(), x * s.scale, y * s.scale)
+            }
+            pixels.tiles.draw(area, s.scale, x * s.scale, y * s.scale)
+        }
+        .Shape(_) | .Text(_) => {
+            let out = paint.Picture.clear(area)
+            let .Some(shapes) = s.cache.shapes.get_view(node.id) else { return move out }
+            for ready in shapes.ready { s.fill(ready, mut out) }
+            out
+        }
+        .Fill(ink) => {
+            let whole = shape.Bounds.nothing()
+            Canvas { scale: s.scale.to_f32(), bounds: whole, patterns: s.patterns }.draw_ink(ink, area)
+        }
+        .Adjustment(_) => paint.Picture.clear(area)
+        .Placed(placed) => {
+            let .Some(tiles) = s.cache.placed.get_view(placed.version) else { return paint.Picture.clear(area) }
+            s.transformed(placed.version, tiles, placed.matrix, area)
+        }
+    }
+}
+
+/// Draws tiles after a transform in the document, from a smaller version if that has enough pixels.
+priv fn Scene.transformed(s: Scene, id: u64, tiles: paint.Tiles, m: shape.Matrix, area: paint.Area) -> paint.Picture {
+    let whole = m.then(shape.Matrix.scaling(s.scale, s.scale))
+    let level = paint.level_for(whole.scale())
+    if level > 0 && s.cache.pyramids.get_view(Source { id, is_mask: false }) is .Some(pyramid) {
+        let size = (1 << level).to_f64()
+        return pyramid.levels[level - 1].draw_transformed(area, shape.Matrix.scaling(size, size).then(whole), .Bicubic)
+    }
+    tiles.draw_transformed(area, whole, .Bicubic)
+}
+
+priv fn Scene.fill(s: Scene, ready: Ready, mut on: paint.Picture) {
+    let area = paint.Area.of_bounds(ready.edges.bounds).common(on.area)
+    if area.is_empty() { return }
+    let mask = cover(ready.edges, ready.rule, area)
+    if ready.cut is .Some((edges, is_inside)) {
+        let inside = cover(edges, .NonZero, area)
+        for i in 0..mask.values.len() { mask.values[i] = std.num.min(mask.values[i], if is_inside { inside.values[i] } else { 1.0 - inside.values[i] }) }
+    }
+    let canvas = Canvas { scale: s.scale.to_f32(), bounds: scaled_bounds(ready.bounds, s.scale), patterns: s.patterns }
+    let layer = canvas.draw_ink(ready.ink, area)
+    layer.fade_by(mask)
+    on.blend_part(layer, ready.blend, ready.opacity)
+}
+
+/// Fills an area with an ink. Without bounds, a gradient goes across the area's document.
+fn Canvas.draw_ink(c: Canvas, ink: Ink, area: paint.Area) -> paint.Picture {
+    match ink {
+        .None => paint.Picture.clear(area)
+        .Solid(color) => paint.Picture.filled(area, color)
+        .Gradient(gradient) => {
+            let whole = shape.Matrix.fitting(shape.Bounds.of(0.0, 0.0, 1.0, 1.0), c.bounds)
+            gradient.draw(area, whole.apply(gradient.from), whole.apply(gradient.to))
+        }
+        .Pattern { id, scale, angle } => {
+            for pattern in c.patterns {
+                if pattern.id != id { continue }
+                let size = c.scale.to_f64() * scale
+                let .Some(back) = shape.Matrix.scaling(size, size).then(shape.Matrix.turning(angle * std.f64.PI / 180.0)).inverse() else { break }
+                return pattern.repeated(back, area)
+            }
+            paint.Picture.clear(area)
+        }
+    }
+}
+
+priv fn Pattern.repeated(p: Pattern, back: shape.Matrix, area: paint.Area) -> paint.Picture {
+    let out = paint.Picture.clear(area)
+    if p.width == 0 || p.height == 0 { return move out }
+    // One more pixel around it, so that the edges mix with the other side.
+    let source = p.tiles.read(paint.Area { width: p.width, height: p.height })
+    let (width, height) = (p.width.to_i64(), p.height.to_i64())
+    let i: u64 = 0
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let at = back.apply(shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
+            let (left, top) = (std.f64.floor(at.x - 0.5), std.f64.floor(at.y - 0.5))
+            let (tx, ty) = ((at.x - 0.5 - left).to_f32(), (at.y - 0.5 - top).to_f32())
+            let weights = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+            for n in 0..4 {
+                let (column, row) = (wrapped(left.to_i64() + (n % 2).to_i64(), width), wrapped(top.to_i64() + (n / 2).to_i64(), height))
+                let color = source.at(column, row)
+                for k in 0..4u64 { out.pixels[i + k] += color[k] * weights[n] }
+            }
+            i += 4
+        }
+    }
+    out
+}
+
+fn wrapped(x: i64, size: i64) -> i64 {
+    let rest = x % size
+    if rest < 0 { rest + size } else { rest }
+}

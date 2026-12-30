@@ -1,0 +1,257 @@
+/// Shadows, glows and other effects that follow the edges of a node.
+namespace document
+
+/// A shadow. `angle` is where the light comes from, in degrees counterclockwise from the right.
+@derive(Eq, Show, std.Json)
+pub struct Shadow {
+    pub is_on: bool = true
+    pub color: paint.Color = paint.Color {}
+    pub blend: paint.Blend = .Multiply
+    pub opacity: f32 = 0.5
+    pub angle: f32 = 90.0
+    pub distance: f32 = 8.0
+    /// The share of `size` that is solid.
+    pub spread: f32 = 0.0
+    pub size: f32 = 12.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Glow {
+    pub is_on: bool = true
+    pub ink: Ink = .Solid(paint.Color { r: 1.0, g: 0.95, b: 0.7 })
+    pub blend: paint.Blend = .Screen
+    pub opacity: f32 = 0.6
+    pub spread: f32 = 0.0
+    pub size: f32 = 16.0
+    /// Only for an inner glow: whether it starts in the middle instead of at the edges.
+    pub is_from_center: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BevelStyle { Inner, Outer, Emboss, Pillow }
+
+@derive(Eq, Show, std.Json)
+pub struct Bevel {
+    pub is_on: bool = true
+    pub style: BevelStyle = .Inner
+    pub depth: f32 = 1.0
+    pub is_down: bool = false
+    pub size: f32 = 8.0
+    pub soften: f32 = 0.0
+    pub angle: f32 = 120.0
+    pub altitude: f32 = 30.0
+    pub highlight: paint.Color = paint.Color { r: 1.0, g: 1.0, b: 1.0 }
+    pub highlight_blend: paint.Blend = .Screen
+    pub highlight_opacity: f32 = 0.75
+    pub shade: paint.Color = paint.Color {}
+    pub shade_blend: paint.Blend = .Multiply
+    pub shade_opacity: f32 = 0.5
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Satin {
+    pub is_on: bool = true
+    pub color: paint.Color = paint.Color {}
+    pub blend: paint.Blend = .Multiply
+    pub opacity: f32 = 0.5
+    pub angle: f32 = 19.0
+    pub distance: f32 = 11.0
+    pub size: f32 = 14.0
+    pub is_inverted: bool = true
+}
+
+/// Covers the content with another ink.
+@derive(Eq, Show, std.Json)
+pub struct Overlay {
+    pub is_on: bool = true
+    pub ink: Ink = .Solid(paint.Color { r: 0.8, g: 0.2, b: 0.2 })
+    pub blend: paint.Blend = .Normal
+    pub opacity: f32 = 1.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Outline {
+    pub is_on: bool = true
+    pub ink: Ink = .Solid(paint.Color {})
+    pub size: f32 = 3.0
+    pub side: shape.StrokeSide = .Outside
+    pub blend: paint.Blend = .Normal
+    pub opacity: f32 = 1.0
+}
+
+/// The effects of a node. The first of a list is on top.
+@derive(Eq, Show, std.Json)
+pub struct Effects {
+    pub is_on: bool = true
+    pub drop_shadows: Vec<Shadow> = []
+    pub inner_shadows: Vec<Shadow> = []
+    pub outer_glow: Option<Glow> = .None
+    pub inner_glow: Option<Glow> = .None
+    pub bevel: Option<Bevel> = .None
+    pub satin: Option<Satin> = .None
+    pub overlays: Vec<Overlay> = []
+    pub outlines: Vec<Outline> = []
+}
+
+pub fn Effects.is_empty(e: Effects) -> bool { e == Effects {} || !e.is_on }
+
+/// How far the effects go past the edges of the content.
+pub fn Effects.reach(e: Effects) -> f64 {
+    if !e.is_on { return 0.0 }
+    let reach: f32 = 0.0
+    for shadow in e.drop_shadows { if shadow.is_on { reach = std.num.max(reach, shadow.distance + shadow.size * 2.0) } }
+    for shadow in e.inner_shadows { if shadow.is_on { reach = std.num.max(reach, shadow.distance + shadow.size * 2.0) } }
+    for glow in [e.outer_glow.clone(), e.inner_glow.clone()] { if glow is .Some(on) && on.is_on { reach = std.num.max(reach, on.size * 2.0) } }
+    if e.bevel is .Some(bevel) && bevel.is_on { reach = std.num.max(reach, (bevel.size + bevel.soften) * 2.0) }
+    if e.satin is .Some(satin) && satin.is_on { reach = std.num.max(reach, satin.distance + satin.size * 2.0) }
+    for outline in e.outlines { if outline.is_on { reach = std.num.max(reach, outline.size) } }
+    std.f32.ceil(reach).to_f64()
+}
+
+/// What effects need to draw a gradient or pattern: the content's bounds, in pixels of the screen.
+struct Canvas { scale: f32, bounds: shape.Bounds, patterns: view Vec<Pattern> }
+
+/// How far a light at `angle` moves a shadow.
+fn shadow_offset(angle: f32, distance: f32) -> shape.Point {
+    let turn = angle.to_f64() * std.f64.PI / 180.0
+    shape.at(-std.f64.cos(turn), std.f64.sin(turn)).times(distance.to_f64())
+}
+
+priv fn moved_mask(m: paint.Mask, by: shape.Point, outside: f32) -> paint.Mask {
+    m.transformed(shape.Matrix.moving(by.times(-1.0)), m.area, outside)
+}
+
+/// Sizes are where an effect ends. A blur with half of that reaches about as far.
+priv fn soften(mut m: paint.Mask, size: f32, spread: f32) {
+    let solid = size * std.num.clamp(spread, 0.0, 1.0)
+    if solid > 0.1 { m.grow(solid) }
+    m.blur((size - solid) * 0.5)
+}
+
+/// Fills `where` with an ink and puts it over or under what is there.
+priv fn lay(mut on: paint.Picture, ink: Ink, share: paint.Mask, blend: paint.Blend, opacity: f32, keeps_alpha: bool, canvas: Canvas) {
+    let layer = canvas.draw_ink(ink, on.area)
+    if share.area == on.area { layer.fade_by(share) } else { layer.fade_by(share.part(on.area)) }
+    on.blend(layer, blend, opacity, keeps_alpha)
+}
+
+/// Draws what is behind the content, whose alpha is `alpha`.
+fn Effects.draw_behind(e: Effects, mut below: paint.Picture, alpha: paint.Mask, canvas: Canvas, opacity: f32) {
+    let s = canvas.scale
+    for i in 0..e.drop_shadows.len() {
+        let shadow = e.drop_shadows[e.drop_shadows.len() - 1 - i].clone()
+        if !shadow.is_on { continue }
+        let m = moved_mask(alpha, shadow_offset(shadow.angle, shadow.distance * s), 0.0)
+        soften(mut m, shadow.size * s, shadow.spread)
+        // The content hides its own shadow, also when its fill is transparent.
+        for k in 0..m.values.len() { m.values[k] *= 1.0 - alpha.values[k] }
+        lay(mut below, .Solid(shadow.color), m, shadow.blend, shadow.opacity * opacity, false, canvas)
+    }
+    if e.outer_glow is .Some(glow) && glow.is_on {
+        let m = alpha.clone()
+        soften(mut m, glow.size * s, glow.spread)
+        for k in 0..m.values.len() { m.values[k] *= 1.0 - alpha.values[k] }
+        lay_glow(mut below, glow, m, opacity, false, canvas)
+    }
+}
+
+/// The gradient of a glow goes from its edge to its end.
+priv fn lay_glow(mut on: paint.Picture, glow: Glow, share: paint.Mask, opacity: f32, keeps_alpha: bool, canvas: Canvas) {
+    let .Gradient(gradient) = glow.ink else { return lay(mut on, glow.ink, share, glow.blend, glow.opacity * opacity, keeps_alpha, canvas) }
+    let layer = paint.Picture.clear(share.area)
+    for i in 0..share.values.len() {
+        let c = gradient.color_at(1.0 - share.values[i]).multiplied()
+        for k in 0..4u64 { layer.pixels[i * 4 + k] = c[k] * share.values[i] }
+    }
+    if share.area != on.area { layer = layer.part(on.area) }
+    on.blend(layer, glow.blend, glow.opacity * opacity, keeps_alpha)
+}
+
+/// Draws what is on the content, before the content mixes with what is below it. `content` may have
+/// been faded, and `alpha` is what it had before.
+fn Effects.draw_inside(e: Effects, mut content: paint.Picture, alpha: paint.Mask, canvas: Canvas) {
+    let s = canvas.scale
+    for i in 0..e.overlays.len() {
+        let overlay = e.overlays[e.overlays.len() - 1 - i].clone()
+        if overlay.is_on { lay(mut content, overlay.ink, alpha, overlay.blend, overlay.opacity, false, canvas) }
+    }
+    if e.satin is .Some(satin) && satin.is_on {
+        let (a, b) = (moved_mask(alpha, shadow_offset(satin.angle, satin.distance * s), 0.0), moved_mask(alpha, shadow_offset(satin.angle, -satin.distance * s), 0.0))
+        a.blur(satin.size * s * 0.5)
+        b.blur(satin.size * s * 0.5)
+        for k in 0..a.values.len() {
+            let folds = std.f32.abs(a.values[k] - b.values[k])
+            a.values[k] = (if satin.is_inverted { 1.0 - folds } else { folds }) * alpha.values[k]
+        }
+        lay(mut content, .Solid(satin.color), a, satin.blend, satin.opacity, false, canvas)
+    }
+    if e.inner_glow is .Some(glow) && glow.is_on {
+        let m = inverted(alpha)
+        soften(mut m, glow.size * s, glow.spread)
+        for k in 0..m.values.len() { m.values[k] = (if glow.is_from_center { 1.0 - m.values[k] } else { m.values[k] }) * alpha.values[k] }
+        lay_glow(mut content, glow, m, 1.0, false, canvas)
+    }
+    for i in 0..e.inner_shadows.len() {
+        let shadow = e.inner_shadows[e.inner_shadows.len() - 1 - i].clone()
+        if !shadow.is_on { continue }
+        let m = moved_mask(inverted(alpha), shadow_offset(shadow.angle, shadow.distance * s), 1.0)
+        soften(mut m, shadow.size * s, shadow.spread)
+        for k in 0..m.values.len() { m.values[k] *= alpha.values[k] }
+        lay(mut content, .Solid(shadow.color), m, shadow.blend, shadow.opacity, false, canvas)
+    }
+    if e.bevel is .Some(bevel) && bevel.is_on { draw_bevel(bevel, mut content, alpha, canvas) }
+    for i in 0..e.outlines.len() {
+        let outline = e.outlines[e.outlines.len() - 1 - i].clone()
+        if outline.is_on { lay(mut content, outline.ink, outline.band(alpha, s), outline.blend, outline.opacity, false, canvas) }
+    }
+}
+
+priv fn inverted(m: paint.Mask) -> paint.Mask { paint.Mask { area: m.area, values: [1.0 - value for value in m.values] } }
+
+/// The pixels that an outline covers.
+priv fn Outline.band(o: Outline, alpha: paint.Mask, scale: f32) -> paint.Mask {
+    let size = o.size * scale
+    let (outside, inside): (f32, f32) = match o.side { .Outside => (size, 0.0), .Inside => (0.0, size), .Center => (size * 0.5, size * 0.5) }
+    let (outer, inner) = (alpha.clone(), alpha.clone())
+    outer.grow(outside)
+    inner.grow(-inside)
+    for k in 0..outer.values.len() { outer.values[k] = std.num.max(outer.values[k] - inner.values[k], 0.0) }
+    outer
+}
+
+/// Lights the content as if its edges were slopes.
+priv fn draw_bevel(b: Bevel, mut content: paint.Picture, alpha: paint.Mask, canvas: Canvas) {
+    let size = std.num.max(b.size * canvas.scale, 0.5)
+    let (into, out_of) = (inverted(alpha).distance(), alpha.distance())
+    let (width, height) = (alpha.area.width, alpha.area.height)
+    // How high each pixel is, from the edge up.
+    let heights = paint.Mask.filled(alpha.area, 0.0)
+    for k in 0..heights.values.len() {
+        let inside = std.num.min(into.values[k] / size, 1.0)
+        let outside = std.num.min(out_of.values[k] / size, 1.0)
+        heights.values[k] = match b.style {
+            .Inner => inside
+            .Outer => 1.0 - outside
+            .Emboss => 0.5 + (inside - outside) * 0.5
+            .Pillow => if alpha.values[k] > 0.5 { inside } else { outside }
+        }
+    }
+    heights.blur(std.num.max(b.soften * canvas.scale, size * 0.15))
+    let (turn, rise) = (b.angle * std.f32.PI / 180.0, b.altitude * std.f32.PI / 180.0)
+    let light = [std.f32.cos(turn) * std.f32.cos(rise), -std.f32.sin(turn) * std.f32.cos(rise), std.f32.sin(rise)]
+    let steep = b.depth * size * if b.is_down { -1.0 } else { 1.0 }
+    let (bright, dark) = (paint.Mask.filled(alpha.area, 0.0), paint.Mask.filled(alpha.area, 0.0))
+    if width < 3 || height < 3 { return }
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let k = y * width + x
+            let (dx, dy) = ((heights.values[k + 1] - heights.values[k - 1]) * 0.5 * steep, (heights.values[k + width] - heights.values[k - width]) * 0.5 * steep)
+            let length = std.f32.sqrt(dx * dx + dy * dy + 1.0)
+            let lit = (-dx * light[0] - dy * light[1] + light[2]) / length - light[2]
+            let share = match b.style { .Inner => alpha.values[k], .Outer => 1.0 - alpha.values[k], _ => 1.0 }
+            if lit > 0.0 { bright.values[k] = std.num.min(lit / (1.0 - light[2] + 0.001), 1.0) * share } else { dark.values[k] = std.num.min(-lit / (light[2] + 0.5), 1.0) * share }
+        }
+    }
+    lay(mut content, .Solid(b.highlight), bright, b.highlight_blend, b.highlight_opacity, false, canvas)
+    lay(mut content, .Solid(b.shade), dark, b.shade_blend, b.shade_opacity, false, canvas)
+}

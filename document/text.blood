@@ -1,0 +1,304 @@
+/// Text in a document: its styles, and where each letter goes.
+namespace document
+
+@derive(Eq, Show, std.Json)
+pub struct TextStyle {
+    pub font: lettering.Type = lettering.Type {}
+    pub color: paint.Color = paint.Color {}
+    /// Between baselines, as a share of the size. 0 for the usual distance.
+    pub leading: f64 = 0.0
+    /// Raises letters by this many pixels.
+    pub shift: f64 = 0.0
+    pub is_underlined: bool = false
+    pub is_struck: bool = false
+}
+
+/// How many bytes of the text have a style.
+@derive(Eq, Show, std.Json)
+pub struct TextRun { pub length: u64, pub style: TextStyle }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextAlign { Left, Center, Right, Justify }
+
+@derive(Eq, Show, std.Json)
+pub struct Text {
+    pub text: str = ""
+    /// Together as long as `text`. There is always one, for text that is typed next.
+    pub runs: Vec<TextRun> = first_run()
+    pub align: TextAlign = .Left
+    /// The width that lines are wrapped at. Without one, only line breaks end lines.
+    pub width: Option<f64> = .None
+    pub indent: f64 = 0.0
+    pub space_after: f64 = 0.0
+    /// Drawn around the letters, after their color.
+    pub marks: Vec<Mark> = []
+    /// A path that the first line follows instead of a straight baseline.
+    pub path: Option<shape.Path> = .None
+    /// The first baseline starts at the origin.
+    pub matrix: shape.Matrix = shape.Matrix {}
+    /// What the lines cover, before `matrix`. `measured` sets it.
+    pub extent: shape.Bounds = shape.Bounds {}
+}
+
+priv fn first_run() -> Vec<TextRun> { [TextRun { length: 0, style: TextStyle {} }] }
+
+/// A letter in its place, before the matrix of the text.
+pub struct LaidGlyph {
+    pub path: shape.Path
+    /// The run it belongs to.
+    pub run: u64
+    pub start: u64
+    pub x: f64
+    pub advance: f64
+    pub baseline: f64
+}
+
+pub struct LaidLine {
+    /// The bytes of the text, without the line break.
+    pub start: u64
+    pub end: u64
+    pub baseline: f64
+    pub ascent: f64
+    pub descent: f64
+    pub left: f64
+    pub right: f64
+}
+
+pub struct LaidText {
+    pub glyphs: Vec<LaidGlyph> = []
+    pub lines: Vec<LaidLine> = []
+}
+
+/// The leading of fonts that don't ask for another.
+priv const LEADING: f64 = 1.2
+
+pub fn Text.size_of_largest(t: Text) -> f64 {
+    let size: f64 = 0.0
+    for run in t.runs { size = std.num.max(size, run.style.font.size) }
+    size
+}
+
+/// The run of the letter that starts at a byte.
+pub fn Text.run_at(t: Text, byte: u64) -> u64 {
+    let end: u64 = 0
+    for i in 0..t.runs.len() {
+        end += t.runs[i].length
+        if byte < end { return i }
+    }
+    t.runs.len() - 1
+}
+
+/// Replaces bytes. What is added has the style of the letter before it.
+pub fn Text.replace(mut t: Text, start: u64, end: u64, with: str) {
+    let run = t.run_at(if start > 0 { start - 1 } else { 0 })
+    let at: u64 = 0
+    for i in 0..t.runs.len() {
+        let length = t.runs[i].length
+        let (from, to) = (std.num.max(at, start), std.num.min(at + length, end))
+        if to > from { t.runs[i].length -= to - from }
+        at += length
+    }
+    t.runs[run].length += with.len()
+    t.text = "${t.text[0..start]}$with${t.text[end..t.text.len()]}"
+    t.tidy()
+}
+
+/// Gives bytes another style, which `change` makes from the one they have. Without any bytes, it is
+/// for the whole text.
+pub fn Text.restyle(mut t: Text, start: u64, end: u64, change: (mut TextStyle) -> ()) {
+    let (from, to): (u64, u64) = if start == end { (0, t.text.len()) } else { (start, end) }
+    let out: Vec<TextRun> = []
+    let at: u64 = 0
+    for run in t.runs {
+        let (a, b) = (std.num.clamp(from, at, at + run.length), std.num.clamp(to, at, at + run.length))
+        if a > at { out.push(TextRun { length: a - at, style: run.style.clone() }) }
+        if b > a || t.text.is_empty() {
+            let style = run.style.clone()
+            change(mut style)
+            out.push(TextRun { length: b - a, style: move style })
+        }
+        if at + run.length > b { out.push(TextRun { length: at + run.length - b, style: run.style.clone() }) }
+        at += run.length
+    }
+    t.runs = move out
+    t.tidy()
+}
+
+/// Joins runs with the same style and drops empty ones.
+priv fn Text.tidy(mut t: Text) {
+    let out: Vec<TextRun> = []
+    for run in t.runs {
+        if run.length == 0 && t.runs.len() > 1 && !t.text.is_empty() { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].style == run.style { out[last - 1].length += run.length } else { out.push(run.clone()) }
+    }
+    if out.is_empty() { out.push(t.runs[0].clone()) }
+    t.runs = move out
+}
+
+/// Words and spaces of one style, which stay on one line.
+priv struct Piece { start: u64, end: u64, run: u64, width: f64, is_space: bool }
+
+/// Places every letter.
+pub fn Text.layout(t: Text) -> LaidText needs { lettering.Native } {
+    let out = LaidText {}
+    let baseline: f64 = 0.0
+    let at: u64 = 0
+    let paragraphs = t.text.split("\n")
+    for p in 0..paragraphs.len() {
+        let end = at + paragraphs[p].len()
+        let pieces = t.pieces(at, end)
+        let first: u64 = 0
+        let is_first = true
+        loop {
+            let indent = if is_first { t.indent } else { 0.0 }
+            let last = t.break_line(pieces, first, indent)
+            let line_end = if last > first { pieces[last - 1].end } else { end }
+            let line_start = if first < pieces.len() { pieces[first].start } else { at }
+            let (ascent, descent, leading) = t.metrics(line_start, line_end)
+            if !out.lines.is_empty() { baseline += leading }
+            let ends_paragraph = last >= pieces.len()
+            t.place_line(pieces.view_of()[first..last], line_start, line_end, baseline, ascent, descent, indent, ends_paragraph, mut out)
+            is_first = false
+            first = last
+            if ends_paragraph { break }
+        }
+        baseline += t.space_after
+        at = end + 1
+    }
+    if t.path is .Some(path) { bend_line(path, mut out) }
+    out
+}
+
+/// The text with its `extent`, which has to follow every change of what it looks like.
+pub fn Text.measured(move t: Text) -> Text needs { lettering.Native } {
+    let laid = t.layout()
+    let extent = shape.Bounds.nothing()
+    for line in laid.lines { extent = extent.with(shape.Bounds { left: line.left, top: line.baseline - line.ascent, right: line.right, bottom: line.baseline + line.descent }) }
+    if t.path is .Some(_) { for glyph in laid.glyphs { extent = extent.with(glyph.path.bounds()) } }
+    if t.width is .Some(width) { extent = extent.with(shape.Bounds { left: 0.0, right: width, ..extent }) }
+    t.extent = extent
+    move t
+}
+
+priv fn Text.pieces(t: Text, from: u64, to: u64) -> Vec<Piece> needs { lettering.Native } {
+    let out: Vec<Piece> = []
+    let run_end: u64 = 0
+    for run in 0..t.runs.len() {
+        let run_start = run_end
+        run_end += t.runs[run].length
+        let (start, end) = (std.num.max(from, run_start), std.num.min(to, run_end))
+        let at = start
+        while at < end {
+            let is_space = t.text.byte(at) == ' '
+            let next = at + 1
+            while next < end && (t.text.byte(next) == ' ') == is_space { next += 1 }
+            let width = lettering.measure(t.text[at..next].clone(), t.runs[run].style.font.clone()).width
+            out.push(Piece { start: at, end: next, run, width, is_space })
+            at = next
+        }
+    }
+    out
+}
+
+/// The first piece that doesn't fit on the line that starts at `first`.
+priv fn Text.break_line(t: Text, pieces: [Piece], first: u64, indent: f64) -> u64 {
+    let .Some(room) = t.width else { return pieces.len() }
+    let used = indent
+    let last_space: Option<u64> = .None
+    for i in first..pieces.len() {
+        used += pieces[i].width
+        if pieces[i].is_space { last_space = .Some(i); continue }
+        if used <= room || i == first { continue }
+        // A word can have several styles, so go back to the last space.
+        if last_space is .Some(space) { return space + 1 }
+    }
+    pieces.len()
+}
+
+/// The room above and below the baseline, and to the next one, for the largest letters.
+priv fn Text.metrics(t: Text, start: u64, end: u64) -> (f64, f64, f64) needs { lettering.Native } {
+    let (ascent, descent, leading): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for run in t.run_at(start)..=t.run_at(if end > start { end - 1 } else { start }) {
+        let style = t.runs[run].style.clone()
+        let extent = lettering.measure("", style.font)
+        ascent = std.num.max(ascent, extent.ascent)
+        descent = std.num.max(descent, extent.descent)
+        leading = std.num.max(leading, style.font.size * if style.leading > 0.0 { style.leading } else { LEADING })
+    }
+    (ascent, descent, leading)
+}
+
+priv fn Text.place_line(
+    t: Text, pieces: [Piece], start: u64, end: u64, baseline: f64, ascent: f64, descent: f64, indent: f64, ends_paragraph: bool, mut out: LaidText,
+) needs { lettering.Native } {
+    let count = pieces.len()
+    // Spaces at the end of a wrapped line don't count.
+    while count > 0 && pieces[count - 1].is_space && !ends_paragraph { count -= 1 }
+    let (width, gaps): (f64, u64) = (0.0, 0)
+    for i in 0..count { width += pieces[i].width; if pieces[i].is_space { gaps += 1 } }
+    let room = t.width ?? 0.0
+    let left = match t.align { .Left | .Justify => indent, .Center => (room - width) * 0.5, .Right => room - width }
+    let stretch = if t.align == .Justify && !ends_paragraph && gaps > 0 && t.width is .Some(_) { (room - indent - width) / gaps.to_f64() } else { 0.0 }
+    let x = left
+    for i in 0..count {
+        let piece = pieces[i]
+        let style = t.runs[piece.run].style.clone()
+        for glyph in move lettering.outline(t.text[piece.start..piece.end].clone(), style.font.clone()) {
+            let path = glyph.path.transformed(shape.Matrix.moving(shape.at(x, baseline - style.shift)))
+            out.glyphs.push(LaidGlyph { path: move path, run: piece.run, start: piece.start + glyph.start, x: x + glyph.x, advance: glyph.advance, baseline })
+        }
+        let advance = piece.width + if piece.is_space { stretch } else { 0.0 }
+        add_lines(style, x, x + advance, baseline, piece, mut out)
+        x += advance
+    }
+    out.lines.push(LaidLine { start, end, baseline, ascent, descent, left, right: x })
+}
+
+/// The lines under and through letters are glyphs too.
+priv fn add_lines(style: TextStyle, from: f64, to: f64, baseline: f64, piece: Piece, mut out: LaidText) {
+    let size = style.font.size
+    let thick = size * 0.055
+    for (is_on, at) in [(style.is_underlined, size * 0.1), (style.is_struck, -size * 0.3)] {
+        if !is_on { continue }
+        let path = shape.rectangle(shape.Bounds { left: from, top: baseline + at, right: to, bottom: baseline + at + thick })
+        out.glyphs.push(LaidGlyph { path: move path, run: piece.run, start: piece.start, x: from, advance: 0.0, baseline })
+    }
+}
+
+/// Puts letters along a path, each turned with it.
+priv fn bend_line(path: shape.Path, mut out: LaidText) {
+    let lines = path.flatten(shape.Matrix {}, 0.05)
+    if lines.is_empty() { return }
+    for glyph in mut out.glyphs {
+        let middle = glyph.x + glyph.advance * 0.5
+        let .Some((place, ahead)) = lines[0].place_at(middle) else { glyph.path = shape.Path {}; continue }
+        let turn = shape.Matrix { a: ahead.x, b: ahead.y, c: -ahead.y, d: ahead.x, e: place.x, f: place.y }
+        glyph.path = glyph.path.transformed(shape.Matrix.moving(shape.at(-middle, 0.0)).then(turn))
+    }
+}
+
+/// The byte whose letter starts closest to a place, before the matrix of the text.
+pub fn LaidText.byte_at(laid: LaidText, p: shape.Point) -> u64 {
+    if laid.lines.is_empty() { return 0 }
+    let line: u64 = 0
+    for i in 0..laid.lines.len() { if p.y > laid.lines[i].baseline - laid.lines[i].ascent { line = i } }
+    let found = laid.lines[line].end
+    let best = std.f64.abs(p.x - laid.lines[line].right)
+    for glyph in laid.glyphs {
+        if glyph.start < laid.lines[line].start || glyph.start >= laid.lines[line].end { continue }
+        let away = std.f64.abs(p.x - glyph.x)
+        if away < best { best = away; found = glyph.start }
+    }
+    found
+}
+
+/// The place of the caret before a byte: its line, and how far right it is.
+pub fn LaidText.caret(laid: LaidText, byte: u64) -> (u64, f64) {
+    if laid.lines.is_empty() { return (0, 0.0) }
+    let line: u64 = 0
+    for i in 0..laid.lines.len() { if byte >= laid.lines[i].start { line = i } }
+    let x = if byte >= laid.lines[line].end { laid.lines[line].right } else { laid.lines[line].left }
+    for glyph in laid.glyphs { if glyph.start == byte && byte < laid.lines[line].end { x = glyph.x; break } }
+    (line, x)
+}
