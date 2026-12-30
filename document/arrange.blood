@@ -376,8 +376,8 @@ pub fn Document.resize(mut d: Document, width: u64, height: u64, resolution: f64
         d.turn_setup(m)
         d.change(.Size { width, height })
     }
-    d.resolution = resolution
     d.commit()
+    if resolution != d.resolution { d.resolution = resolution; d.note_lasting() }
 }
 
 /// Changes what the canvas shows without touching the content. `area` is the new canvas in pixels of

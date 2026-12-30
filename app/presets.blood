@@ -90,11 +90,10 @@ priv fn App.import_into_document(mut app: App, name: str, bytes: [u8]) -> u64 ne
         return 1
     }
     if has_ending(name, "pat") {
-        // Patterns stay when their shapes go, so adding some isn't a step to undo.
         let first = app.tabs[i].document.take_id()
         let patterns = files.open_patterns(bytes, first)?
         let count = patterns.len()
-        for pattern in move patterns { app.tabs[i].document.patterns.push(move pattern) }
+        for pattern in move patterns { app.tabs[i].document.add_pattern(move pattern) }
         app.tabs[i].document.reserve_ids()
         return count
     }

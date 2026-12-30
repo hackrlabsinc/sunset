@@ -625,6 +625,23 @@ pub fn Document.settle(mut d: Document) {
     if count > 0 { d.history.done[count - 1].tag = 0 }
 }
 
+/// Adds a picture to fill with. It stays when its shapes go, so this isn't a step to undo.
+pub fn Document.add_pattern(mut d: Document, move pattern: Pattern) {
+    d.patterns.push(move pattern)
+    d.note_lasting()
+}
+
+/// Tells that something changed that undo doesn't take back, so that no state from before returns.
+fn Document.note_lasting(mut d: Document) {
+    d.turn += 1
+    let made = d.history.made + 1
+    d.history.base = made
+    d.history.position = made
+    for step in mut d.history.undone { made += 1; step.number = made }
+    for step in mut d.history.done { made += 1; step.number = made; d.history.position = made }
+    d.history.made = made
+}
+
 priv fn History.push(mut h: History, move step: Step) {
     h.undone.clear()
     h.is_packed = false

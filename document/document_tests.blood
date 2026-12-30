@@ -229,3 +229,19 @@ test "a gradient over a fill layer goes across the document" {
         assert std.f32.abs(p.at(50, 5)[0] - 0.505) < 0.002 && p.at(99, 5)[0] > 0.99 && p.at(0, 5)[0] < 0.01
     }
 }
+
+test "what undo leaves counts as a change" {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let d = Document.new(20, 20)
+        d.make("Size", [.Size { width: 30, height: 20 }])
+        let (before, turn) = (d.history.position, d.turn)
+        d.make("Size", [.Size { width: 40, height: 20 }])
+        d.add_pattern(Pattern { id: d.take_id(), name: "Dots", width: 1, height: 1, tiles: paint.Tiles.colors() })
+        assert d.turn > turn + 1
+        // The state from before the pattern doesn't come back.
+        assert d.undo() && d.history.position != before && d.patterns.len() == 1
+        let (saved, seen) = (d.history.position, d.turn)
+        d.resize(d.width, d.height, 300.0)
+        assert d.history.position != saved && d.turn > seen
+    }
+}

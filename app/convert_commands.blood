@@ -184,8 +184,8 @@ priv fn App.make_pattern(mut app: App, ids: [u64]) -> Option<str> needs { letter
     let picture = document.render_nodes(app.tabs[i].document, ids, area)
     picture.area = paint.Area { width: area.width, height: area.height }
     let id = app.tabs[i].document.take_id()
-    // Patterns stay when their shapes go, so making one isn't a step to undo.
-    app.tabs[i].document.patterns.push(document.Pattern { id, name: "Pattern ${app.tabs[i].document.patterns.len() + 1}", width: area.width, height: area.height, tiles: paint.Tiles.of(picture) })
+    let name = "Pattern ${app.tabs[i].document.patterns.len() + 1}"
+    app.tabs[i].document.add_pattern(document.Pattern { id, name: move name, width: area.width, height: area.height, tiles: paint.Tiles.of(picture) })
     app.colors.fill = .Pattern { id, scale: 1.0, angle: 0.0 }
     .Some("New shapes are filled with the pattern")
 }
