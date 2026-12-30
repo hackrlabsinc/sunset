@@ -6,7 +6,7 @@
 /// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
 /// - `glide X Y X2 Y2 FRAMES EVENTS` moves there with that many pointer events in each frame, and
 ///   prints how long the frames took
-/// - `repeat COUNT STEP` does a step such as `scroll` or `key` that many times with a frame after each,
+/// - `repeat COUNT STEP` does a step such as `scroll`, `key` or `do` that many times with a frame after each,
 ///   and prints how long they took. The step `rest` does nothing, to see what an idle window costs.
 /// - `right X Y` clicks there with the right button
 /// - `scroll X Y DY` turns the wheel there
@@ -31,10 +31,6 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
             "" | "#" => continue
             "wait" => settle(mut turns, mut window, mut scene, mut app, if rest.is_empty() { 1500 } else { std.num.parse_u64(rest) ?? 0 })
             "shot" => if !window.screenshot(rest) { std.sys.Stdio.eprintln("Can't save $rest") }
-            "do" => {
-                let found = for action in app.enabled_actions() { if action.label == rest { break action.msg.clone() } } else { Option<Msg>.None }
-                if found is .Some(msg) { tell(mut scene, mut app, msg.clone()) } else { std.sys.Stdio.eprintln("Can't run $rest") }
-            }
             "nodes" => print_nodes(scene, rest)
             "glide" => if !glide(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             "repeat" => if !repeat(mut turns, mut window, mut scene, mut app, words) { std.sys.Stdio.eprintln("Can't do: $line") }
@@ -188,6 +184,11 @@ priv fn act(mut scene: ui.Scene<Msg>, mut app: App, words: [str], rest: str) -> 
             send(mut scene, mut app, .Wheel { x, y, dx: 0.0, dy })
         }
         "type" => send(mut scene, mut app, .Commit { text: rest.clone() })
+        "do" => {
+            let found = for action in app.enabled_actions() { if action.label == rest { break action.msg.clone() } } else { Option<Msg>.None }
+            let .Some(msg) = found else { return false }
+            tell(mut scene, mut app, msg.clone())
+        }
         "key" => {
             let .Some((key, mods)) = parse_key(rest) else { return false }
             send(mut scene, mut app, .Key { key, mods })
