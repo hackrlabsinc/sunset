@@ -221,24 +221,32 @@ fn picture_bytes(p: paint.Picture) -> Vec<u8> {
     out
 }
 
+/// A number that isn't finite has no JSON, and nobody could open the file again.
+priv fn can_read(text: str) -> bool { (try std.json.decode<SavedFile>(text)).is_ok() }
+
 /// The bytes of a `.sunset` file with everything in the document except its history.
 pub fn save(d: document.Document) -> Vec<u8> needs { lettering.Native, std.tasks.Tasks } fails { Error } {
     let sheets: u64 = 0
     let text = std.json.encode(SavedFile { version: VERSION, document: save_document(d, mut sheets) })
-    // A number that isn't finite has no JSON, and nobody could open the file again.
-    if !(try std.json.decode<SavedFile>(text)).is_ok() { fail unsupported("saving a document with a number that isn't finite") }
-
-    let archive = zip.Archive.new()
     let parts: Vec<Part> = []
     for sheet in 0..sheets {
         let left = sheet
         let count = if nth_tiles(d, mut left) is .Some(tiles) { tiles.keys().len() } else { 0 }
         for index in 0..(count + TILES_IN_ENTRY - 1) / TILES_IN_ENTRY { parts.push(Part { sheet, index }) }
     }
-    let entries = std.tasks.par_map_dynamic(parts, 1) { part => pack_part(d, part) }
+    // None of these needs another, and each can take long in some documents.
+    let (is_readable, front, picture, entries) = scope {
+        let checked = fork { can_read(text) }
+        let packed = fork { std.compress.deflate.deflate(text) }
+        let drawn = fork { draw_preview(d) }
+        let made = std.tasks.par_map_dynamic(parts, 1) { part => pack_part(d, part) }
+        (std.tasks.Task.join_ok(move checked), std.tasks.Task.join_ok(move packed), std.tasks.Task.join_ok(move drawn), move made)
+    }
+    if !is_readable { fail unsupported("saving a document with a number that isn't finite") }
+    let archive = zip.Archive.new()
     try {
-        archive.put("document.json", text, .Deflated)?
-        archive.put("preview.png", draw_preview(d), .Stored)?
+        archive.put_entry(zip.Entry { path: "document.json", method: .Deflated, crc32: std.hash.crc32(text), uncompressed_size: text.len(), raw_compressed: move front })?
+        archive.put("preview.png", picture, .Stored)?
         for entry in move entries { archive.put_entry(move entry)? }
     } catch { _ => fail .TooLarge }
     archive.to_bytes()
