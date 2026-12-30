@@ -5,6 +5,8 @@ pub enum Msg {
     Viewer(bloodyui.ViewerEvent)
     Tool(Tool)
     Do(Command)
+    AddFilter(paint.Filter)
+    AddAdjustment(paint.Adjustment)
     Zoom(bloodyui.ViewerZoom)
     ZoomBy(f32)
     /// Shows another open document.

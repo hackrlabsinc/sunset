@@ -1,0 +1,38 @@
+/// Adding filters and adjustments, which can be changed or taken away later.
+namespace sunset
+
+/// Puts a filter on each selected node.
+fn App.add_filter(mut app: App, move filter: paint.Filter, mut cmds: ui.Cmds<Msg>) {
+    if !app.has_tab() { return }
+    app.finish_typing()
+    app.cancel_drag()
+    let i = app.current
+    let picked = app.tabs[i].picked.clone()
+    let ids = app.tabs[i].document.outermost(picked)
+    let changes: Vec<document.Change> = []
+    for id in ids {
+        let .Some(node) = app.tabs[i].document.find(id) else { continue }
+        // An adjustment has no pixels of its own to filter.
+        if node.content is .Adjustment(_) || node.props.is_locked { continue }
+        let props = node.props.clone()
+        props.filters.push(document.LiveFilter { filter: filter.clone() })
+        changes.push(.Props { id, props: move props })
+    }
+    if changes.is_empty() { return app.tell(.Neutral, "Select an unlocked layer to filter", mut cmds) }
+    app.tabs[i].document.make(filter.title(), move changes)
+}
+
+/// Adds an adjustment above the active node. It only changes what is selected.
+fn App.add_adjustment(mut app: App, move adjustment: paint.Adjustment) {
+    if !app.has_tab() { return }
+    app.finish_typing()
+    app.cancel_drag()
+    let i = app.current
+    let title = adjustment.title()
+    let mask: Option<document.LayerMask> = if app.tabs[i].document.selection is .Some(tiles) { .Some(document.LayerMask { tiles: tiles.clone() }) } else { .None }
+    let id = app.tabs[i].document.take_id()
+    let above = app.tabs[i].active()
+    let node = document.Node { id, props: document.Props { name: title.clone() }, mask: move mask, content: .Adjustment(move adjustment) }
+    let _ = app.tabs[i].document.add(title, move node, .Some(above))
+    app.tabs[i].pick([id])
+}

@@ -57,6 +57,8 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
         ActionMenu { title: "File", actions: file_actions(has) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
         ActionMenu { title: "Object", actions: object_actions(has, has_nodes) }
+        ActionMenu { title: "Adjust", actions: [Action { label: a.title(), msg: .Some(.AddAdjustment(a.clone())), is_disabled: !has } for a in paint.adjustments()] }
+        ActionMenu { title: "Filter", actions: filter_actions(has_nodes) }
         ActionMenu { title: "View", actions: view_actions(app, has) }
     ]
 }
@@ -93,6 +95,14 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
         command("Flatten image", .Flatten, .None, has)
         command("Convert to smart object", .MakeSmart, .None, has_nodes)
     ]
+}
+
+priv fn filter_actions(has_nodes: bool) -> Vec<Action> {
+    let groups: Vec<Action> = []
+    for group in paint.filter_groups() {
+        groups.push(Action { label: group.title.clone(), actions: [Action { label: filter.title(), msg: .Some(.AddFilter(filter.clone())), is_disabled: !has_nodes } for filter in group.filters] })
+    }
+    groups
 }
 
 priv fn view_actions(app: App, has: bool) -> Vec<Action> {
