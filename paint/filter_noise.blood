@@ -1,0 +1,109 @@
+/// Filters that add noise and take it away.
+namespace paint
+
+/// Two numbers of a bell curve with a deviation of 1 are never far from 0.
+@inline(always)
+priv fn bell_chance(x: i64, y: i64, seed: u32) -> f32 {
+    let far = std.f32.sqrt(-2.0 * std.f32.ln(std.num.max(chance_of(x, y, seed), 0.000001)))
+    far * std.f32.cos(2.0 * std.f32.PI * chance_of(x, y, seed + 57))
+}
+
+/// `amount` is in percent. `is_even` makes all strengths up to it as likely.
+fn Picture.add_noise(mut p: Picture, inner: Area, amount: f32, is_gaussian: bool, is_mono: bool) {
+    let from = p.divided()
+    let by = share_of(amount)
+    p.repaint(inner) { i, x, y =>
+        let c = rgb_at(from.pixels, i)
+        let first: f32 = 0.0
+        for k in 0..3u64 {
+            if k == 0 || !is_mono { first = if is_gaussian { bell_chance(x, y, k.to_u32() + 1) * 0.5 } else { chance_of(x, y, k.to_u32() + 1) * 2.0 - 1.0 } }
+            c[k] += first * by
+        }
+        c
+    }
+}
+
+/// Grain as film has it: soft spots of `size` pixels, which are weaker in highlights by `highlights`
+/// percent. `roughness` in percent adds finer ones.
+fn Picture.film_grain(mut p: Picture, inner: Area, amount: f32, size: f32, roughness: f32, highlights: f32) {
+    let from = p.divided()
+    let cell = std.num.max(size, 1.0).to_f64()
+    // Grain that is smaller than a pixel evens out.
+    let by = share_of(amount) * std.num.min(size, 1.0) * 0.5
+    let rough = share_of(roughness)
+    p.repaint(inner) { i, x, y =>
+        let c = rgb_at(from.pixels, i)
+        let light = luminance(c)
+        // Half a cell away from whole numbers, where this noise would be 0.
+        let soft = noise_at((x.to_f64() + 0.5) / cell + 0.37, (y.to_f64() + 0.5) / cell + 0.37, 11)
+        let grain = soft * (1.0 - rough * 0.5) + (chance_of(x, y, 12) - 0.5) * rough
+        let share = 1.0 - share_of(highlights) * light * light
+        let change = grain * by * share * (0.4 + 2.4 * light * (1.0 - light))
+        [c[0] + change, c[1] + change, c[2] + change]
+    }
+}
+
+/// Averages colors with those around that differ about as much as noise does. The brightness and
+/// the color get their own strength, all in percent.
+fn Picture.reduce_noise(mut p: Picture, inner: Area, strength: f32, details: f32, color: f32, radius: f32) {
+    let half = whole(radius)
+    if half == 0 || (strength <= 0.0 && color <= 0.0) || inner.is_empty() { return }
+    let from = p.divided()
+    let values = from.pixels.view_of()
+    let lights = from.lights()
+    // Colors are compared with a soft version, so that a single wrong pixel doesn't keep its color.
+    let soft = p.soft(std.num.max(radius * 0.3, 0.5))
+    let spread = std.num.max(share_of(strength) * (0.25 - share_of(details) * 0.17), 0.0001)
+    let color_spread = std.num.max(share_of(color) * 0.2, 0.0001)
+    let (width, side) = (p.area.width, half * 2 + 1)
+    let falls: Vec<f32> = []
+    for j in 0..side {
+        for i in 0..side {
+            let (dx, dy) = ((i.to_f32() - half.to_f32()) / (radius + 0.5), (j.to_f32() - half.to_f32()) / (radius + 0.5))
+            falls.push(std.num.max(1.0 - (dx * dx + dy * dy) * 0.7, 0.0))
+        }
+    }
+    let (narrow, wide) = (1.0 / (spread * spread), 1.0 / (color_spread * color_spread))
+    p.repaint(inner) { at, _, _ =>
+        let light = lights[at]
+        let c = rgb_at(values, at)
+        let near = rgb_at(soft.pixels, at)
+        let (sum, total): (f32, f32) = (0.0, 0.0)
+        let tints: [f32; 3] = [0.0; 3]
+        let tint_total: f32 = 0.0
+        for j in 0..side {
+            let first = at + j * width - half * width - half
+            for i in 0..side {
+                let one = first + i
+                if values[one * 4 + 3] <= 0.0 { continue }
+                let fall = falls[j * side + i]
+                let away = lights[one] - light
+                let weight = fall / (1.0 + away * away * narrow * (1.0 + away * away * narrow))
+                sum += lights[one] * weight
+                total += weight
+                let other = rgb_at(soft.pixels, one)
+                let (r, g, b) = (other[0] - near[0], other[1] - near[1], other[2] - near[2])
+                let apart = (r * r + g * g + b * b) * wide
+                let share = fall / (1.0 + apart * apart)
+                for k in 0..3u64 { tints[k] += (values[one * 4 + k] - lights[one]) * share }
+                tint_total += share
+            }
+        }
+        let to = if strength > 0.0 { sum / total } else { light }
+        if color <= 0.0 { return [c[0] - light + to, c[1] - light + to, c[2] - light + to] }
+        [to + tints[0] / tint_total, to + tints[1] / tint_total, to + tints[2] / tint_total]
+    }
+}
+
+/// Removes single wrong pixels away from edges.
+fn Picture.despeckle(mut p: Picture, inner: Area) {
+    let from = p.divided()
+    let clean = p.clone()
+    clean.median(p.area.within(1), 1.0)
+    let calm = clean.divided()
+    p.repaint(inner) { i, x, y =>
+        // The edges of the clean version, as a speck would look like one itself.
+        let share = 1.0 - std.f32.smoothstep(0.08, 0.3, highest(calm.edges_at(i, x, y)))
+        mix_rgb(rgb_at(from.pixels, i), rgb_at(calm.pixels, i), share)
+    }
+}

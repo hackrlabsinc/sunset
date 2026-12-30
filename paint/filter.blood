@@ -22,6 +22,12 @@ pub enum Filter {
     HighPass { radius: f32 }
     SharpenEdges { amount: f32 }
     ShadowsHighlights { shadows: f32, highlights: f32, width: f32, radius: f32, color: f32, contrast: f32 }
+    AddNoise { amount: f32, is_gaussian: bool, is_mono: bool }
+    FilmGrain { amount: f32, size: f32, roughness: f32, highlights: f32 }
+    ReduceNoise { strength: f32, details: f32, color: f32, radius: f32 }
+    Median { radius: f32 }
+    DustAndScratches { radius: f32, threshold: f32 }
+    Despeckle
 }
 
 pub fn Filter.title(f: Filter) -> str {
@@ -30,7 +36,9 @@ pub fn Filter.title(f: Filter) -> str {
         .ZoomBlur { .. } => "Zoom blur", .SurfaceBlur { .. } => "Surface blur", .SmartBlur { .. } => "Smart blur", .LensBlur { .. } => "Lens blur"
         .TiltShift { .. } => "Tilt-shift blur", .IrisBlur { .. } => "Iris blur", .FieldBlur { .. } => "Field blur"
         .UnsharpMask { .. } => "Unsharp mask", .SmartSharpen { .. } => "Smart sharpen", .HighPass { .. } => "High pass"
-        .SharpenEdges { .. } => "Sharpen edges", .ShadowsHighlights { .. } => "Shadows and highlights"
+        .SharpenEdges { .. } => "Sharpen edges", .ShadowsHighlights { .. } => "Shadows and highlights", .AddNoise { .. } => "Add noise"
+        .FilmGrain { .. } => "Film grain", .ReduceNoise { .. } => "Reduce noise", .Median { .. } => "Median"
+        .DustAndScratches { .. } => "Dust and scratches", .Despeckle => "Despeckle"
     }
 }
 
@@ -53,6 +61,11 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
         .HighPass { radius } => blur_reach(radius)
         .SharpenEdges { .. } => blur_reach(1.0) + 1
         .ShadowsHighlights { radius, .. } => whole(radius * 0.5) * 2
+        .ReduceNoise { radius, .. } => whole(radius) + blur_reach(std.num.max(radius * 0.3, 0.5))
+        .Median { radius } => whole(radius)
+        .DustAndScratches { radius, .. } => whole(radius)
+        .Despeckle => 2
+        .AddNoise { .. } | .FilmGrain { .. } => 0
     }
 }
 
@@ -90,6 +103,12 @@ pub fn Filter.apply(f: Filter, mut p: Picture, frame: shape.Bounds) {
         .HighPass { radius } => p.high_pass(inner, radius)
         .SharpenEdges { amount } => p.sharpen_edges(inner, amount)
         .ShadowsHighlights { shadows, highlights, width, radius, color, contrast } => p.even_light(inner, shadows, highlights, width, radius, color, contrast)
+        .AddNoise { amount, is_gaussian, is_mono } => p.add_noise(inner, amount, is_gaussian, is_mono)
+        .FilmGrain { amount, size, roughness, highlights } => p.film_grain(inner, amount, size, roughness, highlights)
+        .ReduceNoise { strength, details, color, radius } => p.reduce_noise(inner, strength, details, color, radius)
+        .Median { radius } => p.median(inner, radius)
+        .DustAndScratches { radius, threshold } => p.remove_dust(inner, radius, threshold)
+        .Despeckle => p.despeckle(inner)
     }
 }
 
@@ -111,6 +130,8 @@ priv fn Area.within_frame(a: Area, by: u64, frame: shape.Bounds) -> Area {
 /// The same filter for a picture that is `by` times as large.
 pub fn Filter.scaled(f: Filter, by: f32) -> Filter {
     if by == 1.0 { return f.clone() }
+    // Noise of single pixels evens out in a smaller picture.
+    if f is .AddNoise { amount, is_gaussian, is_mono } { return .AddNoise { amount: amount * std.num.min(by, 1.0), is_gaussian, is_mono } }
     let values: Vec<f32> = []
     for control in f.controls() {
         let is_length = control.kind is .Slider { unit, .. } && unit == PIXELS

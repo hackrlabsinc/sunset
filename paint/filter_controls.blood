@@ -26,6 +26,14 @@ pub fn filter_groups() -> Vec<FilterGroup> {
             .SharpenEdges { amount: 100.0 }
             .ShadowsHighlights { shadows: 35.0, highlights: 0.0, width: 50.0, radius: 30.0, color: 20.0, contrast: 0.0 }
         ] }
+        FilterGroup { title: "Noise", filters: [
+            .AddNoise { amount: 12.0, is_gaussian: false, is_mono: false }
+            .FilmGrain { amount: 25.0, size: 2.0, roughness: 50.0, highlights: 50.0 }
+            .ReduceNoise { strength: 50.0, details: 50.0, color: 50.0, radius: 3.0 }
+            .Median { radius: 2.0 }
+            .DustAndScratches { radius: 3.0, threshold: 20.0 }
+            .Despeckle
+        ] }
     ]
 }
 
@@ -123,6 +131,32 @@ pub fn Filter.controls(f: Filter) -> Vec<Control> {
                 percent("Midtone contrast", contrast, -100.0, 100.0)
             ]
         }
+        .AddNoise { amount, is_gaussian, is_mono } => {
+            [
+                percent("Amount", amount, 0.0, 400.0)
+                toggle("Gaussian", is_gaussian)
+                toggle("Monochromatic", is_mono)
+            ]
+        }
+        .FilmGrain { amount, size, roughness, highlights } => {
+            [
+                percent("Amount", amount, 0.0, 100.0)
+                pixels("Size", size, 1.0, 20.0)
+                percent("Roughness", roughness, 0.0, 100.0)
+                percent("Less in highlights", highlights, 0.0, 100.0)
+            ]
+        }
+        .ReduceNoise { strength, details, color, radius } => {
+            [
+                percent("Strength", strength, 0.0, 100.0)
+                percent("Preserve details", details, 0.0, 100.0)
+                percent("Reduce color noise", color, 0.0, 100.0)
+                pixels("Radius", radius, 1.0, 10.0)
+            ]
+        }
+        .Median { radius } => [pixels("Radius", radius, 1.0, 100.0)]
+        .DustAndScratches { radius, threshold } => [pixels("Radius", radius, 1.0, 100.0), tone("Threshold", threshold)]
+        .Despeckle => []
     }
 }
 
@@ -145,6 +179,12 @@ fn Filter.with_values(f: Filter, v: [f32]) -> Filter {
         .HighPass { .. } => .HighPass { radius: v[0] }
         .SharpenEdges { .. } => .SharpenEdges { amount: v[0] }
         .ShadowsHighlights { .. } => .ShadowsHighlights { shadows: v[0], highlights: v[1], width: v[2], radius: v[3], color: v[4], contrast: v[5] }
+        .AddNoise { .. } => .AddNoise { amount: v[0], is_gaussian: v[1] == 1.0, is_mono: v[2] == 1.0 }
+        .FilmGrain { .. } => .FilmGrain { amount: v[0], size: v[1], roughness: v[2], highlights: v[3] }
+        .ReduceNoise { .. } => .ReduceNoise { strength: v[0], details: v[1], color: v[2], radius: v[3] }
+        .Median { .. } => .Median { radius: v[0] }
+        .DustAndScratches { .. } => .DustAndScratches { radius: v[0], threshold: v[1] }
+        .Despeckle => f.clone()
     }
 }
 

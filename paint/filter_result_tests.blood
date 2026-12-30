@@ -102,6 +102,42 @@ test "shadows get lighter and highlights darker, and midtones stay" {
     assert on(f, gray(0.1)).at(20, 20)[0] > 0.2 && on(f, gray(0.9)).at(20, 20)[0] < 0.88 && is_close(on(f, gray(0.5)).at(20, 20)[0], 0.5, 0.001)
 }
 
+test "noise keeps the average and has the right strength" {
+    for is_gaussian in [false, true] {
+        let p = on(.AddNoise { amount: 20.0, is_gaussian, is_mono: true }, gray(0.5))
+        assert is_close(average_red(p, SQUARE), 0.5, 0.01) && p.at(7, 9)[0] == p.at(7, 9)[1]
+        let sum: f32 = 0.0
+        for i in 0..SQUARE.pixels() { sum += (p.pixels[i * 4] - 0.5) * (p.pixels[i * 4] - 0.5) }
+        let deviation = std.f32.sqrt(sum / SQUARE.pixels().to_f32())
+        assert is_close(deviation, if is_gaussian { 0.1 } else { 0.2 / 1.7320508 }, 0.008)
+    }
+    let colored = on(.AddNoise { amount: 20.0, is_gaussian: false, is_mono: false }, gray(0.5))
+    assert colored.at(7, 9)[0] != colored.at(7, 9)[1]
+    assert is_close(average_red(on(.FilmGrain { amount: 50.0, size: 2.0, roughness: 50.0, highlights: 50.0 }, gray(0.5)), SQUARE), 0.5, 0.015)
+}
+
+test "noise reduction smooths noise but not an edge" {
+    let p = two_halves()
+    for i in 0..p.area.pixels() { for k in 0..3u64 { p.pixels[i * 4 + k] = p.pixels[i * 4 + k] * 0.6 + 0.2 + (chance(i.to_i64(), 9 + k.to_i64()) - 0.5) * 0.08 } }
+    let out = on(.ReduceNoise { strength: 60.0, details: 30.0, color: 80.0, radius: 4.0 }, p)
+    let (left, flat): (f32, f32) = (0.0, 0.0)
+    for x in 5..15i64 { left = std.num.max(left, std.f32.abs(p.at(x, 20)[0] - 0.2)); flat = std.num.max(flat, std.f32.abs(out.at(x, 20)[0] - 0.2)) }
+    assert flat < left * 0.5 && out.at(20, 20)[0] - out.at(19, 20)[0] > 0.5
+}
+
+test "medians remove dots and keep edges and exact colors" {
+    for f in [Filter.Median { radius: 2.0 }, Filter.DustAndScratches { radius: 2.0, threshold: 30.0 }, Filter.Despeckle] {
+        assert on(f, white_dot()).at(20, 20)[0] == 0.0
+        let edge = on(f, two_halves())
+        assert edge.at(19, 20)[0] < 0.001 && edge.at(20, 20)[0] > 0.999
+    }
+    let flat = on(.Median { radius: 3.0 }, gray(0.31234))
+    assert is_close(flat.at(20, 20)[0], 0.31234, 0.00001)
+    let faint = gray(0.5)
+    for k in 0..3u64 { faint.pixels[(20 * 41 + 20) * 4 + k] = 0.55 }
+    assert on(.DustAndScratches { radius: 2.0, threshold: 30.0 }, faint).at(20, 20)[0] == 0.55
+}
+
 /// A picture whose red and green tell where a pixel came from.
 fn places() -> Picture {
     let p = Picture.filled(SQUARE, WHITE)
