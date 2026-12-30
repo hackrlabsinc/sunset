@@ -74,7 +74,7 @@ test "undo and redo give the same pixels however the history is packed" {
             longest = std.num.max(longest, states.len())
             // Often only a part gets done before the next step.
             for _ in 0..dice / 11 % 4 { let _ = d.pack_history(1 + dice / 17 % 5) }
-            assert d.history.position == at && words_of(d) == states[at]
+            assert d.history.done.len() == at && words_of(d) == states[at]
         }
         assert longest > 12
         d.go_to(0)

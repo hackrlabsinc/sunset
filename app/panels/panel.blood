@@ -105,6 +105,8 @@ pub struct PanelState {
     /// How the tones of the picture are spread, and which state of it that was.
     pub tones: bloodyui.HistogramBins = bloodyui.HistogramBins {}
     pub tones_of: Option<(u64, u64)> = .None
+    /// The same for the last frame, as they are only counted once the document stays as it is.
+    tones_wanted: Option<(u64, u64)> = .None
 }
 
 priv fn closed_at_first() -> Vec<str> { ["Brush details", "Stroke details", "Histogram"] }
@@ -533,15 +535,19 @@ fn App.family_now(app: App) -> str {
 
 /// Counts the tones of the picture again after it changed. A small version of it is enough.
 /// This is the first thing before each frame, so what waited for the frame is done here.
-pub fn App.update_tones(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+/// Returns whether it waits for the next frame, since a slider can change the picture in each one.
+pub fn App.update_tones(mut app: App) -> bool needs { lettering.Native, std.tasks.Tasks } {
     app.catch_up()
-    if !app.has_tab() { return }
+    if !app.has_tab() { return false }
     let is_shown = !has(app.panels.closed, "Histogram") || (app.active_node() is .Some(node) && node.content is .Adjustment(.Levels { .. } | .Curves { .. }))
     let now: Option<(u64, u64)> = .Some((app.tabs[app.current].key, app.tabs[app.current].document.history.position))
-    if !is_shown || app.panels.tones_of == now { return }
+    if !is_shown || app.panels.tones_of == now { return false }
+    if app.panels.tones_wanted != now { app.panels.tones_wanted = now; return true }
     let h = tones_in(app.tabs[app.current].document)
     app.panels.tones = bloodyui.HistogramBins.of(small(h.red), small(h.green), small(h.blue), small(h.luminance))
     app.panels.tones_of = now
+    // The panel has to show them.
+    true
 }
 
 priv fn small(counts: [u64]) -> Vec<u32> { [count.to_u32() for count in counts] }

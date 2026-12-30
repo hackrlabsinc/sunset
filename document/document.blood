@@ -90,15 +90,26 @@ pub enum Change {
 }
 
 /// What one command changed.
-struct Step { name: str, changes: Vec<Change>, tag: u64 }
+struct Step {
+    name: str
+    changes: Vec<Change>
+    tag: u64
+    /// No two steps have the same, also when others took the place of undone ones.
+    number: u64 = 0
+}
 
 pub struct History {
     done: Vec<Step> = []
     undone: Vec<Step> = []
     /// The command that is still going on, such as a drag.
     open: Option<Step> = .None
-    /// How many steps were ever made, minus those undone, for whether the document was saved.
+    /// The number of the last step, for whether the document was saved. It is only the same again when
+    /// undo and redo lead back to the same content.
     pub position: u64 = 0
+    /// The position before the first step that is left.
+    base: u64 = 0
+    /// How many steps were ever made.
+    made: u64 = 0
     /// Whether `pack_history` has nothing to do until the next step.
     is_packed: bool = true
 }
@@ -139,6 +150,15 @@ priv fn highest_id(nodes: [Node]) -> u64 {
         out = std.num.max(out, highest_id(node.children))
     }
     out
+}
+
+/// A copy to write into a file while this one goes on. It can't undo anything, as old steps often take
+/// more memory than all of the rest.
+pub fn Document.without_history(d: Document) -> Document {
+    Document {
+        name: d.name.clone(), width: d.width, height: d.height, resolution: d.resolution, nodes: d.nodes.clone(), setup: d.setup.clone()
+        patterns: d.patterns.clone(), selection: d.selection.clone(), kept: d.kept.clone(), next_id: d.next_id, turn: d.turn
+    }
 }
 
 /// The node with an id, wherever it is.
@@ -572,7 +592,7 @@ pub fn Document.adjust(mut d: Document, name: str, tag: u64, move change: Change
     let joins = count > 0 && d.history.done[count - 1].tag == tag && d.history.undone.is_empty()
     let .Some(back) = d.apply(move change) else { return }
     // The step already knows how to get back to before the first change.
-    if joins { return }
+    if joins { d.history.done[count - 1].number = d.history.next_position(); return }
     d.history.push(Step { name: name.clone(), changes: [move back], tag })
 }
 
@@ -585,16 +605,23 @@ pub fn Document.settle(mut d: Document) {
 priv fn History.push(mut h: History, move step: Step) {
     h.undone.clear()
     h.is_packed = false
-    h.done.push(move step)
-    h.position += 1
-    if h.done.len() > MAX_STEPS { let _ = h.done.try_remove(0) }
+    let numbered = move step
+    numbered.number = h.next_position()
+    h.done.push(move numbered)
+    if h.done.len() > MAX_STEPS && h.done.try_remove(0) is .Some(gone) { h.base = gone.number }
+}
+
+priv fn History.next_position(mut h: History) -> u64 {
+    h.made += 1
+    h.position = h.made
+    h.made
 }
 
 pub fn Document.undo(mut d: Document) -> bool {
     d.commit()
     let .Some(step) = d.history.done.try_pop() else { return false }
     d.history.undone.push(d.turn_back(move step))
-    d.history.position -= 1
+    d.history.position = if d.history.done.is_empty() { d.history.base } else { d.history.done[d.history.done.len() - 1].number }
     true
 }
 
@@ -602,17 +629,17 @@ pub fn Document.redo(mut d: Document) -> bool {
     d.commit()
     let .Some(step) = d.history.undone.try_pop() else { return false }
     d.history.done.push(d.turn_back(move step))
-    d.history.position += 1
+    d.history.position = d.history.done[d.history.done.len() - 1].number
     true
 }
 
 /// Makes the changes of a step in the opposite order, and returns the step that takes them back.
 priv fn Document.turn_back(mut d: Document, move step: Step) -> Step {
     d.history.is_packed = false
-    let Step { name, changes, .. } = move step
+    let Step { name, changes, number, .. } = move step
     let back: Vec<Change> = []
     while changes.try_pop() is .Some(change) { if d.apply(move change) is .Some(one) { back.push(move one) } }
-    Step { name, changes: move back, tag: 0 }
+    Step { name, changes: move back, tag: 0, number }
 }
 
 /// The names of all steps, and how many of them are done.

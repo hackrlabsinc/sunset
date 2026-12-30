@@ -1,0 +1,52 @@
+/// Whether a document counts as saved. If this is wrong, it closes without asking.
+namespace sunset
+
+priv fn add_group(mut tab: Tab, name: str) {
+    let id = tab.document.take_id()
+    let _ = tab.document.add(name, document.Node { id, content: .Group }, .None)
+}
+
+priv fn saved_tab() -> Tab {
+    let tab = Tab { key: 1, document: document.Document.new(20, 20) }
+    add_group(mut tab, "One")
+    add_group(mut tab, "Two")
+    tab.saved_at = tab.document.history.position
+    tab
+}
+
+test "undo and redo lead back to the saved document" {
+    let tab = saved_tab()
+    assert(!tab.has_changes())
+    assert(tab.document.undo() && tab.has_changes())
+    assert(tab.document.undo() && tab.has_changes())
+    assert(tab.document.redo() && tab.has_changes())
+    assert(tab.document.redo() && !tab.has_changes())
+}
+
+test "other changes after an undo are not saved" {
+    let tab = saved_tab()
+    let _ = tab.document.undo()
+    add_group(mut tab, "Three")
+    assert(tab.has_changes())
+    assert(tab.document.undo() && tab.has_changes())
+}
+
+test "a slider that goes on after saving is a change" {
+    let tab = saved_tab()
+    let id = tab.document.nodes[0].id
+    tab.document.adjust("Opacity", 7, .Props { id, props: document.Props { opacity: 0.5 } })
+    tab.saved_at = tab.document.history.position
+    tab.document.adjust("Opacity", 7, .Props { id, props: document.Props { opacity: 0.2 } })
+    assert(tab.has_changes())
+    assert(tab.document.undo() && tab.document.undo() && tab.document.undo() && !tab.document.undo())
+}
+
+test "a document saved long ago is not saved once its steps are gone" {
+    let tab = Tab { key: 1, document: document.Document.new(20, 20) }
+    for _ in 0..205u64 { add_group(mut tab, "More") }
+    while tab.document.undo() {}
+    assert(tab.has_changes())
+    tab.saved_at = tab.document.history.position
+    add_group(mut tab, "Again")
+    assert(tab.has_changes() && tab.document.undo() && !tab.has_changes())
+}

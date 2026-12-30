@@ -90,11 +90,11 @@ pub fn before_frame(mut app: App, mut window: ui.Window) -> bool needs { ui.Wind
     }
     for i in 0..app.tabs.len() { if i != app.current { app.tabs[i].tiles.release(mut window) } }
     if !app.has_tab() { return false }
-    app.update_tones()
+    let has_new_tones = app.update_tones()
     let i = app.current
     let has_more = app.tabs[i].prepare_tiles(mut window)
     let has_moved = app.update_typed()
-    if has_more || has_moved { return true }
+    if has_more || has_moved || has_new_tones { return true }
     // Old steps of the history get smaller while nothing else happens.
     if !(app.tools.drag is .None) || app.operation is .Some(_) || !app.tabs[i].document.can_pack_history() { return false }
     let count = app.tabs[i].document.pack_history(PACKED_AT_ONCE)
