@@ -1,0 +1,93 @@
+/// How the dialogs look.
+namespace sunset
+
+priv const QUIET: bloodyui.Class = bloodyui.css("w-full text-sm text-muted-foreground")
+
+fn draw_dialog(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    match s.kind {
+        .None => ()
+        .New => size_dialog(mut v, t, "New document", "Create", 420.0) { mut v => draw_new(app, mut v, t) }
+        .ImageSize => size_dialog(mut v, t, "Image size", "Resize", 420.0) { mut v =>
+            draw_sizes(app, mut v, t)
+            bloodyui.switch(mut v, t, "shape", "Keep proportions", s.keeps_shape, .Dialog(.KeepShape(!s.keeps_shape)))
+        }
+        .CanvasSize => size_dialog(mut v, t, "Canvas size", "Resize", 420.0) { mut v => draw_sizes(app, mut v, t); draw_anchor(s, mut v, t) }
+        .Export => size_dialog(mut v, t, "Export", "Choose place…", 600.0) { mut v => draw_export(app, s, mut v, t) }
+        .Unsaved { tab } => {
+            let name = for i in 0..app.tabs.len() { if app.tabs[i].key == tab { break app.tabs[i].title() } } else { "" }
+            bloodyui.dialog(mut v, t, "dialog", "Save changes to $name?", .Dialog(.Close)) { mut v =>
+                bloodyui.text(mut v, t, "body", "The changes are lost without saving.", QUIET)
+                v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    bloodyui.button(mut v, t, "discard", "Don't save", bloodyui.ButtonOptions { variant: .Destructive }, .Dialog(.Discard))
+                    bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Dialog(.Close))
+                    bloodyui.button(mut v, t, "save", "Save", bloodyui.ButtonOptions {}, .Dialog(.Confirm))
+                }
+            }
+        }
+        .Open | .Place | .SaveAs | .ExportTo => {
+            let title = match s.kind { .Open => "Open", .Place => "Place", .SaveAs => "Save as", _ => "Export" }
+            let options = bloodyui.DialogOptions { width: 860.0, height: .Some(560.0), has_padding: false }
+            bloodyui.dialog_with(mut v, t, "dialog", title, options, .Dialog(.Close)) { mut v =>
+                let id = v.scope_id().child("files")
+                bloodyui.file_browser(mut v, t, "files", s.browser_options(), s.browser) { move event => .Dialog(.Files { event: move event, browser: id }) }
+            }
+        }
+    }
+}
+
+priv fn size_dialog(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, confirm: str, width: f32, body: (mut ui.View<Msg>) -> ()) {
+    bloodyui.dialog_with(mut v, t, "dialog", title, bloodyui.DialogOptions { width }, .Dialog(.Close)) { mut v =>
+        body(mut v)
+        v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Dialog(.Close))
+            bloodyui.button(mut v, t, "confirm", confirm, bloodyui.ButtonOptions {}, .Dialog(.Confirm))
+        }
+    }
+}
+
+priv fn draw_new(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    v.col("presets", ui.Box { gap: 8.0 }) { mut v =>
+        for row in 0..PRESETS.len() / 4 {
+            v.row("$row", ui.Box { gap: 8.0 }) { mut v =>
+                for k in row * 4..row * 4 + 4 {
+                    let is_on = PRESETS[k].width == app.dialogs.width && PRESETS[k].height == app.dialogs.height
+                    let options = bloodyui.ButtonOptions { variant: if is_on { .Secondary } else { .Ghost }, size: .Small }
+                    bloodyui.button(mut v, t, "$k", PRESETS[k].label, options, .Dialog(.Preset(k)))
+                }
+            }
+        }
+    }
+    draw_sizes(app, mut v, t)
+    bloodyui.switch(mut v, t, "clear", "Transparent background", app.dialogs.is_clear, .Dialog(.Clear(!app.dialogs.is_clear)))
+}
+
+priv fn draw_sizes(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let pixels = bloodyui.NumberFieldOptions { unit: "px", min: .Some(1.0), max: .Some(30000.0) }
+    v.row("size", ui.Box { gap: 8.0 }) { mut v =>
+        number(app, mut v, t, .Dialog(.Width), "Width", pixels)
+        number(app, mut v, t, .Dialog(.Height), "Height", pixels)
+    }
+    if app.dialogs.kind != .CanvasSize { number(app, mut v, t, .Dialog(.Resolution), "Resolution", bloodyui.NumberFieldOptions { unit: "ppi", min: .Some(1.0), max: .Some(10000.0) }) }
+}
+
+/// Nine buttons for where the old canvas is in the new one.
+priv fn draw_anchor(s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let names: [str; 9] = ["Top left", "Top", "Top right", "Left", "Center", "Right", "Bottom left", "Bottom", "Bottom right"]
+    let icons: [bloodyui.Icon; 9] = [.ArrowUpLeft, .ArrowUp, .ArrowUpRight, .ArrowLeft, .Circle, .ArrowRight, .ArrowDownLeft, .ArrowDown, .ArrowDownRight]
+    v.col("anchor", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+        for row in 0..3u64 {
+            v.row("$row", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                for k in row * 3..row * 3 + 3 { bloodyui.toolbar_button(mut v, t, "$k", names[k], icons[k], bloodyui.ToolbarButtonOptions { is_pressed: s.anchor == k }, .Dialog(.Anchor(k))) }
+            }
+        }
+    }
+}
+
+priv fn draw_export(app: App, s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let segments: Vec<bloodyui.Segment> = [bloodyui.Segment { label: format.title() } for format in files.FORMATS]
+    segments.push(bloodyui.Segment { label: "SVG" })
+    bloodyui.segmented(mut v, t, "format", "Format", segments, s.export_kind, bloodyui.SegmentedOptions {}) { kind => .Dialog(.ExportKind(kind)) }
+    if s.export_kind >= files.FORMATS.len() { return }
+    number(app, mut v, t, .Dialog(.Scale), "Scale", bloodyui.NumberFieldOptions { unit: "%", min: .Some(1.0), max: .Some(1000.0) })
+    if s.export.format is .Jpeg | .Webp { number(app, mut v, t, .Dialog(.Quality), "Quality", bloodyui.NumberFieldOptions { min: .Some(1.0), max: .Some(100.0) }) }
+}

@@ -1,0 +1,246 @@
+/// The dialogs: new documents, sizes, files and unsaved changes.
+namespace sunset
+
+@derive(Copy, Eq, Show)
+pub enum DialogKind {
+    None
+    New, ImageSize, CanvasSize
+    Open, Place, SaveAs, Export, ExportTo
+    /// Asks what to do with the changes of a document before it closes.
+    Unsaved { tab: u64 }
+}
+
+/// A number in a dialog.
+@derive(Copy, Eq, Show)
+pub enum DialogField { Width, Height, Resolution, Scale, Quality }
+
+pub struct DialogState {
+    pub kind: DialogKind = .None
+    pub width: f64 = 1920.0
+    pub height: f64 = 1080.0
+    pub resolution: f64 = 72.0
+    /// Width over height, which stays with `keeps_shape`.
+    pub shape: f64 = 1.0
+    pub keeps_shape: bool = true
+    pub is_clear: bool = false
+    /// Where the old canvas is in the new one, from 0 at the top left to 8.
+    pub anchor: u64 = 4
+    pub browser: bloodyui.FileBrowserState = bloodyui.FileBrowserState {}
+    pub places: Vec<bloodyui.FilePlace> = []
+    /// The folder that file dialogs show first.
+    pub folder: str = "/"
+    /// A place in `files.FORMATS`, or after them for SVG.
+    pub export_kind: u64 = 0
+    pub export: files.Export = files.Export {}
+    /// Whether a tab closes once it is saved, and the app once no changes are left.
+    pub then_closes: bool = false
+    pub then_quits: bool = false
+}
+
+pub enum DialogMsg {
+    Open(DialogKind)
+    Close
+    Preset(u64)
+    KeepShape(bool)
+    Clear(bool)
+    Anchor(u64)
+    ExportKind(u64)
+    /// Does what the dialog is for.
+    Confirm
+    Discard
+    Files { event: bloodyui.FileBrowserEvent, browser: ui.Id }
+}
+
+struct Preset { label: str, width: f64, height: f64, resolution: f64 }
+
+const PRESETS: [Preset; 8] = [
+    Preset { label: "Screen", width: 1920.0, height: 1080.0, resolution: 72.0 }
+    Preset { label: "4K", width: 3840.0, height: 2160.0, resolution: 72.0 }
+    Preset { label: "Square", width: 1080.0, height: 1080.0, resolution: 72.0 }
+    Preset { label: "Portrait", width: 1080.0, height: 1350.0, resolution: 72.0 }
+    Preset { label: "Story", width: 1080.0, height: 1920.0, resolution: 72.0 }
+    Preset { label: "Icon", width: 1024.0, height: 1024.0, resolution: 72.0 }
+    Preset { label: "A4", width: 2480.0, height: 3508.0, resolution: 300.0 }
+    Preset { label: "Letter", width: 2550.0, height: 3300.0, resolution: 300.0 }
+]
+
+pub fn DialogState.browser_options(s: DialogState) -> bloodyui.FileBrowserOptions {
+    let base = bloodyui.FileBrowserOptions { places: s.places.clone() }
+    match s.kind {
+        .SaveAs => bloodyui.FileBrowserOptions { mode: .Save, extensions: ["sunset"], ..base }
+        .ExportTo => bloodyui.FileBrowserOptions { mode: .Save, extensions: [s.export_ending()], confirm: "Export", ..base }
+        .Place => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), confirm: "Place", ..base }
+        _ => bloodyui.FileBrowserOptions { is_multiple: true, extensions: OPEN_ENDINGS.to_vec(), ..base }
+    }
+}
+
+fn DialogState.export_ending(s: DialogState) -> str { if s.export_kind < files.FORMATS.len() { files.FORMATS[s.export_kind].ending() } else { "svg" } }
+
+fn DialogState.value(s: DialogState, field: DialogField) -> f64 {
+    match field { .Width => s.width, .Height => s.height, .Resolution => s.resolution, .Scale => s.export.scale * 100.0, .Quality => s.export.quality.to_f64() }
+}
+
+fn DialogState.set(mut s: DialogState, field: DialogField, value: f64) {
+    match field {
+        .Width => { s.width = value; if s.keeps_shape && s.kind == .ImageSize { s.height = std.num.max(std.f64.round(value / s.shape), 1.0) } }
+        .Height => { s.height = value; if s.keeps_shape && s.kind == .ImageSize { s.width = std.num.max(std.f64.round(value * s.shape), 1.0) } }
+        .Resolution => s.resolution = value
+        .Scale => s.export.scale = value / 100.0
+        .Quality => s.export.quality = value.to_u64()
+    }
+}
+
+fn App.open_dialog(mut app: App, kind: DialogKind, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    app.finish_typing()
+    app.cancel_drag()
+    app.dialogs.kind = kind
+    if kind is .ImageSize | .CanvasSize && app.has_tab() {
+        let d = app.tabs[app.current].document
+        let (width, height, resolution) = (d.width.to_f64(), d.height.to_f64(), d.resolution)
+        app.dialogs.width = width
+        app.dialogs.height = height
+        app.dialogs.resolution = resolution
+        app.dialogs.shape = width / height
+    }
+    if kind is .Open | .Place | .SaveAs | .ExportTo {
+        app.show_folder(app.dialogs.folder.clone())
+        if kind is .SaveAs | .ExportTo && app.has_tab() {
+            let name = bare_name(app.tabs[app.current].title())
+            app.dialogs.browser.set_name(with_ending(name, if kind == .SaveAs { "sunset" } else { app.dialogs.export_ending() }))
+        }
+        cmds.focus(browser_id())
+    }
+}
+
+fn browser_id() -> ui.Id { ui.key("root").child("dialog").child("center").child("panel").child("body").child("files") }
+
+priv fn App.show_folder(mut app: App, path: str) needs { std.sys.Fs } {
+    let options = app.dialogs.browser_options()
+    let read = try read_folder(path)
+    match move read {
+        .Ok(entries) => { app.dialogs.folder = path.clone(); app.dialogs.browser.show(path, move entries, options) }
+        .Err(e) => app.dialogs.browser.fail(io_message(e))
+    }
+}
+
+fn App.update_dialog(mut app: App, move msg: DialogMsg, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    match move msg {
+        .Open(kind) => app.open_dialog(kind, mut cmds)
+        .Close => app.close_dialog()
+        .Preset(index) => {
+            app.dialogs.width = PRESETS[index].width
+            app.dialogs.height = PRESETS[index].height
+            app.dialogs.resolution = PRESETS[index].resolution
+        }
+        .KeepShape(is_on) => { app.dialogs.keeps_shape = is_on; app.dialogs.shape = app.dialogs.width / app.dialogs.height }
+        .Clear(is_on) => app.dialogs.is_clear = is_on
+        .Anchor(place) => app.dialogs.anchor = place
+        .ExportKind(kind) => { app.dialogs.export_kind = kind; if kind < files.FORMATS.len() { app.dialogs.export.format = files.FORMATS[kind] } }
+        .Confirm => app.confirm_dialog(mut cmds)
+        .Discard => if app.dialogs.kind is .Unsaved { tab } {
+            app.dialogs.kind = .None
+            for i in 0..app.tabs.len() { if app.tabs[i].key == tab { app.close_now(i); break } }
+            app.go_on_quitting(mut cmds)
+        }
+        .Files { event, browser } => {
+            let options = app.dialogs.browser_options()
+            let request = app.dialogs.browser.update(move event, options, browser, mut cmds)
+            match move request {
+                .Some(.Go(path)) => app.show_folder(path)
+                .Some(.NewFolder { parent, name }) => {
+                    let made = try std.sys.Fs.make_dir_all(std.path.join(parent, name))
+                    if made is .Err(e) { app.tell_more(.Destructive, "Can't make $name", io_message(e), mut cmds) }
+                    app.show_folder(parent)
+                }
+                .Some(.Pick(paths)) => app.pick_files(paths, mut cmds)
+                .Some(.Cancel) => app.close_dialog()
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn App.close_dialog(mut app: App) {
+    app.dialogs.kind = .None
+    app.dialogs.then_closes = false
+    app.dialogs.then_quits = false
+}
+
+priv fn App.pick_files(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let kind = app.dialogs.kind
+    app.dialogs.kind = .None
+    if paths.is_empty() { return }
+    match kind {
+        .Open => app.open_paths(paths, mut cmds)
+        .Place => if app.has_tab() { app.place_paths(paths, mut cmds) }
+        .ExportTo => if app.has_tab() { app.export_to(with_ending(paths[0], app.dialogs.export_ending()), mut cmds) }
+        .SaveAs => if app.has_tab() { let tab = app.current; app.save_and_go_on(tab, with_ending(paths[0], "sunset"), mut cmds) }
+        _ => ()
+    }
+}
+
+/// Saves a tab, then closes it if that is what the saving was for.
+priv fn App.save_and_go_on(mut app: App, tab: u64, path: str, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    if !app.save_to(tab, path, mut cmds) { return app.close_dialog() }
+    if app.dialogs.then_closes { app.dialogs.then_closes = false; app.close_now(tab) }
+    app.go_on_quitting(mut cmds)
+}
+
+/// Saves the document where it is, or asks for a place.
+fn App.save(mut app: App, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let tab = app.current
+    let path = app.tabs[tab].path.clone()
+    if has_ending(path, "sunset") { app.save_and_go_on(tab, path, mut cmds) } else { app.open_dialog(.SaveAs, mut cmds) }
+}
+
+/// Closes a tab, and asks first if that would lose changes.
+pub fn App.close_tab(mut app: App, index: u64) {
+    if index >= app.tabs.len() { return }
+    if index == app.current { app.finish_typing(); app.cancel_drag() }
+    if app.tabs[index].has_changes() {
+        app.current = index
+        app.dialogs.kind = .Unsaved { tab: app.tabs[index].key }
+    } else { app.close_now(index) }
+}
+
+fn App.quit(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    app.dialogs.then_quits = true
+    app.go_on_quitting(mut cmds)
+}
+
+/// Asks about the next document with changes, or quits once there are none.
+priv fn App.go_on_quitting(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if !app.dialogs.then_quits { return }
+    for i in 0..app.tabs.len() { if app.tabs[i].has_changes() { return app.close_tab(i) } }
+    cmds.quit()
+}
+
+priv fn App.confirm_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let kind = app.dialogs.kind
+    app.dialogs.kind = .None
+    let (width, height) = (app.dialogs.width.to_u64(), app.dialogs.height.to_u64())
+    if kind == .New {
+        let d = document.Document { width, height, resolution: app.dialogs.resolution }
+        if !app.dialogs.is_clear {
+            let id = d.take_id()
+            let paper = document.Pixels.of(paint.Picture.filled(d.area(), paint.WHITE))
+            let _ = d.add("Background", document.Node { id, props: document.Props { name: "Background" }, content: .Pixels(move paper) }, .None)
+            d.cancel_history()
+        }
+        return app.open_document(move d, "")
+    }
+    if !app.has_tab() { return }
+    let i = app.current
+    match kind {
+        .ImageSize => app.tabs[i].document.resize(width, height, app.dialogs.resolution)
+        .CanvasSize => {
+            let d = app.tabs[i].document
+            let (free_x, free_y) = (d.width.to_i64() - width.to_i64(), d.height.to_i64() - height.to_i64())
+            let (across, down) = ((app.dialogs.anchor % 3).to_i64(), (app.dialogs.anchor / 3).to_i64())
+            app.tabs[i].document.crop(paint.Area { x: free_x * across / 2, y: free_y * down / 2, width, height }, shape.Matrix {}, "Canvas size")
+        }
+        .Export => app.open_dialog(.ExportTo, mut cmds)
+        .Unsaved { .. } => { app.dialogs.then_closes = true; app.save(mut cmds) }
+        _ => ()
+    }
+}

@@ -1,0 +1,175 @@
+/// Reads and writes files for the dialogs and the File menu.
+namespace sunset
+
+/// The endings that `files.open` knows.
+const OPEN_ENDINGS: [str; 20] = [
+    "sunset", "psd", "psb", "svg", "svgz", "pdf", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "tga", "qoi", "ppm", "heic", "heif", "avif"
+]
+
+/// Where Linux and macOS put the drives that someone plugs in.
+priv const DRIVE_FOLDERS: [str; 3] = ["/run/media", "/media", "/Volumes"]
+
+/// The folders that file dialogs can go to at once.
+pub fn find_places(home: str, user: str) -> Vec<bloodyui.FilePlace> needs { std.sys.Fs } {
+    let places: Vec<bloodyui.FilePlace> = [bloodyui.FilePlace { label: "Home", path: home.clone(), icon: .House }]
+    for name in ["Desktop", "Documents", "Downloads", "Pictures"] {
+        let path = std.path.join(home, name)
+        if std.sys.Fs.exists(path) ?? false { places.push(bloodyui.FilePlace { label: name.clone(), path }) }
+    }
+    for folder in DRIVE_FOLDERS {
+        for path in folders_in(folder) {
+            if file_name(path) == user { for drive in folders_in(path) { places.push(drive_place(drive)) } } else { places.push(drive_place(path)) }
+        }
+    }
+    places
+}
+
+priv fn drive_place(path: str) -> bloodyui.FilePlace { bloodyui.FilePlace { label: file_name(path), path: path.clone(), icon: .HardDrive } }
+
+priv fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return [] }
+    [std.path.join(path, entry.name) for entry in entries if entry.kind == .Dir && !entry.name.starts_with(".")]
+}
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The last part of a path without its ending.
+pub fn bare_name(path: str) -> str {
+    let name = file_name(path)
+    let dot = name.rfind(".") ?? 0
+    if dot > 0 { name[0..dot].clone() } else { name }
+}
+
+fn has_ending(path: str, ending: str) -> bool { std.text.lower(path).ends_with(".$ending") }
+
+/// The path with this ending, unless it has it already.
+fn with_ending(path: str, ending: str) -> str { if has_ending(path, ending) { path.clone() } else { "$path.$ending" } }
+
+/// What is in a folder, for a file dialog.
+fn read_folder(path: str) -> Vec<bloodyui.FileEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<bloodyui.FileEntry> = []
+    for entry in std.sys.Fs.list(path)? {
+        // Something may be gone by now, or be a link to nowhere.
+        let found = try std.sys.Fs.stat(std.path.join(path, entry.name))
+        let is_folder = if found is .Ok(stat) { stat.kind == .Dir } else { entry.kind == .Dir }
+        let size: Option<u64> = if found is .Ok(stat) && !is_folder { .Some(stat.len) } else { .None }
+        let changed = if found is .Ok(stat) { stat.modified.ns / 1_000_000_000 } else { 0 }
+        out.push(bloodyui.FileEntry { name: entry.name.clone(), is_folder, size, modified: day_of(changed), modified_at: changed })
+    }
+    out
+}
+
+/// A day as `2026-12-31`, from Unix seconds in UTC.
+priv fn day_of(seconds: i64) -> str {
+    if seconds <= 0 { return "" }
+    // Days since March 1 of year 0, so that leap days come last.
+    let days = seconds / 86400 + 719468
+    let era = days / 146097
+    let day_of_era = days - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_from_march = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "$year-${two_digits(month)}-${two_digits(day)}"
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Why a file can't be read or written, for people.
+fn io_message(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "It isn't there any more."
+        .Denied => "You don't have permission."
+        .Exists => "Something with that name is already there."
+        _ => "The disk reported a problem."
+    }
+}
+
+/// Writes a file so that a crash halfway leaves the old one as it was.
+fn write_whole(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$path.part"
+    // Readable by everyone, unless the person's settings say otherwise.
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), std.sys.OpenHow.Truncate, 0o666)?
+    let wrote = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    if wrote is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(part, path)?
+}
+
+/// Opens files, each in a tab of its own.
+pub fn App.open_paths(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    for path in paths {
+        let there: Option<u64> = for i in 0..app.tabs.len() { if app.tabs[i].path == path { break .Some(i) } } else { .None }
+        if there is .Some(i) { app.finish_typing(); app.cancel_drag(); app.current = i; continue }
+        let .Some(bytes) = app.read_file(path, mut cmds) else { continue }
+        let opened = try files.open(file_name(path), bytes)
+        match move opened {
+            .Ok(d) => { app.finish_typing(); app.open_document(move d, path) }
+            .Err(e) => app.tell_more(.Destructive, "Can't open ${file_name(path)}", e.message(), mut cmds)
+        }
+    }
+}
+
+priv fn App.read_file(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(bytes) => .Some(move bytes)
+        .Err(e) => { app.tell_more(.Destructive, "Can't open ${file_name(path)}", io_message(e), mut cmds); .None }
+    }
+}
+
+/// Adds files to the document as smart objects.
+fn App.place_paths(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let i = app.current
+    for path in paths {
+        let .Some(bytes) = app.read_file(path, mut cmds) else { continue }
+        let placed = try files.place(mut app.tabs[i].document, file_name(path), bytes)
+        match move placed {
+            .Ok(node) => {
+                let above = app.tabs[i].active()
+                let id = app.tabs[i].document.add("Place ${file_name(path)}", move node, .Some(above))
+                app.tabs[i].pick([id])
+            }
+            .Err(e) => app.tell_more(.Destructive, "Can't place ${file_name(path)}", e.message(), mut cmds)
+        }
+    }
+}
+
+/// Saves a document as a Sunset file. Returns whether it is on the disk now.
+fn App.save_to(mut app: App, tab: u64, path: str, mut cmds: ui.Cmds<Msg>) -> bool needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let made = try files.save(app.tabs[tab].document)
+    let bytes: Vec<u8> = match move made {
+        .Ok(some) => move some
+        .Err(e) => { app.tell_more(.Destructive, "Can't save ${file_name(path)}", e.message(), mut cmds); return false }
+    }
+    let wrote = try write_whole(path, move bytes)
+    if wrote is .Err(e) { app.tell_more(.Destructive, "Can't save ${file_name(path)}", io_message(e), mut cmds); return false }
+    app.tabs[tab].path = path.clone()
+    app.tabs[tab].saved_at = app.tabs[tab].document.history.position
+    true
+}
+
+/// Writes the document as a picture or a drawing.
+fn App.export_to(mut app: App, path: str, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
+    let i = app.current
+    let bytes: Vec<u8> = if app.dialogs.export_kind >= files.FORMATS.len() { files.export_svg(app.tabs[i].document, files.SvgOptions {}) } else {
+        let made = try files.export(app.tabs[i].document, app.dialogs.export)
+        match move made {
+            .Ok(some) => move some
+            .Err(e) => { app.tell_more(.Destructive, "Can't export ${file_name(path)}", e.message(), mut cmds); return }
+        }
+    }
+    let wrote = try write_whole(path, move bytes)
+    if wrote is .Err(e) { app.tell_more(.Destructive, "Can't export ${file_name(path)}", io_message(e), mut cmds) }
+    else { app.tell(.Success, "Exported ${file_name(path)}", mut cmds) }
+}
+
+fn App.tell_more(mut app: App, tone: bloodyui.Tone, title: str, body: str, mut cmds: ui.Cmds<Msg>) {
+    app.toasts.update(.Show(bloodyui.Toast { tone, title: title.clone(), body: body.clone() }), { move event => Msg.Toasts(move event) }, mut cmds)
+}

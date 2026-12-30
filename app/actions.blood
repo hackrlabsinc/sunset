@@ -48,6 +48,11 @@ fn command(label: str, does: Command, keys: Option<Keys>, is_on: bool) -> Action
     Action { label: label.clone(), msg: .Some(.Do(does)), keys, is_disabled: !is_on }
 }
 
+/// A command that opens a dialog.
+fn dialog(label: str, kind: DialogKind, keys: Option<Keys>, is_on: bool) -> Action {
+    Action { label: label.clone(), msg: .Some(.Dialog(.Open(kind))), keys, is_disabled: !is_on }
+}
+
 fn grouped(move action: Action) -> Action { Action { starts_group: true, ..action } }
 
 pub fn App.menus(app: App) -> Vec<ActionMenu> {
@@ -56,6 +61,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     [
         ActionMenu { title: "File", actions: file_actions(has) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has, has_nodes) }
+        ActionMenu { title: "Image", actions: image_actions(has) }
         ActionMenu { title: "Object", actions: object_actions(has, has_nodes) }
         ActionMenu { title: "Path", actions: path_actions(has_nodes) }
         ActionMenu { title: "Select", actions: select_actions(app, has, has_nodes) }
@@ -68,8 +74,26 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
 priv fn file_actions(has: bool) -> Vec<Action> {
     [
         command("New…", .New, letter('n', CTRL), true)
+        dialog("Open…", .Open, letter('o', CTRL), true)
+        dialog("Place…", .Place, .None, has)
+        grouped(command("Save", .Save, letter('s', CTRL), has))
+        command("Save as…", .SaveAs, letter('s', CTRL_SHIFT), has)
+        dialog("Export…", .Export, letter('e', CTRL_SHIFT), has)
         grouped(command("Close", .Close, letter('w', CTRL), has))
         grouped(Action { label: "Quit", msg: .Some(.Quit), keys: letter('q', CTRL) })
+    ]
+}
+
+priv fn image_actions(has: bool) -> Vec<Action> {
+    [
+        dialog("Image size…", .ImageSize, letter('i', CTRL_ALT), has)
+        dialog("Canvas size…", .CanvasSize, letter('c', CTRL_ALT), has)
+        grouped(command("Rotate canvas right", .Turn(.Right), .None, has))
+        command("Rotate canvas left", .Turn(.Left), .None, has)
+        command("Rotate canvas 180°", .Turn(.Half), .None, has)
+        grouped(command("Flip canvas horizontally", .Turn(.Across), .None, has))
+        command("Flip canvas vertically", .Turn(.Down), .None, has)
+        grouped(command("Flatten image", .Flatten, .None, has))
     ]
 }
 
@@ -78,6 +102,10 @@ priv fn edit_actions(app: App, has: bool, has_nodes: bool) -> Vec<Action> {
     [
         command(if undo is .Some(name) { "Undo ${std.text.lower(name)}" } else { "Undo" }, .Undo, letter('z', CTRL), undo is .Some(_))
         command(if redo is .Some(name) { "Redo ${std.text.lower(name)}" } else { "Redo" }, .Redo, letter('z', CTRL_SHIFT), redo is .Some(_))
+        grouped(command("Cut", .Cut, letter('x', CTRL), has_nodes))
+        command("Copy", .Copy, letter('c', CTRL), has_nodes)
+        command("Copy merged", .CopyMerged, letter('c', CTRL_SHIFT), has)
+        command("Paste", .Paste, letter('v', CTRL), has && !app.clipboard.is_empty())
         grouped(command("Duplicate", .Duplicate, letter('j', CTRL), has_nodes))
         command("Delete", .Delete, special(.Delete, PLAIN), has_nodes)
         grouped(command("Fill with foreground", .FillFront, special(.Backspace, ALT), has))
@@ -111,7 +139,6 @@ priv fn object_actions(has: bool, has_nodes: bool) -> Vec<Action> {
             command("Down", .Distribute { is_across: false }, .None, has_nodes)
         ] }
         grouped(command("Merge layers", .Merge, letter('e', CTRL), has_nodes))
-        command("Flatten image", .Flatten, .None, has)
         command("Convert to smart object", .MakeSmart, .None, has_nodes)
     ]
 }

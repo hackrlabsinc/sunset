@@ -16,7 +16,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
-        if !app.command.is_open {
+        if !app.command.is_open && app.dialogs.kind == .None {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
         }
@@ -36,6 +36,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
                 if app.tools.typing is .Some(_) { draw_typing(mut v) }
             }
         }
+        draw_dialog(app, app.dialogs, mut v, t)
         bloodyui.tool_flyout(mut v, t, "more-tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
         if app.panels.menu.is_open() { bloodyui.menu(mut v, t, "popup", app.popup_items(), app.panels.menu) { event => .Panel(.Menu(event)) } }
         bloodyui.color_picker(mut v, t, "picker", app.panels.picker) { move event => .Panel(.Color(move event)) }

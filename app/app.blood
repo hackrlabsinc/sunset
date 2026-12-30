@@ -6,6 +6,7 @@ pub enum Msg {
     Tool(Tool)
     Do(Command)
     Panel(PanelMsg)
+    Dialog(DialogMsg)
     Tools(bloodyui.ToolStripEvent)
     Tabs(bloodyui.DocumentTabsEvent)
     AddFilter(paint.Filter)
@@ -55,6 +56,9 @@ pub struct App {
     /// Physical pixels per point of the window.
     pub scale: f32 = 1.0
     pub tools: ToolState = ToolState {}
+    pub dialogs: DialogState = DialogState {}
+    /// What was copied, from the back to the front.
+    pub clipboard: Vec<document.Node> = []
     pub panels: PanelState = PanelState {}
     pub strip: bloodyui.ToolStripState = bloodyui.ToolStripState {}
     pub tab_bar: bloodyui.DocumentTabsState = bloodyui.DocumentTabsState {}
@@ -94,8 +98,7 @@ pub fn Tab.active(tab: Tab) -> u64 { if tab.picked.is_empty() { 0 } else { tab.p
 /// The name of the file, without its folder.
 pub fn Tab.title(tab: Tab) -> str {
     if tab.path.is_empty() { return "Untitled" }
-    let parts = tab.path.split("/")
-    parts[parts.len() - 1].clone()
+    file_name(tab.path)
 }
 
 pub fn Tab.has_changes(tab: Tab) -> bool { tab.document.history.position != tab.saved_at }

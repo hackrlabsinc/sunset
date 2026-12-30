@@ -20,7 +20,7 @@ priv fn section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, bo
     bloodyui.panel_section(mut v, t, title, title, !has(app.panels.closed, title), .Panel(.ToggleSection(title.clone())), { mut _v => () }, { mut v => body(mut v) })
 }
 
-priv fn number(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str, options: bloodyui.NumberFieldOptions) {
+fn number(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str, options: bloodyui.NumberFieldOptions) {
     let cell = CELL.frame(mut v, t)
     v.stack("$field", cell) { mut v => bloodyui.number_field(mut v, t, "number", label, app.field_value(field), options, app.panels.numbers) { move event => .Panel(.Number { field, event: move event }) } }
 }

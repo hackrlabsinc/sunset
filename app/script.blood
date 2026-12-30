@@ -15,7 +15,7 @@
 namespace sunset
 
 fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, path: str) needs {
-    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+    std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
 } {
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return } }
     let turns = bloodyui.Loop.new()
@@ -41,7 +41,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, pat
 
 /// Draws frames for `ms` milliseconds.
 priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, ms: u64) needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
 } {
     let end = std.perf.now_ns() + ms * 1_000_000
     loop {
@@ -54,12 +54,12 @@ priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Sc
 }
 
 /// Handles `msg` as if a control had sent it.
-priv fn tell(mut scene: ui.Scene<Msg>, mut app: App, move msg: Msg) needs { std.tasks.Tasks, lettering.Native } {
+priv fn tell(mut scene: ui.Scene<Msg>, mut app: App, move msg: Msg) needs { std.tasks.Tasks, lettering.Native, files.Native, std.sys.Fs } {
     let _ = on(mut app, move msg, ui.Cmds.new<Msg>())
     scene.invalidate()
 }
 
-priv fn send(mut scene: ui.Scene<Msg>, mut app: App, move input: ui.Input) needs { std.tasks.Tasks, lettering.Native } {
+priv fn send(mut scene: ui.Scene<Msg>, mut app: App, move input: ui.Input) needs { std.tasks.Tasks, lettering.Native, files.Native, std.sys.Fs } {
     pass_on(mut scene, mut app, input, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) })
 }
 
@@ -69,7 +69,7 @@ priv fn pass_on(mut scene: ui.Scene<Msg>, mut app: App, input: ui.Input, on: (mu
 
 /// The other steps can't say which button they press.
 priv fn right_click(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, words: [str]) -> bool needs {
-    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+    std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native, files.Native, std.sys.Fs
 } {
     if words.len() != 3 { return false }
     // Events count in sixteenths of a point.
@@ -83,7 +83,7 @@ priv fn right_click(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: 
 }
 
 /// Does one step, and returns whether it could.
-priv fn act(mut scene: ui.Scene<Msg>, mut app: App, words: [str], rest: str) -> bool needs { std.tasks.Tasks, lettering.Native } {
+priv fn act(mut scene: ui.Scene<Msg>, mut app: App, words: [str], rest: str) -> bool needs { std.tasks.Tasks, lettering.Native, files.Native, std.sys.Fs } {
     match words[0] {
         "click" | "double" => {
             let .Some((x, y)) = middle_of(scene, rest) else { return false }

@@ -5,6 +5,9 @@ namespace sunset
 @derive(Copy, Eq, Show)
 pub enum Command {
     New, Close
+    Save, SaveAs
+    Turn(CanvasTurn)
+    Cut, Copy, CopyMerged, Paste
     Undo, Redo
     Duplicate, Delete, DeleteNodes, PickAll
     Group, Ungroup, Merge, Flatten, MakeSmart
@@ -21,7 +24,25 @@ pub enum Command {
     ToggleTheme
 }
 
-pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { lettering.Native, std.tasks.Tasks } {
+/// Ways to turn or mirror the whole document.
+@derive(Copy, Eq, Show)
+pub enum CanvasTurn { Right, Left, Half, Across, Down }
+
+pub fn CanvasTurn.title(turn: CanvasTurn) -> str {
+    match turn { .Right => "Rotate canvas right", .Left => "Rotate canvas left", .Half => "Rotate canvas 180°", .Across => "Flip canvas horizontally", .Down => "Flip canvas vertically" }
+}
+
+fn CanvasTurn.matrix(turn: CanvasTurn) -> shape.Matrix {
+    match turn {
+        .Right => shape.Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0 }
+        .Left => shape.Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0 }
+        .Half => shape.Matrix.scaling(-1.0, -1.0)
+        .Across => shape.Matrix.scaling(-1.0, 1.0)
+        .Down => shape.Matrix.scaling(1.0, -1.0)
+    }
+}
+
+pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     match move msg {
         .Viewer(event) => if app.has_tab() {
             let options = app.viewer_options()
@@ -54,7 +75,8 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 if index < actions.len() && actions[index].msg is .Some(does) { cmds.send(does.clone()) }
             }
         }
-        .Quit => cmds.quit()
+        .Dialog(change) => app.update_dialog(move change, mut cmds)
+        .Quit => app.quit(mut cmds)
     }
     move cmds
 }
@@ -63,7 +85,7 @@ priv fn App.update_tabs(mut app: App, event: bloodyui.DocumentTabsEvent) {
     match event {
         .Pick(index) => if index < app.tabs.len() { app.finish_typing(); app.cancel_drag(); app.current = index }
         .Close(index) => app.close_tab(index)
-        .New => app.open_document(document.Document.new(1200, 800), "")
+        .New => app.dialogs.kind = .New
         .Move { from, to } => if from < app.tabs.len() && to < app.tabs.len() {
             app.finish_typing()
             app.cancel_drag()
@@ -88,16 +110,17 @@ priv fn insert_tab(move tabs: Vec<Tab>, at: u64, move tab: Tab) -> Vec<Tab> {
     out
 }
 
-pub fn App.close_tab(mut app: App, index: u64) {
+/// Closes a tab, with or without changes.
+fn App.close_now(mut app: App, index: u64) {
     if index >= app.tabs.len() { return }
     if index == app.current { app.finish_typing(); app.cancel_drag() }
     if app.tabs.try_remove(index) is .Some(tab) { app.closing.push(move tab) }
     if app.current > index || (app.current == app.tabs.len() && app.current > 0) { app.current -= 1 }
 }
 
-fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, std.tasks.Tasks } {
+fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lettering.Native, files.Native, std.sys.Fs, std.tasks.Tasks } {
     match command {
-        .New => { app.open_document(document.Document.new(1200, 800), ""); return }
+        .New => { app.dialogs.kind = .New; return }
         .ToggleTheme => { app.is_dark = !app.is_dark; return }
         .SwapColors => { let front = app.colors.front; app.colors.front = app.colors.back; app.colors.back = front; return }
         .ResetColors => { app.colors.front = paint.BLACK; app.colors.back = paint.WHITE; return }
@@ -129,6 +152,13 @@ fn App.run(mut app: App, command: Command, mut cmds: ui.Cmds<Msg>) needs { lette
             app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
         }
         .DeleteNodes => app.tabs[i].document.make("Delete", [.Remove { id } for id in app.tabs[i].document.outermost(picked)])
+        .Save => return app.save(mut cmds)
+        .SaveAs => return app.open_dialog(.SaveAs, mut cmds)
+        .Turn(how) => app.tabs[i].document.turn_canvas(how.title(), how.matrix())
+        .Cut => { app.copy_picked(); if !app.tabs[i].clear_selected() { app.tabs[i].document.make("Cut", [.Remove { id } for id in app.tabs[i].document.outermost(picked)]) } }
+        .Copy => app.copy_picked()
+        .CopyMerged => app.copy_merged()
+        .Paste => app.paste("Paste")
         .PickAll => { let ids = [node.id for node in app.tabs[i].document.nodes]; app.tabs[i].pick(ids) }
         .Group => if app.tabs[i].document.group(picked, "Group") is .Some(id) { app.tabs[i].pick([id]) }
         .Ungroup => { let ids = app.tabs[i].document.ungroup(picked); if !ids.is_empty() { app.tabs[i].pick(ids) } }

@@ -1,0 +1,54 @@
+/// Cut, copy and paste.
+namespace sunset
+
+/// Copies what is selected: a part of the pixels of the active layer, or else the nodes.
+fn App.copy_picked(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let id = app.tabs[i].active()
+    let has_pixels = if app.active_node() is .Some(node) { node.content is .Pixels(_) } else { false }
+    if app.tabs[i].document.selection is .Some(_) && has_pixels {
+        let picture = document.render_node(app.tabs[i].document, id, app.tabs[i].selected_mask().area)
+        app.clipboard = [cut_out(picture, app.tabs[i].selected_mask())]
+        return
+    }
+    let nodes: Vec<document.Node> = []
+    let picked = app.tabs[i].picked.clone()
+    for one in app.tabs[i].document.outermost(picked) {
+        let .Some(node) = app.tabs[i].document.find(one) else { continue }
+        nodes.push(node.to_owned())
+    }
+    if !nodes.is_empty() { app.clipboard = move nodes }
+}
+
+/// Copies what the whole document looks like in the selection.
+fn App.copy_merged(mut app: App) needs { lettering.Native, std.tasks.Tasks } {
+    let i = app.current
+    let mask = app.tabs[i].selected_mask()
+    let picture = document.render_part(app.tabs[i].document, mask.area, 1.0)
+    app.clipboard = [cut_out(picture, mask)]
+}
+
+/// A layer with what the mask shows of a picture. Both have the same area.
+priv fn cut_out(picture: paint.Picture, mask: paint.Mask) -> document.Node {
+    let out = picture.clone()
+    for k in 0..mask.values.len() { for c in 0..4u64 { out.pixels[k * 4 + c] *= mask.values[k] } }
+    document.Node { id: 0, props: document.Props { name: "Layer" }, content: .Pixels(document.Pixels.of(out)) }
+}
+
+/// Adds copies of what was copied above the active node.
+fn App.paste(mut app: App, name: str) {
+    if app.clipboard.is_empty() || !app.has_tab() { return }
+    let i = app.current
+    let above: Option<u64> = if app.tabs[i].active() == 0 { .None } else { .Some(app.tabs[i].active()) }
+    let (parent, index) = app.tabs[i].document.place_above(above)
+    app.tabs[i].document.begin(name)
+    let ids: Vec<u64> = []
+    for node in app.clipboard {
+        let copy = node.clone()
+        app.tabs[i].document.renew(mut copy)
+        ids.push(copy.id)
+        app.tabs[i].document.change(.Insert { parent, index: index + ids.len() - 1, node: move copy })
+    }
+    app.tabs[i].document.commit()
+    app.tabs[i].pick(ids)
+}

@@ -24,7 +24,7 @@ pub fn Options.from_args(args: [str]) -> Option<Options> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, lettering.Native } {
+    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, lettering.Native, files.Native } {
         let .Some(options) = Options.from_args(std.os.args()) else {
             std.sys.Stdio.eprintln("Usage: sunset [FILE]...")
             return 2
@@ -35,6 +35,11 @@ pub fn main() -> u8 {
         defer window.close()
         let scene = ui.Scene.new<Msg>(options.width, options.height)
         let app = App {}
+        let home = std.sys.Env.var("HOME") ?? "/"
+        app.dialogs.places = find_places(home, std.sys.Env.var("USER") ?? "")
+        app.dialogs.folder = home
+        let cmds = ui.Cmds.new<Msg>()
+        app.open_paths(options.paths, mut cmds)
         if is_scripted { run_script(mut window, mut scene, mut app, options.script); return 0 }
         bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds) }) { mut app, mut window => before_frame(mut app, mut window) }
         0
