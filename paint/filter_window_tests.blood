@@ -88,3 +88,35 @@ test "the highest and lowest values are those of all pixels in the shape" {
         }
     }
 }
+
+test "oil paint takes the color of the most common brightness around" {
+    let p = noisy(270, 16)
+    let from = p.divided()
+    let half: i64 = 3
+    let out = filtered(.OilPaint { radius: half.to_f32(), levels: 10.0 }, p, p.area).divided()
+    for y in p.area.y..p.area.bottom() {
+        for x in p.area.x..p.area.right() {
+            if from.at(x, y)[3] <= 0.0 { continue }
+            let sums: Vec<[f32; 4]> = Vec.filled(10, [0.0; 4])
+            for row in y - half..y + half + 1 {
+                for column in x - half..x + half + 1 {
+                    let c = from.at(column, row)
+                    if c[3] <= 0.0 { continue }
+                    let level = std.num.min((unit(luminance([c[0], c[1], c[2]])) * 10.0).to_u64(), 9)
+                    for k in 0..3u64 { sums[level][k] += c[k] }
+                    sums[level][3] += 1.0
+                }
+            }
+            let most: f32 = 0.0
+            for sum in sums { most = std.num.max(most, sum[3]) }
+            let (color, total): ([f32; 3], f32) = ([0.0; 3], 0.0)
+            for sum in sums {
+                if sum[3] / most < 0.3 { continue }
+                let weight = std.f32.pow(sum[3] / most, 8.0)
+                total += weight
+                for k in 0..3u64 { color[k] += sum[k] / sum[3] * weight }
+            }
+            for k in 0..3u64 { assert std.f32.abs(out.at(x, y)[k] - color[k] / total) < 0.0002 }
+        }
+    }
+}

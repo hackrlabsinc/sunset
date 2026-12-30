@@ -308,49 +308,85 @@ fn Picture.smart_blur(mut p: Picture, inner: Area, radius: f32, threshold: f32, 
     }
 }
 
-/// Paints with dabs of the most common brightness around. `levels` is how many are told apart.
+/// Paints with dabs of the most common brightness around. `levels` is how many are told apart. As in a
+/// `Window`, each column of pixels has sums of its own.
 fn Picture.oil_paint(mut p: Picture, inner: Area, radius: f32, levels: f32) {
     let half = whole(radius)
     if half == 0 || inner.is_empty() { return }
-    let from = p.divided()
-    let values = from.pixels.view_of()
     let count = std.num.clamp(std.f32.round(levels), 2.0, 64.0).to_u64()
-    let places: Vec<u64> = [if values[i * 4 + 3] > 0.0 { std.num.min((unit(luminance(rgb_at(values, i))) * count.to_f32()).to_u64(), count - 1) } else { count } for i in 0..p.area.pixels()]
     let (width, side) = (p.area.width, half * 2 + 1)
-    // One more for transparent pixels.
-    let bins: Vec<[f32; 4]> = Vec.filled(count + 1, [0.0; 4])
-    for y in inner.y..inner.bottom() {
-        let top = p.area.index(inner.x, y) - half * width - half
-        for bin in mut bins { bin = [0.0; 4] }
-        for j in 0..side { for i in 0..side - 1 { put_dab(mut bins.view_of_mut(), values, places, top + j * width + i, 1.0) } }
-        for n in 0..inner.width {
-            for j in 0..side { put_dab(mut bins.view_of_mut(), values, places, top + j * width + side - 1 + n, 1.0) }
-            let at = top + half * width + half + n
-            let a = values[at * 4 + 3]
-            if a > 0.0 {
-                let most: f32 = 1.0
-                for bin in 0..count { most = std.num.max(most, bins[bin][3]) }
-                // A steep power is almost the most common one, but without hard steps.
-                let sum: [f32; 4] = [0.0; 4]
-                for bin in 0..count {
-                    let share = bins[bin][3] / most
-                    if share < 0.3 { continue }
-                    let squared = share * share
-                    let weight = squared * squared * squared * squared / bins[bin][3]
-                    for k in 0..4u64 { sum[k] += bins[bin][k] * weight }
+    // The sums of whole numbers must fit, and are exact.
+    let one = std.num.min(65535.0, 2.0e9 / (side * side).to_f32())
+    let dabs = Vec.from_fn(p.area.pixels()) { i =>
+        let a = p.pixels[i * 4 + 3]
+        if a <= 0.0 { return OilDab { level: 0, color: [0; 4] } }
+        let c = [p.pixels[i * 4] / a, p.pixels[i * 4 + 1] / a, p.pixels[i * 4 + 2] / a]
+        OilDab { level: std.num.min((unit(luminance(c)) * count.to_f32()).to_u32(), count.to_u32() - 1), color: [(unit(c[0]) * one + 0.5).to_i32(), (unit(c[1]) * one + 0.5).to_i32(), (unit(c[2]) * one + 0.5).to_i32(), 1] }
+    }
+    let start: u64 = 0
+    while start < inner.width {
+        let across = std.num.min(BAND, inner.width - start)
+        let columns: Vec<i32> = Vec.filled((across + half * 2) * count * 4, 0)
+        let square: Vec<i32> = Vec.filled(count * 4, 0)
+        let corner = p.area.index(inner.x, inner.y) - half * width - half + start
+        for row in 0..side - 1 { for column in 0..across + half * 2 { put_dab(mut columns.view_of_mut(), column * count, dabs[corner + row * width + column], 1) } }
+        for row in 0..inner.height {
+            for column in 0..across + half * 2 { put_dab(mut columns.view_of_mut(), column * count, dabs[corner + (row + side - 1) * width + column], 1) }
+            for value in mut square { value = 0 }
+            for column in 0..side { add_dabs(mut square.view_of_mut(), columns, column * count * 4, 1) }
+            for n in 0..across {
+                if n > 0 {
+                    add_dabs(mut square.view_of_mut(), columns, (n + side - 1) * count * 4, 1)
+                    add_dabs(mut square.view_of_mut(), columns, (n - 1) * count * 4, -1)
                 }
-                for k in 0..3u64 { p.pixels[at * 4 + k] = unit(sum[k] / sum[3]) * a }
+                let at = corner + (row + half) * width + half + n
+                let a = p.pixels[at * 4 + 3]
+                if a <= 0.0 { continue }
+                let c = common_color(square)
+                for k in 0..3u64 { p.pixels[at * 4 + k] = unit(c[k] / one) * a }
             }
-            for j in 0..side { put_dab(mut bins.view_of_mut(), values, places, top + j * width + n, -1.0) }
+            for column in 0..across + half * 2 { put_dab(mut columns.view_of_mut(), column * count, dabs[corner + row * width + column], -1) }
         }
+        start += across
     }
 }
 
+/// A pixel with its level of brightness, and its color as whole numbers with 1 at the end.
+@derive(Copy)
+priv struct OilDab { level: u32, color: [i32; 4] }
+
 @inline(always)
-priv fn put_dab(mut bins: [[f32; 4]], values: [f32], places: [u64], pixel: u64, sign: f32) {
-    let bin = places[pixel]
-    for k in 0..3u64 { bins[bin][k] += values[pixel * 4 + k] * sign }
-    bins[bin][3] += sign
+priv fn put_dab(mut columns: [i32], first: u64, dab: OilDab, sign: i32) {
+    let at = (first + dab.level.to_u64()) * 4
+    for k in 0..4u64 { columns[at + k] += dab.color[k] * sign }
+}
+
+/// Adds the sums of a column, or takes them away for a `sign` of -1.
+@inline(always)
+priv fn add_dabs(mut square: [i32], columns: [i32], first: u64, sign: i32) {
+    let column = columns[first..first + square.len()]
+    for i in 0..square.len() / 4 {
+        let (old, by) = (std.simd.i32x4.load_slice(square, i * 4), std.simd.i32x4.load_slice(column, i * 4))
+        std.simd.i32x4.store_slice(if sign > 0 { std.simd.i32x4.wrapping_add(old, by) } else { std.simd.i32x4.wrapping_sub(old, by) }, mut square, i * 4)
+    }
+}
+
+/// The color of the level that most pixels have. A steep power is almost that, but without hard steps.
+@inline(always)
+priv fn common_color(square: [i32]) -> [f32; 3] {
+    let most: i32 = 1
+    for i in 0..square.len() / 4 { most = std.num.max(most, square[i * 4 + 3]) }
+    let (sum, total) = (std.simd.f32x4.splat(0.0), 0.0f32)
+    for i in 0..square.len() / 4 {
+        let share = square[i * 4 + 3].to_f32() / most.to_f32()
+        if share < 0.3 { continue }
+        let squared = share * share
+        let weight = squared * squared * squared * squared
+        total += weight
+        sum = sum + std.simd.i32x4.to_f32(std.simd.i32x4.load_slice(square, i * 4)) * std.simd.f32x4.splat(weight / square[i * 4 + 3].to_f32())
+    }
+    let c = std.simd.f32x4.to_array(sum)
+    [c[0] / total, c[1] / total, c[2] / total]
 }
 
 /// Gives each pixel the average of the calmest of four squares that it is a corner of, after
