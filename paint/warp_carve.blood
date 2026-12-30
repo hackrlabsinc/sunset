@@ -1,0 +1,118 @@
+/// Makes pictures narrower or wider without squeezing what is in them: it takes out or doubles
+/// lines of pixels that nobody misses, after Avidan, Shamir and Rubinstein.
+namespace paint
+
+/// Resizes to `width` and `height`. `protected` has the area of the picture, and keeps what it
+/// covers in its form. `amount` from 0 to 1 is how much of the change does that, and the rest is
+/// ordinary resizing.
+pub fn Picture.carved(p: Picture, width: u64, height: u64, protected: Option<view Mask>, amount: f32) -> Picture needs { std.tasks.Tasks } {
+    if p.area.is_empty() || width == 0 || height == 0 { return Picture.clear(Area { x: p.area.x, y: p.area.y, width, height }) }
+    let part = std.num.clamp(amount, 0.0, 1.0).to_f64()
+    let guard = if protected is .Some(m) { m.part(p.area) } else { Mask.filled(p.area, 0.0) }
+    let (wide, wide_guard) = carve_columns(p.part(p.area), move guard, size_between(p.area.width, width, part))
+    let (turned, _) = carve_columns(wide.swapped(), wide_guard.swapped(), size_between(p.area.height, height, part))
+    let out = turned.swapped()
+    out.area = Area { x: p.area.x, y: p.area.y, ..out.area }
+    if out.area.width == width && out.area.height == height { out } else { out.resized(width, height, .Bicubic) }
+}
+
+priv fn size_between(from: u64, to: u64, part: f64) -> u64 { std.num.max(std.f64.round(from.to_f64() + (to.to_f64() - from.to_f64()) * part), 1.0).to_u64() }
+
+/// Rows become columns.
+fn Picture.swapped(p: Picture) -> Picture {
+    let (width, height) = (p.area.width, p.area.height)
+    let out = Picture.clear(Area { width: height, height: width })
+    for y in 0..height { for x in 0..width { for k in 0..4u64 { out.pixels[(x * height + y) * 4 + k] = p.pixels[(y * width + x) * 4 + k] } } }
+    out
+}
+
+priv fn Mask.swapped(m: Mask) -> Mask {
+    let (width, height) = (m.area.width, m.area.height)
+    let out = Mask.filled(Area { width: height, height: width }, 0.0)
+    for y in 0..height { for x in 0..width { out.values[x * height + y] = m.values[y * width + x] } }
+    out
+}
+
+priv fn carve_columns(move p: Picture, move guard: Mask, width: u64) -> (Picture, Mask) {
+    let (picture, kept) = (move p, move guard)
+    while picture.area.width != width {
+        let (old, height) = (picture.area.width, picture.area.height)
+        // Widening doubles different lines, and only so many at once that they don't all lie together.
+        let count = if width < old { old - width } else { std.num.min(width - old, std.num.max(old / 2, 1)) }
+        if width > old && old == 1 { break }
+        let order = seam_order(picture, kept, count)
+        let area = Area { width: if width < old { old - count } else { old + count }, height }
+        let (pixels, values): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(area.pixels() * 4), Vec.with_capacity(area.pixels()))
+        for i in 0..old * height {
+            let is_seam = order[i] < count.to_u32()
+            if is_seam && width < old { continue }
+            for k in 0..4u64 { pixels.push(picture.pixels[i * 4 + k]) }
+            values.push(kept.values[i])
+            if !is_seam { continue }
+            let next = if i % old + 1 < old { i + 1 } else { i - 1 }
+            for k in 0..4u64 { pixels.push((picture.pixels[i * 4 + k] + picture.pixels[next * 4 + k]) * 0.5) }
+            values.push(kept.values[i])
+        }
+        picture = Picture { area, pixels: move pixels }
+        kept = Mask { area, values: move values }
+    }
+    (move picture, move kept)
+}
+
+priv const PROTECTION: f32 = 1000.0
+
+/// Which seam takes each pixel, from 0 for the one that is missed the least. Those that stay have
+/// the highest number.
+priv fn seam_order(p: Picture, guard: Mask, count: u64) -> Vec<u32> {
+    let (width, height) = (p.area.width, p.area.height)
+    let order: Vec<u32> = Vec.filled(width * height, 0xffffffff)
+    // These three lose a pixel in each row with every seam.
+    let places: Vec<u32> = [(i % width).to_u32() for i in 0..width * height]
+    let light = [luminance([p.pixels[i * 4], p.pixels[i * 4 + 1], p.pixels[i * 4 + 2]]) + p.pixels[i * 4 + 3] for i in 0..width * height]
+    let extra = [value * PROTECTION for value in guard.values]
+    let ways: Vec<i8> = Vec.filled(width * height, 0i8)
+    let (above, costs): (Vec<f32>, Vec<f32>) = (Vec.filled(width, 0.0), Vec.filled(width, 0.0))
+    for seam in 0..std.num.min(count, width - 1) {
+        let left = width - seam
+        for y in 0..height {
+            let row = light.view_of()[y * width..y * width + left]
+            let before = light.view_of()[y.saturating_sub(1) * width..y.saturating_sub(1) * width + left]
+            let guards = extra.view_of()[y * width..y * width + left]
+            let turns = ways.slice_mut(y * width, y * width + left)
+            for x in 0..left {
+                // What taking this pixel out would newly bring together.
+                let (a, b) = (row[if x > 0 { x - 1 } else { 0 }], row[if x + 1 < left { x + 1 } else { x }])
+                let gap = std.f32.abs(b - a)
+                let (best, way) = (above[x], 0i8)
+                if y > 0 && x > 0 {
+                    let cost = above[x - 1] + std.f32.abs(before[x] - a)
+                    if cost < best { best = cost; way = -1 }
+                }
+                if y > 0 && x + 1 < left {
+                    let cost = above[x + 1] + std.f32.abs(before[x] - b)
+                    if cost < best { best = cost; way = 1 }
+                }
+                costs[x] = best + gap + guards[x]
+                turns[x] = way
+            }
+            std.mem.swap(mut above, mut costs)
+        }
+        let x: u64 = 0
+        for i in 1..left { if above[i] < above[x] { x = i } }
+        for value in mut above { value = 0.0 }
+        let y = height
+        while y > 0 {
+            y -= 1
+            let start = y * width
+            let way = ways[start + x]
+            order[start + places[start + x].to_u64()] = seam.to_u32()
+            for i in start + x..start + left - 1 {
+                places[i] = places[i + 1]
+                light[i] = light[i + 1]
+                extra[i] = extra[i + 1]
+            }
+            x = (x.to_i64() + way.to_i64()).to_u64()
+        }
+    }
+    order
+}

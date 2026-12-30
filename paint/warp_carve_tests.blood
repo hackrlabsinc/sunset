@@ -1,0 +1,38 @@
+namespace paint
+
+/// How many pixels of the thing there are in a row.
+fn red_width(p: Picture, y: i64) -> u64 { let count: u64 = 0; for x in p.area.x..p.area.right() { if p.at(x, y)[1] < 0.5 { count += 1 } }; count }
+
+/// A red square on a ground with only soft changes.
+fn square_on_sky() -> Picture {
+    let p = Picture.filled(Area { width: 160, height: 80 }, WHITE)
+    for i in 0..160 * 80u64 {
+        let (x, y) = (i % 160, i / 160)
+        let is_square = x >= 60 && x < 100 && y >= 20 && y < 60
+        p.pixels[i * 4] = if is_square { chance(x.to_i64(), y.to_i64()) } else { 0.7 }
+        p.pixels[i * 4 + 1] = if is_square { 0.0 } else { 0.8 }
+    }
+    p
+}
+
+test "carving keeps the thing in a picture as wide as it was" {
+    provide { std.tasks.PoolTasks } {
+        let p = square_on_sky()
+        for width in [100u64, 220, 300] {
+            let out = p.carved(width, 80, .None, 1.0)
+            assert out.area == (Area { width, height: 80 }) && red_width(out, 40) == 40
+        }
+        let low = p.carved(160, 60, .None, 1.0)
+        assert low.area.height == 60 && red_width(low, 30) == 40 && red_width(low.swapped(), 80) == 40
+        assert red_width(p.carved(80, 80, .None, 0.0), 40) == 20
+    }
+}
+
+test "carving goes around what is protected" {
+    provide { std.tasks.PoolTasks } {
+        let p = Picture.filled(Area { width: 100, height: 40 }, WHITE)
+        for i in 0..100 * 40u64 { p.pixels[i * 4 + 1] = if i % 100 >= 30 && i % 100 < 60 { 0.0 } else { chance((i % 100).to_i64(), (i / 100).to_i64()) * 0.4 + 0.6 } }
+        assert red_width(p.carved(80, 40, .None, 1.0), 20) < 15
+        assert red_width(p.carved(80, 40, .Some(block(p.area, Area { x: 30, width: 30, height: 40 })), 1.0), 20) == 30
+    }
+}
