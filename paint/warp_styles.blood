@@ -1,0 +1,113 @@
+/// Bends with a name, for pictures, shapes and text.
+namespace paint
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WarpStyle { Arc, ArcLower, ArcUpper, Arch, Bulge, ShellLower, ShellUpper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist }
+
+pub const WARP_STYLES: [WarpStyle; 15] = [.Arc, .ArcLower, .ArcUpper, .Arch, .Bulge, .ShellLower, .ShellUpper, .Flag, .Wave, .Fish, .Rise, .Fisheye, .Inflate, .Squeeze, .Twist]
+
+pub fn WarpStyle.title(s: WarpStyle) -> str {
+    match s {
+        .Arc => "Arc", .ArcLower => "Arc lower", .ArcUpper => "Arc upper", .Arch => "Arch", .Bulge => "Bulge", .ShellLower => "Shell lower", .ShellUpper => "Shell upper"
+        .Flag => "Flag", .Wave => "Wave", .Fish => "Fish", .Rise => "Rise", .Fisheye => "Fisheye", .Inflate => "Inflate", .Squeeze => "Squeeze", .Twist => "Twist"
+    }
+}
+
+/// All numbers go from -1 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Warp {
+    pub style: WarpStyle = .Arc
+    pub bend: f64 = 0.5
+    /// Makes one side larger than the other, from left to right and from top to bottom.
+    pub horizontal: f64 = 0.0
+    pub vertical: f64 = 0.0
+    /// Bends from top to bottom instead of from left to right.
+    pub is_vertical: bool = false
+}
+
+/// Where a point of a rectangle goes.
+pub fn Warp.apply(w: Warp, bounds: shape.Bounds, p: shape.Point) -> shape.Point {
+    let (half_width, half_height) = (std.num.max(bounds.width() * 0.5, 0.000001), std.num.max(bounds.height() * 0.5, 0.000001))
+    let middle = bounds.center()
+    let (x, y) = ((p.x - middle.x) / half_width, (p.y - middle.y) / half_height)
+    let q = if w.is_vertical { let bent = w.bent(y, x, half_height, half_width); shape.at(bent.y, bent.x) } else { w.bent(x, y, half_width, half_height) }
+    shape.at(middle.x + q.x * (1.0 + w.vertical * q.y * 0.5) * half_width, middle.y + q.y * (1.0 + w.horizontal * q.x * 0.5) * half_height)
+}
+
+/// Bends a place from -1 to 1 along the x axis.
+priv fn Warp.bent(w: Warp, x: f64, y: f64, half_width: f64, half_height: f64) -> shape.Point {
+    let b = w.bend
+    // How much the middle moves more than the ends.
+    let dome = 1.0 - x * x
+    let (upper, lower) = ((1.0 - y) * 0.5, (1.0 + y) * 0.5)
+    match w.style {
+        .Arc => {
+            let turn = b * std.f64.PI
+            if std.f64.abs(turn) < 0.0001 { return shape.at(x, y) }
+            // The line through the middle keeps its length.
+            let radius = 2.0 * half_width / turn
+            let angle = x * turn * 0.5
+            let out = radius - y * half_height
+            if out * radius < 0.0 { out = 0.0 }
+            shape.at(out * std.f64.sin(angle) / half_width, (radius - out * std.f64.cos(angle)) / half_height)
+        }
+        .ArcLower => shape.at(x, y + lower * b * dome)
+        .ArcUpper => shape.at(x, y - upper * b * dome)
+        .Arch => shape.at(x, y - b * dome)
+        .Bulge => shape.at(x, y * (1.0 + b * dome))
+        .ShellLower => shape.at(x * (1.0 + b * 0.5 * lower), y + lower * b * 0.6 * dome)
+        .ShellUpper => shape.at(x * (1.0 + b * 0.5 * upper), y - upper * b * 0.6 * dome)
+        .Flag => shape.at(x, y - b * 0.6 * std.f64.sin(std.f64.PI * x))
+        .Wave => shape.at(x, y - b * 0.45 * std.f64.sin(std.f64.PI * x) * std.num.max(1.0 - y * y, 0.0))
+        .Fish => shape.at(x, y * (1.0 - b * 0.7 * std.f64.sin(std.f64.PI * x)))
+        .Rise => shape.at(x, y - b * std.f64.sin(std.f64.PI * 0.5 * std.num.clamp(x, -1.0, 1.0)))
+        .Fisheye => {
+            let away = std.f64.sqrt(x * x + y * y)
+            if away >= 1.0 || away <= 0.0 { return shape.at(x, y) }
+            shape.at(x, y).times(std.f64.pow(away, -0.5 * b))
+        }
+        .Inflate => shape.at(x * (1.0 + b * 0.5 * (1.0 - y * y)), y * (1.0 + b * 0.5 * dome))
+        .Squeeze => shape.at(x * (1.0 - b * 0.5 * (1.0 - y * y)), y * (1.0 + b * 0.5 * dome))
+        .Twist => {
+            let left = std.num.max(1.0 - std.f64.sqrt(x * x + y * y), 0.0)
+            shape.Matrix.turning(b * std.f64.PI * left).apply(shape.at(x, y))
+        }
+    }
+}
+
+/// The bent rectangle, to draw pictures with.
+pub fn Warp.grid(w: Warp, bounds: shape.Bounds) -> BentGrid {
+    BentGrid.of(bounds, grid_steps(bounds.width()), grid_steps(bounds.height())) { u, v => w.apply(bounds, shape.at(bounds.left + u * bounds.width(), bounds.top + v * bounds.height())) }
+}
+
+/// Bends the curves of a path that is in a rectangle.
+pub fn Warp.bend_path(w: Warp, path: shape.Path, bounds: shape.Bounds) -> shape.Path { bend_path(path) { p => w.apply(bounds, p) } }
+
+priv const PIECES: u64 = 4
+
+/// Moves every curve of a path by a smooth function.
+pub fn bend_path(path: shape.Path, place: (shape.Point) -> shape.Point) -> shape.Path {
+    let out = shape.Path {}
+    for contour in path.contours {
+        if contour.anchors.len() < 2 { out.contours.push(shape.Contour { anchors: [shape.Anchor.corner(place(anchor.point)) for anchor in contour.anchors] }); continue }
+        let curves: Vec<shape.Cubic> = []
+        for curve in contour.curves() {
+            // A straight line has its handles on its ends, and needs real ones to bend.
+            let whole = if curve.is_straight() { shape.Cubic { a: curve.a, b: curve.a.mix(curve.d, 1.0 / 3.0), c: curve.a.mix(curve.d, 2.0 / 3.0), d: curve.d } } else { curve }
+            for i in 0..PIECES {
+                let part = whole.part(i.to_f64() / PIECES.to_f64(), (i + 1).to_f64() / PIECES.to_f64())
+                let (a, d) = (place(part.a), place(part.d))
+                curves.push(shape.Cubic { a, b: a.plus(moved_way(part.a, part.b.minus(part.a), place)), c: d.plus(moved_way(part.d, part.c.minus(part.d), place)), d })
+            }
+        }
+        out.contours.push(shape.Contour.from_curves(curves, contour.is_closed))
+    }
+    out
+}
+
+priv const SMALL_STEP: f64 = 0.001
+
+/// What a small step from a point turns into, at the length of the whole step.
+priv fn moved_way(from: shape.Point, way: shape.Point, place: (shape.Point) -> shape.Point) -> shape.Point {
+    place(from.plus(way.times(SMALL_STEP))).minus(place(from.minus(way.times(SMALL_STEP)))).times(0.5 / SMALL_STEP)
+}

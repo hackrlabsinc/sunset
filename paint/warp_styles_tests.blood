@@ -1,0 +1,54 @@
+namespace paint
+
+test "a warp without a bend changes nothing" {
+    let b = shape.Bounds.of(10.0, 20.0, 200.0, 100.0)
+    for style in WARP_STYLES {
+        for p in [shape.at(10.0, 20.0), shape.at(60.0, 90.0), shape.at(210.0, 120.0)] {
+            assert Warp { style, bend: 0.0 }.apply(b, p).distance(p) < 0.000001 && Warp { style, bend: 0.0, is_vertical: true }.apply(b, p).distance(p) < 0.000001
+        }
+    }
+}
+
+/// Where half a bend of a rectangle with 200 by 100 pixels brings a point.
+fn bent(style: WarpStyle, p: shape.Point) -> shape.Point { Warp { style, bend: 0.5 }.apply(shape.Bounds.of(0.0, 0.0, 200.0, 100.0), p) }
+
+test "named warps move the edges that they should" {
+    let (top, bottom, corner) = (shape.at(100.0, 0.0), shape.at(100.0, 100.0), shape.at(0.0, 0.0))
+    assert bent(.Arch, top) == shape.at(100.0, -25.0) && bent(.Arch, bottom) == shape.at(100.0, 75.0) && bent(.Arch, corner) == corner
+    assert bent(.Bulge, top) == shape.at(100.0, -25.0) && bent(.Bulge, bottom) == shape.at(100.0, 125.0)
+    assert bent(.ArcUpper, bottom) == bottom && bent(.ArcUpper, top).y == -25.0 && bent(.ArcLower, top) == top
+    assert bent(.Wave, shape.at(50.0, 0.0)) == shape.at(50.0, 0.0) && bent(.Flag, shape.at(50.0, 0.0)).y > 10.0
+    assert bent(.Twist, corner) == corner && bent(.Twist, shape.at(100.0, 50.0)) == shape.at(100.0, 50.0)
+    // Half a bend is a quarter of a circle, whose middle line keeps its length.
+    let (left, right) = (bent(.Arc, shape.at(0.0, 50.0)), bent(.Arc, shape.at(200.0, 50.0)))
+    let radius = 200.0 / (std.f64.PI * 0.5)
+    assert std.f64.abs(left.distance(right) - radius * std.f64.sqrt(2.0)) < 0.0001
+}
+
+test "a warped picture shows each place where the warp brings it" {
+    provide { std.tasks.PoolTasks } {
+        let p = waves(200, 120)
+        for style in [WarpStyle.Arc, WarpStyle.Flag, WarpStyle.Fisheye, WarpStyle.Twist, WarpStyle.Inflate] {
+            let warp = Warp { style, bend: 0.4 }
+            let grid = warp.grid(p.area.bounds())
+            let area = grid.area()
+            let out = p.warped(grid.place_map(area), .Bicubic)
+            for (x, y) in [(40i64, 30i64), (100, 80), (150, 60), (20, 100)] {
+                let to = warp.apply(p.area.bounds(), shape.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
+                let (found, wanted) = (out.sample(to.x, to.y, .Bilinear), p.at(x, y))
+                for k in 0..4u64 { assert is_near(found[k], wanted[k], 0.02) }
+            }
+        }
+    }
+}
+
+test "a path bends like a picture" {
+    let b = shape.Bounds.of(0.0, 0.0, 200.0, 100.0)
+    let warp = Warp { style: .Arc, bend: 0.5 }
+    let path = warp.bend_path(shape.rectangle(b), b)
+    for i in 0..21u64 {
+        let .Some(near) = path.nearest(warp.apply(b, shape.at(i.to_f64() * 10.0, 0.0))) else { assert false; return }
+        assert near.distance < 0.05
+    }
+    assert path.contours[0].is_closed
+}
