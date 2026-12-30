@@ -16,51 +16,70 @@ priv const HANGS_ON_NOTHING: u8 = 9
 
 priv const NEGLIGIBLE: f32 = 0.000001
 
+/// What is known about a pixel, together because it is needed together.
+@derive(Copy)
+priv struct CutSpot {
+    side: u8 = NO_SIDE
+    parent: u8 = HANGS_ON_NOTHING
+    is_active: bool = false
+    /// When `distance` was last known to be right, and how far the root is.
+    checked: u32 = 0
+    distance: u32 = 0
+}
+
+/// The grid has a border of pixels without links, so that every pixel has eight neighbors.
 priv struct GridCut {
-    width: u64
-    height: u64
+    /// How far apart a pixel and its neighbor in each direction are.
+    steps: [i64; 8]
     /// What is left of the link from each pixel to each of its neighbors.
     links: Vec<f32>
     /// What is left of each pixel's pull to the inside, or below 0 to the outside.
     pull: Vec<f32>
-    side: Vec<u8>
-    parent: Vec<u8>
-    /// When `distance` was last known to be right, and how far the root is.
-    checked: Vec<u32>
-    distance: Vec<u32>
+    spots: Vec<CutSpot>
     time: u32 = 0
     active: std.VecDeque<u64>
-    is_active: Vec<bool>
     orphans: Vec<u64>
 }
 
 /// Which pixels are inside. `pull` says how much each pixel wants to be, and is below 0 for those
-/// that want to be outside. `link(pixel, direction)` is what it costs to separate two neighbors.
-fn cut_grid(width: u64, height: u64, move pull: Vec<f32>, move links: Vec<f32>) -> Vec<bool> {
-    let count = width * height
+/// that want to be outside. `links` has what it costs to separate each pixel from its eight neighbors.
+fn cut_grid(width: u64, height: u64, pull: [f32], links: [f32]) -> Vec<bool> {
+    let wide = width + 2
+    let count = wide * (height + 2)
+    let steps: [i64; 8] = [0; 8]
+    for d in 0..8u64 { steps[d] = CUT_Y[d] * wide.to_i64() + CUT_X[d] }
     let g = GridCut {
-        width, height
-        links: move links
-        pull: move pull
-        side: Vec.filled(count, NO_SIDE)
-        parent: Vec.filled(count, HANGS_ON_NOTHING)
-        checked: Vec.filled(count, 0)
-        distance: Vec.filled(count, 0)
+        steps
+        links: Vec.filled(count * 8, 0.0)
+        pull: Vec.filled(count, 0.0)
+        spots: Vec.filled(count, CutSpot {})
         active: std.VecDeque.new<u64>()
-        is_active: Vec.filled(count, false)
         orphans: []
     }
+    for y in 0..height {
+        let (from, to) = (y * width, (y + 1) * wide + 1)
+        copy_values(links[from * 8..(from + width) * 8], mut g.links.slice_mut(to * 8, (to + width) * 8))
+        for x in 0..width {
+            let by = pull[from + x]
+            if by == 0.0 { continue }
+            g.pull[to + x] = by
+            g.spots[to + x] = CutSpot { side: if by > 0.0 { INNER } else { OUTER }, parent: HANGS_ON_SIDE, distance: 1 }
+            cut_activate(mut g, to + x)
+        }
+    }
+    // Nothing goes over the sides.
     for i in 0..count {
-        if g.pull[i] == 0.0 { continue }
-        g.side[i] = if g.pull[i] > 0.0 { INNER } else { OUTER }
-        g.parent[i] = HANGS_ON_SIDE
-        g.distance[i] = 1
-        cut_activate(mut g, i)
+        let (x, y) = (i % wide, i / wide)
+        if x > 1 && x < width && y > 1 && y < height { continue }
+        for d in 0..8u64 {
+            let (column, row) = (x.to_i64() + CUT_X[d], y.to_i64() + CUT_Y[d])
+            if column < 1 || row < 1 || column > width.to_i64() || row > height.to_i64() { g.links[i * 8 + d] = 0.0 }
+        }
     }
     while g.active.pop_front() is .Some(pixel) {
-        g.is_active[pixel] = false
+        g.spots[pixel].is_active = false
         // The same pixel goes on until it touches nothing new.
-        while g.side[pixel] != NO_SIDE {
+        while g.spots[pixel].side != NO_SIDE {
             let .Some(touch) = cut_grow(mut g, pixel) else { break }
             g.time += 1
             cut_augment(mut g, touch.0, touch.1)
@@ -72,23 +91,17 @@ fn cut_grid(width: u64, height: u64, move pull: Vec<f32>, move links: Vec<f32>) 
             }
         }
     }
-    [side == INNER for side in g.side]
+    Vec.from_fn(width * height) { i => g.spots[(i / width + 1) * wide + i % width + 1].side == INNER }
 }
 
 priv fn cut_activate(mut g: GridCut, pixel: u64) {
-    if g.is_active[pixel] { return }
-    g.is_active[pixel] = true
+    if g.spots[pixel].is_active { return }
+    g.spots[pixel].is_active = true
     g.active.push_back(pixel)
 }
 
-/// The neighbor of `pixel` in a direction, or `None` past the edge.
 @inline(always)
-priv fn cut_neighbor(g: GridCut, pixel: u64, direction: u64) -> Option<u64> {
-    let x = (pixel % g.width).to_i64() + CUT_X[direction]
-    let y = (pixel / g.width).to_i64() + CUT_Y[direction]
-    if x < 0 || y < 0 || x >= g.width.to_i64() || y >= g.height.to_i64() { return .None }
-    .Some(y.to_u64() * g.width + x.to_u64())
-}
+priv fn cut_neighbor(g: GridCut, pixel: u64, direction: u64) -> u64 { (pixel.to_i64() + g.steps[direction]).to_u64() }
 
 /// What is left of the link that lets flow go from the inside to the outside between `pixel` and
 /// its neighbor `other`, when `pixel` is on `side`.
@@ -100,22 +113,22 @@ priv fn cut_residual(g: GridCut, side: u8, pixel: u64, other: u64, direction: u6
 /// Adds the free neighbors of `pixel` to its tree. Returns a link to the other tree: its inside
 /// pixel, and the direction from there.
 priv fn cut_grow(mut g: GridCut, pixel: u64) -> Option<(u64, u64)> {
-    let side = g.side[pixel]
+    let side = g.spots[pixel].side
     for d in 0..8u64 {
-        let .Some(other) = cut_neighbor(g, pixel, d) else { continue }
+        let other = cut_neighbor(g, pixel, d)
         if cut_residual(g, side, pixel, other, d) <= NEGLIGIBLE { continue }
-        if g.side[other] == NO_SIDE {
-            g.side[other] = side
-            g.parent[other] = (d ^ 1).to_u8()
-            g.checked[other] = g.checked[pixel]
-            g.distance[other] = g.distance[pixel] + 1
+        if g.spots[other].side == NO_SIDE {
+            g.spots[other].side = side
+            g.spots[other].parent = (d ^ 1).to_u8()
+            g.spots[other].checked = g.spots[pixel].checked
+            g.spots[other].distance = g.spots[pixel].distance + 1
             cut_activate(mut g, other)
-        } else if g.side[other] != side {
+        } else if g.spots[other].side != side {
             return if side == INNER { .Some((pixel, d)) } else { .Some((other, d ^ 1)) }
-        } else if g.checked[other] <= g.checked[pixel] && g.distance[other] > g.distance[pixel] + 1 && g.parent[other] != HANGS_ON_SIDE {
-            g.parent[other] = (d ^ 1).to_u8()
-            g.checked[other] = g.checked[pixel]
-            g.distance[other] = g.distance[pixel] + 1
+        } else if g.spots[other].checked <= g.spots[pixel].checked && g.spots[other].distance > g.spots[pixel].distance + 1 && g.spots[other].parent != HANGS_ON_SIDE {
+            g.spots[other].parent = (d ^ 1).to_u8()
+            g.spots[other].checked = g.spots[pixel].checked
+            g.spots[other].distance = g.spots[pixel].distance + 1
         }
     }
     .None
@@ -123,30 +136,30 @@ priv fn cut_grow(mut g: GridCut, pixel: u64) -> Option<(u64, u64)> {
 
 /// Sends as much flow as fits along the path through the link of `inside` in `direction`.
 priv fn cut_augment(mut g: GridCut, inside: u64, direction: u64) {
-    let outside = cut_neighbor(g, inside, direction) ?? inside
+    let outside = cut_neighbor(g, inside, direction)
     let flow = g.links[inside * 8 + direction]
     let at = inside
-    while g.parent[at] != HANGS_ON_SIDE {
-        let up = g.parent[at].to_u64()
-        let above = cut_neighbor(g, at, up) ?? at
+    while g.spots[at].parent != HANGS_ON_SIDE {
+        let up = g.spots[at].parent.to_u64()
+        let above = cut_neighbor(g, at, up)
         flow = std.num.min(flow, g.links[above * 8 + (up ^ 1)])
         at = above
     }
     flow = std.num.min(flow, g.pull[at])
     at = outside
-    while g.parent[at] != HANGS_ON_SIDE {
-        let up = g.parent[at].to_u64()
+    while g.spots[at].parent != HANGS_ON_SIDE {
+        let up = g.spots[at].parent.to_u64()
         flow = std.num.min(flow, g.links[at * 8 + up])
-        at = cut_neighbor(g, at, up) ?? at
+        at = cut_neighbor(g, at, up)
     }
     flow = std.num.min(flow, -g.pull[at])
 
     g.links[inside * 8 + direction] -= flow
     g.links[outside * 8 + (direction ^ 1)] += flow
     at = inside
-    while g.parent[at] != HANGS_ON_SIDE {
-        let up = g.parent[at].to_u64()
-        let above = cut_neighbor(g, at, up) ?? at
+    while g.spots[at].parent != HANGS_ON_SIDE {
+        let up = g.spots[at].parent.to_u64()
+        let above = cut_neighbor(g, at, up)
         g.links[above * 8 + (up ^ 1)] -= flow
         g.links[at * 8 + up] += flow
         if g.links[above * 8 + (up ^ 1)] <= NEGLIGIBLE { cut_orphan(mut g, at) }
@@ -155,9 +168,9 @@ priv fn cut_augment(mut g: GridCut, inside: u64, direction: u64) {
     g.pull[at] -= flow
     if g.pull[at] <= NEGLIGIBLE { cut_orphan(mut g, at) }
     at = outside
-    while g.parent[at] != HANGS_ON_SIDE {
-        let up = g.parent[at].to_u64()
-        let above = cut_neighbor(g, at, up) ?? at
+    while g.spots[at].parent != HANGS_ON_SIDE {
+        let up = g.spots[at].parent.to_u64()
+        let above = cut_neighbor(g, at, up)
         g.links[at * 8 + up] -= flow
         g.links[above * 8 + (up ^ 1)] += flow
         if g.links[at * 8 + up] <= NEGLIGIBLE { cut_orphan(mut g, at) }
@@ -169,61 +182,61 @@ priv fn cut_augment(mut g: GridCut, inside: u64, direction: u64) {
 
 /// Cuts `pixel` off its tree, because the way to its side is full.
 priv fn cut_orphan(mut g: GridCut, pixel: u64) {
-    g.parent[pixel] = HANGS_ON_NOTHING
+    g.spots[pixel].parent = HANGS_ON_NOTHING
     g.orphans.push(pixel)
 }
 
 /// Finds a new parent for `pixel` in its own tree, or frees it.
 priv fn cut_adopt(mut g: GridCut, pixel: u64) {
-    let side = g.side[pixel]
+    let side = g.spots[pixel].side
     if side == NO_SIDE { return }
     let best = HANGS_ON_NOTHING
     let nearest = std.u32.MAX
     for d in 0..8u64 {
-        let .Some(other) = cut_neighbor(g, pixel, d) else { continue }
+        let other = cut_neighbor(g, pixel, d)
         // Flow comes to an inside pixel from its parent, and goes from an outside one to it.
-        if g.side[other] != side || cut_residual(g, side, other, pixel, d ^ 1) <= NEGLIGIBLE { continue }
+        if g.spots[other].side != side || cut_residual(g, side, other, pixel, d ^ 1) <= NEGLIGIBLE { continue }
         let .Some(distance) = cut_distance_to_root(mut g, other) else { continue }
         if distance < nearest { nearest = distance; best = d.to_u8() }
     }
     if best != HANGS_ON_NOTHING {
-        g.parent[pixel] = best
-        g.checked[pixel] = g.time
-        g.distance[pixel] = nearest + 1
+        g.spots[pixel].parent = best
+        g.spots[pixel].checked = g.time
+        g.spots[pixel].distance = nearest + 1
         return
     }
     for d in 0..8u64 {
-        let .Some(other) = cut_neighbor(g, pixel, d) else { continue }
-        if g.side[other] != side { continue }
+        let other = cut_neighbor(g, pixel, d)
+        if g.spots[other].side != side { continue }
         if cut_residual(g, side, other, pixel, d ^ 1) > NEGLIGIBLE { cut_activate(mut g, other) }
-        if g.parent[other].to_u64() == d ^ 1 { cut_orphan(mut g, other) }
+        if g.spots[other].parent.to_u64() == d ^ 1 { cut_orphan(mut g, other) }
     }
-    g.side[pixel] = NO_SIDE
+    g.spots[pixel].side = NO_SIDE
 }
 
 /// How many steps `pixel` is from its side, or `None` if it no longer hangs on it.
 priv fn cut_distance_to_root(mut g: GridCut, pixel: u64) -> Option<u32> {
     let at = pixel
     let steps: u32 = 0
-    while g.checked[at] != g.time {
-        if g.parent[at] == HANGS_ON_NOTHING { return .None }
-        if g.parent[at] == HANGS_ON_SIDE {
-            g.checked[at] = g.time
-            g.distance[at] = 1
+    while g.spots[at].checked != g.time {
+        if g.spots[at].parent == HANGS_ON_NOTHING { return .None }
+        if g.spots[at].parent == HANGS_ON_SIDE {
+            g.spots[at].checked = g.time
+            g.spots[at].distance = 1
             break
         }
-        at = cut_neighbor(g, at, g.parent[at].to_u64()) ?? at
+        at = cut_neighbor(g, at, g.spots[at].parent.to_u64())
         steps += 1
     }
-    let distance = g.distance[at] + steps
+    let distance = g.spots[at].distance + steps
     // Remember it along the way, so that the next question is short.
     at = pixel
     let left = distance
-    while g.checked[at] != g.time {
-        g.checked[at] = g.time
-        g.distance[at] = left
+    while g.spots[at].checked != g.time {
+        g.spots[at].checked = g.time
+        g.spots[at].distance = left
         left -= 1
-        at = cut_neighbor(g, at, g.parent[at].to_u64()) ?? at
+        at = cut_neighbor(g, at, g.spots[at].parent.to_u64())
     }
     .Some(distance)
 }

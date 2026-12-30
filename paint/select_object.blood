@@ -156,7 +156,7 @@ priv fn Scene.split(s: Scene, trust: f32, rounds: u64) -> Vec<bool> {
             let likely = std.num.clamp(s.likely[i], 0.02, 0.98)
             evidence + trust * std.f32.ln(likely / (1.0 - likely))
         }
-        let next = cut_grid(s.width, s.height, move pull, links.clone())
+        let next = cut_grid(s.width, s.height, pull, links)
         let changed: u64 = 0
         for i in 0..count { if next[i] != inside[i] { changed += 1 } }
         inside = move next
