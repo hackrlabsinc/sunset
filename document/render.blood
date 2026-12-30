@@ -149,6 +149,7 @@ priv fn Cache.follow_touches(mut c: Cache, d: Document) {
 }
 
 priv fn Cache.prepare_nodes(mut c: Cache, d: Document, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    c.prepare_shapes(nodes, scale)
     for i in 0..nodes.len() {
         if !nodes[i].props.is_visible { continue }
         c.prepare_node(d, nodes[i], scale)
@@ -254,7 +255,7 @@ priv fn Scene.follow(s: Scene, node: Node, move old: Filtered, look: Look, area:
 /// get fewer rows than that.
 priv fn Scene.filtered(s: Scene, node: Node, area: paint.Area) -> paint.Picture needs { std.tasks.Tasks } {
     let reach = std.f64.ceil(node.filter_reach() * s.scale).to_u64()
-    let rows = std.num.max(std.num.max(area.height / std.tasks.Tasks.width() + 1, reach), STRIP)
+    let rows = std.num.max(std.num.max(area.height / PARTS, reach), STRIP)
     let bounds = scaled_bounds(s.frame(node).bounds, s.scale)
     joined(std.tasks.par_map(strips(area, rows)) { strip => s.with_filters(node, bounds, strip) }, area)
 }
@@ -297,10 +298,31 @@ priv fn Cache.prepare_content(mut c: Cache, d: Document, node: Node, scale: f64)
         }
         _ => ()
     }
-    let is_ready = c.shapes.get_view(node.id) is .Some(old) && old.scale == scale && (old.revision == node.revision || (old.matrix == node.text_matrix() && old.masked_by == node.props.vector_mask))
-    if is_ready { let _ = c.shapes.modify(node.id) { mut old => old.revision = node.revision }; return }
-    if node.content is .Text(text) && !c.laid.contains(node.id) { c.laid.insert(node.id, text.layout()) }
+    if c.has_shapes(node, scale) { let _ = c.shapes.modify(node.id) { mut old => old.revision = node.revision }; return }
+    c.lay_out(node)
     let _ = c.shapes.put(node.id, prepare_shapes(node, c.laid.get_view(node.id), scale))
+}
+
+priv fn Cache.has_shapes(c: Cache, node: Node, scale: f64) -> bool {
+    let .Some(old) = c.shapes.get_view(node.id) else { return false }
+    old.scale == scale && (old.revision == node.revision || (old.matrix == node.text_matrix() && old.masked_by == node.props.vector_mask))
+}
+
+priv fn Cache.lay_out(mut c: Cache, node: Node) needs { lettering.Native } {
+    if node.content is .Text(text) && !c.laid.contains(node.id) { c.laid.insert(node.id, text.layout()) }
+}
+
+/// Gets the shapes of many nodes ready at the same time.
+priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    let wanted = [i for i in 0..nodes.len() if nodes[i].props.is_visible && !c.has_shapes(nodes[i], scale)]
+    if wanted.len() < 2 { return }
+    for i in wanted { c.lay_out(nodes[i]) }
+    let made = std.tasks.par_map_dynamic(wanted, 4) { i => prepare_shapes(nodes[i], c.laid.get_view(nodes[i].id), scale) }
+    let at: u64 = 0
+    for one in move made {
+        let _ = c.shapes.put(nodes[wanted[at]].id, move one)
+        at += 1
+    }
 }
 
 /// The smaller version that something is drawn from after a transform in the document.
@@ -382,7 +404,7 @@ pub fn render_all(d: Document) -> paint.Picture needs { lettering.Native, std.ta
 pub fn render_part(d: Document, area: paint.Area, scale: f64) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
     let cache = Cache {}
     cache.prepare_nodes(d, d.nodes, scale)
-    joined(std.tasks.par_map(strips(area, STRIP)) { strip => cache.render(d, strip, scale) }, area)
+    joined(std.tasks.par_map_dynamic(strips(area, cache.rows(area)), 1) { strip => cache.render(d, strip, scale) }, area)
 }
 
 /// Rows of an area that threads can draw at the same time.
@@ -397,18 +419,26 @@ priv fn strips(area: paint.Area, rows: u64) -> Vec<paint.Area> {
 }
 
 priv fn joined(parts: [paint.Picture], area: paint.Area) -> paint.Picture {
-    let out = paint.Picture { area }
+    let out = paint.Picture { area, pixels: Vec.with_capacity(area.pixels() * 4) }
     for part in parts { out.pixels.append_copy(part.pixels) }
     out
 }
 
 priv const STRIP: u64 = 128
+/// Enough of them for many threads. It doesn't depend on how many there are, as then the last bits of
+/// a blur would too.
+priv const PARTS: u64 = 32
+
+/// Rows for each strip. Nodes that need what is around them get more, as strips draw that again.
+priv fn Cache.rows(c: Cache, area: paint.Area) -> u64 {
+    std.num.min(std.num.max(area.height / PARTS, if c.reads_around { STRIP / 2 } else { STRIP / 8 }), STRIP)
+}
 
 /// Draws some nodes on nothing, with their opacity, masks and effects.
 pub fn render_nodes(d: Document, ids: [u64], area: paint.Area) -> paint.Picture needs { lettering.Native, std.tasks.Tasks } {
     let cache = Cache {}
     for id in ids { if d.find(id) is .Some(node) { cache.prepare_node(d, node, 1.0) } }
-    let parts = std.tasks.par_map(strips(area, STRIP)) { strip =>
+    let parts = std.tasks.par_map_dynamic(strips(area, cache.rows(area)), 1) { strip =>
         let out = paint.Picture.clear(strip)
         let scene = Scene { cache, patterns: d.patterns, scale: 1.0, page: d.bounds() }
         for i in 0..ids.len() {
