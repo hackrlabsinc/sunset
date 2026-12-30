@@ -36,6 +36,8 @@ Text on one line, in a box or along a path. Size, weight, italics, spacing, line
 
 Artboards, guides, rulers, a grid, snapping, a perspective grid, history, recorded steps that play on other files, and unsaved work that comes back after a crash.
 
+On Linux only for now, the graphics card draws the document in the window when that is faster, such as with effects, blurs or many layers of pixels. The CPU draws the rest, and always what is saved or exported. `SUNSET_GPU=off` in the environment turns the card off.
+
 ## Files
 
 | Kind | Opens | Writes |
