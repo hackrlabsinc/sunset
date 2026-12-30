@@ -227,9 +227,9 @@ pub fn heal_area(covered: Area) -> Area { covered.grown(2) }
 /// Replaces what is selected with what is this far to the right and below, and fits it in.
 pub fn Tiles.patch(mut t: Tiles, selection: Mask, x: i64, y: i64, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
     let area = heal_area(selection.area)
-    let source = t.read(area.moved(x, y))
+    let source = t.read_wide(area.moved(x, y))
     source.area = area
-    t.write(heal(t.read(area), source, selection.part(area)), mut journal)
+    t.write_wide(heal(t.read_wide(area), source, selection.part(area)), mut journal)
 }
 
 /// How much each pixel in `area` of the layer got from the stroke, for tools that work on all of it
@@ -252,12 +252,14 @@ pub fn BrushStroke.cover(s: BrushStroke, area: Area, selection: Option<view Tile
 /// Ends a stroke of a healing brush, which painted with `Ink.Copy` so far: what it copied gets the
 /// light and color of the place where it is now.
 pub fn BrushStroke.heal(s: BrushStroke, mut tiles: Tiles, selection: Option<view Tiles>, source: Option<view Tiles>, mut journal: Vec<TileChange>) needs { std.tasks.Tasks } {
-    if s.touched.is_empty() || !(s.ink is .Copy { .. }) { return }
+    let .Copy { x, y, .. } = s.ink else { return }
+    if s.touched.is_empty() { return }
     let area = heal_area(s.touched.moved(-s.x, -s.y))
-    let before = tiles.read_before(journal, area)
-    let copied = s.other_pixels(tiles, area, source, journal)
+    let before = tiles.read_before_wide(journal, area)
+    let from = area.moved(x, y)
+    let copied = if source is .Some(given) { given.read_wide(from) } else { tiles.read_before_wide(journal, from) }
     copied.area = area
-    tiles.write(heal(before, copied, s.cover(area, selection)), mut journal)
+    tiles.write_wide(heal(before, copied, s.cover(area, selection)), mut journal)
 }
 
 /// From here on, a pixel is selected in full.
