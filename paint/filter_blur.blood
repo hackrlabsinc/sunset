@@ -241,6 +241,13 @@ fn Picture.lens_blur(mut p: Picture, inner: Area, radius: f32, blades: u64, roun
     }
     let total: f32 = 0.0
     for row in iris.rows { total += std.num.max(row[1] - row[0], 0.0) }
+    // Reads many rows for each one, so they have to stay in the cache.
+    for part in narrow_parts(inner) { p.lens_part(part, iris, sums, total) }
+}
+
+/// Paints a part of a lens blur, from the sums of its rows.
+priv fn Picture.lens_part(mut p: Picture, inner: Area, iris: Iris, sums: [f32], total: f32) {
+    let stride = (p.area.width + 1) * 5
     let line: Vec<f32> = Vec.filled(inner.width * 5, 0.0)
     for y in inner.y..inner.bottom() {
         for value in mut line { value = 0.0 }
@@ -253,7 +260,7 @@ fn Picture.lens_blur(mut p: Picture, inner: Area, radius: f32, blades: u64, roun
             let (part, rest) = (row[0] + 0.5 - start, row[1] + 0.5 - end)
             let one = from + (first + start.to_i64()).to_u64() * 5
             let two = from + (first + end.to_i64()).to_u64() * 5
-            let (left, right) = (sums.view_of()[one..one + inner.width * 5 + 5], sums.view_of()[two..two + inner.width * 5 + 5])
+            let (left, right) = (sums[one..one + inner.width * 5 + 5], sums[two..two + inner.width * 5 + 5])
             for i in 0..inner.width * 5 { line[i] += right[i] + (right[i + 5] - right[i]) * rest - left[i] - (left[i + 5] - left[i]) * part }
         }
         let to = p.area.index(inner.x, y) * 4
