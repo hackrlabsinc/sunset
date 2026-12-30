@@ -1,0 +1,10 @@
+/// Blurs must leave a flat color as it is.
+namespace paint
+
+test "blurring a flat color leaves it" {
+    for radius in [0.3f32, 0.8, 1.5, 3.0, 7.0, 20.0, 60.0] {
+        let p = Picture.filled(Area { width: 120, height: 90 }, Color { r: 0.7, g: 0.31, b: 0.05 })
+        Filter.GaussianBlur { radius }.apply(mut p, p.area.bounds())
+        for y in 0..90i64 { for x in 0..120i64 { let c = p.at(x, y); assert(std.f32.abs(c[0] - 0.7) < 0.0005 && std.f32.abs(c[1] - 0.31) < 0.0005 && std.f32.abs(c[3] - 1.0) < 0.0005) } }
+    }
+}
