@@ -8,7 +8,7 @@ priv const PATCH_SIDE: u64 = 7
 priv const NO_PLACE: u32 = 0xffffffff
 
 /// A picture at one size, while its hole fills up.
-priv struct FillLevel {
+struct FillLevel {
     width: u64
     height: u64
     pixels: Vec<f32>
@@ -19,7 +19,12 @@ priv struct FillLevel {
 }
 
 /// The pixel that each pixel near the hole takes its patch from, and how different the two are.
-priv struct FillPlaces { from: Vec<u32>, cost: Vec<f32> }
+struct FillPlaces {
+    from: Vec<u32>
+    cost: Vec<f32>
+    /// Which ones `improve` changed the last time.
+    is_new: Vec<bool>
+}
 
 /// How much to read around a hole for `fill_content`.
 pub fn content_area(hole: Area) -> Area { hole.grown(std.num.clamp(std.num.max(hole.width, hole.height) * 3 / 4, 40, 600)) }
@@ -45,7 +50,7 @@ pub fn fill_content(p: Picture, hole: Mask, usable: Option<view Mask>, seed: u64
     out
 }
 
-priv fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Vec<bool>) -> FillLevel {
+fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Vec<bool>) -> FillLevel {
     let trust: Vec<f32> = Vec.with_capacity(is_hole.len() * 4)
     for hole in is_hole { for _ in 0..4 { trust.push(if hole { 0.0 } else { 1.0 }) } }
     // Goes inwards from the rim, a ring at a time.
@@ -114,10 +119,9 @@ priv fn fill_levels(mut levels: Vec<FillLevel>, known: [Vec<bool>], seed: u64) -
         }
         let wanted = near_marked(levels[index].is_hole, width)
         let unknown = near_marked([!is_in for is_in in known[index]], width)
-        let usable = Vec.from_fn(unknown.len()) { i =>
-            let (x, y) = ((i % width).to_i64(), (i / width).to_i64())
-            !unknown[i] && x >= PATCH_REACH && y >= PATCH_REACH && x + PATCH_REACH < width.to_i64() && y + PATCH_REACH < height.to_i64()
-        }
+        let usable: Vec<bool> = Vec.filled(unknown.len(), false)
+        let reach = PATCH_REACH.to_u64()
+        for y in reach..height.saturating_sub(reach) { for i in y * width + reach..(y * width + width).saturating_sub(reach) { usable[i] = !unknown[i] } }
         let choices = [i.to_u32() for i in 0..usable.len() if usable[i]]
         // A tiny size may have no whole patch outside of the hole, and a larger one still can.
         if choices.len() < 16 { continue }
@@ -125,7 +129,7 @@ priv fn fill_levels(mut levels: Vec<FillLevel>, known: [Vec<bool>], seed: u64) -
         if !is_first { levels[index].vote(places, false) }
         let rounds: u64 = if is_first { 16 } else if width * height > 300000 { 2 } else { 5 }
         for round in 0..rounds {
-            for pass in 0..3u64 { places = levels[index].improve(places, usable, choices, seed + (index * 1000 + round * 4 + pass) * 7919) }
+            for pass in 0..3u64 { places = levels[index].improve(places, pass == 0, usable, choices, seed + (index * 1000 + round * 4 + pass) * 7919) }
             levels[index].vote(places, index == 0 && round + 1 == rounds)
         }
         coarse = .Some(move places)
@@ -134,21 +138,21 @@ priv fn fill_levels(mut levels: Vec<FillLevel>, known: [Vec<bool>], seed: u64) -
 }
 
 /// Which pixels have a marked one in the patch around them.
-priv fn near_marked(marked: [bool], width: u64) -> Vec<bool> {
+priv fn near_marked(marked: [bool], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
     let height = marked.len() / width
     let reach = PATCH_REACH.to_u64()
     let rows: Vec<bool> = Vec.filled(marked.len(), false)
-    for y in 0..height {
+    std.tasks.par_for_chunks_mut<bool>(mut rows.view_of_mut(), width) { y, mut line =>
         // How many pixels ago the last marked one was.
         let ago: u64 = 1000
         for step in 0..width + reach {
             ago = if step < width && marked[y * width + step] { 0 } else { ago + 1 }
-            if step >= reach && ago <= reach * 2 { rows[y * width + step - reach] = true }
+            if step >= reach && ago <= reach * 2 { line[step - reach] = true }
         }
     }
     let out: Vec<bool> = Vec.filled(marked.len(), false)
-    for y in 0..height {
-        for row in y.saturating_sub(reach)..std.num.min(y + reach + 1, height) { for x in 0..width { if rows[row * width + x] { out[y * width + x] = true } } }
+    std.tasks.par_for_chunks_mut<bool>(mut out.view_of_mut(), width) { y, mut line =>
+        for row in y.saturating_sub(reach)..std.num.min(y + reach + 1, height) { for x in 0..width { if rows[row * width + x] { line[x] = true } } }
     }
     out
 }
@@ -161,17 +165,19 @@ priv fn stirred(seed: u64) -> u64 {
 }
 
 /// Takes the places of the size half as large, or any.
-priv fn start_places(wanted: [bool], width: u64, usable: [bool], choices: [u32], coarse: Option<FillPlaces>, coarse_width: u64, seed: u64) -> FillPlaces {
-    let out = FillPlaces { from: Vec.filled(wanted.len(), NO_PLACE), cost: Vec.filled(wanted.len(), 0.0) }
-    for i in 0..wanted.len() {
-        if !wanted[i] { continue }
-        out.from[i] = choices[stirred(seed + i + 1) % choices.len()]
-        let .Some(known) = coarse else { continue }
-        let (x, y) = (i % width, i / width)
-        let from = known.from[y / 2 * coarse_width + x / 2]
-        if from == NO_PLACE { continue }
-        let place = (from.to_u64() / coarse_width * 2 + y % 2) * width + from.to_u64() % coarse_width * 2 + x % 2
-        if place < usable.len() && usable[place] { out.from[i] = place.to_u32() }
+fn start_places(wanted: [bool], width: u64, usable: [bool], choices: [u32], coarse: Option<FillPlaces>, coarse_width: u64, seed: u64) -> FillPlaces needs { std.tasks.Tasks } {
+    let out = FillPlaces { from: Vec.filled(wanted.len(), NO_PLACE), cost: Vec.filled(wanted.len(), 0.0), is_new: Vec.filled(wanted.len(), true) }
+    std.tasks.par_for_chunks_mut<u32>(mut out.from.view_of_mut(), width) { y, mut line =>
+        for x in 0..line.len() {
+            let i = y * width + x
+            if !wanted[i] { continue }
+            line[x] = choices[stirred(seed + i + 1) % choices.len()]
+            let .Some(known) = coarse else { continue }
+            let from = known.from[y / 2 * coarse_width + x / 2]
+            if from == NO_PLACE { continue }
+            let place = (from.to_u64() / coarse_width * 2 + y % 2) * width + from.to_u64() % coarse_width * 2 + x % 2
+            if place < usable.len() && usable[place] { line[x] = place.to_u32() }
+        }
     }
     out
 }
@@ -228,8 +234,9 @@ priv fn FillLevel.difference_at_side(level: FillLevel, target: u64, from: u64) -
 }
 
 /// Looks for better places: those next to where the neighbors copy from, and random ones closer and
-/// closer to the best so far.
-priv fn FillLevel.improve(level: FillLevel, places: FillPlaces, usable: [bool], choices: [u32], seed: u64) -> FillPlaces needs { std.tasks.Tasks } {
+/// closer to the best so far. If the pixels didn't change since the last time, a neighbor that didn't
+/// change either has nothing better to offer than it had then.
+fn FillLevel.improve(level: FillLevel, places: FillPlaces, has_new_pixels: bool, usable: [bool], choices: [u32], seed: u64) -> FillPlaces needs { std.tasks.Tasks } {
     let (width, height) = (level.width.to_i64(), level.height.to_i64())
     let lines = std.tasks.par_map_dynamic([y for y in 0..level.height], 4) { row =>
         let line: Vec<(u32, f32)> = Vec.with_capacity(level.width)
@@ -237,12 +244,13 @@ priv fn FillLevel.improve(level: FillLevel, places: FillPlaces, usable: [bool], 
             let target = row * level.width + column
             let best = places.from[target]
             if best == NO_PLACE { line.push((best, 0.0)); continue }
-            let cost = level.difference(target, best.to_u64(), std.f32.MAX)
+            let cost = if has_new_pixels { level.difference(target, best.to_u64(), std.f32.MAX) } else { places.cost[target] }
             for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-4, 0), (4, 0), (0, -4), (0, 4)] {
                 let (x, y) = (column.to_i64() + dx, row.to_i64() + dy)
                 if x < 0 || y < 0 || x >= width || y >= height { continue }
-                let other = places.from[(y * width + x).to_u64()]
-                if other == NO_PLACE { continue }
+                let beside = (y * width + x).to_u64()
+                let other = places.from[beside]
+                if other == NO_PLACE || (!has_new_pixels && !places.is_new[beside]) { continue }
                 let place = other.to_i64() - dy * width - dx
                 if place < 0 || place >= width * height || place == best.to_i64() || !usable[place.to_u64()] { continue }
                 let found = level.difference(target, place.to_u64(), cost)
@@ -266,8 +274,14 @@ priv fn FillLevel.improve(level: FillLevel, places: FillPlaces, usable: [bool], 
         }
         line
     }
-    let out = FillPlaces { from: Vec.with_capacity(places.from.len()), cost: Vec.with_capacity(places.from.len()) }
-    for line in lines { for (from, cost) in line { out.from.push(from); out.cost.push(cost) } }
+    let out = FillPlaces { from: Vec.with_capacity(places.from.len()), cost: Vec.with_capacity(places.from.len()), is_new: Vec.with_capacity(places.from.len()) }
+    for line in lines {
+        for (from, cost) in line {
+            out.is_new.push(from != places.from[out.from.len()])
+            out.from.push(from)
+            out.cost.push(cost)
+        }
+    }
     out
 }
 

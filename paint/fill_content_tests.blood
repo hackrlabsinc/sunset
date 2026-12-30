@@ -89,3 +89,26 @@ test "a large hole gets the same texture as what is around it" {
         assert new > old * 0.75 && new < old * 1.25
     }
 }
+
+test "looking for better patches finds the same whether or not it asks neighbors that stayed" {
+    provide { std.tasks.PoolTasks } {
+        let (width, height) = (60u64, 50u64)
+        let pixels: Vec<f32> = Vec.from_fn(width * height * 4) { i => ((i * 7919 + i / 4 * 31 + i / 240 * 57) % 97).to_f32() / 97.0 }
+        let is_hole = Vec.from_fn(width * height) { i => i % width >= 20 && i % width < 42 && i / width >= 15 && i / width < 36 }
+        let wanted = Vec.from_fn(is_hole.len()) { i => i % width >= 17 && i % width < 45 && i / width >= 12 && i / width < 39 }
+        let usable = Vec.from_fn(is_hole.len()) { i => !wanted[i] && i % width >= 3 && i % width < width - 3 && i / width >= 3 && i / width < height - 3 }
+        let choices = [i.to_u32() for i in 0..usable.len() if usable[i]]
+        let level = FillLevel.of(width, height, move pixels, move is_hole)
+        let quick = level.improve(start_places(wanted, width, usable, choices, .None, 1, 5), true, usable, choices, 1)
+        let full = level.improve(start_places(wanted, width, usable, choices, .None, 1, 5), true, usable, choices, 1)
+        let stayed: u64 = 0
+        for pass in 2..7u64 {
+            quick = level.improve(quick, false, usable, choices, pass)
+            full = level.improve(full, true, usable, choices, pass)
+            assert quick.from == full.from
+            assert quick.cost == full.cost
+            for i in 0..wanted.len() { if wanted[i] && !quick.is_new[i] { stayed += 1 } }
+        }
+        assert stayed > 100
+    }
+}
