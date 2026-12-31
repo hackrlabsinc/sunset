@@ -46,8 +46,13 @@ pub fn Document.adjust_marks(mut d: Document, name: str, tag: u64, ids: [u64], c
 /// Marks everything that some nodes draw on.
 priv fn Document.damage_all(mut d: Document, ids: [u64]) needs { std.tasks.Tasks } {
     let doc = d
-    let reaches = std.tasks.par_map_dynamic(ids, NODES) { id => doc.reach(id) }
-    for reach in reaches { d.damage.add(reach) }
+    let starts: Vec<u64> = [k * NODES for k in 0..(ids.len() + NODES - 1) / NODES]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let part = Damage {}
+        for id in ids[from..std.num.min(from + NODES, ids.len())] { part.add(doc.reach(id)) }
+        part
+    }
+    for part in parts { d.damage.join(part) }
 }
 
 /// Whether the next change with `tag` joins the last step.

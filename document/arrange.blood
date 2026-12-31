@@ -51,6 +51,7 @@ priv fn Document.transform_shapes_again(mut d: Document, kept: u64, ids: [u64], 
     if start != kept || before != ids || step.changes.len() != count || count <= kept { return false }
     let originals = step.changes.view_of()[kept..step.changes.len()]
     for change in originals { if !(change is .Content { content, .. } && content is .Shape(_)) { return false } }
+    if d.places_at_top(originals) is .Some(places) { d.transform_in_place(kept, places, m, scales_strokes); return true }
     let doc = d
     let made = std.tasks.par_map_dynamic(originals, SHAPES) { change =>
         let .Content { id, content } = change else { return (0u64, Option<Content>.None, Option<shape.Bounds>.None) }
@@ -73,6 +74,53 @@ priv fn Document.transform_shapes_again(mut d: Document, kept: u64, ids: [u64], 
     let reaches = std.tasks.par_map_dynamic(moved, SHAPES) { id => doc.reach(id) }
     for reach in reaches { d.damage.add(reach) }
     true
+}
+
+/// For each node at the top level, which change is for it, or `NO_CHANGE`. None if some are in groups.
+priv fn Document.places_at_top(d: Document, changes: [Change]) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.filled(d.nodes.len(), NO_CHANGE)
+    for k in 0..changes.len() {
+        let .Content { id, .. } = changes[k] else { return .None }
+        let place = d.known_place(id)?
+        if place.parent != 0 { return .None }
+        out[place.index] = k
+    }
+    .Some(move out)
+}
+
+priv const NO_CHANGE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Transforms shapes from how the open step has them, where `places` counts from the change `kept` on.
+/// Contents are large, so with thousands of shapes
+/// it takes a while to move them from a worker to their nodes, and to free the old ones.
+priv fn Document.transform_in_place(mut d: Document, kept: u64, places: [u64], m: shape.Matrix, scales_strokes: bool) needs { std.tasks.Tasks } {
+    d.damage_places(places)
+    d.turn += 1
+    let turn = d.turn
+    let .Some(step) = move std.mem.take(mut d.history.open) else { return }
+    std.tasks.par_for_chunks_mut(mut d.nodes, SHAPES) { part, mut nodes =>
+        for i in 0..nodes.len() {
+            let k = places[part * SHAPES + i]
+            if k == NO_CHANGE { continue }
+            if step.changes[kept + k] is .Content { content, .. } && content is .Shape(drawing) { nodes[i].content = .Shape(drawing.transformed(m, scales_strokes)) }
+            nodes[i].revision = turn
+        }
+    }
+    d.history.open = .Some(move step)
+    for i in 0..places.len() { if places[i] != NO_CHANGE { d.touched.push(Touch { id: d.nodes[i].id, layer: .Content, key: .None }) } }
+    d.damage_places(places)
+}
+
+/// Marks everything that the nodes with a change draw on.
+priv fn Document.damage_places(mut d: Document, places: [u64]) needs { std.tasks.Tasks } {
+    let nodes = d.nodes.view_of()
+    let starts: Vec<u64> = [k * SHAPES for k in 0..(places.len() + SHAPES - 1) / SHAPES]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let part = Damage {}
+        for i in from..std.num.min(from + SHAPES, places.len()) { if places[i] != NO_CHANGE { part.add(nodes[i].reach()) } }
+        part
+    }
+    for part in parts { d.damage.join(part) }
 }
 
 /// So many shapes are changed by one task.

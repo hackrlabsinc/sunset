@@ -29,7 +29,7 @@ pub struct Document {
 
 /// The group that a node is in, or 0, and its place there.
 @derive(Copy)
-priv struct Place { parent: u64, index: u64 }
+struct Place { parent: u64, index: u64 }
 
 /// A page of a document. Each can be exported by itself.
 @derive(Eq, Show, std.Json)
@@ -192,7 +192,7 @@ fn Document.nodes_in(d: Document, parent: u64) -> Option<[Node]> {
 
 /// Where a node is, if it is still in the group that it was in the last time. It looks around its old
 /// place, as others can come and go before it.
-priv fn Document.known_place(d: Document, id: u64) -> Option<Place> {
+fn Document.known_place(d: Document, id: u64) -> Option<Place> {
     let .Some(Place { parent, index }) = d.places.get_cloned(id) else { return .None }
     let nodes = d.nodes_in(parent)?
     if index < nodes.len() && nodes[index].id == id { return .Some(Place { parent, index }) }
@@ -309,6 +309,11 @@ pub fn Damage.add(mut damage: Damage, bounds: Option<shape.Bounds>) {
         .Some(b) => damage.area = damage.area.with(paint.Area.of_bounds(b.grown(1.0)))
         .None => damage.is_all = true
     }
+}
+
+fn Damage.join(mut damage: Damage, other: Damage) {
+    damage.area = damage.area.with(other.area)
+    if other.is_all { damage.is_all = true }
 }
 
 /// Everything that a node draws on, with the effects of the groups around it. None if that is
