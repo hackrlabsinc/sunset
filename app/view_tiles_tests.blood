@@ -91,3 +91,28 @@ test "the window shows the document as it is after any change" (seed: u64) {
         }
     }
 }
+
+test "tiles that are drawn in strips show the same filters as whole ones" {
+    let window = ui.Window.headless(.Dark)
+    provide { ui.WindowHost, bloodyui.GpuHost, graphics.Native, lettering.Native, std.tasks.PoolTasks } {
+        let picture = paint.Picture.filled(paint.Area { width: 1500, height: 1100 }, paint.WHITE)
+        for i in 0..picture.area.pixels() { for k in 0..3u64 { picture.pixels[i * 4 + k] = paint.chance((i % 1500 / 3).to_i64(), (i / 1500 / 5 + k * 1000).to_i64()) } }
+        for filter in [paint.Filter.Median { radius: 9.0 }, .GaussianBlur { radius: 14.0 }, .UnsharpMask { amount: 150.0, radius: 6.0, threshold: 0.0 }] {
+            let tab = Tab { key: 1, document: document.Document.new(1500, 1100) }
+            tab.document.begin("Layer")
+            tab.document.change(.Insert { parent: 0, index: 0, node: document.Node { id: 1, content: .Pixels(document.Pixels { tiles: paint.Tiles.of(picture) }), props: document.Props { filters: [document.LiveFilter { filter: filter.clone() }] } } })
+            tab.document.commit()
+            let none: Vec<document.GpuView> = []
+            let part = ui.Rect { x: 0.0, y: 0.0, w: 1500.0, h: 1100.0 }
+            while tab.prepare_part(1.0, part, mut none, mut window) {}
+            let paper = document.Paper { canvas: tab.document.area(), right: 1500.0, bottom: 1100.0, has_boards: false }
+            for key in wanted_tiles(1.0, part) {
+                let whole = draw_part(tab.cache, tab.document, tile_area(key), 1.0, paper)
+                let most: i64 = 0
+                assert(tab.tiles.shown.get_view(key) is .Some(tile) && tile.pixels.len() == whole.len())
+                if tab.tiles.shown.get_view(key) is .Some(tile) { for i in 0..whole.len() { most = std.num.max(most, std.i64.abs(tile.pixels[i].to_i64() - whole[i].to_i64())) } }
+                assert most <= 1
+            }
+        }
+    }
+}

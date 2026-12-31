@@ -94,10 +94,11 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
         missing = move rest
     }
     missing = [tab.tiles.for_cpu(part) for part in missing]
+    let least: u64 = if tab.cache.reads_around { LEAST_TILES } else { 1 }
     let at: u64 = 0
     while at < missing.len() && (at == 0 || std.perf.now_ns() - started < BUDGET) {
         let batch_start = std.perf.now_ns()
-        let end = tab.tiles.batch_end(missing, at, BUDGET - std.num.min(batch_start - started, BUDGET))
+        let end = tab.tiles.batch_end(missing, at, least, BUDGET - std.num.min(batch_start - started, BUDGET))
         let batch = missing.view_of()[at..end]
         let drawn = draw_parts(tab.cache, tab.document, batch, ratio, paper)
         tab.tiles.put(batch, move drawn, ratio, mut window)
@@ -141,13 +142,18 @@ priv const BATCH: u64 = 16
 /// Rows that are drawn at once. Small pictures stay in the cache of a processor, and their memory is
 /// used again.
 priv const ROWS: u64 = 64
+/// The same where something needs what is around its pixels, as each piece also reads that.
+priv const WIDE_ROWS: u64 = 128
+/// Tiles in a batch at least, where something does. Fewer would leave most threads waiting, and then
+/// `cost` would never tell that more fit in a frame.
+priv const LEAST_TILES: u64 = 4
 
-/// Where the next batch ends, so that it takes about `left` nanoseconds.
-priv fn ViewTiles.batch_end(t: ViewTiles, missing: [StalePart], from: u64, left: u64) -> u64 {
+/// Where the next batch ends, so that it takes about `left` nanoseconds, or has `least` parts.
+priv fn ViewTiles.batch_end(t: ViewTiles, missing: [StalePart], from: u64, least: u64, left: u64) -> u64 {
     let (end, sum): (u64, f64) = (from, 0.0)
     while end < missing.len() {
         sum += missing[end].area.pixels().to_f64() * t.cost
-        if end > from && sum > left.to_f64() { break }
+        if end >= from + least && sum > left.to_f64() { break }
         end += 1
     }
     end
@@ -161,8 +167,7 @@ priv fn ViewTiles.note_cost(mut t: ViewTiles, parts: [StalePart], ns: u64) {
 
 /// The pixels of each part, for the screen.
 priv fn draw_parts(cache: document.Cache, d: document.Document, parts: [StalePart], ratio: f64, paper: document.Paper) -> Vec<DrawnPart> needs { std.tasks.Tasks } {
-    // Blurs need what is around them, so small pieces would do most of their work again.
-    let rows = if cache.reads_around { TILE.to_u64() } else { ROWS }
+    let rows = if cache.reads_around { WIDE_ROWS } else { ROWS }
     let pieces: Vec<StalePart> = []
     for part in parts {
         let y = part.area.y
