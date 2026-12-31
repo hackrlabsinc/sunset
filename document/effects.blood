@@ -122,7 +122,7 @@ fn shadow_offset(angle: f32, distance: f32) -> shape.Point {
 }
 
 priv fn moved_mask(m: paint.Mask, by: shape.Point, outside: f32) -> paint.Mask {
-    m.transformed(shape.Matrix.moving(by.times(-1.0)), m.area, outside)
+    m.moved(by.x, by.y, outside)
 }
 
 /// Sizes are where an effect ends. A blur with half of that reaches about as far.

@@ -254,6 +254,38 @@ pub fn Mask.transformed(m: Mask, back: shape.Matrix, area: Area, outside: f32) -
     out
 }
 
+/// The mask moved by `x` and `y`, with the same area and `outside` around what it had. All pixels lie
+/// the same way between those that they come from, so a row at a time does what `transformed` does.
+pub fn Mask.moved(m: Mask, x: f64, y: f64, outside: f32) -> Mask {
+    let out = Mask.filled(m.area, 0.0)
+    if m.area.is_empty() { return move out }
+    let (left, top) = (std.f64.floor(-x), std.f64.floor(-y))
+    let (tx, ty) = ((-x - left).to_f32(), (-y - top).to_f32())
+    let (a, b, c, d) = ((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty)
+    let width = m.area.width
+    // One more pixel than a row has, as each one mixes two.
+    let (above, below): (Vec<f32>, Vec<f32>) = (Vec.filled(width + 1, 0.0), Vec.filled(width + 1, 0.0))
+    m.read_row(left.to_i64(), top.to_i64(), outside, mut below.view_of_mut())
+    for row in 0..m.area.height {
+        std.mem.swap(mut above, mut below)
+        m.read_row(left.to_i64(), top.to_i64() + row.to_i64() + 1, outside, mut below.view_of_mut())
+        let to = out.values.slice_mut(row * width, (row + 1) * width)
+        for i in 0..to.len() { to[i] = a * above[i] + b * above[i + 1] + c * below[i] + d * below[i + 1] }
+    }
+    out
+}
+
+/// Reads a part of a row, where the first pixel of the mask is at 0, 0.
+priv fn Mask.read_row(m: Mask, left: i64, row: i64, outside: f32, mut to: [f32]) {
+    for value in mut to { value = outside }
+    let (width, count) = (m.area.width.to_i64(), to.len().to_i64())
+    if row < 0 || row >= m.area.height.to_i64() { return }
+    let (from, end) = (std.num.max(left, 0), std.num.min(left + count, width))
+    if from >= end { return }
+    let start = (row * width + from).to_u64()
+    copy_values(m.values.view_of()[start..start + (end - from).to_u64()], mut to[(from - left).to_u64()..(end - left).to_u64()])
+}
+
 /// The area that a transform moves `area` to.
 pub fn Area.transformed(a: Area, m: shape.Matrix) -> Area {
     if a.is_empty() { return a }

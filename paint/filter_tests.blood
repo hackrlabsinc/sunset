@@ -197,3 +197,15 @@ test "filters read no further than their reach, wherever a part lies in the pict
         }
     }
 }
+
+test "a moved mask is the same as a transformed one" {
+    let m = Mask.filled(Area { x: -3, y: 5, width: 9, height: 7 }, 0.0)
+    for i in 0..m.values.len() { m.values[i] = (i * 37 % 64).to_f32() / 63.0 }
+    for (x, y) in [(0.0f64, 0.0f64), (2.0, -1.0), (0.25, 0.7), (-3.4, 2.6), (20.0, 1.5), (-0.1, -30.0), (8.9, 6.9)] {
+        for outside in [0.0f32, 1.0] {
+            let (one, two) = (m.moved(x, y, outside), m.transformed(shape.Matrix.moving(shape.at(-x, -y)), m.area, outside))
+            for i in 0..one.values.len() { assert std.f32.abs(one.values[i] - two.values[i]) < 0.00001 }
+        }
+    }
+    assert Mask.filled(Area {}, 0.0).moved(1.0, 1.0, 0.0).values.is_empty()
+}
