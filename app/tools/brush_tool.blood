@@ -58,7 +58,7 @@ fn App.press_brush(mut app: App, touch: Touch, mut cmds: ui.Cmds<Msg>) -> Drag n
         .Smudge => .Smear(paint.SmearStroke.start(brush, .Smudge { strength: app.tools.options.strength, paint: .None }, pen, x, y, seed))
         .Mixer => .Smear(paint.SmearStroke.start(brush, .Mixer(paint.MixerBrush { color: app.colors.front, ..app.tools.options.mixer }), pen, x, y, seed))
         _ => {
-            let keeps_alpha = if app.tabs[i].document.find(node) is .Some(target) { target.props.locks_alpha } else { false }
+            let keeps_alpha = app.tabs[i].locks_alpha(node)
             let ink: paint.Ink = match tool {
                 .Eraser => .Erase
                 .Blur => .Touch(.Blur { radius: app.tools.options.blur })
@@ -184,6 +184,9 @@ priv fn App.line_mask(app: App, points: [shape.Point], area: paint.Area) -> pain
     out
 }
 
+/// Whether transparent parts of a layer stay as they are.
+fn Tab.locks_alpha(tab: Tab, id: u64) -> bool { tab.document.find(id) is .Some(node) && node.props.locks_alpha }
+
 /// What the pixels of a layer look like in an area of the document.
 fn Tab.layer_picture(tab: Tab, id: u64, area: paint.Area) -> paint.Picture needs { std.tasks.Tasks } {
     let .Some(node) = tab.document.find(id) else { return paint.Picture.clear(area) }
@@ -203,18 +206,22 @@ fn App.release_spot(mut app: App, points: [shape.Point], mut cmds: ui.Cmds<Msg>)
     if hole.is_empty() { return }
     // There is nothing to copy outside of the document.
     let mask = app.line_mask(points, paint.content_area(hole, app.tools.brush.size.to_u64()).common(all))
-    app.tabs[i].replace_content("Spot healing", id, mask, hole, app.tools.turn)
+    app.tabs[i].replace_content("Spot healing", id, mask, hole, true, app.tools.turn)
 }
 
-/// Fills what a mask covers in a layer from around it. All of that is in `hole`.
-priv fn Tab.replace_content(mut tab: Tab, name: str, id: u64, mask: paint.Mask, hole: paint.Area, seed: u64) needs { std.tasks.Tasks } {
+/// Fills what a mask covers in a layer from around it. All of that is in `hole`. With `keeps_shape`, the
+/// layer stays empty where it was, and otherwise it goes on there.
+fn Tab.replace_content(mut tab: Tab, name: str, id: u64, mask: paint.Mask, hole: paint.Area, keeps_shape: bool, seed: u64) needs { std.tasks.Tasks } {
     let picture = tab.layer_picture(id, mask.area)
-    let result = paint.fill_content(move picture, mask, .None, seed)
+    // Most layers have nothing transparent there.
+    let old: Option<paint.Picture> = if keeps_shape && !picture.is_opaque_in(hole) { .Some(picture.part(hole)) } else { .None }
+    let usable = picture.used_part(mask)
+    let result = (match usable { .Some(m) => paint.fill_content(move picture, mask, .Some(m), seed), .None => paint.fill_content(move picture, mask, .None, seed) }).part(hole)
+    if old is .Some(before) { result.limit_alpha(before) }
     tab.document.begin(name)
     tab.document.edit_tiles(id, .Content, hole) { mut tiles, x, y, mut journal =>
-        let moved = result.part(hole)
-        moved.area = hole.moved(-x, -y)
-        tiles.write_wide(moved, mut journal)
+        result.area = hole.moved(-x, -y)
+        tiles.write_wide(result, mut journal)
     }
     tab.document.commit()
 }
@@ -230,7 +237,7 @@ fn App.fill_from_around(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.tasks.
         (tiles.read_mask(paint.content_area(hole, std.num.max(hole.width, hole.height)).common(all)), hole)
     } else { return app.tell(.Neutral, "Select what to fill first", mut cmds) }
     app.tools.turn += 1
-    app.tabs[i].replace_content("Fill from surroundings", id, mask, hole, app.tools.turn)
+    app.tabs[i].replace_content("Fill from surroundings", id, mask, hole, app.tabs[i].locks_alpha(id), app.tools.turn)
 }
 
 /// The selection, or everything without one.

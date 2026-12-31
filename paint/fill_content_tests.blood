@@ -97,7 +97,7 @@ test "looking for better patches finds the same whether or not it asks neighbors
         let is_hole = Vec.from_fn(width * height) { i => i % width >= 20 && i % width < 42 && i / width >= 15 && i / width < 36 }
         let wanted = Vec.from_fn(is_hole.len()) { i => i % width >= 17 && i % width < 45 && i / width >= 12 && i / width < 39 }
         let usable = Vec.from_fn(is_hole.len()) { i => !wanted[i] && i % width >= 3 && i % width < width - 3 && i / width >= 3 && i / width < height - 3 }
-        let level = FillLevel.of(width, height, move pixels, move is_hole)
+        let level = FillLevel.of(width, height, move pixels, move is_hole, [])
         let quick = start_places(MarkedPixels.of(wanted, width), width, usable, .None, 1, 5)
         level.improve(mut quick, true, usable, EVERYWHERE, 1)
         let full = start_places(MarkedPixels.of(wanted, width), width, usable, .None, 1, 5)
@@ -119,7 +119,7 @@ test "comparing patches only stops early for those that are worse" {
 
 fn check_comparing() needs { std.tasks.Tasks } {
     let (width, height) = (40u64, 30u64)
-    let level = FillLevel.of(width, height, Vec.from_fn(width * height * 4) { i => ((i * 7919 + i / 4 * 31) % 97).to_f32() / 97.0 }, Vec.from_fn(width * height) { i => i % width >= 8 && i % width < 30 && i / width >= 6 && i / width < 24 })
+    let level = FillLevel.of(width, height, Vec.from_fn(width * height * 4) { i => ((i * 7919 + i / 4 * 31) % 97).to_f32() / 97.0 }, Vec.from_fn(width * height) { i => i % width >= 8 && i % width < 30 && i / width >= 6 && i / width < 24 }, [])
     // The first one is deep in the hole, where little is trusted.
     for target in [15 * width + 19, 8 * width + 9, 4 * width + 5] {
         let weight = level.trust_around(target)
@@ -151,7 +151,7 @@ test "every pixel that patches near a hole are compared by is trusted" {
         // A slanted line, which goes over the side.
         let is_hole = Vec.from_fn(width * height) { i => let (x, y) = (i % width, i / width); x + 12 >= y * 2 && x < y * 2 }
         let near = near_marked(is_hole, width)
-        let level = FillLevel.of(width, height, Vec.filled(width * height * 4, 0.5), is_hole.clone())
+        let level = FillLevel.of(width, height, Vec.filled(width * height * 4, 0.5), is_hole.clone(), [])
         for i in 0..near.len() {
             if !near[i] { continue }
             for y in (i / width).saturating_sub(3)..std.num.min(i / width + 4, height) {
@@ -169,5 +169,76 @@ test "a spot in the corner of a picture is filled" {
         let hole = block(p.area, Area { width: 30, height: 25 })
         let (largest, _) = gaps(fill_content(spoiled(p, hole), hole, .None, 1), p, hole)
         assert largest < 0.001
+    }
+}
+
+/// Stripes in a part of a picture, and nothing around that.
+fn striped(area: Area, layer: Area, side: i64) -> Picture {
+    let p = Picture.clear(area)
+    for y in layer.y..layer.bottom() {
+        for x in layer.x..layer.right() {
+            let i = area.index(x, y) * 4
+            for k in 0..3u64 { p.pixels[i + k] = if (x / side) % 2 == 0 { 0.25 } else { 0.85 } }
+            p.pixels[i + 3] = 1.0
+        }
+    }
+    p
+}
+
+test "a hole at the side of a small layer gets nothing of what is empty" {
+    provide { std.tasks.PoolTasks } {
+        let (area, layer) = (Area { width: 200, height: 150 }, Area { x: 60, y: 40, width: 140, height: 110 })
+        let p = striped(area, layer, 7)
+        // One is next to the side, and the other goes over a corner.
+        for (where_in, at) in [(Area { x: 61, y: 70, width: 26, height: 26 }, "side"), (Area { x: 44, y: 24, width: 40, height: 40 }, "corner")] {
+            let hole = block(area, where_in)
+            let before = spoiled(p, hole)
+            let solid = p.used_part(hole)
+            assert(solid is .Some(_))
+            if solid is .Some(usable) {
+                let filled = fill_content(before.clone(), hole, .Some(usable), 5)
+                let (wrong, count) = (0u64, 0u64)
+                for y in where_in.y..where_in.bottom() {
+                    for x in where_in.x..where_in.right() {
+                        let c = filled.at(x, y)
+                        if c[3] < 0.99 { std.test.fail_msg("$at: alpha ${c[3]} at $x $y") }
+                        count += 1
+                        // Both colors of the stripes, but no red, black or a mix with nothing.
+                        if c[0] < 0.2 || c[0] > 0.9 || std.f32.abs(c[0] - c[1]) > 0.02 { wrong += 1 }
+                    }
+                }
+                assert wrong * 50 < count
+                // What isn't in the hole stays.
+                assert filled.at(30, 100) == [0.0; 4] && filled.at(150, 100) == p.at(150, 100)
+            }
+        }
+    }
+}
+
+test "only what is empty around a layer can't be copied" {
+    provide { std.tasks.PoolTasks } {
+        let area = Area { width: 60, height: 50 }
+        let hole = block(area, Area { x: 20, y: 20, width: 10, height: 10 })
+        assert(Picture.filled(area, WHITE).used_part(hole) is .None)
+        assert(Picture.filled(area, Color { r: 1.0, a: 0.05 }).used_part(hole) is .None)
+        assert(Picture.clear(area).used_part(hole) is .None)
+        // Something that was cut out before gets filled from all around it.
+        let cut = Picture.filled(area, WHITE)
+        for y in 20i64..30 { for x in 20i64..30 { for k in 0..4u64 { cut.pixels[area.index(x, y) * 4 + k] = 0.0 } } }
+        assert(cut.used_part(hole) is .None)
+        assert is_almost(fill_content(cut, hole, .None, 1).at(25, 25)[3], 1.0, 0.001)
+        // The outermost pixels of a layer are left out, and nothing further in.
+        let layer = striped(area, Area { x: 10, y: 5, width: 40, height: 40 }, 7).used_part(hole) ?? Mask.filled(area, 1.0)
+        assert layer.at(9, 25) == 0.0 && layer.at(10, 25) == 0.0 && layer.at(11, 25) == 1.0 && layer.at(48, 43) == 1.0 && layer.at(49, 43) == 0.0
+    }
+}
+
+test "a hole with too little around it to copy takes the colors of the layer" {
+    provide { std.tasks.PoolTasks } {
+        let p = striped(Area { width: 60, height: 50 }, Area { x: 28, y: 22, width: 5, height: 5 }, 100)
+        let hole = block(p.area, Area { x: 29, y: 23, width: 12, height: 3 })
+        let usable = p.used_part(hole) ?? Mask.filled(p.area, 1.0)
+        let c = fill_content(p.clone(), hole, .Some(usable), 1).at(38, 24)
+        assert is_almost(c[0], 0.25, 0.01) && is_almost(c[3], 1.0, 0.01)
     }
 }

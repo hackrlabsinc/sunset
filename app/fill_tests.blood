@@ -1,0 +1,38 @@
+/// Spots and fills on a layer that is smaller than the document.
+namespace sunset
+
+/// A gray layer from (60, 40) on, with nothing around it.
+priv fn small_layer() -> Tab needs { std.tasks.Tasks } {
+    let picture = paint.Picture.filled(paint.Area { x: 60, y: 40, width: 200, height: 160 }, paint.Color { r: 0.5, g: 0.5, b: 0.5 })
+    let tab = Tab { key: 1, document: document.Document.new(300, 220) }
+    tab.document.begin("Layer")
+    tab.document.change(.Insert { parent: 0, index: 0, node: document.Node { id: 1, content: .Pixels(document.Pixels { tiles: paint.Tiles.of(picture) }) } })
+    tab.document.commit()
+    tab
+}
+
+priv fn hole_over(area: paint.Area, all: paint.Area) -> paint.Mask {
+    let out = paint.Mask.filled(all, 0.0)
+    for y in area.y..area.bottom() { for x in area.x..area.right() { out.values[all.index(x, y)] = 1.0 } }
+    out
+}
+
+test "a spot over the side of a layer leaves it as large as it was, and a fill goes on" {
+    provide { std.tasks.PoolTasks } {
+        let all = paint.Area { width: 300, height: 220 }
+        for (hole, is_spot) in [(paint.Area { x: 45, y: 80, width: 40, height: 30 }, true), (paint.Area { x: 45, y: 80, width: 40, height: 30 }, false), (paint.Area { x: 61, y: 41, width: 24, height: 24 }, true)] {
+            let tab = small_layer()
+            tab.replace_content("Fill", 1, hole_over(hole, all), hole, is_spot, 1)
+            let after = tab.layer_picture(1, all)
+            for y in hole.y..hole.bottom() {
+                for x in hole.x..hole.right() {
+                    let is_empty = is_spot && x < 60
+                    let c = after.at(x, y)
+                    let wanted: [f32; 4] = if is_empty { [0.0; 4] } else { [0.5, 0.5, 0.5, 1.0] }
+                    for k in 0..4u64 { if std.f32.abs(c[k] - wanted[k]) > 0.01 { std.test.fail_msg("$x $y in $hole: ${c[0]} with alpha ${c[3]}") } }
+                }
+            }
+            assert after.at(50, 60) == [0.0; 4]
+        }
+    }
+}

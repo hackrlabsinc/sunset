@@ -14,6 +14,9 @@ struct FillLevel {
     height: u64
     pixels: Vec<f32>
     is_hole: Vec<bool>
+    /// Pixels outside of the hole that nobody may look at, such as those around a small layer. Empty if
+    /// there are none.
+    is_missing: Vec<bool>
     hole: MarkedPixels
     /// How much the four numbers of a pixel count when patches are compared. Pixels in the middle
     /// of the hole are only guesses at first. It is 0 far from the hole, where nobody asks.
@@ -46,7 +49,8 @@ pub fn content_area(hole: Area, thickness: u64) -> Area { hole.grown(std.num.cla
 priv const LEAST_COVER: f32 = 0.002
 
 /// Fills what `hole` covers with what is around it in `p`, which has the same area. Pixels where
-/// `usable` is 0 aren't copied from. The same seed gives the same result.
+/// `usable` is 0 aren't copied from, and don't tell what fits next to them either. The same seed gives
+/// the same result.
 ///
 /// Most pixels are far from a thin hole. Large arrays start with zeros, which take no time or memory until
 /// something else is written, and only pixels close to the hole get something else.
@@ -62,7 +66,9 @@ pub fn fill_content(move p: Picture, hole: Mask, usable: Option<view Mask>, seed
             out[i] = !is_hole[at] && if usable is .Some(m) { m.values[at] >= 0.5 } else { true }
         }
     }
-    let levels: Vec<FillLevel> = [FillLevel.of(area.width, area.height, move p.pixels, move is_hole)]
+    let is_missing: Vec<bool> = if usable is .Some(_) { [!is_hole[i] && !is_known[i] for i in 0..is_hole.len()] } else { [] }
+    if !is_missing.contains(true) { is_missing = [] }
+    let levels: Vec<FillLevel> = [FillLevel.of(area.width, area.height, move p.pixels, move is_hole, move is_missing)]
     let old = [std.simd.f32x4.load_slice(levels[0].pixels, i.to_u64() * 4) for i in levels[0].hole.places]
     let known: Vec<Vec<bool>> = [move is_known]
     while std.num.min(levels[levels.len() - 1].width, levels[levels.len() - 1].height) > 32 {
@@ -77,7 +83,74 @@ pub fn fill_content(move p: Picture, hole: Mask, usable: Option<view Mask>, seed
         let new = if is_filled { std.simd.f32x4.load_slice(out.pixels, i * 4) } else { old[k] }
         std.simd.f32x4.store_slice(old[k] + (new - old[k]) * std.simd.f32x4.splat(hole.values[i]), mut out.pixels, i * 4)
     }
-    if is_filled { out } else { fill_smoothly(move out, hole) }
+    if is_filled { return out }
+    if levels[0].is_missing.is_empty() { return fill_smoothly(move out, hole) }
+    // What is missing gets a color too, so that the hole doesn't take that of nothing.
+    let unknown = levels[0].unknown()
+    unknown.area = area
+    let smooth = fill_smoothly(out.clone(), unknown)
+    out.mix(smooth, 1.0, .Some(hole))
+    out
+}
+
+/// The hole and what is missing around it.
+priv fn FillLevel.unknown(level: FillLevel) -> Mask {
+    let out = Mask.filled(Area { width: level.width, height: level.height }, 0.0)
+    for i in 0..out.values.len() { if level.is_hole[i] || level.misses(i) { out.values[i] = 1.0 } }
+    out
+}
+
+@inline(always)
+priv fn FillLevel.misses(level: FillLevel, i: u64) -> bool { !level.is_missing.is_empty() && level.is_missing[i] }
+
+/// Where a layer is, for `usable` of `fill_content`, or none if it is everywhere or nowhere outside of the
+/// hole. Pixels next to empty ones are left out too, as the soft edge of a layer isn't something to copy.
+pub fn Picture.used_part(p: Picture, hole: Mask) -> Option<Mask> needs { std.tasks.Tasks } {
+    let (width, count) = (p.area.width, p.area.pixels())
+    // Most layers are as large as the document.
+    let gaps = std.tasks.par_map_dynamic(part_starts(count), 16) { start =>
+        let has_gap = false
+        for i in start..std.num.min(start + PIXELS_AT_ONCE, count) { if p.pixels[i * 4 + 3] < 0.004 && hole.values[i] < LEAST_COVER { has_gap = true } }
+        has_gap
+    }
+    if !gaps.contains(true) { return .None }
+    let is_empty: Vec<bool> = Vec.filled(count, false)
+    std.tasks.par_for_chunks_mut<bool>(mut is_empty.view_of_mut(), PIXELS_AT_ONCE) { part, mut out =>
+        for i in 0..out.len() { let at = part * PIXELS_AT_ONCE + i; out[i] = p.pixels[at * 4 + 3] < 0.004 && hole.values[at] < LEAST_COVER }
+    }
+    let out = Mask.filled(p.area, 1.0)
+    std.tasks.par_for_chunks_mut<f32>(mut out.values.view_of_mut(), width * ROWS) { part, mut rows =>
+        for i in 0..rows.len() {
+            let (x, y) = (i % width, part * ROWS + i / width)
+            for near in y.saturating_sub(1)..std.num.min(y + 2, p.area.height) {
+                for at in near * width + x.saturating_sub(1)..near * width + std.num.min(x + 2, width) { if is_empty[at] { rows[i] = 0.0 } }
+            }
+        }
+    }
+    for i in 0..count { if out.values[i] > 0.0 && hole.values[i] < LEAST_COVER { return .Some(move out) } }
+    // A layer of a few pixels is all edge.
+    let is_any = false
+    for i in 0..count { if hole.values[i] < LEAST_COVER && !is_empty[i] { out.values[i] = 1.0; is_any = true } }
+    if is_any { .Some(move out) } else { .None }
+}
+
+/// Whether nothing in a part of the picture is transparent.
+pub fn Picture.is_opaque_in(p: Picture, area: Area) -> bool {
+    let part = area.common(p.area)
+    for y in part.y..part.bottom() {
+        let start = p.area.index(part.x, y)
+        for i in start..start + part.width { if p.pixels[i * 4 + 3] < 1.0 { return false } }
+    }
+    true
+}
+
+/// Takes alpha away where `old`, which has the same area, had less.
+pub fn Picture.limit_alpha(mut p: Picture, old: Picture) {
+    for i in 0..p.area.pixels() {
+        let (now, most) = (p.pixels[i * 4 + 3], old.pixels[i * 4 + 3])
+        if now <= most { continue }
+        for k in 0..4u64 { p.pixels[i * 4 + k] *= most / now }
+    }
 }
 
 /// Some pixels in order, and where each row starts in them.
@@ -100,17 +173,17 @@ fn MarkedPixels.of(marked: [bool], width: u64) -> MarkedPixels needs { std.tasks
 /// From how far away a pixel can be compared with one in the hole: a patch around a patch.
 priv const TRUST_REACH: u64 = 6
 
-fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Vec<bool>) -> FillLevel needs { std.tasks.Tasks } {
+fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Vec<bool>, move is_missing: Vec<bool>) -> FillLevel needs { std.tasks.Tasks } {
     let hole = MarkedPixels.of(is_hole, width)
     let trust: Vec<f32> = Vec.filled(is_hole.len() * 4, 0.0)
     // Goes inwards from the rim, a ring at a time.
     let queue: Vec<u64> = []
     for at in hole.places {
         let i = at.to_u64()
-        if !touches_known(is_hole, width, i) { continue }
+        if !touches_known(is_hole, is_missing, width, i) { continue }
         for y in (i / width).saturating_sub(TRUST_REACH)..std.num.min(i / width + TRUST_REACH + 1, height) {
             for near in y * width + (i % width).saturating_sub(TRUST_REACH)..y * width + std.num.min(i % width + TRUST_REACH + 1, width) {
-                if !is_hole[near] { for k in 0..4u64 { trust[near * 4 + k] = 1.0 } }
+                if !is_hole[near] && (is_missing.is_empty() || !is_missing[near]) { for k in 0..4u64 { trust[near * 4 + k] = 1.0 } }
             }
         }
         for k in 0..4u64 { trust[i * 4 + k] = 0.88 }
@@ -127,12 +200,18 @@ fn FillLevel.of(width: u64, height: u64, move pixels: Vec<f32>, move is_hole: Ve
             queue.push(other)
         }
     }
-    FillLevel { width, height, pixels: move pixels, is_hole: move is_hole, hole: move hole, trust: move trust }
+    // Parts of the hole can have nothing but missing pixels around them.
+    if !is_missing.is_empty() { for at in hole.places { let i = at.to_u64() * 4; if trust[i] == 0.0 { for k in 0..4u64 { trust[i + k] = 0.05 } } } }
+    FillLevel { width, height, pixels: move pixels, is_hole: move is_hole, is_missing: move is_missing, hole: move hole, trust: move trust }
 }
 
-priv fn touches_known(is_hole: [bool], width: u64, i: u64) -> bool {
-    (i % width > 0 && !is_hole[i - 1]) || (i % width + 1 < width && !is_hole[i + 1]) || (i >= width && !is_hole[i - width]) || (i + width < is_hole.len() && !is_hole[i + width])
+priv fn touches_known(is_hole: [bool], is_missing: [bool], width: u64, i: u64) -> bool {
+    (i % width > 0 && is_known_at(is_hole, is_missing, i - 1)) || (i % width + 1 < width && is_known_at(is_hole, is_missing, i + 1)) ||
+        (i >= width && is_known_at(is_hole, is_missing, i - width)) || (i + width < is_hole.len() && is_known_at(is_hole, is_missing, i + width))
 }
+
+@inline(always)
+priv fn is_known_at(is_hole: [bool], is_missing: [bool], i: u64) -> bool { !is_hole[i] && (is_missing.is_empty() || !is_missing[i]) }
 
 /// A pixel of the half size is only outside of the hole if all of its pixels are.
 priv fn FillLevel.halved(level: FillLevel) -> FillLevel needs { std.tasks.Tasks } {
@@ -144,7 +223,7 @@ priv fn FillLevel.halved(level: FillLevel) -> FillLevel needs { std.tasks.Tasks 
             let (sum, known) = (std.simd.f32x4.splat(0.0), 0.0f32)
             for y in top..std.num.min(top + 2, level.height) {
                 for from in y * level.width + left..y * level.width + std.num.min(left + 2, level.width) {
-                    if !level.is_hole[from] { sum = sum + std.simd.f32x4.load_slice(level.pixels, from * 4); known += 1.0 }
+                    if !level.is_hole[from] && !level.misses(from) { sum = sum + std.simd.f32x4.load_slice(level.pixels, from * 4); known += 1.0 }
                 }
             }
             if known > 0.0 { std.simd.f32x4.store_slice(sum / std.simd.f32x4.splat(known), mut out, i * 4) }
@@ -152,7 +231,9 @@ priv fn FillLevel.halved(level: FillLevel) -> FillLevel needs { std.tasks.Tasks 
     }
     let is_hole: Vec<bool> = Vec.filled(width * height, false)
     for at in level.hole.places { is_hole[at.to_u64() / level.width / 2 * width + at.to_u64() % level.width / 2] = true }
-    FillLevel.of(width, height, move pixels, move is_hole)
+    let is_missing: Vec<bool> = if level.is_missing.is_empty() { [] } else { Vec.filled(width * height, true) }
+    if !is_missing.is_empty() { for i in 0..level.is_missing.len() { if !level.is_missing[i] { is_missing[i / level.width / 2 * width + i % level.width / 2] = false } } }
+    FillLevel.of(width, height, move pixels, move is_hole, move is_missing)
 }
 
 priv fn halved_known(known: [bool], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
@@ -179,7 +260,7 @@ priv fn fill_levels(mut levels: Vec<FillLevel>, known: [Vec<bool>], seed: u64) -
         let (width, height) = (levels[index].width, levels[index].height)
         let is_first = coarse is .None
         if is_first {
-            let hole = Mask { area: Area { width, height }, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in levels[index].is_hole] }
+            let hole = levels[index].unknown()
             levels[index].pixels = fill_smoothly(Picture { area: hole.area, pixels: std.mem.take(mut levels[index].pixels) }, hole).pixels
         }
         let usable = middles_of(known[index], width)
