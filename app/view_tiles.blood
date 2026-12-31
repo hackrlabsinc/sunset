@@ -146,6 +146,9 @@ priv const BATCH: u64 = 16
 /// Rows that are drawn at once. Small pictures stay in the cache of a processor, and their memory is
 /// used again.
 priv const ROWS: u64 = 64
+/// With fewer parts than this, pieces have fewer rows, or most threads would have nothing to do.
+priv const FEW: u64 = 4
+priv const FEW_ROWS: u64 = 16
 /// The same where something needs what is around its pixels, as each piece also reads that.
 priv const WIDE_ROWS: u64 = 128
 /// Tiles in a batch at least, where something does. Fewer would leave most threads waiting, and then
@@ -171,7 +174,7 @@ priv fn ViewTiles.note_cost(mut t: ViewTiles, parts: [StalePart], ns: u64) {
 
 /// The pixels of each part, for the screen.
 priv fn draw_parts(cache: document.Cache, d: document.Document, parts: [StalePart], ratio: f64, paper: document.Paper) -> Vec<DrawnPart> needs { std.tasks.Tasks } {
-    let rows = if cache.reads_around { WIDE_ROWS } else { ROWS }
+    let rows = if cache.reads_around { WIDE_ROWS } else if parts.len() < FEW { FEW_ROWS } else { ROWS }
     let pieces: Vec<StalePart> = []
     for part in parts {
         let y = part.area.y
