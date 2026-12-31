@@ -93,7 +93,10 @@ pub struct Effects {
     pub outlines: Vec<Outline> = []
 }
 
-pub fn Effects.is_empty(e: Effects) -> bool { e == Effects {} || !e.is_on }
+pub fn Effects.is_empty(e: Effects) -> bool {
+    if !e.is_on { return true }
+    e.drop_shadows.is_empty() && e.inner_shadows.is_empty() && e.outer_glow is .None && e.inner_glow is .None && e.bevel is .None && e.satin is .None && e.overlays.is_empty() && e.outlines.is_empty()
+}
 
 /// How far the effects go past the edges of the content.
 pub fn Effects.reach(e: Effects) -> f64 {

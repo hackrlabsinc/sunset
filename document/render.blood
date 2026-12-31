@@ -88,12 +88,21 @@ const TOLERANCE: f64 = 0.08
 pub fn Cache.prepare(mut c: Cache, mut d: Document, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
     c.note_edits(d)
     c.follow_touches(d)
-    c.drop_gone(d)
+    if c.can_have_gone(d) { c.drop_gone(d) }
     d.touched.clear()
     c.reads_around = false
     c.prepare_nodes(d, d.nodes, scale)
     // Hidden nodes weren't prepared, so nothing would remember later that they changed.
     c.filtered.retain { id, done => !c.edited.contains(id) || (d.find(id) is .Some(node) && node.stamp() == done.stamp) }
+}
+
+/// Whether some nodes left the document since the last `prepare`, or some documents in it changed. All
+/// that go away are touched.
+priv fn Cache.can_have_gone(c: Cache, d: Document) -> bool {
+    for touch in d.touched {
+        if touch.key is .None && (!c.placed.is_empty() || d.find(touch.id) is .None) { return true }
+    }
+    false
 }
 
 /// Forgets nodes that aren't in the document any more, and old versions of documents in it.
@@ -120,7 +129,10 @@ priv fn note_ids(nodes: [Node], mut out: Set<u64>) {
 /// Forgets what was made from content that changed.
 priv fn Cache.note_edits(mut c: Cache, d: Document) {
     c.edited.clear()
+    // Only filtered pictures follow them.
+    let has_filtered = !c.filtered.is_empty()
     for touch in d.touched {
+        if !has_filtered { break }
         // Without a tile, it can also be the mask of a filter.
         let is_all = touch.key is .None
         if touch.layer == .Mask && !is_all { continue }
@@ -149,6 +161,7 @@ priv fn Cache.follow_touches(mut c: Cache, d: Document) {
     for touch in d.touched {
         let source = Source { id: touch.id, is_mask: touch.layer == .Mask }
         if touch.key is .Some(key) { let _ = c.pyramids.modify(source) { mut pyramid => pyramid.mark(key) }; continue }
+        if c.pyramids.is_empty() { continue }
         let _ = c.pyramids.remove(source)
         if !source.is_mask { continue }
         // It can also be the mask of a filter.
@@ -157,16 +170,65 @@ priv fn Cache.follow_touches(mut c: Cache, d: Document) {
 }
 
 priv fn Cache.prepare_nodes(mut c: Cache, d: Document, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
-    c.prepare_shapes(nodes, scale)
+    let states = c.look_at(nodes, scale)
+    c.prepare_shapes(nodes, mut states, scale)
     for i in 0..nodes.len() {
-        if !nodes[i].props.is_visible { continue }
+        if states[i].reads_around { c.reads_around = true }
+        if states[i].is_ready { continue }
+        if states[i].frame is .Some(frame) { c.keep_shapes(nodes[i], frame); continue }
         c.prepare_node(d, nodes[i], scale)
         if i > 0 && nodes[i].can_cover() { c.find_solid(nodes[i]) }
     }
 }
 
+/// Goes on with the shapes of a simple node that changed in another way.
+priv fn Cache.keep_shapes(mut c: Cache, node: Node, frame: Frame) {
+    let _ = c.shapes.modify(node.id) { mut old => old.revision = node.revision }
+    let _ = c.frames.put(node.id, frame)
+    let _ = c.filtered.remove(node.id)
+}
+
+/// What a node still needs before it can be drawn.
+@derive(Copy)
+priv struct NodeState {
+    /// Nothing at all, such as when it is hidden.
+    is_ready: bool = false
+    has_shapes: bool = false
+    reads_around: bool = false
+    /// The new one, if that is all that it needs, such as after a change of its opacity.
+    frame: Option<Frame> = .None
+}
+
+/// So many nodes are looked at by one task.
+priv const LOOKS: u64 = 256
+
+/// Finds out what is left to do. With thousands of nodes, only a few of them change in most frames.
+priv fn Cache.look_at(c: Cache, nodes: [Node], scale: f64) -> Vec<NodeState> needs { std.tasks.Tasks } {
+    if nodes.len() <= LOOKS { return [c.state_of(node, scale) for node in nodes] }
+    let starts: Vec<u64> = [k * LOOKS for k in 0..(nodes.len() + LOOKS - 1) / LOOKS]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from => [c.state_of(node, scale) for node in nodes[from..std.num.min(from + LOOKS, nodes.len())]] }
+    let out: Vec<NodeState> = Vec.with_capacity(nodes.len())
+    for part in move parts { out.append_move(move part) }
+    out
+}
+
+priv fn Cache.state_of(c: Cache, node: Node, scale: f64) -> NodeState {
+    if !node.props.is_visible { return NodeState { is_ready: true, has_shapes: true } }
+    let out = NodeState { has_shapes: c.has_shapes(node, scale), reads_around: node.reads_around() }
+    if !out.has_shapes || !node.is_simple() { return out }
+    let stamp = node.stamp()
+    if c.frames.get_view(node.id) is .Some(old) && old.stamp == stamp && c.shapes.get_view(node.id) is .Some(shapes) && shapes.revision == node.revision { out.is_ready = true } else { out.frame = .Some(node.frame(stamp)) }
+    out
+}
+
+/// Whether only its shapes and its frame are kept.
+priv fn Node.is_simple(n: Node) -> bool {
+    (n.content is .Shape(_) | .Text(_)) && n.mask is .None && n.filter_masks.is_empty() && n.props.filters.is_empty()
+}
+
 /// Whether the content hides everything below where it is opaque.
 priv fn Node.can_cover(n: Node) -> bool {
+    if !(n.content is .Pixels(_) | .Fill(_)) { return false }
     let p = n.props
     p.is_visible && !p.is_clipped && p.opacity == 1.0 && p.fill == 1.0 && p.blend == .Normal && p.filters.is_empty() && p.effects.is_empty() && !n.has_masks()
 }
@@ -375,26 +437,35 @@ priv fn Cache.has_shapes(c: Cache, node: Node, scale: f64) -> bool {
 }
 
 /// Gets the shapes of many nodes ready at the same time.
-priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], scale: f64) needs { lettering.Native, std.tasks.Tasks } {
-    let wanted = [i for i in 0..nodes.len() if nodes[i].props.is_visible && !c.has_shapes(nodes[i], scale)]
+priv fn Cache.prepare_shapes(mut c: Cache, nodes: [Node], mut states: Vec<NodeState>, scale: f64) needs { lettering.Native, std.tasks.Tasks } {
+    let wanted = [i for i in 0..nodes.len() if !states[i].has_shapes]
     if wanted.len() < 2 { return }
-    // Workers change what is known about the letters, so they get it for themselves.
-    let work: Vec<(u64, Option<Letters>, Option<Shapes>, Option<Frame>)> = [(i, c.letters.remove(nodes[i].id), c.shapes.remove(nodes[i].id), .None) for i in wanted]
+    // Workers change what is known about the letters, so they get it for themselves. Lists are smaller
+    // to move than what is in them, and only texts have any.
+    let work: Vec<(u64, Vec<Letters>, Option<Shapes>, Option<Frame>)> = Vec.with_capacity(wanted.len())
+    let has_letters = !c.letters.is_empty()
+    for i in wanted {
+        let known: Vec<Letters> = []
+        if has_letters && c.letters.remove(nodes[i].id) is .Some(letters) { known.push(move letters) }
+        work.push((i, move known, c.shapes.remove(nodes[i].id), .None))
+    }
     std.tasks.par_for_chunks_mut(mut work, 16) { _, mut part =>
         for (i, letters, shapes, frame) in mut part {
             let node = nodes[i]
             if !node.is_group() { frame = .Some(node.frame(node.stamp())) }
             if node.content is .Text(text) {
-                let (next, made) = draw_letters(node, text, letters.take(), shapes.take(), scale)
-                letters = .Some(move next)
+                let (next, made) = draw_letters(node, text, letters.try_pop(), shapes.take(), scale)
+                letters.push(move next)
                 shapes = .Some(move made)
-            } else { letters = .None; shapes = .Some(prepare_shapes(node, scale)) }
+            } else { letters.clear(); shapes = .Some(prepare_shapes(node, scale)) }
         }
     }
     for (i, letters, shapes, frame) in move work {
-        if frame is .Some(one) { let _ = c.frames.put(nodes[i].id, one) }
-        if move letters is .Some(one) { c.letters.insert(nodes[i].id, move one) }
-        if move shapes is .Some(one) { c.shapes.insert(nodes[i].id, move one) }
+        let id = nodes[i].id
+        if frame is .Some(one) { let _ = c.frames.put(id, one) }
+        for one in move letters { c.letters.insert(id, move one) }
+        if move shapes is .Some(one) { c.shapes.insert(id, move one) }
+        if nodes[i].is_simple() { let _ = c.filtered.remove(id); states[i].is_ready = true }
     }
 }
 
