@@ -36,7 +36,18 @@ pub struct GpuView {
     tables: Map<u64, u64> = Map.new()
     /// How many pictures wait on the stack of the shader.
     depth: u64 = 0
+    /// The size that everything was drawn at last.
+    scale: f64 = 0.0
+    /// Whether pictures for a new size are still missing. Until all are there, the old size can show.
+    is_paced: bool = false
+    /// How long the CPU drew pictures in this frame.
+    spent: u64 = 0
 }
+
+/// The nanoseconds of a frame in which the CPU draws pictures for a new size.
+priv const PACE: u64 = 8_000_000
+/// The pictures that are drawn between two looks at the clock, enough for many threads.
+priv const PACED_TOGETHER: u64 = 32
 
 /// What is behind a document, in pixels of the screen.
 @derive(Copy)
@@ -91,6 +102,11 @@ pub fn GpuView.leave(mut g: GpuView) needs { graphics.Native } {
 pub fn GpuView.follow(mut g: GpuView, owner: u64, d: Document, damage: Damage, scale: f64) needs { graphics.Native } {
     g.store.frame += 1
     g.store.sent_now = 0
+    g.spent = 0
+    // An edit has to show at once, or a long drag would never show.
+    let is_edit = damage.is_all || !damage.area.is_empty() || !d.touched.is_empty()
+    g.is_paced = !is_edit && owner == g.owner && (g.is_paced || scale != g.scale)
+    g.scale = scale
     if owner != g.owner {
         g.owner = owner
         g.pictures.clear()
@@ -180,7 +196,7 @@ pub enum GpuResult { Done, Waiting, Failed }
 /// Draws parts of a prepared document, at most `MAX_TARGETS`, and doesn't wait for them.
 pub fn GpuView.draw(mut g: GpuView, cache: Cache, d: Document, targets: [GpuTarget], scale: f64, paper: Paper) -> GpuResult needs { graphics.Native, std.tasks.Tasks } {
     let scene = Scene { cache, patterns: d.patterns, scale, page: d.bounds() }
-    g.draw_missing(scene, d, targets, paper)
+    if !g.draw_missing(scene, d, targets, paper) { return .Waiting }
     // What was sent for earlier parts can leave, as they are submitted.
     g.store.frame += 1
     if g.store.is_full() {
@@ -276,7 +292,8 @@ priv fn GpuView.open_scratch(mut g: GpuView) -> bool needs { graphics.Native } {
 }
 
 /// Has the CPU draw what it has to, on all cores.
-priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) needs { std.tasks.Tasks } {
+/// Returns false if there was no time for all of them.
+priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) -> bool needs { std.tasks.Tasks } {
     let missing: Vec<(u64, paint.TileKey)> = []
     let all = paper.shown_together(targets)
     for id in g.pictures.keys_view().to_vec() {
@@ -287,6 +304,19 @@ priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [Gp
         if is_other { g.forget_pictures(id) } else if ink is .Some(_) { let _ = g.pictures.modify(id) { mut known => known.ink = ink.clone() } }
     }
     if !all.is_empty() { s.missing_parts(d.nodes, all, g.pictures, g.made, mut missing) }
+    if !g.is_paced { g.draw_pictures(s, d, missing); return true }
+    let at: u64 = 0
+    while at < missing.len() && g.spent < PACE {
+        let start = std.perf.now_ns()
+        let end = std.num.min(at + PACED_TOGETHER, missing.len())
+        g.draw_pictures(s, d, missing[at..end])
+        g.spent += std.perf.now_ns() - start
+        at = end
+    }
+    at == missing.len()
+}
+
+priv fn GpuView.draw_pictures(mut g: GpuView, s: Scene, d: Document, missing: [(u64, paint.TileKey)]) needs { std.tasks.Tasks } {
     if missing.is_empty() { return }
     let known = g.pictures
     let drawn = std.tasks.par_map_dynamic(missing, 1) { wanted =>

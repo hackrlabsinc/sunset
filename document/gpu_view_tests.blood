@@ -396,3 +396,33 @@ priv fn check_waiting() needs { graphics.Native, lettering.Native, std.tasks.Tas
 test "tiles that wait for the next frame come then" {
     provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_waiting() }
 }
+
+/// After a zoom, the pictures of shapes come over several frames. An edit shows at once.
+priv fn check_pace() needs { graphics.Native, lettering.Native, std.tasks.Tasks } {
+    let .Some(g) = open_view() else { return }
+    let path = shape.rectangle(shape.Bounds.of(20.3, 30.6, 200.0, 150.0))
+    let outlined = Node { id: 1, content: .Shape(Drawing { path: move path, marks: [Mark.fill(RED), Mark { ink: .Solid(paint.BLACK), ..Mark.fill(RED) }] }) }
+    let plain = Node { id: 2, content: .Shape(Drawing { path: shape.rectangle(shape.Bounds.of(110.2, 100.7, 200.0, 150.0)), marks: [Mark { opacity: 0.4, ..Mark.fill(RED) }, Mark { opacity: 0.5, ..Mark.fill(RED) }] }) }
+    let d = stack_of([move outlined, move plain])
+    let cache = Cache {}
+    let area = d.area()
+    let (first, _) = gpu_difference(mut g, mut d, mut cache, area, 1.0)
+    let .Some(texture) = g.gpu.texture(area.width, area.height) else { return }
+    let paper = Paper { canvas: area, right: 0.0, bottom: 0.0, has_boards: true }
+    for is_edit in [false, true] {
+        let scale = if is_edit { 1.3 } else { 0.7 }
+        g.follow(1, d, Damage { is_all: is_edit }, scale)
+        cache.prepare(mut d, scale)
+        // As if the time was over already.
+        g.spent = PACE
+        let result = g.draw(cache, d, [GpuTarget { texture, area, stale: area }], scale, paper)
+        assert((result == .Waiting) == !is_edit)
+        let (most, count) = gpu_difference(mut g, mut d, mut cache, area, scale)
+        assert problem(first <= 1 && most <= 1, "$first, $most, $count") == ""
+    }
+    texture.release()
+}
+
+test "pictures for a new size take several frames and end up the same" {
+    provide { graphics.Native, lettering.Native, std.tasks.PoolTasks } { check_pace() }
+}
