@@ -173,7 +173,7 @@ priv fn GpuDice.node(mut d: GpuDice, mut next: u64, depth: u64) -> Node needs { 
 priv fn note_all(nodes: [Node], mut out: Vec<u64>) { for node in nodes { out.push(node.id); note_all(node.children, mut out) } }
 
 /// Makes one change, and tells what it did.
-priv fn GpuDice.change(mut d: GpuDice, mut doc: Document, mut next: u64) -> str needs { lettering.Native } {
+priv fn GpuDice.change(mut d: GpuDice, mut doc: Document, mut next: u64) -> str needs { lettering.Native, std.tasks.Tasks } {
     let ids: Vec<u64> = []
     note_all(doc.nodes, mut ids)
     if ids.is_empty() || d.is_one_in(14) {
@@ -268,11 +268,21 @@ priv fn GpuDice.change(mut d: GpuDice, mut doc: Document, mut next: u64) -> str 
 }
 
 /// Moves several nodes between groups at once.
-priv fn GpuDice.arrange(mut d: GpuDice, mut doc: Document, ids: [u64]) -> str {
+priv fn GpuDice.arrange(mut d: GpuDice, mut doc: Document, ids: [u64]) -> str needs { std.tasks.Tasks } {
     let some = doc.outermost([id for id in ids if d.is_one_in(3)])
     if some.is_empty() { return "" }
-    match d.roll(8) {
+    match d.roll(11) {
         6 | 7 => d.adjust_all(mut doc, some)
+        8 => {
+            for _ in 0..1 + d.roll(2) { let share = d.share(0.0); doc.adjust_props("Opacity", 4, some) { mut props => props.opacity = share } }
+            doc.settle()
+            "Opacity of $some"
+        }
+        9 | 10 => {
+            for _ in 0..1 + d.roll(2) { let marks = d.marks(); doc.adjust_marks("Marks", 5, ids) { mut now => now = marks.clone() } }
+            doc.settle()
+            "Marks of all"
+        }
         0 => { let _ = doc.group(some, "Group"); "Group $some" }
         1 | 2 => { let _ = doc.ungroup([id for id in ids if d.is_one_in(2)]); "Ungroup" }
         3 => { let order = [Order.ToFront, .Forward, .Backward, .ToBack][d.roll(4)]; doc.reorder(some, order); "Reorder $some $order" }
