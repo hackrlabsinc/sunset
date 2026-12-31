@@ -35,26 +35,40 @@ priv fn box_lines(mut line: Vec<f32>, mut spare: Vec<f32>, count: u64, sizes: [u
     }
 }
 
+/// A sum that also keeps what rounding took from it. Otherwise the result would depend on where a line
+/// starts, and effects that begin where a blur ends would differ between tiles.
+@derive(Copy)
+priv struct ExactSum { sum: simd<f32, 8>, lost: simd<f32, 8> }
+
+@inline(always)
+priv fn ExactSum.plus(s: ExactSum, value: simd<f32, 8>) -> ExactSum {
+    let sum = s.sum + value
+    let added = sum - s.sum
+    ExactSum { sum, lost: s.lost + ((s.sum - (sum - added)) + (value - added)) }
+}
+
 priv fn box_line(from: [f32], mut to: [f32], count: u64, size: u64) {
     let half = size / 2
     let share = std.simd.f32x8.splat(1.0 / size.to_f32())
     let last = (count - 1) * LANES
     let first = std.simd.f32x8.splat(half.to_f32())
-    let (one, two) = (std.simd.f32x8.load_slice(from, 0) * first, std.simd.f32x8.load_slice(from, 8) * first)
+    let none = std.simd.f32x8.splat(0.0)
+    let one = ExactSum { sum: std.simd.f32x8.load_slice(from, 0) * first, lost: none }
+    let two = ExactSum { sum: std.simd.f32x8.load_slice(from, 8) * first, lost: none }
     for i in 0..half {
         let at = if i < count { i * LANES } else { last }
-        one = one + std.simd.f32x8.load_slice(from, at)
-        two = two + std.simd.f32x8.load_slice(from, at + 8)
+        one = one.plus(std.simd.f32x8.load_slice(from, at))
+        two = two.plus(std.simd.f32x8.load_slice(from, at + 8))
     }
     for i in 0..count {
         let added = if i + half < count { (i + half) * LANES } else { last }
         let gone = if i >= half { (i - half) * LANES } else { 0 }
-        one = one + std.simd.f32x8.load_slice(from, added)
-        two = two + std.simd.f32x8.load_slice(from, added + 8)
-        std.simd.f32x8.store_slice(one * share, mut to, i * LANES)
-        std.simd.f32x8.store_slice(two * share, mut to, i * LANES + 8)
-        one = one - std.simd.f32x8.load_slice(from, gone)
-        two = two - std.simd.f32x8.load_slice(from, gone + 8)
+        one = one.plus(std.simd.f32x8.load_slice(from, added))
+        two = two.plus(std.simd.f32x8.load_slice(from, added + 8))
+        std.simd.f32x8.store_slice((one.sum + one.lost) * share, mut to, i * LANES)
+        std.simd.f32x8.store_slice((two.sum + two.lost) * share, mut to, i * LANES + 8)
+        one = one.plus(none - std.simd.f32x8.load_slice(from, gone))
+        two = two.plus(none - std.simd.f32x8.load_slice(from, gone + 8))
     }
 }
 
