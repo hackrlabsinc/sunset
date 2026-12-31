@@ -310,3 +310,29 @@ test "many shapes stay in order, in groups and between other layers" {
         if away > 0.3 { std.r#test.fail_msg("off by $away") }
     }
 }
+
+/// A pattern of 2 x 2 pixels, with a red plane of 8 bits for each number and `bits` for the alpha.
+priv fn small_pattern(bits: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Version, RGB, height and width, no name, an empty key, the version and size of the planes.
+    out.push_bytes([0, 0, 0, 1, 0, 0, 0, 3, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 200])
+    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 3])
+    for k in 0..4u64 {
+        if k == 1 || k == 2 { out.push_bytes([0, 0, 0, 0]); continue }
+        out.push_bytes([0, 0, 0, 1, 0, 0, 0, 27, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, if k == 0 { 8 } else { bits }, 0])
+        out.push_bytes([90, 90, 90, 90])
+    }
+    out.resize_u8(400, 0)
+    out
+}
+
+test "a damaged plane of a pattern leaves the others alone" {
+    provide { Native, std.tasks.PoolTasks } {
+        for bits in [8u8, 16, 32, 7] {
+            let bytes = small_pattern(bits)
+            let c = Cursor { end: bytes.len() }
+            let (_, pattern) = read_pattern(bytes, mut c, 1)?
+            assert pattern.width == 2 && pattern.height == 2
+        }
+    }
+}

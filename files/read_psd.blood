@@ -311,7 +311,7 @@ fn read_pattern(d: [u8], mut c: Cursor, id: u64) -> (str, document.Pattern) need
     let colors: u64 = match mode { PSD_RGB | PSD_LAB => 3, PSD_CMYK => 4, _ => 1 }
     let planes: Vec<Vec<u8>> = Vec.filled(colors + 1, [])
     let bits: u64 = 8
-    let is_alpha_known = false
+    let (is_alpha_known, has_plane) = (false, false)
     for i in 0..std.num.min(count, 1000) + 2 {
         if list.left() < 4 || list.word(d)? == 0 { continue }
         let bytes = list.word(d)?
@@ -319,10 +319,14 @@ fn read_pattern(d: [u8], mut c: Cursor, id: u64) -> (str, document.Pattern) need
         let part = list.part(bytes)?
         let _ = part.take(4)?
         let area = part.area(d)?
-        bits = part.short(d)?
+        let own_bits = part.short(d)?
         let packing = part.byte(d)?
         let k = if i < colors { i } else { colors }
         if area.width != width || area.height != height || (k == colors && is_alpha_known) { continue }
+        // All planes have the same size of numbers, unless the file is damaged.
+        if !(own_bits == 8 || own_bits == 16 || own_bits == 32) || (has_plane && own_bits != bits) { continue }
+        bits = own_bits
+        has_plane = true
         if k == colors { is_alpha_known = true }
         planes[k] = unpack_rows(d, part, width, height, bits, packing, 2)
     }
