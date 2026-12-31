@@ -8,6 +8,8 @@ struct NodePictures {
     /// What goes below the content, such as shadows, and then the content.
     pictures: Vec<paint.Tiles> = []
     blends: Vec<paint.Blend> = []
+    /// If this fills all of the content, its picture only is a mask.
+    ink: Option<OnlyInk> = .None
     /// Both masks as one, if the graphics card can't draw them.
     mask: Option<paint.Tiles> = .None
     /// The parts that are drawn, in squares of `PART`.
@@ -54,7 +56,7 @@ fn Node.plan(n: Node, scale: f64) -> NodePlan {
 }
 
 /// One square of the pictures of a node, as tiles that only have to be put with the others.
-struct DrawnPart { id: u64, key: paint.TileKey, pictures: Vec<paint.Tiles> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Tiles> = .None }
+struct DrawnPart { id: u64, key: paint.TileKey, pictures: Vec<paint.Tiles> = [], blends: Vec<paint.Blend> = [], ink: Option<OnlyInk> = .None, mask: Option<paint.Tiles> = .None }
 
 /// The same before that.
 priv struct PartPixels { pictures: Vec<paint.Picture> = [], blends: Vec<paint.Blend> = [], mask: Option<paint.Mask> = .None }
@@ -62,6 +64,7 @@ priv struct PartPixels { pictures: Vec<paint.Picture> = [], blends: Vec<paint.Bl
 /// Draws like `Scene.draw_with`, but keeps what goes below the content apart. `x` and `y` are how far
 /// the node moved since its first parts.
 fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey, x: i64, y: i64) -> DrawnPart {
+    if s.only_ink(node) is .Some(ink) { return s.draw_covered_part(node, ink, key, x, y) }
     let PartPixels { pictures, blends, mask } = s.part_pixels(node, part_area(key).moved(x, y))
     let out = DrawnPart { id: node.id, key, blends: move blends }
     for picture in mut pictures {
@@ -75,6 +78,77 @@ fn Scene.draw_part(s: Scene, node: Node, key: paint.TileKey, x: i64, y: i64) -> 
         out.pictures.push(move tiles)
     }
     if move mask is .Some(pixels) { pixels.area = pixels.area.moved(-x, -y); out.mask = .Some(paint.Tiles.of_mask(pixels)) }
+    out
+}
+
+/// A color or a gradient. `bounds` is what its shares are of, in pixels of the screen.
+struct OnlyInk { ink: Ink, bounds: shape.Bounds }
+
+/// What fills the content of a node if it is the same everywhere. Then the graphics card draws that and
+/// only gets where it is, a quarter of the bytes that the CPU draws in much less time.
+fn Scene.only_ink(s: Scene, node: Node) -> Option<OnlyInk> {
+    if !(node.content is .Shape(_) | .Text(_)) { return .None }
+    let plan = node.plan(s.scale)
+    if plan.has_filters || plan.is_whole { return .None }
+    let shapes = s.cache.shapes.get_view(node.id)?
+    let out: Option<paint.Color> = .None
+    if shapes.ready.len() == 1 && shapes.ready[0].ink is .Gradient(_) { return .Some(OnlyInk { ink: shapes.ready[0].ink.clone(), bounds: scaled_bounds(shapes.ready[0].bounds, s.scale) }) }
+    for ready in shapes.ready {
+        let .Solid(color) = ready.ink else { return .None }
+        if ready.blend != .Normal { return .None }
+        let solid = paint.Color { a: 1.0, ..color }
+        if out is .Some(other) && other != solid { return .None }
+        out = .Some(solid)
+    }
+    .Some(OnlyInk { ink: .Solid(out?), bounds: shape.Bounds.nothing() })
+}
+
+/// Like `draw_part`, with a mask as the picture.
+priv fn Scene.draw_covered_part(s: Scene, node: Node, move ink: OnlyInk, key: paint.TileKey, x: i64, y: i64) -> DrawnPart {
+    let out = DrawnPart { id: node.id, key, ink: .Some(move ink) }
+    let square = part_area(key).moved(x, y)
+    let area = if s.shown_part(node) is .Some(part) { square.common(part) } else { square }
+    if area.is_empty() { return move out }
+    if node.plan(s.scale).has_mask && s.masks(node, area) is .Some(mask) { out.mask = .Some(moved_tiles(move mask, -x, -y)) }
+    out.blends.push(.Normal)
+    let .Some(shapes) = s.cache.shapes.get_view(node.id) else { return move out }
+    let covered = paint.Mask { area: paint.Area {}, values: [] }
+    for ready in shapes.ready {
+        let own = paint.Area.of_bounds(ready.edges.bounds).common(area)
+        if own.is_empty() { continue }
+        let mask = ready.covered(own)
+        let share = (if ready.ink is .Solid(color) { color.a } else { 1.0 }) * ready.opacity
+        if share != 1.0 { for value in mut mask.values { value *= share } }
+        covered = if covered.area.is_empty() { move mask } else { over(move covered, mask) }
+    }
+    out.pictures.push(if covered.area.is_empty() { paint.Tiles.mask(0.0) } else { moved_tiles(move covered, -x, -y) })
+    out
+}
+
+/// How much of each pixel a shape covers.
+priv fn Ready.covered(r: Ready, area: paint.Area) -> paint.Mask {
+    let out = cover(r.edges, r.rule, area)
+    let .Some((edges, is_inside)) = r.cut else { return move out }
+    let inside = cover(edges, .NonZero, area)
+    for i in 0..out.values.len() { out.values[i] = std.f32.min(out.values[i], if is_inside { inside.values[i] } else { 1.0 - inside.values[i] }) }
+    out
+}
+
+/// What two layers of the same color cover together.
+priv fn over(move below: paint.Mask, above: paint.Mask) -> paint.Mask {
+    let out = if below.area.with(above.area) == below.area { move below } else { below.part(below.area.with(above.area)) }
+    for y in above.area.y..above.area.bottom() {
+        let (from, to) = (above.area.index(above.area.x, y), out.area.index(above.area.x, y))
+        for i in 0..above.area.width { out.values[to + i] += (1.0 - out.values[to + i]) * above.values[from + i] }
+    }
+    out
+}
+
+priv fn moved_tiles(move mask: paint.Mask, x: i64, y: i64) -> paint.Tiles {
+    mask.area = mask.area.moved(x, y)
+    let out = paint.Tiles.of_mask(mask)
+    let journal: Vec<paint.TileChange> = []
+    out.drop_empty(mut journal)
     out
 }
 
@@ -168,8 +242,10 @@ fn parts_in(area: paint.Area) -> Vec<paint.TileKey> {
 }
 
 fn NodePictures.add(mut n: NodePictures, move part: DrawnPart) {
-    let DrawnPart { id: _, key, pictures, blends, mask } = move part
-    while n.pictures.len() < pictures.len() { n.pictures.push(paint.Tiles.colors()) }
+    let DrawnPart { id: _, key, pictures, blends, ink, mask } = move part
+    let is_mask = ink is .Some(_)
+    n.ink = move ink
+    while n.pictures.len() < pictures.len() { n.pictures.push(if is_mask { paint.Tiles.mask(0.0) } else { paint.Tiles.colors() }) }
     let at: u64 = 0
     for tiles in move pictures {
         n.pictures[at].take_in(move tiles)

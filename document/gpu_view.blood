@@ -279,6 +279,13 @@ priv fn GpuView.open_scratch(mut g: GpuView) -> bool needs { graphics.Native } {
 priv fn GpuView.draw_missing(mut g: GpuView, s: Scene, d: Document, targets: [GpuTarget], paper: Paper) needs { std.tasks.Tasks } {
     let missing: Vec<(u64, paint.TileKey)> = []
     let all = paper.shown_together(targets)
+    for id in g.pictures.keys_view().to_vec() {
+        let .Some(node) = d.find(id) else { continue }
+        let ink = s.only_ink(node)
+        // Masks and squares with colors don't go together.
+        let is_other = g.pictures.get_view(id) is .Some(known) && (known.ink is .None) != (ink is .None)
+        if is_other { g.forget_pictures(id) } else if ink is .Some(_) { let _ = g.pictures.modify(id) { mut known => known.ink = ink.clone() } }
+    }
     if !all.is_empty() { s.missing_parts(d.nodes, all, g.pictures, g.made, mut missing) }
     if missing.is_empty() { return }
     let known = g.pictures
@@ -506,7 +513,9 @@ fn GpuView.add_picture(mut g: GpuView, id: u64, place: u64, shown: paint.Area, a
     let .Some(known) = g.pictures.remove(id) else { return .Nothing }
     let made: Made = .Nothing
     if place < known.pictures.len() {
-        made = g.add_scaled(GpuKey { id, kind: .Picture { place }, level: 0, key: paint.TileKey { column: 0, row: 0 } }, known.pictures[place], SourcePlace.of(area, 1.0, known.origin.x.to_f64(), known.origin.y.to_f64()), shown, area, mut out)
+        let of = GpuKey { id, kind: .Picture { place }, level: 0, key: paint.TileKey { column: 0, row: 0 } }
+        let at = SourcePlace.of(area, 1.0, known.origin.x.to_f64(), known.origin.y.to_f64())
+        made = if known.ink is .Some(ink) { g.add_covered(of, known.pictures[place], ink, at, shown, area, mut out) } else { g.add_scaled(of, known.pictures[place], at, shown, area, mut out) }
     }
     g.pictures.insert(id, move known)
     made
@@ -516,6 +525,19 @@ priv fn GpuView.add_scaled(mut g: GpuView, of: GpuKey, tiles: paint.Tiles, at: S
     let .Some(table) = g.write_table(of, tiles, at.covered(shown, area), at) else { return .Failed }
     if table.is_empty { return .Nothing }
     out.add(4, table.words)
+    .Layer
+}
+
+/// Makes a layer of an ink where the tiles of a mask are.
+priv fn GpuView.add_covered(mut g: GpuView, of: GpuKey, tiles: paint.Tiles, only: OnlyInk, at: SourcePlace, shown: paint.Area, area: paint.Area, mut out: Steps) -> Made needs { graphics.Native } {
+    let .Some(table) = g.write_table(of, tiles, at.covered(shown, area), at) else { return .Failed }
+    if table.is_empty { return .Nothing }
+    match only.ink {
+        .Solid(color) => out.add(6, [paint.unit(color.r).to_bits(), paint.unit(color.g).to_bits(), paint.unit(color.b).to_bits(), (1.0f32).to_bits()])
+        .Gradient(gradient) => g.add_gradient(of.id, gradient, only.bounds, area, mut out)
+        _ => return .Failed
+    }
+    out.add(7, with_ends(table.words, 0.0, 1.0))
     .Layer
 }
 
