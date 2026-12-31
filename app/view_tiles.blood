@@ -343,7 +343,7 @@ priv fn Row.write(r: Row, line: [f32], shares: [f32], mut out: [u8]) {
         // A checkerboard shows through what is transparent.
         let back: f32 = if alpha >= share { 0.0 } else { (share - alpha) * (if ((r.x + i.to_i64()) / CHECK % 2 == 0) == is_even { 1.0 } else { 0.87 }) }
         // Several layers that end inside of a pixel cover more of it together.
-        let whole = std.num.max(share, alpha)
+        let whole = if alpha > share { alpha } else { share }
         for k in 0..3u64 { out[i * 4 + k] = byte((line[i * 4 + k] + back) / whole) }
         out[i * 4 + 3] = byte(share)
     }
