@@ -1,3 +1,5 @@
+<img src="docs/images/logo.svg" width="90" alt="">
+
 # Sunset
 
 A free and open-source image editor and vector illustrator for Linux. Pixels and shapes live in one document.

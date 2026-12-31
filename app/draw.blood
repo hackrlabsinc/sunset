@@ -53,7 +53,10 @@ priv fn vertical_line(mut v: ui.View<Msg>, t: bloodyui.Theme) -> ui.Box { ui.Box
 
 priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.window_drag_area(mut v, t, "header", HEADER) { mut v =>
-        bloodyui.text(mut v, t, "name", "Sunset", NAME)
+        v.row("brand", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            draw_logo(mut v, "logo", 1.0, t.primary)
+            bloodyui.text(mut v, t, "name", "Sunset", NAME)
+        }
         bloodyui.menu_bar(mut v, t, "menus", bar_titles(), app.menu_bar) { event => .MenuBar(event) }
     }
 }
@@ -117,7 +120,10 @@ priv fn draw_desk(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let base = DESK.style(t)
     let desk = DESK.frame_with(mut v, ui.Style { bg: .Some(ui.Color.from_rgb(if t.is_dark { 0x1B1B1D } else { 0xD9D9DC }, 1.0)), ..base })
     v.stack("desk", desk) { mut v =>
-        if !app.has_tab() { return }
+        if !app.has_tab() {
+            v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => draw_logo(mut v, "logo", 8.0, t.primary) }
+            return
+        }
         draw_ruled(app, app.tabs[app.current], mut v, t)
     }
 }

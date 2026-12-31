@@ -1,0 +1,40 @@
+/// The logo: a sun that breaks up into dots as it sets.
+namespace sunset
+
+/// Each `#` is a dot. `docs/images/logo.svg` has the same ones.
+priv const SUN: [str; 15] = [
+    ".....#####....."
+    "...#########..."
+    "..###########.."
+    ".#############."
+    ".#############."
+    "###############"
+    "###############"
+    "###############"
+    "#.#.#.#.#.#.#.#"
+    ".#.#.#.#.#.#.#."
+    "..#.#.#.#.#.#.."
+    "...#...#...#..."
+    "..............."
+    ".....#...#....."
+    "..............."
+]
+
+/// Draws the logo with dots of `dot` points. Whole points keep them sharp.
+fn draw_logo(mut v: ui.View<Msg>, key: str, dot: f32, ink: ui.Color) {
+    let side = SUN.len().to_f32() * dot
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
+        for row in 0..SUN.len() {
+            let y = (row.to_f32() + 0.5) * dot
+            let cells = SUN[row]
+            let start: u64 = 0
+            while start < cells.len() {
+                let end = start
+                while end < cells.len() && cells.byte(end) == '#' { end += 1 }
+                if end > start { c.line(ui.canvas.Pt { x: start.to_f32() * dot, y }, ui.canvas.Pt { x: end.to_f32() * dot, y }, ui.canvas.StrokeStyle { width: dot, ink }) }
+                start = end + 1
+            }
+        }
+    }
+    v.decorative()
+}
