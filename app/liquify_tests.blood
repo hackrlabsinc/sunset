@@ -86,3 +86,25 @@ test "many short moves in a frame push as far as one long one" {
         assert(sum < still * 0.1)
     }
 }
+
+test "getting ready for a drag while nothing happens doesn't change what it does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, lettering.Native, files.Native } {
+        for kind in [OperationKind.Distort, .Mesh] {
+            let results: Vec<paint.Picture> = []
+            for is_ready in [false, true] {
+                let app = App {}
+                app.open_document(striped(), "")
+                let cmds = ui.Cmds.new<Msg>()
+                app.start_operation(kind, mut cmds)
+                for places in [[shape.at(37.0, 21.0), shape.at(60.0, 50.0), shape.at(60.0, 50.0)], [shape.at(60.0, 50.0), shape.at(90.0, 30.0), shape.at(90.0, 30.0)]] {
+                    if is_ready { while app.prepare_drafts() {} }
+                    push(mut app, places, true)
+                }
+                app.close_operation(true)
+                results.push(layer_of(app))
+            }
+            assert(results[0].area == results[1].area && results[0].pixels == results[1].pixels)
+            assert(results[0].pixels != layer_of_new().pixels)
+        }
+    }
+}

@@ -105,6 +105,21 @@ pub fn BendSource.read(mut s: BendSource, d: Document, id: u64, step: u64) needs
     if step > 1 && !s.small.contains(id) && s.whole.get_view(id) is .Some(picture) { s.small.insert(id, picture.reduced(step)) }
 }
 
+/// Reads a layer or makes its smaller one ahead of the first draft, and returns whether there was one to
+/// do. Only layers that nothing bent yet can be read.
+pub fn BendSource.prepare(mut s: BendSource, d: Document, ids: [u64], step: u64, is_unchanged: bool) -> bool needs { std.tasks.Tasks } {
+    for id in d.with_children(ids) {
+        if !s.whole.contains(id) {
+            if !is_unchanged { continue }
+            let .Some(picture) = d.pixels_of(id) else { continue }
+            s.whole.insert(id, move picture)
+            return true
+        }
+        if step > 1 && (step != s.step || !s.small.contains(id)) { s.read(d, id, step); return true }
+    }
+    false
+}
+
 /// Moves every place of some nodes, in the open step. A draft is only good to
 /// look at. The nodes have to be the same each time that `source` is used.
 pub fn Document.bend<M: paint.Mover + std.Shareable>(mut d: Document, ids: [u64], mut source: BendSource, draft: Option<Draft>, mover: M) needs { lettering.Native, std.tasks.Tasks } {

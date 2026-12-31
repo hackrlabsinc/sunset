@@ -236,6 +236,21 @@ fn App.preview_operation(mut app: App) needs { lettering.Native, std.tasks.Tasks
     app.operation = .Some(move op)
 }
 
+/// Gets a part of what the first draft needs, while nothing else happens. Returns whether there was one.
+fn App.prepare_drafts(mut app: App) -> bool needs { std.tasks.Tasks } {
+    if !(app.tools.drag is .None) || !app.has_tab() { return false }
+    let .Some(op) = std.mem.take(mut app.operation) else { return false }
+    let has_more = false
+    if op.kind is .Bend | .Distort | .Mesh | .OnPlane {
+        let i = app.current
+        let step = app.tabs[i].draft().step
+        let is_unchanged = app.tabs[i].document.open_changes() == op.kept
+        has_more = op.bent.prepare(app.tabs[i].document, op.ids, step, is_unchanged)
+    }
+    app.operation = .Some(move op)
+    has_more
+}
+
 /// What a preview has to show in the window as it is now.
 priv fn Tab.draft(tab: Tab) -> document.Draft {
     let part = tab.viewer.visible_part()
