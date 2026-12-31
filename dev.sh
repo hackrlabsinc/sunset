@@ -32,7 +32,7 @@ rebuild() {
 exec 3< <(
 	exec fswatch --recursive --one-per-batch --latency 0.2 --extended \
 		--event Created --event Updated --event Removed --event Renamed --event MovedTo \
-		--exclude '.*' --include '\.(blood|c|h)$' shape paint lettering document files app
+		--exclude '.*' --include '\.(blood|c|h)$' shape graphics paint lettering document files app
 )
 watcher=$!
 
