@@ -1,8 +1,10 @@
 /// What is drawn over the document: frames, handles, paths and guides.
 namespace sunset
 
-const ACCENT: ui.Color = ui.Color.from_rgb(0x2F8FFF, 1.0)
-priv const SNAP: ui.Color = ui.Color.from_rgb(0xFF3D8B, 1.0)
+/// The orange of the app, a little darker, so that thin lines show on white too.
+const ACCENT: ui.Color = ui.Color.from_rgb(0xF06A00, 1.0)
+/// Far from the accent, because both can be next to each other.
+priv const SNAP: ui.Color = ui.Color.from_rgb(0x2F8FFF, 1.0)
 const DARK: ui.Color = ui.Color.from_rgb(0x000000, 0.55)
 const LIGHT: ui.Color = ui.Color.from_rgb(0xFFFFFF, 1.0)
 

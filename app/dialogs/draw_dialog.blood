@@ -89,7 +89,7 @@ priv fn draw_anchor(s: DialogState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.col("anchor", ui.Box { gap: 2.0, align: .Center }) { mut v =>
         for row in 0..3u64 {
             v.row("$row", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                for k in row * 3..row * 3 + 3 { bloodyui.toolbar_button(mut v, t, "$k", names[k], icons[k], bloodyui.ToolbarButtonOptions { is_pressed: s.anchor == k }, .Dialog(.Anchor(k))) }
+                for k in row * 3..row * 3 + 3 { bloodyui.toolbar_button(mut v, selection_theme(t), "$k", names[k], icons[k], bloodyui.ToolbarButtonOptions { is_pressed: s.anchor == k }, .Dialog(.Anchor(k))) }
             }
         }
     }

@@ -38,6 +38,7 @@ fn draw_layers(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.col("layers", frame) { mut v =>
         if !app.has_tab() { return }
         let bar = LAYERS_BAR.frame(mut v, t)
+        let chosen = selection_theme(t)
         let shows_history = app.panels.shows_history
         let has_active = app.active_node() is .Some(_)
         let has_mask = if app.active_node() is .Some(node) { node.mask is .Some(_) } else { false }
@@ -45,15 +46,15 @@ fn draw_layers(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             bloodyui.segmented(mut v, t, "tabs", "Panel", [bloodyui.Segment { label: "Layers" }, bloodyui.Segment { label: "History" }], if shows_history { 1 } else { 0 }, bloodyui.SegmentedOptions {}) { tab => .Panel(.ShowHistory(tab == 1)) }
             v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
             if shows_history { return }
-            bloodyui.toolbar_button(mut v, t, "mask", if has_mask { "Remove mask" } else { "Add mask" }, .SquareDashed, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, is_pressed: has_mask, tip: .Above }, .Panel(if has_mask { .RemoveMask } else { .AddMask }))
-            bloodyui.toolbar_button(mut v, t, "group", "Group", .FolderPlus, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, tip: .Above }, .Do(.Group))
-            bloodyui.toolbar_button(mut v, t, "add", "Add layer", .Plus, bloodyui.ToolbarButtonOptions { tip: .Above }, .Panel(.AddLayer))
-            bloodyui.toolbar_button(mut v, t, "delete", "Delete layer", .Trash, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, tip: .Above }, .Do(.DeleteNodes))
+            bloodyui.toolbar_button(mut v, chosen, "mask", if has_mask { "Remove mask" } else { "Add mask" }, .SquareDashed, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, is_pressed: has_mask, tip: .Above }, .Panel(if has_mask { .RemoveMask } else { .AddMask }))
+            bloodyui.toolbar_button(mut v, chosen, "group", "Group", .FolderPlus, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, tip: .Above }, .Do(.Group))
+            bloodyui.toolbar_button(mut v, chosen, "add", "Add layer", .Plus, bloodyui.ToolbarButtonOptions { tip: .Above }, .Panel(.AddLayer))
+            bloodyui.toolbar_button(mut v, chosen, "delete", "Delete layer", .Trash, bloodyui.ToolbarButtonOptions { is_disabled: !has_active, tip: .Above }, .Do(.DeleteNodes))
         }
         bloodyui.separator(mut v, t, "line")
         if shows_history { return draw_history(app.tabs[app.current].document.history, mut v, t) }
         let id = v.scope_id().child("list")
-        bloodyui.layer_list(mut v, t, "list", "Layers", app.tabs[app.current].layer_items(), layer_options(), app.tabs[app.current].layers) { move event => .Panel(.Layers { event: move event, list: id }) }
+        bloodyui.layer_list(mut v, chosen, "list", "Layers", app.tabs[app.current].layer_items(), layer_options(), app.tabs[app.current].layers) { move event => .Panel(.Layers { event: move event, list: id }) }
     }
 }
 
@@ -66,7 +67,7 @@ priv fn draw_history(history: document.History, mut v: ui.View<Msg>, t: bloodyui
     bloodyui.scroll_area(mut v, t, "history", bloodyui.css("w-full h-full")) { mut v =>
         for i in 0..names.len() + 1 {
             let count = names.len() - i
-            let row = if count == done { STEP_NOW.frame(mut v, t) } else { STEP.frame(mut v, t) }
+            let row = if count == done { STEP_NOW.frame(mut v, selection_theme(t)) } else { STEP.frame(mut v, t) }
             let name = if count == 0 { "Opened" } else { names[count - 1].clone() }
             v.row("$count", row) { mut v =>
                 v.on_click(.Panel(.GoTo(count)))

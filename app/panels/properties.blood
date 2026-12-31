@@ -45,7 +45,7 @@ fn number(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label:
 }
 
 priv fn slider(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str, value: f32, options: bloodyui.SliderRowOptions) {
-    bloodyui.slider_row(mut v, t, "$field", label, value, options, app.panels.sliders) { move event => .Panel(.Slide { field, event: move event }) }
+    bloodyui.slider_row(mut v, slider_theme(t), "$field", label, value, options, app.panels.sliders) { move event => .Panel(.Slide { field, event: move event }) }
 }
 
 priv fn percent(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: Field, label: str) {
@@ -200,9 +200,9 @@ priv fn draw_node_sections(app: App, node: document.Node, mut v: ui.View<Msg>, t
 /// whether it has a mask.
 priv fn part_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, title: str, is_on: bool, move show: PanelMsg, move remove: PanelMsg, mask: Option<(u64, bool)>, body: (mut ui.View<Msg>) -> ()) {
     bloodyui.panel_section(mut v, t, key, title, !has(app.panels.closed, key), .Panel(.ToggleSection(key.clone())), { mut v =>
-        if mask is .Some((filter, has_mask)) { bloodyui.toolbar_button(mut v, t, "mask", if has_mask { "Show everywhere" } else { "Show only in selection" }, .SquareDashed, bloodyui.ToolbarButtonOptions { is_pressed: has_mask }, .Panel(.MaskFilter(filter))) }
-        bloodyui.toolbar_button(mut v, t, "show", if is_on { "Hide" } else { "Show" }, if is_on { .Eye } else { .EyeOff }, bloodyui.ToolbarButtonOptions {}, .Panel(show.clone()))
-        bloodyui.toolbar_button(mut v, t, "remove", "Remove", .X, bloodyui.ToolbarButtonOptions {}, .Panel(remove.clone()))
+        if mask is .Some((filter, has_mask)) { bloodyui.toolbar_button(mut v, selection_theme(t), "mask", if has_mask { "Show everywhere" } else { "Show only in selection" }, .SquareDashed, bloodyui.ToolbarButtonOptions { is_pressed: has_mask }, .Panel(.MaskFilter(filter))) }
+        bloodyui.toolbar_button(mut v, selection_theme(t), "show", if is_on { "Hide" } else { "Show" }, if is_on { .Eye } else { .EyeOff }, bloodyui.ToolbarButtonOptions {}, .Panel(show.clone()))
+        bloodyui.toolbar_button(mut v, selection_theme(t), "remove", "Remove", .X, bloodyui.ToolbarButtonOptions {}, .Panel(remove.clone()))
     }, { mut v => body(mut v) })
 }
 

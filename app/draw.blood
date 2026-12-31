@@ -13,7 +13,7 @@ priv const SIDE: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
 pub fn typing_field() -> ui.Id { ui.key("root").child("window").child("body").child("typing") }
 
 pub fn draw(app: App, mut v: ui.View<Msg>) needs {} {
-    let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
+    let t = app_theme(app.is_dark)
     let page = PAGE.frame(mut v, t)
     if app.has_tab() { app.tabs[app.current].drawn_frame.set(.Wanted) }
     defer { if app.has_tab() { app.tabs[app.current].drawn_frame.set(.Unused) } }
@@ -63,7 +63,7 @@ priv fn draw_tools(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.col("tools", strip) { mut v =>
         // It has many nodes and rarely changes.
         if v.begin_memo("strip", ui.Stamp.stamp((app.is_dark, ui.Stamp.stamp(app.strip)))) is .Some(memo) {
-            bloodyui.tool_strip(mut v, t, "strip", "Tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
+            bloodyui.tool_strip(mut v, selection_theme(t), "strip", "Tools", tool_groups(), bloodyui.ToolStripOptions {}, app.strip) { event => .Tools(event) }
             v.end_memo(move memo)
         }
         bloodyui.color_swatch(mut v, t, "front", "Foreground color", app.colors.front.rgb(), bloodyui.ColorSwatchOptions {}) { anchor => .Panel(.OpenColor { slot: .Front, anchor }) }
@@ -80,7 +80,7 @@ priv fn draw_side(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 priv fn draw_tabs(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let tabs = [bloodyui.DocumentTab { id: app.tabs[i].key, label: app.tabs[i].title(), is_unsaved: app.tabs[i].has_changes() } for i in 0..app.tabs.len()]
-    bloodyui.document_tabs(mut v, t, "tabs", "Documents", tabs, app.current, bloodyui.DocumentTabsOptions {}, app.tab_bar) { event => .Tabs(event) }
+    bloodyui.document_tabs(mut v, selection_theme(t), "tabs", "Documents", tabs, app.current, bloodyui.DocumentTabsOptions {}, app.tab_bar) { event => .Tabs(event) }
 }
 
 pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {

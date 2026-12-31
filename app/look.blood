@@ -1,0 +1,31 @@
+/// The colors of the window.
+namespace sunset
+
+/// The orange of Sunset, which the logo and controls in the dark theme have.
+priv const ORANGE: ui.Color = ui.Color.from_rgb(0xFF8A2B, 1.0)
+/// The same hue, dark enough for white text and for thin lines on a light page.
+priv const DEEP_ORANGE: ui.Color = ui.Color.from_rgb(0xB84E00, 1.0)
+
+fn app_theme(is_dark: bool) -> bloodyui.Theme {
+    if is_dark {
+        let ink = ui.Color.from_rgb(0x1F0E02, 1.0)
+        return bloodyui.Theme { primary: ORANGE, primary_foreground: ink, brand: ORANGE, brand_foreground: ink, ring: ui.Color.from_rgb(0xB8682A, 1.0), ..bloodyui.Theme.dark() }
+    }
+    bloodyui.Theme { primary: DEEP_ORANGE, primary_foreground: LIGHT, brand: DEEP_ORANGE, brand_foreground: LIGHT, ring: ui.Color.from_rgb(0xC8681E, 1.0), ..bloodyui.Theme.light() }
+}
+
+/// For lists and buttons that show what is selected with a background. Their tooltips stay neutral.
+fn selection_theme(t: bloodyui.Theme) -> bloodyui.Theme {
+    let (faint, strong): (f32, f32) = if t.is_dark { (0.18, 0.3) } else { (0.12, 0.2) }
+    bloodyui.Theme {
+        accent: ui.Color.mix_srgb(t.sidebar, t.primary, faint)
+        input: ui.Color.mix_srgb(t.sidebar, t.primary, strong)
+        info: t.primary
+        primary: t.foreground
+        primary_foreground: t.background
+        ..t
+    }
+}
+
+/// For slider rows, whose line and thumb have the color of muted text while nothing touches them.
+fn slider_theme(t: bloodyui.Theme) -> bloodyui.Theme { bloodyui.Theme { muted_foreground: t.primary, ..t } }
