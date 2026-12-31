@@ -209,3 +209,17 @@ test "a moved mask is the same as a transformed one" {
     }
     assert Mask.filled(Area {}, 0.0).moved(1.0, 1.0, 0.0).values.is_empty()
 }
+
+test "a part needs no more than the source of a filter says" {
+    let layer = test_layer()
+    let frame = FRAME.bounds()
+    for f in [Filter.SpinBlur { angle: 50.0, x: 50.0, y: 50.0 }, .SpinBlur { angle: 300.0, x: 20.0, y: 90.0 }, .ZoomBlur { amount: 60.0, x: 50.0, y: 50.0 }, .ZoomBlur { amount: 100.0, x: 10.0, y: 0.0 }, .GaussianBlur { radius: 3.0 }] {
+        for part in [Area { x: 60, y: 30, width: 12, height: 9 }, Area { x: 100, y: 60, width: 25, height: 20 }, Area { x: 10, y: -7, width: 14, height: 11 }] {
+            let source = f.source(part, frame)
+            let gap = largest_change(f.drawn(layer.part(source.common(FRAME)), part, frame), f.drawn(layer, part, frame), part)
+            if gap >= 0.0001 { std.test.fail_msg("${f.title()} $part needs more than $source: $gap") }
+        }
+    }
+    let near = Filter.SpinBlur { angle: 20.0, x: 50.0, y: 50.0 }.source(Area { x: 66, y: 34, width: 8, height: 8 }, frame)
+    assert near.width < 20
+}

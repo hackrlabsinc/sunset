@@ -63,7 +63,6 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
     let is_for_gpu = !gpu.is_empty() && tab.choose_gpu(damage)
     for g in mut gpu { if is_for_gpu { g.follow(tab.key, tab.document, damage, ratio) } else { g.leave() } }
     tab.cache.has_gpu = is_for_gpu && tab.tiles.is_on_gpu
-    tab.cache.prepare(mut tab.document, ratio)
     let wanted = wanted_tiles(ratio, part)
     tab.tiles.drop_far(wanted, mut window)
     let missing: Vec<StalePart> = []
@@ -71,6 +70,11 @@ fn Tab.prepare_part(mut tab: Tab, ratio: f64, part: ui.Rect, mut gpu: Vec<docume
         let area = if tab.tiles.shown.get_view(key) is .Some(tile) { tile.stale } else { tile_area(key) }
         if !area.is_empty() { missing.push(StalePart { key, area }) }
     }
+    let view = paint.Area {}
+    for part in missing { view = view.with(tile_area(part.key)) }
+    // The last pixels of the canvas look at those next to them.
+    tab.cache.view = .Some(if view.is_empty() { view } else { view.grown(1) })
+    tab.cache.prepare(mut tab.document, ratio)
     let paper = document.Paper { canvas: scaled_area(tab.document.area(), ratio), right: tab.document.width.to_f64() * ratio, bottom: tab.document.height.to_f64() * ratio, has_boards: shows_outside(tab.document) }
     let started = std.perf.now_ns()
     let has_missing = !missing.is_empty()

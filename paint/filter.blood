@@ -170,6 +170,26 @@ pub fn Filter.reach(f: Filter, frame: shape.Bounds) -> u64 {
     }
 }
 
+/// What the filter reads to draw `area`. That can be less than `Filter.reach` around it, which is enough
+/// for any place in the frame.
+pub fn Filter.source(f: Filter, area: Area, frame: shape.Bounds) -> Area {
+    let wide = area.grown(f.reach(frame))
+    if area.is_empty() || frame.is_nothing() { return wide }
+    match f {
+        // Turns move what is far from the center the most.
+        .SpinBlur { angle, x, y } => area.grown(enough(farthest(area.bounds(), place_in_frame(frame, x, y)) * std.f64.abs(angle.to_f64()) * std.f64.PI / 360.0) + 2).common(wide)
+        // Everything moves straight to the center.
+        .ZoomBlur { amount, x, y } => {
+            let (center, rest) = (place_in_frame(frame, x, y), 1.0 - amount.to_f64() / 100.0)
+            let b = area.bounds()
+            // A pixel more, as all of it can end in one point.
+            let moved = Area.around(center.x + (b.left - center.x) * rest - 1.0, center.y + (b.top - center.y) * rest - 1.0, center.x + (b.right - center.x) * rest + 1.0, center.y + (b.bottom - center.y) * rest + 1.0)
+            area.with(moved).grown(2).common(wide)
+        }
+        _ => wide
+    }
+}
+
 /// A length, or the longest side of the frame if that is shorter: nothing outside of it is read.
 priv fn in_frame(length: f64, frame: shape.Bounds) -> u64 { enough(std.num.min(length, std.num.max(frame.width(), frame.height()) + 1.0)) }
 

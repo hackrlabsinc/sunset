@@ -255,8 +255,10 @@ test "a cache in use shows the same as a new one after any change" (seed: u64) {
             let wrong = ""
             if is_zoomed { scale = scales[dice.below(4)] }
             let damage = d.take_damage()
-            cache.prepare(mut d, scale)
             let area = screen_of(d, scale)
+            // Often only a part shows, and it moves. The others still have to be right.
+            cache.view = if dice.hits(60) { .Some(paint.Area { x: dice.between(-20, area.width.to_i64()), y: dice.between(-20, area.height.to_i64()), width: 1 + dice.below(area.width), height: 1 + dice.below(area.height) }) } else { .None }
+            cache.prepare(mut d, scale)
             let now = cache.render(d, area, scale)
             let what = std.text.join(names, ", ")
             let (copy, fresh) = (d.copied(), Cache {})
@@ -265,6 +267,13 @@ test "a cache in use shows the same as a new one after any change" (seed: u64) {
             let has_edges = d.has_edges()
             if difference(now, fresh.render(copy, area, scale), paint.Area {}, if has_edges { 0.3 } else { 0.004 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: old pixels $where_at\n${outline(d)}" }
             if difference(now, render_part(d, area, scale), paint.Area {}, if has_edges { 0.3 } else { 0.02 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: other pixels in parts $where_at\n${outline(d)}" }
+            if has_edges {
+                // Without the effects, nothing makes rounding larger.
+                for id in [id for (id, _) in copy.flat()] { let _ = copy.change_node(id) { mut n => n.props.effects = Effects {} } }
+                let whole = Cache {}
+                whole.prepare(mut copy, scale)
+                if difference(whole.render(copy, area, scale), render_part(copy, area, scale), paint.Area {}, 0.02) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: other pixels in parts without effects $where_at\n${outline(d)}" }
+            }
             if !is_zoomed && !damage.is_all && now.area == shown.area {
                 let marked = paint.Area.of_bounds(scaled_bounds(damage.area.bounds(), scale)).grown(3)
                 if difference(now, shown, marked, if has_edges { 0.3 } else { 0.004 }) is .Some(where_at) { wrong = "seed $seed, step $step, $what, scale $scale: outside of the damage $where_at\n${outline(d)}" }
