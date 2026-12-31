@@ -55,12 +55,12 @@ fn App.update_gradient(mut app: App, slot: InkSlot, event: bloodyui.GradientEven
     app.set_ink(slot, .Gradient(paint.Gradient { stops: paint_stops(stops, old), ..old.clone() }), is_final)
 }
 
-/// The points of the curve that the panel shows.
+/// The points of the curve that the panel shows, from 0 to 1. The adjustment has them from 0 to 255.
 fn App.curve_points(app: App) -> Option<Vec<bloodyui.CurvePoint>> {
     let node = app.active_node()?
     if node.content is .Adjustment(adjustment) && adjustment is .Curves { all, red, green, blue } {
         let points = match app.panels.channel { 0 => all.clone(), 1 => red.clone(), 2 => green.clone(), _ => blue.clone() }
-        return .Some([bloodyui.CurvePoint { x: p.x, y: p.y } for p in points])
+        return .Some([bloodyui.CurvePoint { x: p.x / 255.0, y: p.y / 255.0 } for p in points])
     }
     .None
 }
@@ -70,7 +70,7 @@ fn App.update_curve(mut app: App, event: bloodyui.CurveEvent) {
     let .Some(change) = app.panels.curve.update(event, points, bloodyui.CurveOptions {}) else { return }
     let i = app.current
     let id = app.tabs[i].active()
-    let next = [paint.curve_point(p.x, p.y) for p in change.points]
+    let next = [paint.curve_point(p.x * 255.0, p.y * 255.0) for p in change.points]
     let made: Option<document.Content> = if app.active_node() is .Some(node) && node.content is .Adjustment(old) && old is .Curves { all, red, green, blue } {
         .Some(.Adjustment(match app.panels.channel {
             0 => .Curves { all: move next, red: red.clone(), green: green.clone(), blue: blue.clone() }
