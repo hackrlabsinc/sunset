@@ -281,3 +281,28 @@ test "a cache in use shows the same as a new one after any change" (seed: u64) {
 
 /// More of them and more seeds find more.
 priv const STEPS: u64 = 12
+
+test "effects show the same without what is far around a node" (seed: u64) {
+    provide { lettering.Native, std.tasks.PoolTasks } {
+        let dice = Dice { state: seed.wrapping_mul(0x632BE59BD9B4E019) }
+        let d = Document.new(WIDTH, HEIGHT)
+        for _ in 0..3 { dice.insert(mut d, 0) }
+        let far = d.copied()
+        for (id, _) in d.flat() {
+            let effects = dice.effects()
+            effects.is_on = true
+            effects.bevel = .None
+            // One that is off draws nothing, but any bevel gets all that is around the node.
+            let with_bevel = Effects { bevel: .Some(Bevel { is_on: false }), ..effects.clone() }
+            if d.find(id) is .Some(node) {
+                let props = node.props.clone()
+                d.change(.Props { id, props: Props { effects: move effects, ..props.clone() } })
+                far.change(.Props { id, props: Props { effects: move with_bevel, ..props.clone() } })
+            }
+        }
+        for scale in [0.5f64, 1.3] {
+            let area = screen_of(d, scale)
+            assert difference(render_part(d, area, scale), render_part(far, area, scale), paint.Area {}, 0.002) is .None
+        }
+    }
+}

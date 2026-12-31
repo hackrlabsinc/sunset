@@ -681,6 +681,8 @@ priv fn Scene.draw_with(s: Scene, node: Node, props: Props, clipped: [Node], mut
     let extra = if has_effects { props.effects.reach() } else { 0.0 }
     let bounds = scaled_bounds(frame.bounds, s.scale)
     let effects_area = part.grown(std.f64.ceil(extra * s.scale).to_u64())
+    // Nothing is outside of the reach, but a bevel sees the end of its area as an edge.
+    if has_effects && props.effects.bevel is .None && frame.reach is .Some(reach) { effects_area = effects_area.common(s.on_screen(reach).grown(AROUND)) }
     let content = s.finished_content(node, bounds, effects_area)
     if s.masks(node, effects_area) is .Some(mask) { content.fade_by(mask) }
     let canvas = Canvas { scale: s.scale.to_f32(), bounds: s.gradient_bounds(bounds), patterns: s.patterns }
